@@ -21,6 +21,10 @@ use crate::{Error, Result};
 
 pub const RECONNECT_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Progress events go out once per this many bytes: about 10 000 for a 10 GB job, not one
+/// per read (`--json` prints every event).
+pub const PROGRESS_STEP: u64 = 1024 * 1024;
+
 /// Space a restore leaves free on the phone: Android slows down and apps fail when storage
 /// is nearly full, and folders and file system overhead are not counted per file.
 pub const RESTORE_RESERVE_BYTES: u64 = 100 * 1024 * 1024;
@@ -321,15 +325,25 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
                 job.level,
                 job.split_bytes,
             ));
-            let mut done = 0u64;
+            let (mut done, mut shown) = (0u64, 0u64);
             let result = media::backup_series(dev, top, &mut writer, &job.excludes, &mut |n| {
                 done += n;
+                if done - shown >= PROGRESS_STEP {
+                    shown = done;
+                    sink.emit(&Event::Progress {
+                        item: item.clone(),
+                        bytes_done: done,
+                        bytes_total: top.bytes,
+                    });
+                }
+            });
+            if done > shown {
                 sink.emit(&Event::Progress {
                     item: item.clone(),
                     bytes_done: done,
                     bytes_total: top.bytes,
                 });
-            });
+            }
             match result {
                 Ok(stats) => match writer.finish() {
                     Ok(p) => {
@@ -517,7 +531,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         let mut retried = false;
         let mut in_flight: Option<String> = None;
         let report = loop {
-            let mut done = 0u64;
+            let (mut done, mut shown) = (0u64, 0u64);
             let rules = media::RestoreRules {
                 existing: &existing,
                 conflict: job.conflict,
@@ -533,13 +547,23 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
                 &mut s,
                 &mut |n| {
                     done += n;
-                    sink.emit(&Event::Progress {
-                        item: item.clone(),
-                        bytes_done: done,
-                        bytes_total: total,
-                    });
+                    if done - shown >= PROGRESS_STEP {
+                        shown = done;
+                        sink.emit(&Event::Progress {
+                            item: item.clone(),
+                            bytes_done: done,
+                            bytes_total: total,
+                        });
+                    }
                 },
             );
+            if done > shown {
+                sink.emit(&Event::Progress {
+                    item: item.clone(),
+                    bytes_done: done,
+                    bytes_total: total,
+                });
+            }
             if s.in_flight.is_some() {
                 in_flight = s.in_flight.take();
             }
@@ -931,6 +955,29 @@ mod tests {
             );
         }
         d
+    }
+
+    #[test]
+    fn progress_comes_in_steps_not_per_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = camera_phone(&[("v.mp4", 8 * 1024 * 1024)]);
+        let mut n = 0;
+        let mut count = |e: &Event| {
+            if matches!(e, Event::Progress { .. }) {
+                n += 1;
+            }
+        };
+        let (backup, _) = run_backup(job(&src, tmp.path()), &mut count).unwrap();
+        assert!((1..=10).contains(&n), "backup sent {n} progress events");
+        n = 0;
+        let target = FakeDevice::android(34);
+        let mut count = |e: &Event| {
+            if matches!(e, Event::Progress { .. }) {
+                n += 1;
+            }
+        };
+        run_restore(restore_job(&target, &backup, None), &mut count).unwrap();
+        assert!((1..=10).contains(&n), "restore sent {n} progress events");
     }
 
     #[test]
