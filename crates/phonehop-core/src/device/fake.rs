@@ -9,7 +9,10 @@ use super::{CmdOutput, Device, DeviceInfo, STORAGE_ROOT, SinkStream, SourceStrea
 use crate::cmd::{Cmd, RootMode};
 use crate::{Error, Result};
 
+mod apps;
 mod system;
+
+pub use apps::{FakeApp, apk_dir};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Node {
@@ -30,6 +33,7 @@ struct State {
     fail_next_run: Option<(i32, String)>,
     stays_gone: bool,
     sys: system::SysState,
+    pkg: apps::PkgState,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +86,7 @@ impl FakeDevice {
                 fail_next_run: None,
                 stays_gone: false,
                 sys: Default::default(),
+                pkg: Default::default(),
             })),
         };
         d.put_dir(STORAGE_ROOT, 0);
@@ -297,47 +302,52 @@ impl FakeDevice {
         )
     }
 
-    /// Like toybox `tar -c -C root name`: entry names keep a leading `./` if `name` has one.
-    fn tar_subtree(&self, root: &str, name: &str) -> Option<Vec<u8>> {
-        let (dot, name) = match name.strip_prefix("./") {
-            Some(n) => ("./", n),
-            None => ("", name),
-        };
+    /// Like toybox `tar -c -C root names…`: entry names keep a leading `./` if the name has
+    /// one. Missing names are left out; the bool says whether one was missing.
+    fn tar_names(&self, root: &str, names: &[&str]) -> (Vec<u8>, bool) {
         let st = self.state.lock().unwrap();
-        let base = format!("{root}/{name}");
-        if !st.fs.contains_key(&base) {
-            return None;
-        }
         let mut b = tar::Builder::new(Vec::new());
-        for (path, node) in Self::under(&st.fs, &base) {
-            let rel = format!("{dot}{}", &path[root.len() + 1..]);
-            let rel = rel.as_str();
-            let mut h = tar::Header::new_gnu();
-            match node {
-                Node::Dir { mtime } => {
-                    h.set_entry_type(tar::EntryType::Directory);
-                    h.set_size(0);
-                    h.set_mode(0o771);
-                    h.set_mtime(*mtime);
-                    b.append_data(&mut h, rel, std::io::empty()).unwrap();
-                }
-                Node::File { data, mtime } => {
-                    h.set_entry_type(tar::EntryType::Regular);
-                    h.set_size(data.len() as u64);
-                    h.set_mode(0o660);
-                    h.set_mtime(*mtime);
-                    b.append_data(&mut h, rel, data.as_slice()).unwrap();
-                }
-                Node::Link { target, mtime } => {
-                    h.set_entry_type(tar::EntryType::Symlink);
-                    h.set_size(0);
-                    h.set_mode(0o777);
-                    h.set_mtime(*mtime);
-                    b.append_link(&mut h, rel, target).unwrap();
+        let mut missing = false;
+        for name in names {
+            let (dot, name) = match name.strip_prefix("./") {
+                Some(n) => ("./", n),
+                None => ("", *name),
+            };
+            let base = format!("{root}/{name}");
+            if !st.fs.contains_key(&base) {
+                missing = true;
+                continue;
+            }
+            for (path, node) in Self::under(&st.fs, &base) {
+                let rel = format!("{dot}{}", &path[root.len() + 1..]);
+                let rel = rel.as_str();
+                let mut h = tar::Header::new_gnu();
+                match node {
+                    Node::Dir { mtime } => {
+                        h.set_entry_type(tar::EntryType::Directory);
+                        h.set_size(0);
+                        h.set_mode(0o771);
+                        h.set_mtime(*mtime);
+                        b.append_data(&mut h, rel, std::io::empty()).unwrap();
+                    }
+                    Node::File { data, mtime } => {
+                        h.set_entry_type(tar::EntryType::Regular);
+                        h.set_size(data.len() as u64);
+                        h.set_mode(0o660);
+                        h.set_mtime(*mtime);
+                        b.append_data(&mut h, rel, data.as_slice()).unwrap();
+                    }
+                    Node::Link { target, mtime } => {
+                        h.set_entry_type(tar::EntryType::Symlink);
+                        h.set_size(0);
+                        h.set_mode(0o777);
+                        h.set_mtime(*mtime);
+                        b.append_link(&mut h, rel, target).unwrap();
+                    }
                 }
             }
         }
-        Some(b.into_inner().unwrap())
+        (b.into_inner().unwrap(), missing)
     }
 
     fn untar(&self, root: &str, bytes: Vec<u8>) -> CmdOutput {
@@ -487,7 +497,7 @@ impl Device for FakeDevice {
             ["content", "call", ..] | ["am", "broadcast", ..] | ["sh", "-c", _] => {
                 Self::out(0, "", "")
             }
-            _ => match system::run(self, cmd, &a) {
+            _ => match system::run(self, cmd, &a).or_else(|| apps::run(self, cmd, &a)) {
                 Some(o) => o,
                 None => Self::out(127, "", "fake: unknown command"),
             },
@@ -500,11 +510,15 @@ impl Device for FakeDevice {
         let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
         let (bytes, code) = match a.as_slice() {
             // Real tar reads an operand starting with `-` as options and fails.
-            ["tar", "-c", "-f", "-", "-C", _, name] if name.starts_with('-') => (Vec::new(), 1),
-            ["tar", "-c", "-f", "-", "-C", root, name] => match self.tar_subtree(root, name) {
-                Some(b) => (b, 0),
-                None => (Vec::new(), 2),
-            },
+            ["tar", "-c", "-f", "-", "-C", _, names @ ..]
+                if names.iter().any(|n| n.starts_with('-')) =>
+            {
+                (Vec::new(), 1)
+            }
+            ["tar", "-c", "-f", "-", "-C", root, names @ ..] if !names.is_empty() => {
+                let (bytes, missing) = self.tar_names(root, names);
+                (bytes, if missing { 2 } else { 0 })
+            }
             _ => (Vec::new(), 127),
         };
         Ok(Box::new(FakeSource {
@@ -516,6 +530,9 @@ impl Device for FakeDevice {
     fn write_stream(&self, cmd: &Cmd) -> Result<Box<dyn SinkStream>> {
         self.enter_stream(cmd)?;
         let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
+        if let Some(sink) = apps::write_stream(self, &a) {
+            return Ok(sink);
+        }
         let root = match a.as_slice() {
             ["tar", "-x", "-f", "-", "-C", root] => Some(root.to_string()),
             _ => None,
