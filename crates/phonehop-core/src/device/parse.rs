@@ -239,6 +239,10 @@ mod tests {
                 continue;
             };
             let api: u32 = api.parse().unwrap();
+            // 1b spike folders (api37) hold only app/system captures, not the 1a set.
+            if !dir.join("getprop.txt").exists() {
+                continue;
+            }
             let read = |f: &str| {
                 std::fs::read_to_string(dir.join(f))
                     .unwrap()
