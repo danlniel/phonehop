@@ -1,0 +1,88 @@
+# ---------------------------------------------------------------------------
+# Internal planning docs: kept on the maintainer's disk, never committed.
+# Do not `git add -f` these.
+# ---------------------------------------------------------------------------
+/docs/specs/
+/docs/plans/
+/docs/spikes/
+/docs/superpowers/
+/docs/internal/
+/notes/
+
+# AI assistant local files
+/.claude/
+CLAUDE.local.md
+
+# ---------------------------------------------------------------------------
+# Secrets and credentials
+# ---------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+*.jks
+keystore.properties
+local.properties
+secrets/
+*-credentials/
+*credentials*.json
+*.password
+*.passphrase
+password.txt
+pw.txt
+# age identity files
+*.agekey
+age-key*.txt
+
+# ---------------------------------------------------------------------------
+# Personal phone data: never commit real backups or dumps
+# ---------------------------------------------------------------------------
+phonehop_*/
+*.partial
+*.tar.zst
+*.tar.zst.age
+*.age
+*.apk
+*.apks
+*.xapk
+*.vcf
+*.ics
+*.jsonl
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+/backups/
+/phone-data/
+
+# Synthetic test fixtures are allowed even if they match the patterns above.
+# Capture fixtures from emulators only, never from a real phone.
+!**/tests/fixtures/**
+
+# ---------------------------------------------------------------------------
+# Build output and downloads
+# ---------------------------------------------------------------------------
+/target/
+**/*.rs.bk
+platform-tools/
+platform-tools*.zip
+/helper/build/
+*.dex
+/tests/emulator/out/
+
+# ---------------------------------------------------------------------------
+# Editors and OS
+# ---------------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
