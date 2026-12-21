@@ -1,6 +1,6 @@
 //! Jobs: plan → run → events → report. Faces only build jobs and render events.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,7 +14,9 @@ use crate::cmd::Cmd;
 use crate::device::parse::parse_df_available_kb;
 use crate::device::{Device, DeviceInfo, STORAGE_ROOT};
 use crate::format::header::FORMAT_VERSION;
-use crate::format::manifest::{BackupOptions, CategoryRecord, Manifest};
+use crate::format::manifest::{
+    AppRecord, BackupOptions, CategoryRecord, Manifest, SeriesKind, valid_package,
+};
 use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSeriesWriter};
 use crate::format::{BackupDir, PartInfo, Password};
 use crate::journal::{self, Change, Journal, RestoreLog};
@@ -242,7 +244,8 @@ pub(crate) fn nothing_to_do(verb: &str, skipped: &[ItemReport]) -> Error {
         .iter()
         .map(|i| match &i.outcome {
             Outcome::Skipped { reason } => format!("{}: {reason}", i.item),
-            _ => i.item.clone(),
+            Outcome::Failed { error } => format!("{}: {error}", i.item),
+            Outcome::Done { .. } => i.item.clone(),
         })
         .collect();
     Error::Usage(format!("Nothing to {verb}. {}", why.join("; ")))
@@ -310,6 +313,19 @@ impl Ctx<'_, '_> {
         self.sink.emit(&Event::ItemStarted {
             item: item.to_string(),
             bytes_total,
+        });
+    }
+
+    pub fn notice(&mut self, message: String) {
+        self.sink.emit(&Event::Notice { message });
+    }
+
+    pub fn skipped(&mut self, item: &str, category: CategoryId, reason: String) {
+        self.finish(ItemReport {
+            item: item.to_string(),
+            category,
+            outcome: Outcome::Skipped { reason },
+            warnings: Vec::new(),
         });
     }
 
@@ -634,6 +650,16 @@ pub struct RestoreJob<'a> {
     pub reconnect_timeout: Duration,
     pub space_reserve: u64,
     pub journal: Journal,
+    /// Packages to restore (None: every app in the backup).
+    pub apps: Option<Vec<String>>,
+    /// The user agreed to pause Play Protect's USB checks while apps are installed.
+    pub pause_play_protect: bool,
+    /// The user agreed to replace the data of apps already on the phone.
+    pub confirm_app_data: bool,
+    /// The user agreed to restart the phone's screen (Android framework) for device IDs.
+    pub confirm_device_id: bool,
+    /// How long the framework may take to come back after a device ID restore.
+    pub framework_timeout: Duration,
 }
 
 impl<'a> RestoreJob<'a> {
@@ -647,7 +673,173 @@ impl<'a> RestoreJob<'a> {
             reconnect_timeout: RECONNECT_TIMEOUT,
             space_reserve: RESTORE_RESERVE_BYTES,
             journal: Journal::in_state_dir(),
+            apps: None,
+            pause_play_protect: false,
+            confirm_app_data: false,
+            confirm_device_id: false,
+            framework_timeout: Duration::from_secs(180),
         }
+    }
+}
+
+/// What a restore will do, worked out before anything changes; the CLI shows it and asks.
+#[derive(Debug, Clone)]
+pub struct RestorePlan {
+    pub states: Vec<CategoryState>,
+    pub selected: Vec<CategoryId>,
+    pub skipped: Vec<ItemReport>,
+    /// App records in scope (every app, or those named with --apps).
+    pub apps: Vec<AppRecord>,
+    pub media: Vec<(String, Vec<PartInfo>)>,
+    pub wifi: Vec<PartInfo>,
+    pub deviceid: Vec<PartInfo>,
+    /// Parts of the selected app series (APK and data), by series name.
+    pub app_parts: BTreeMap<String, Vec<PartInfo>>,
+    /// Series this phonehop does not know (made by a newer one).
+    pub unknown: Vec<(String, CategoryId)>,
+    /// Failed items of app records whose package or installer is not a valid package name
+    /// (a damaged or hand-made backup): nothing of them reaches the phone.
+    pub rejected: Vec<ItemReport>,
+}
+
+impl RestorePlan {
+    pub fn wants(&self, c: CategoryId) -> bool {
+        self.selected.contains(&c)
+    }
+
+    pub fn installs(&self) -> usize {
+        if !self.wants(CategoryId::Apps) {
+            return 0;
+        }
+        self.apps
+            .iter()
+            .filter(|a| self.app_parts.contains_key(&a.apk_series()))
+            .count()
+    }
+
+    pub fn permission_apps(&self) -> usize {
+        if !self.wants(CategoryId::Permissions) {
+            return 0;
+        }
+        self.apps
+            .iter()
+            .filter(|a| !a.permissions.is_empty())
+            .count()
+    }
+
+    pub fn data_apps(&self) -> usize {
+        if !self.wants(CategoryId::AppData) {
+            return 0;
+        }
+        self.apps
+            .iter()
+            .filter(|a| self.app_parts.contains_key(&a.data_series()))
+            .count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.media.is_empty()
+            && self.installs() == 0
+            && self.permission_apps() == 0
+            && self.data_apps() == 0
+            && self.wifi.is_empty()
+            && self.deviceid.is_empty()
+    }
+}
+
+pub fn plan_restore(
+    target: &DeviceInfo,
+    manifest: &Manifest,
+    encrypted: bool,
+    only: Option<&[CategoryId]>,
+    apps: Option<&[String]>,
+) -> Result<RestorePlan> {
+    let states = restore_states(&manifest.facts(encrypted), target);
+    let (selected, skipped) = select(&states, only);
+    // A backup is untrusted input: its package and installer names go into phone commands
+    // and root paths, so only valid ones are used.
+    let (mut records, mut invalid): (Vec<AppRecord>, Vec<AppRecord>) = manifest
+        .apps
+        .iter()
+        .cloned()
+        .partition(|a| invalid_app_reason(a).is_none());
+    if let Some(names) = apps {
+        invalid.retain(|a| names.contains(&a.package));
+        if let Some(n) = names
+            .iter()
+            .find(|n| !records.iter().any(|a| &a.package == *n))
+        {
+            return Err(Error::Usage(format!(
+                "app {n} is not in this backup (see `phonehop inspect`)"
+            )));
+        }
+        records.retain(|a| names.contains(&a.package));
+    }
+    let mut plan = RestorePlan {
+        states,
+        selected,
+        skipped,
+        apps: records,
+        media: Vec::new(),
+        wifi: Vec::new(),
+        deviceid: Vec::new(),
+        app_parts: BTreeMap::new(),
+        unknown: Vec::new(),
+        rejected: Vec::new(),
+    };
+    for (series, parts) in manifest.series() {
+        let category = parts[0].category;
+        let wanted = plan.selected.contains(&category);
+        match SeriesKind::parse(&series) {
+            SeriesKind::Unknown => plan.unknown.push((series, category)),
+            _ if !wanted => {}
+            SeriesKind::Media { .. } => plan.media.push((series, parts)),
+            SeriesKind::AppApk { .. } | SeriesKind::AppData { .. } => {
+                plan.app_parts.insert(series, parts);
+            }
+            SeriesKind::Wifi => plan.wifi = parts,
+            SeriesKind::DeviceId => plan.deviceid = parts,
+        }
+    }
+    for rec in &invalid {
+        let error = invalid_app_reason(rec).unwrap_or_default();
+        for (c, has) in [
+            (
+                CategoryId::Apps,
+                plan.app_parts.contains_key(&rec.apk_series()),
+            ),
+            (CategoryId::Permissions, !rec.permissions.is_empty()),
+            (
+                CategoryId::AppData,
+                plan.app_parts.contains_key(&rec.data_series()),
+            ),
+        ] {
+            if has && plan.wants(c) {
+                plan.rejected.push(ItemReport {
+                    item: format!("{}:{}", c.id(), rec.package.escape_debug()),
+                    category: c,
+                    outcome: Outcome::Failed {
+                        error: error.clone(),
+                    },
+                    warnings: Vec::new(),
+                });
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// Why an app record from a backup cannot be used, if it cannot.
+fn invalid_app_reason(rec: &AppRecord) -> Option<String> {
+    const WHY: &str = "is not a valid Android package name, so nothing of this app was sent to the phone (the backup is damaged or was edited)";
+    if !valid_package(&rec.package) {
+        return Some(format!("\"{}\" {WHY}", rec.package.escape_debug()));
+    }
+    match &rec.installer {
+        Some(i) if !valid_package(i) => {
+            Some(format!("its installer \"{}\" {WHY}", i.escape_debug()))
+        }
+        _ => None,
     }
 }
 
@@ -660,17 +852,31 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     }
     let dir = BackupDir::open(&job.backup, job.password.clone())?;
     let manifest: Manifest = dir.read_json("manifest.json")?;
-    let facts = manifest.facts(dir.header().encrypted);
-    let states = restore_states(&facts, &info);
-    let (selected, mut items) = select(&states, job.only.as_deref());
-    let series: Vec<(String, Vec<PartInfo>)> = manifest
-        .series()
-        .into_iter()
-        .filter(|(_, parts)| selected.contains(&parts[0].category))
-        .collect();
-    if series.is_empty() {
-        return Err(nothing_to_do("restore", &items));
+    let plan = plan_restore(
+        &info,
+        &manifest,
+        dir.header().encrypted,
+        job.only.as_deref(),
+        job.apps.as_deref(),
+    )?;
+    if plan.is_empty() {
+        let mut why = plan.skipped.clone();
+        why.extend(plan.rejected.iter().cloned());
+        return Err(nothing_to_do("restore", &why));
     }
+    let mut items = plan.skipped.clone();
+    items.extend(plan.rejected.iter().cloned());
+    for (series, category) in &plan.unknown {
+        items.push(ItemReport {
+            item: series.clone(),
+            category: *category,
+            outcome: Outcome::Skipped {
+                reason: "made by a newer phonehop; update phonehop to restore it".into(),
+            },
+            warnings: Vec::new(),
+        });
+    }
+    let series = plan.media.clone();
     let needed: u64 = series
         .iter()
         .flat_map(|(_, p)| p)
@@ -681,68 +887,105 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         .map(|(s, _)| s.strip_prefix("media/").unwrap_or(s).to_string())
         .collect();
     // What the phone already has in these folders: identical files are skipped, others kept.
-    let existing = media::existing_files(dev, &tops)?;
-    // Files an interrupted earlier restore of this backup was writing are ours to replace.
-    let backup_id = format!("{}|{}", manifest.created_at, manifest.source.serial);
-    let mut replace: HashSet<String> = HashSet::new();
-    let mut earlier: Vec<(u64, String)> = Vec::new();
-    for e in job.journal.pending(&info.serial)? {
-        if let Change::RestoreFiles { backup, log } = &e.change {
-            if *backup == backup_id {
-                for p in journal::read_log(&job.journal.log_path(log))? {
-                    replace.insert(p.to_lowercase());
-                }
-                earlier.push((e.id, log.clone()));
-            }
-        }
-    }
-    if !replace.is_empty() {
-        sink.emit(&Event::Notice {
-            message: format!(
-                "An earlier restore of this backup was cut short; {} file(s) it was writing are replaced if they differ.",
-                replace.len()
-            ),
-        });
-    }
+    let existing = if series.is_empty() {
+        HashMap::new()
+    } else {
+        media::existing_files(dev, &tops)?
+    };
     let df = Cmd::new("df").args(["-k", STORAGE_ROOT]);
     let free = parse_df_available_kb(&dev.run(&df)?.check(&df)?.text())? * 1024;
     // The backup's total is what gets written only when the phone has none of these files;
     // otherwise the guard in the stream decides, file by file.
     let up_front = needed.saturating_add(job.space_reserve);
-    if existing.is_empty() && up_front > free {
+    if !series.is_empty() && existing.is_empty() && up_front > free {
         return Err(Error::NoSpace {
             needed: up_front,
             available: free,
         });
     }
-    let mut budget = free.saturating_sub(job.space_reserve);
     let names: Vec<String> = series
         .iter()
         .zip(&tops)
         .map(|((_, p), t)| format!("{}:{t}", p[0].category.id()))
         .collect();
-    // Recorded only once the restore really starts: a refused one leaves nothing to finish.
-    let log_name = format!("restore-{}-{}.log", now_secs(), std::process::id());
-    let mut restore_log = RestoreLog::create(&job.journal.log_path(&log_name))?;
-    let log_id = job.journal.record(
-        &info.serial,
-        Change::RestoreFiles {
-            backup: backup_id,
-            log: log_name.clone(),
-        },
-    )?;
+    let app_bytes: u64 = plan.apps.iter().map(|a| a.apk_bytes + a.data_bytes).sum();
     sink.emit(&Event::Started {
         job: "restore".into(),
         device: device_label(&info),
-        items: names.clone(),
-        total_bytes: needed,
+        items: apps::item_names(&plan)
+            .into_iter()
+            .chain(names.iter().cloned())
+            .chain(system::restore_item_names(&plan))
+            .collect(),
+        total_bytes: needed + app_bytes,
     });
     for it in &items {
         sink.emit(&Event::ItemFinished { report: it.clone() });
     }
 
+    // 1–3: apps, permissions, app data (spec §8.2).
+    let mut ctx = Ctx {
+        dev,
+        sink: &mut *sink,
+        items,
+        stopped: None,
+        reconnect_timeout: job.reconnect_timeout,
+    };
+    apps::restore_apps(&mut ctx, &dir, &job, &plan);
+    let Ctx {
+        mut items,
+        mut stopped,
+        ..
+    } = ctx;
+
+    // 4: photos and files. Files an interrupted earlier restore of this backup was writing
+    // are ours to replace (spec §8.5).
+    let mut replace: HashSet<String> = HashSet::new();
+    let mut earlier: Vec<(u64, String)> = Vec::new();
+    let mut media_log: Option<(u64, String, RestoreLog)> = None;
+    if !series.is_empty() {
+        let backup_id = format!("{}|{}", manifest.created_at, manifest.source.serial);
+        for e in job.journal.pending(&info.serial)? {
+            if let Change::RestoreFiles { backup, log } = &e.change {
+                if *backup == backup_id {
+                    for p in journal::read_log(&job.journal.log_path(log))? {
+                        replace.insert(p.to_lowercase());
+                    }
+                    earlier.push((e.id, log.clone()));
+                }
+            }
+        }
+        if !replace.is_empty() {
+            sink.emit(&Event::Notice {
+                message: format!(
+                    "An earlier restore of this backup was cut short; {} file(s) it was writing are replaced if they differ.",
+                    replace.len()
+                ),
+            });
+        }
+        // Recorded only once the restore really starts: a refused one leaves nothing to finish.
+        let log_name = format!("restore-{}-{}.log", now_secs(), std::process::id());
+        let log = RestoreLog::create(&job.journal.log_path(&log_name))?;
+        let id = job.journal.record(
+            &info.serial,
+            Change::RestoreFiles {
+                backup: backup_id,
+                log: log_name.clone(),
+            },
+        )?;
+        media_log = Some((id, log_name, log));
+    }
+    // App installs took space since `free` was measured.
+    let free_now = if plan.installs() > 0 && !series.is_empty() {
+        dev.run(&df)
+            .ok()
+            .and_then(|o| parse_df_available_kb(&o.text()).ok())
+            .map_or(free, |kb| (kb * 1024).min(free))
+    } else {
+        free
+    };
+    let mut budget = free_now.saturating_sub(job.space_reserve);
     let mut restored_all: Vec<String> = Vec::new();
-    let mut stopped: Option<String> = None;
     let mut phone_gone = false;
     // A series failed after files went into its stream: one may be cut short on the phone.
     let mut failed_mid_stream = false;
@@ -793,7 +1036,10 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
                 },
                 &mut |p| {
                     sent_any = true;
-                    restore_log.append(p)
+                    match media_log.as_mut() {
+                        Some((_, _, log)) => log.append(p),
+                        None => Ok(()),
+                    }
                 },
             );
             if done > shown {
@@ -897,15 +1143,28 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         sink.emit(&Event::ItemFinished { report: r.clone() });
         items.push(r);
     }
-
-    // Every series finished, or failed before sending a file: nothing is left cut short, by
-    // this run or earlier ones. Otherwise the next restore of this backup replaces those files.
-    if stopped.is_none() && !phone_gone && !failed_mid_stream {
-        for (id, log) in earlier.into_iter().chain([(log_id, log_name)]) {
-            let _ = std::fs::remove_file(job.journal.log_path(&log));
-            job.journal.clear(id)?;
+    // Every media series finished, or failed before sending a file: nothing is left cut
+    // short, by this run or earlier ones. Otherwise the next restore of this backup replaces
+    // those files.
+    if let Some((id, log_name, _)) = media_log.take() {
+        if stopped.is_none() && !phone_gone && !failed_mid_stream {
+            for (eid, log) in earlier.into_iter().chain([(id, log_name)]) {
+                let _ = std::fs::remove_file(job.journal.log_path(&log));
+                job.journal.clear(eid)?;
+            }
         }
     }
+
+    // 6–7: Wi-Fi, then device ID last (it restarts the Android framework).
+    let mut ctx = Ctx {
+        dev,
+        sink: &mut *sink,
+        items,
+        stopped,
+        reconnect_timeout: job.reconnect_timeout,
+    };
+    system::restore_system(&mut ctx, &dir, &job, &plan);
+    let Ctx { items, stopped, .. } = ctx;
 
     let report = Report {
         job: "restore".into(),
@@ -1760,5 +2019,321 @@ mod tests {
         })
         .unwrap();
         assert_eq!((report.exit_code(), waited), (0, 1), "{report:?}");
+    }
+
+    use crate::category::apps::PLAY_PROTECT_KEY;
+
+    fn full_backup(dir: &Path) -> PathBuf {
+        let dev = app_phone();
+        let mut j = job(&dev, dir);
+        j.password = Some(Password::new("pw"));
+        j.work_factor = Some(10);
+        j.only = Some(EVERYTHING.to_vec());
+        run_backup(j, &mut |_: &Event| {}).unwrap().0
+    }
+
+    fn rooted_target() -> FakeDevice {
+        let t = FakeDevice::android(35)
+            .with_serial("NEW01")
+            .with_root(RootMode::Adbd);
+        t.install_app(store());
+        t.install_app(FakeApp::new("org.other.app", 1));
+        t.put_file(SSAID_PATH, b"<settings version=\"-1\">\n</settings>\n", 1);
+        t
+    }
+
+    fn confirmed<'a>(target: &'a FakeDevice, backup: &Path) -> RestoreJob<'a> {
+        let mut j = restore_job(target, backup, Some("pw"));
+        j.only = Some(EVERYTHING.to_vec());
+        j.confirm_app_data = true;
+        j.confirm_device_id = true;
+        j.framework_timeout = Duration::from_secs(1);
+        j
+    }
+
+    #[test]
+    fn a_root_restore_runs_in_the_spec_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = full_backup(tmp.path());
+        let target = rooted_target();
+        let report = run_restore(confirmed(&target, &backup), &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        let names: Vec<&str> = report.items.iter().map(|i| i.item.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "apps:com.example.chat",
+                "permissions:com.example.chat",
+                "appdata:com.example.chat",
+                "photos:DCIM",
+                "files:Download",
+                "media-scan",
+                "wifi",
+                "deviceid"
+            ]
+        );
+        let app = target.app(CHAT).unwrap();
+        assert_eq!(
+            (app.version_code, app.installer.as_deref()),
+            (7, Some("com.android.vending"))
+        );
+        assert_eq!(app.splits, vec!["config.de".to_string()]);
+        assert_eq!(app.granted, vec![CAMERA.to_string()]);
+        let hello = format!("/data/data/{CHAT}/files/hello.txt");
+        assert_eq!(target.file(&hello).unwrap().0, b"hello");
+        assert_eq!(target.owner(&hello), Some((app.uid, app.uid)));
+        assert_eq!(target.wifi_networks()[0].0, "Home");
+        let ssaid = String::from_utf8(target.file(SSAID_PATH).unwrap().0).unwrap();
+        assert!(
+            ssaid.contains(&format!("name=\"{}\" value=\"abcdef0123456789\"", app.uid)),
+            "{ssaid}"
+        );
+        assert!(target.framework_running());
+        assert!(
+            crate::journal::Journal::new(backup.parent().unwrap().join(".state"))
+                .pending("NEW01")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn restoring_again_skips_the_installed_app_and_refreshes_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = full_backup(tmp.path());
+        let target = rooted_target();
+        run_restore(confirmed(&target, &backup), &mut |_: &Event| {}).unwrap();
+        let again = run_restore(confirmed(&target, &backup), &mut |_: &Event| {}).unwrap();
+        assert_eq!(again.exit_code(), 0, "{again:?}");
+        match &again.items[0].outcome {
+            Outcome::Skipped { reason } => {
+                assert!(reason.contains("already has version 1.7"), "{reason}")
+            }
+            o => panic!("{o:?}"),
+        }
+        assert!(
+            matches!(again.items[1].outcome, Outcome::Done { .. }),
+            "permissions"
+        );
+        assert!(
+            matches!(again.items[2].outcome, Outcome::Done { .. }),
+            "app data"
+        );
+    }
+
+    #[test]
+    fn an_unrooted_phone_gets_apps_permissions_and_wifi() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = full_backup(tmp.path());
+        let target = FakeDevice::android(35).with_serial("PLAIN");
+        target.install_app(store());
+        let mut j = restore_job(&target, &backup, Some("pw"));
+        j.confirm_app_data = true;
+        let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        let item = |n: &str| {
+            report
+                .items
+                .iter()
+                .find(|i| i.item == n)
+                .unwrap_or_else(|| panic!("{n}: {report:?}"))
+        };
+        match &item("appdata").outcome {
+            Outcome::Skipped { reason } => assert!(reason.contains("isn't rooted"), "{reason}"),
+            o => panic!("{o:?}"),
+        }
+        assert!(matches!(
+            item("apps:com.example.chat").outcome,
+            Outcome::Done { .. }
+        ));
+        assert!(matches!(item("wifi").outcome, Outcome::Done { .. }));
+        assert!(
+            report.items.iter().all(|i| i.item != "deviceid"),
+            "not asked for"
+        );
+        assert!(!target.exists(&format!("/data/data/{CHAT}/files/hello.txt")));
+    }
+
+    #[test]
+    fn an_app_for_a_newer_android_is_skipped_with_the_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = source_phone();
+        let mut app = FakeApp::new(CHAT, 7);
+        app.min_sdk = 35;
+        src.install_app(app);
+        let mut j = job(&src, tmp.path());
+        j.only = Some(vec![CategoryId::Apps]);
+        let backup = run_backup(j, &mut |_: &Event| {}).unwrap().0;
+        let target = FakeDevice::android(34);
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        match &report.items[0].outcome {
+            Outcome::Skipped { reason } => {
+                assert!(
+                    reason.contains("needs Android 15+, this phone has 14"),
+                    "{reason}"
+                )
+            }
+            o => panic!("{o:?}"),
+        }
+        assert!(target.app(CHAT).is_none());
+    }
+
+    #[test]
+    fn app_data_and_device_ids_need_confirmation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = full_backup(tmp.path());
+        let target = rooted_target();
+        let mut j = confirmed(&target, &backup);
+        j.confirm_app_data = false;
+        j.confirm_device_id = false;
+        let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+        for n in ["appdata:com.example.chat", "deviceid"] {
+            let i = report.items.iter().find(|i| i.item == n).unwrap();
+            assert!(
+                matches!(&i.outcome, Outcome::Skipped { reason } if reason.contains("--yes")),
+                "{i:?}"
+            );
+        }
+        assert!(!target.log().iter().any(|c| c == "stop"));
+    }
+
+    #[test]
+    fn play_protect_is_paused_only_when_asked_and_always_put_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = full_backup(tmp.path());
+        let asked = rooted_target();
+        asked.set_setting("global", PLAY_PROTECT_KEY, "1");
+        let mut j = confirmed(&asked, &backup);
+        j.pause_play_protect = true;
+        run_restore(j, &mut |_: &Event| {}).unwrap();
+        assert!(
+            asked
+                .log()
+                .iter()
+                .any(|c| c == &format!("settings put global {PLAY_PROTECT_KEY} 0"))
+        );
+        assert_eq!(
+            asked.setting("global", PLAY_PROTECT_KEY).as_deref(),
+            Some("1")
+        );
+        let not_asked = rooted_target().with_serial("OTHER");
+        not_asked.set_setting("global", PLAY_PROTECT_KEY, "1");
+        run_restore(confirmed(&not_asked, &backup), &mut |_: &Event| {}).unwrap();
+        assert!(
+            !not_asked
+                .log()
+                .iter()
+                .any(|c| c.starts_with("settings put"))
+        );
+    }
+
+    #[test]
+    fn the_plan_says_what_will_happen_and_refuses_unknown_apps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = full_backup(tmp.path());
+        let d = BackupDir::open(&backup, Some(Password::new("pw"))).unwrap();
+        let m: Manifest = d.read_json("manifest.json").unwrap();
+        let target = rooted_target();
+        let p = plan_restore(target.info(), &m, true, Some(&EVERYTHING[..]), None).unwrap();
+        assert_eq!(
+            (p.installs(), p.permission_apps(), p.data_apps()),
+            (1, 1, 1)
+        );
+        assert!(!p.wifi.is_empty() && !p.deviceid.is_empty() && p.media.len() == 2);
+        let unknown = ["com.not.there".to_string()];
+        let err = plan_restore(target.info(), &m, true, None, Some(&unknown[..]));
+        assert!(matches!(err, Err(Error::Usage(_))));
+    }
+
+    /// A plain backup of photos and one app whose manifest was then edited by hand: names
+    /// read from a backup are untrusted input.
+    fn edited_backup(dir: &Path, edit: impl FnOnce(&mut AppRecord)) -> PathBuf {
+        let src = source_phone();
+        src.install_app(store());
+        src.install_app(
+            FakeApp::new(CHAT, 7)
+                .granted_now(&[CAMERA])
+                .from_store("com.android.vending"),
+        );
+        let mut j = job(&src, dir);
+        j.only = Some(vec![
+            CategoryId::Photos,
+            CategoryId::Apps,
+            CategoryId::Permissions,
+        ]);
+        let backup = run_backup(j, &mut |_: &Event| {}).unwrap().0;
+        let path = backup.join("manifest.json");
+        let mut m: Manifest = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        edit(&mut m.apps[0]);
+        std::fs::write(&path, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+        backup
+    }
+
+    fn plain_target() -> FakeDevice {
+        let t = FakeDevice::android(35).with_root(RootMode::Adbd);
+        t.install_app(store());
+        t
+    }
+
+    #[test]
+    fn an_invalid_package_name_in_a_backup_fails_its_items_and_reaches_no_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = edited_backup(tmp.path(), |a| a.package = "../../system\n;reboot".into());
+        let target = plain_target();
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 2, "{report:?}");
+        for c in ["apps:", "permissions:"] {
+            let i = report
+                .items
+                .iter()
+                .find(|i| i.item.starts_with(c))
+                .unwrap_or_else(|| panic!("{c} {report:?}"));
+            assert!(!i.item.contains('\n'), "{i:?}");
+            assert!(
+                matches!(&i.outcome, Outcome::Failed { error } if error.contains("not a valid Android package name")),
+                "{i:?}"
+            );
+        }
+        assert!(
+            target
+                .log()
+                .iter()
+                .all(|c| !c.contains("reboot") && !c.contains("../")),
+            "{:?}",
+            target.log()
+        );
+        assert!(
+            target.exists(&format!("{R}/DCIM/Camera/a.jpg")),
+            "the rest still runs"
+        );
+    }
+
+    #[test]
+    fn an_invalid_installer_in_a_backup_fails_the_app_and_reaches_no_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = edited_backup(tmp.path(), |a| {
+            a.installer = Some("com.android.vending --user 10".into())
+        });
+        let target = plain_target();
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 2, "{report:?}");
+        let i = report
+            .items
+            .iter()
+            .find(|i| i.item == "apps:com.example.chat")
+            .unwrap();
+        assert!(
+            matches!(&i.outcome, Outcome::Failed { error } if error.contains("installer") && error.contains("not a valid Android package name")),
+            "{i:?}"
+        );
+        assert!(target.app(CHAT).is_none());
+        assert!(
+            target
+                .log()
+                .iter()
+                .all(|c| !c.contains("--user") && !c.contains(CHAT)),
+            "{:?}",
+            target.log()
+        );
     }
 }

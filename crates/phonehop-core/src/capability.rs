@@ -134,7 +134,7 @@ impl CategoryId {
 
     /// This build can restore it.
     pub fn restore_ready(self) -> bool {
-        matches!(self, CategoryId::Photos | CategoryId::Files)
+        self.backup_ready()
     }
 }
 

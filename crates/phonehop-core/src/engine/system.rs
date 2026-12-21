@@ -1,7 +1,9 @@
 //! The engine's Wi-Fi and device ID steps (spec §8.6).
 
 use super::apps::AppBackupPlan;
-use super::{BackupJob, Ctx, SeriesSpec, write_series};
+use super::{
+    BackupJob, Ctx, ItemReport, Outcome, RestoreJob, RestorePlan, SeriesSpec, write_series,
+};
 use crate::capability::CategoryId;
 use crate::category::{deviceid, wifi};
 use crate::format::{BackupDir, PartInfo};
@@ -61,6 +63,92 @@ pub(crate) fn backup_system(
                 parts.extend(p);
                 let detail = format!("{} app device IDs", ids.len());
                 ctx.done("deviceid", CategoryId::DeviceId, detail, Vec::new());
+            }
+            Err(e) => ctx.fail("deviceid", CategoryId::DeviceId, &e),
+        }
+    }
+}
+
+pub(crate) fn restore_item_names(plan: &RestorePlan) -> Vec<String> {
+    let mut v = Vec::new();
+    if !plan.wifi.is_empty() {
+        v.push("wifi".to_string());
+    }
+    if !plan.deviceid.is_empty() {
+        v.push("deviceid".to_string());
+    }
+    v
+}
+
+/// Wi-Fi (Android 11+ target), then device IDs (root, confirmed; restarts the framework).
+pub(crate) fn restore_system(
+    ctx: &mut Ctx<'_, '_>,
+    dir: &BackupDir,
+    job: &RestoreJob<'_>,
+    plan: &RestorePlan,
+) {
+    let dev = ctx.dev;
+    if !plan.wifi.is_empty() && !ctx.stopped_before("wifi", CategoryId::Wifi) {
+        ctx.started("wifi", 0);
+        let result = wifi::read_backup(dir.root(), &plan.wifi, dir.password())
+            .and_then(|b| wifi::restore(dev, &b.networks));
+        match result {
+            Ok(s) if s.failed.is_empty() => ctx.done(
+                "wifi",
+                CategoryId::Wifi,
+                format!("{} networks added", s.added),
+                Vec::new(),
+            ),
+            Ok(s) => {
+                let warnings = s
+                    .failed
+                    .iter()
+                    .map(|(n, why)| format!("{n}: {why}"))
+                    .collect();
+                ctx.finish(ItemReport {
+                    item: "wifi".into(),
+                    category: CategoryId::Wifi,
+                    outcome: Outcome::Failed {
+                        error: format!(
+                            "{} of {} networks could not be added",
+                            s.failed.len(),
+                            s.failed.len() as u64 + s.added
+                        ),
+                    },
+                    warnings,
+                });
+            }
+            Err(e) => ctx.fail("wifi", CategoryId::Wifi, &e),
+        }
+    }
+    if !plan.deviceid.is_empty() && !ctx.stopped_before("deviceid", CategoryId::DeviceId) {
+        if !job.confirm_device_id {
+            ctx.skipped(
+                "deviceid",
+                CategoryId::DeviceId,
+                "needs confirmation (--yes)".into(),
+            );
+            return;
+        }
+        ctx.started("deviceid", 0);
+        let result = deviceid::read_backup(dir.root(), &plan.deviceid, dir.password())
+            .and_then(|ids| deviceid::restore(dev, &job.journal, &ids, job.framework_timeout));
+        match result {
+            Ok(s) => {
+                let detail = if s.restored > 0 {
+                    format!(
+                        "{} app device IDs (the phone's screen restarted)",
+                        s.restored
+                    )
+                } else {
+                    "no installed app to give an ID to".to_string()
+                };
+                let warnings = s
+                    .not_installed
+                    .iter()
+                    .map(|p| format!("{p}: the app is not installed"))
+                    .collect();
+                ctx.done("deviceid", CategoryId::DeviceId, detail, warnings);
             }
             Err(e) => ctx.fail("deviceid", CategoryId::DeviceId, &e),
         }
