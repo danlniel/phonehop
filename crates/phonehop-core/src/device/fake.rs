@@ -9,6 +9,8 @@ use super::{CmdOutput, Device, DeviceInfo, STORAGE_ROOT, SinkStream, SourceStrea
 use crate::cmd::{Cmd, RootMode};
 use crate::{Error, Result};
 
+mod system;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Node {
     Dir { mtime: u64 },
@@ -27,6 +29,7 @@ struct State {
     restore_exit: Option<i32>,
     fail_next_run: Option<(i32, String)>,
     stays_gone: bool,
+    sys: system::SysState,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +81,7 @@ impl FakeDevice {
                 restore_exit: None,
                 fail_next_run: None,
                 stays_gone: false,
+                sys: Default::default(),
             })),
         };
         d.put_dir(STORAGE_ROOT, 0);
@@ -473,7 +477,10 @@ impl Device for FakeDevice {
             ["content", "call", ..] | ["am", "broadcast", ..] | ["sh", "-c", _] => {
                 Self::out(0, "", "")
             }
-            _ => Self::out(127, "", "fake: unknown command"),
+            _ => match system::run(self, cmd, &a) {
+                Some(o) => o,
+                None => Self::out(127, "", "fake: unknown command"),
+            },
         };
         Ok(out)
     }
