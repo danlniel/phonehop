@@ -116,16 +116,28 @@ pub struct FileStat {
     pub mtime: u64,
 }
 
+/// Output of `stat -c '%s %Y %n'`, one file per line. A line that is not `size mtime path`
+/// is the rest of the previous name: file names can contain newlines.
 pub fn parse_stat_listing(out: &str) -> Vec<FileStat> {
-    out.lines()
-        .filter_map(|l| {
-            let mut it = l.splitn(3, ' ');
-            let size = it.next()?.parse().ok()?;
-            let mtime = it.next()?.parse().ok()?;
-            let path = it.next()?.to_string();
-            Some(FileStat { path, size, mtime })
-        })
-        .collect()
+    let record = |l: &str| {
+        let mut it = l.splitn(3, ' ');
+        let size = it.next()?.parse().ok()?;
+        let mtime = it.next()?.parse().ok()?;
+        let path = it.next()?.to_string();
+        Some(FileStat { path, size, mtime })
+    };
+    let mut files: Vec<FileStat> = Vec::new();
+    for l in out.strip_suffix('\n').unwrap_or(out).split('\n') {
+        match (record(l), files.last_mut()) {
+            (Some(f), _) => files.push(f),
+            (None, Some(prev)) => {
+                prev.path.push('\n');
+                prev.path.push_str(l);
+            }
+            (None, None) => {}
+        }
+    }
+    files
 }
 
 pub fn is_root_id(out: &str) -> bool {
@@ -199,7 +211,7 @@ mod tests {
         assert_eq!(parse_df_available_kb(df).unwrap(), 57802244);
         let wrapped = "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/block/very-long-name\n 61202244 3400000 57802244 6% /data\n";
         assert_eq!(parse_df_available_kb(wrapped).unwrap(), 57802244);
-        let s = parse_stat_listing("6 1577934245 /sdcard/Spike/with space/f é.txt\nbad line\n");
+        let s = parse_stat_listing("bad line\n6 1577934245 /sdcard/Spike/with space/f é.txt\n");
         assert_eq!(
             s,
             vec![FileStat {
@@ -208,6 +220,10 @@ mod tests {
                 mtime: 1577934245
             }]
         );
+        // A name with a newline arrives as two lines: the second one continues the path.
+        let s = parse_stat_listing("4 5 /sdcard/DCIM/a\nb.jpg\n6 7 /sdcard/DCIM/c.jpg\n");
+        let paths: Vec<&str> = s.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["/sdcard/DCIM/a\nb.jpg", "/sdcard/DCIM/c.jpg"]);
         assert!(is_root_id("uid=0(root) gid=0(root)"));
         assert!(!is_root_id("uid=2000(shell)"));
     }
