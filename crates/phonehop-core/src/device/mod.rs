@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::cmd::{Cmd, RootMode};
 use crate::{Error, Result};
 
+pub mod adb;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 pub mod parse;
