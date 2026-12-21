@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use super::FakeDevice;
+use crate::category::deviceid::WRITE_FILE_SCRIPT;
 use crate::cmd::Cmd;
 use crate::device::{CmdOutput, SinkStream};
 
@@ -14,6 +15,7 @@ pub(super) struct SysState {
     settings: BTreeMap<String, String>,
     framework_running: bool,
     wifi: Vec<FakeWifi>,
+    fail_xml2abx: bool,
 }
 
 impl Default for SysState {
@@ -22,6 +24,7 @@ impl Default for SysState {
             settings: BTreeMap::new(),
             framework_running: true,
             wifi: Vec::new(),
+            fail_xml2abx: false,
         }
     }
 }
@@ -49,6 +52,11 @@ impl FakeDevice {
     /// The phone's saved Wi-Fi networks, in the order they were added.
     pub fn wifi_networks(&self) -> Vec<FakeWifi> {
         self.state.lock().unwrap().sys.wifi.clone()
+    }
+
+    /// The next `xml2abx -i` fails (and leaves its file as it was).
+    pub fn fail_next_xml2abx(&self) {
+        self.state.lock().unwrap().sys.fail_xml2abx = true;
     }
 
     pub fn framework_running(&self) -> bool {
@@ -114,6 +122,51 @@ pub(super) fn run(dev: &FakeDevice, cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> 
             _ => FakeDevice::out(1, "", "abx2xml: not binary XML"),
         },
         ["cmd", "wifi", ..] => return wifi(dev, a),
+        ["xml2abx", "-i", path] if cmd.is_root() => {
+            let fail = std::mem::take(&mut dev.state.lock().unwrap().sys.fail_xml2abx);
+            match dev.file(path) {
+                Some(_) if fail => FakeDevice::out(1, "", "xml2abx: java.io.IOException"),
+                Some((data, mtime)) => {
+                    let mut v = b"ABX\0".to_vec();
+                    v.extend_from_slice(&data);
+                    dev.put_file(path, &v, mtime);
+                    FakeDevice::out(0, "", "")
+                }
+                None => FakeDevice::out(1, "", "xml2abx: no such file"),
+            }
+        }
+        // `chown` (which sets owners) is in fake/apps.rs.
+        ["chmod", _, path] | ["restorecon", path] if cmd.is_root() => {
+            FakeDevice::out(if dev.exists(path) { 0 } else { 1 }, "", "")
+        }
+        ["mv", from, to] if cmd.is_root() => match dev.file(from) {
+            Some((data, mtime)) => {
+                let owner = dev.owner(from);
+                dev.remove_tree(from);
+                dev.put_file(to, &data, mtime);
+                if let Some(o) = owner {
+                    dev.state
+                        .lock()
+                        .unwrap()
+                        .pkg
+                        .owners
+                        .insert(to.to_string(), o);
+                }
+                FakeDevice::out(0, "", "")
+            }
+            None => FakeDevice::out(1, "", "mv: no such file"),
+        },
+        ["rm", "-f", path] => {
+            dev.remove_tree(path);
+            FakeDevice::out(0, "", "")
+        }
+        ["pm", "path", "android"] => {
+            if dev.framework_running() {
+                FakeDevice::out(0, "package:/system/framework/framework-res.apk\n", "")
+            } else {
+                FakeDevice::out(1, "", "cmd: Can't find service: package")
+            }
+        }
         _ => return None,
     };
     Some(out)
@@ -270,12 +323,43 @@ impl SinkStream for ShSink {
     }
 }
 
+/// `sh -c WRITE_FILE_SCRIPT sh <path>`: stdin becomes the file.
+struct FileSink {
+    dev: FakeDevice,
+    path: String,
+    buf: Vec<u8>,
+}
+
+impl std::io::Write for FileSink {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl SinkStream for FileSink {
+    fn finish(self: Box<Self>) -> crate::Result<CmdOutput> {
+        self.dev.put_file(&self.path, &self.buf, 1_700_000_000);
+        Ok(FakeDevice::out(0, "", ""))
+    }
+}
+
 pub(super) fn write_stream(dev: &FakeDevice, a: &[&str]) -> Option<Box<dyn SinkStream>> {
     match a {
         ["sh"] => Some(Box::new(ShSink {
             dev: dev.clone(),
             buf: Vec::new(),
         })),
+        ["sh", "-c", script, "sh", path] if *script == WRITE_FILE_SCRIPT => {
+            Some(Box::new(FileSink {
+                dev: dev.clone(),
+                path: path.to_string(),
+                buf: Vec::new(),
+            }))
+        }
         _ => None,
     }
 }

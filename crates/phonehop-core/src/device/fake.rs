@@ -540,6 +540,13 @@ impl Device for FakeDevice {
 
     fn write_stream(&self, cmd: &Cmd) -> Result<Box<dyn SinkStream>> {
         self.enter_stream(cmd)?;
+        if cmd.is_root() && self.info.root == RootMode::None {
+            return Err(Error::Command {
+                cmd: cmd.render(),
+                code: 1,
+                stderr: "su: not found".into(),
+            });
+        }
         let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
         if let Some(sink) = system::write_stream(self, &a).or_else(|| apps::write_stream(self, &a))
         {

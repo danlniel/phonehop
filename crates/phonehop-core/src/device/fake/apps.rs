@@ -532,9 +532,15 @@ pub(super) fn run(dev: &FakeDevice, _cmd: &Cmd, a: &[&str]) -> Option<CmdOutput>
     Some(out)
 }
 
+/// `<uid>:<gid>`, numbers or the names phonehop uses (`system`, `root`).
 fn parse_owner(owner: &str) -> Option<(u32, u32)> {
+    let id = |s: &str| match s {
+        "root" => Some(0),
+        "system" => Some(1000),
+        n => n.parse().ok(),
+    };
     let (u, g) = owner.split_once(':')?;
-    Some((u.parse().ok()?, g.parse().ok()?))
+    Some((id(u)?, id(g)?))
 }
 
 /// `find <dir> -mindepth 1 -maxdepth 1 ! -name cache ! -name code_cache ! -name lib -exec
