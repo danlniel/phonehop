@@ -13,6 +13,7 @@ mod apps;
 mod system;
 
 pub use apps::{FakeApp, apk_dir};
+pub use system::FakeWifi;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Node {
@@ -540,7 +541,8 @@ impl Device for FakeDevice {
     fn write_stream(&self, cmd: &Cmd) -> Result<Box<dyn SinkStream>> {
         self.enter_stream(cmd)?;
         let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
-        if let Some(sink) = apps::write_stream(self, &a) {
+        if let Some(sink) = system::write_stream(self, &a).or_else(|| apps::write_stream(self, &a))
+        {
             return Ok(sink);
         }
         let root = match a.as_slice() {
