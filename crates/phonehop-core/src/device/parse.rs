@@ -75,7 +75,7 @@ pub fn parse_devices_l(out: &str) -> Vec<ListedDevice> {
 
 pub fn parse_ls(out: &str) -> Vec<String> {
     out.lines()
-        .map(str::trim_end)
+        .map(|l| l.trim_end_matches('\r'))
         .filter(|l| !l.is_empty() && *l != "." && *l != "..")
         .map(str::to_string)
         .collect()
@@ -186,6 +186,8 @@ mod tests {
             parse_ls(".\n..\nDCIM\nMy Music\n\n"),
             vec!["DCIM", "My Music"]
         );
+        // Trailing spaces are part of a name; only a CR line ending is dropped.
+        assert_eq!(parse_ls("Notes \nDCIM\r\n"), vec!["Notes ", "DCIM"]);
         assert_eq!(
             parse_du_k("12\t/sdcard/DCIM\n3 /sdcard/My Music\n"),
             vec![
