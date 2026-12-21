@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::capability::{
-    Availability, CategoryId, CategoryState, Reason, backup_states, restore_states,
+    Availability, BackupFacts, CategoryId, CategoryState, Reason, backup_states, restore_states,
 };
 use crate::category::media::{self, Conflict, TopEntry};
 use crate::cmd::Cmd;
@@ -202,6 +202,7 @@ pub fn select(
                     Availability::Locked(Reason::NotYetSupported) | Availability::NotInBackup(_)
                 )
             })
+            .filter(|s| s.category.default_selected())
             .map(|s| s.category)
             .collect(),
     };
@@ -279,7 +280,7 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
     let dev = job.device;
     let info = dev.info().clone();
     let started_at = utc_iso(now_secs());
-    let states = backup_states(&info);
+    let states = backup_states(&info, job.password.is_some());
     let (selected, mut items) = select(&states, job.only.as_deref());
     if selected.is_empty() {
         return Err(nothing_to_do("back up", &items));
@@ -473,7 +474,12 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     let started_at = utc_iso(now_secs());
     let dir = BackupDir::open(&job.backup, job.password.clone())?;
     let manifest: Manifest = dir.read_json("manifest.json")?;
-    let states = restore_states(&manifest.contents(), manifest.made_with_root(), &info);
+    let facts = BackupFacts {
+        contents: manifest.contents(),
+        made_with_root: manifest.made_with_root(),
+        encrypted: dir.header().encrypted,
+    };
+    let states = restore_states(&facts, &info);
     let (selected, mut items) = select(&states, job.only.as_deref());
     let series: Vec<(String, Vec<PartInfo>)> = manifest
         .series()
@@ -1159,5 +1165,20 @@ mod tests {
             target.file(&format!("{R}/Download/doc.pdf")).unwrap().0,
             vec![7u8; 3000]
         );
+    }
+
+    #[test]
+    fn device_id_is_left_out_unless_asked_for() {
+        let states: Vec<CategoryState> = CategoryId::ALL
+            .into_iter()
+            .map(|category| CategoryState {
+                category,
+                availability: Availability::Available,
+            })
+            .collect();
+        let (sel, _) = select(&states, None);
+        assert!(!sel.contains(&CategoryId::DeviceId) && sel.contains(&CategoryId::Apps));
+        let (sel, _) = select(&states, Some(&[CategoryId::DeviceId]));
+        assert_eq!(sel, vec![CategoryId::DeviceId]);
     }
 }

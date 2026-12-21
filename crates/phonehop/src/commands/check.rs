@@ -17,7 +17,7 @@ pub fn run(cli: &Cli, serial: Option<&str>) -> Result<i32> {
     let phone = open_phone(cli, serial)?;
     let dev = phone.device();
     let info = dev.info();
-    let states = backup_states(info);
+    let states = backup_states(info, true);
     let tops = media::scan(dev)?;
     let size = |c: CategoryId| -> Option<u64> {
         matches!(c, CategoryId::Photos | CategoryId::Files).then(|| {
