@@ -69,6 +69,24 @@ wipe() {
   sh_phone "rm -rf '$R/DCIM/Camera' '$R/Download/ph e2e' '$R/Pictures/.thumbnails'"
 }
 
+# Restoring again must keep what the phone has: identical files are skipped, and a file
+# of its own is kept, also when its name differs from the backup's only in case.
+restore_again() {
+  local B="$1" got
+  "$PH" restore -d "$S" --yes "$B"
+  listing > "$OUT/again.txt"
+  diff "$OUT/before.txt" "$OUT/again.txt"
+  sh_phone "rm '$R/Download/ph e2e/big file.bin' && echo mine > '$R/Download/ph e2e/BIG FILE.BIN'"
+  "$PH" restore -d "$S" --yes "$B"
+  got="$(sh_phone "cat '$R/Download/ph e2e/BIG FILE.BIN'" | tr -d '\r')"
+  if [ "$got" != "mine" ] || sh_phone "ls '$R/Download/ph e2e'" | tr -d '\r' | grep -qx 'big file.bin'; then
+    echo "FAIL: restore wrote over the phone's own BIG FILE.BIN"
+    sh_phone "ls -la '$R/Download/ph e2e'"
+    exit 1
+  fi
+  echo "restore again kept the phone's files"
+}
+
 round_trip() {
   local label="$1"; shift
   seed
@@ -85,6 +103,9 @@ round_trip() {
     echo "FAIL: .thumbnails was restored"; exit 1
   fi
   wait_for_media "e2e photo.jpg"
+  if [ "$label" = plain ]; then
+    restore_again "$B"
+  fi
   echo "round trip '$label' OK"
 }
 
