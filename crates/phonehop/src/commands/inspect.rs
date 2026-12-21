@@ -53,7 +53,7 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
             println!(
                 "  {:<38} {}",
                 c.category.label(),
-                c.reason.map(|r| r.message()).unwrap_or("not selected")
+                c.why().map(|r| r.message()).unwrap_or("not selected")
             );
         }
     }

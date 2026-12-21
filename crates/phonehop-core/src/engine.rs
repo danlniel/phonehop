@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::capability::{
-    Availability, BackupFacts, CategoryId, CategoryState, Reason, backup_states, restore_states,
+    Availability, CategoryId, CategoryState, Reason, backup_states, restore_states,
 };
 use crate::category::media::{self, Conflict, TopEntry};
 use crate::cmd::Cmd;
@@ -408,10 +408,12 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
 
     let categories = states
         .iter()
-        .map(|s| CategoryRecord {
-            category: s.category,
-            included: selected.contains(&s.category),
-            reason: s.availability.reason(),
+        .map(|s| {
+            CategoryRecord::new(
+                s.category,
+                selected.contains(&s.category),
+                s.availability.reason(),
+            )
         })
         .collect();
     let manifest = Manifest {
@@ -425,6 +427,7 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
             compression_level: job.level,
             excludes: job.excludes.clone(),
         },
+        apps: Vec::new(),
     };
     dir.write_json("manifest.json", &manifest)?;
     dir.write_checksums(&parts)?;
@@ -474,11 +477,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     let started_at = utc_iso(now_secs());
     let dir = BackupDir::open(&job.backup, job.password.clone())?;
     let manifest: Manifest = dir.read_json("manifest.json")?;
-    let facts = BackupFacts {
-        contents: manifest.contents(),
-        made_with_root: manifest.made_with_root(),
-        encrypted: dir.header().encrypted,
-    };
+    let facts = manifest.facts(dir.header().encrypted);
     let states = restore_states(&facts, &info);
     let (selected, mut items) = select(&states, job.only.as_deref());
     let series: Vec<(String, Vec<PartInfo>)> = manifest

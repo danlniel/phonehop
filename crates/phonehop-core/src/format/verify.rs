@@ -122,6 +122,7 @@ mod tests {
                 compression_level: 3,
                 excludes: vec![],
             },
+            apps: vec![],
         };
         d.write_json("manifest.json", &m).unwrap();
         (tmp, d)
