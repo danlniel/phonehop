@@ -4,11 +4,16 @@
 pub const APK_PATHS_SCRIPT: &str = "for p in \"$@\"; do echo \"@pkg $p\"; pm path \"$p\"; done";
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::path::Path;
 
+use crate::category::media::Counting;
 use crate::cmd::Cmd;
 use crate::device::Device;
 use crate::device::parse::{FileStat, parse_stat_listing};
-use crate::format::valid_package;
+use crate::format::part::{EntryKind, EntryMeta, PartSeriesWriter, open_part, verify_checksum};
+use crate::format::{AppRecord, PartInfo, Password, valid_package};
+use crate::journal::{Change, Journal, get_setting, put_setting, undo_now};
 use crate::{Error, Result};
 
 /// Packages per `pm path` script call.
@@ -322,10 +327,365 @@ pub fn parse_app_list(list: &str) -> Result<Vec<String>> {
         .collect()
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ApkStats {
+    pub files: u64,
+    pub bytes: u64,
+    /// File names in the order they went into the backup (`base.apk` first).
+    pub names: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+fn copy_apks<R: Read>(
+    src: R,
+    names: &[String],
+    writer: &mut PartSeriesWriter,
+    progress: &mut dyn FnMut(u64),
+) -> Result<ApkStats> {
+    let mut stats = ApkStats::default();
+    let mut ar = tar::Archive::new(src);
+    for entry in ar.entries()? {
+        let mut e = entry?;
+        let name = e
+            .path()?
+            .to_string_lossy()
+            .trim_start_matches("./")
+            .to_string();
+        let regular = matches!(
+            e.header().entry_type(),
+            tar::EntryType::Regular | tar::EntryType::Continuous
+        );
+        if !regular || !names.contains(&name) {
+            stats
+                .warnings
+                .push(format!("skipped unexpected entry {name}"));
+            continue;
+        }
+        let size = e.size();
+        let meta = EntryMeta {
+            path: name.clone(),
+            mtime: e.header().mtime().unwrap_or(0),
+            mode: 0o644,
+            kind: EntryKind::File { size },
+        };
+        let mut counted = Counting {
+            inner: &mut e,
+            progress: &mut *progress,
+        };
+        writer.append(&meta, &mut counted)?;
+        stats.files += 1;
+        stats.bytes += size;
+        stats.names.push(name);
+    }
+    Ok(stats)
+}
+
+/// One `tar -c` of the app's APK folder, re-packed into the `apps/<key>/apk` series.
+pub fn backup_apks(
+    dev: &dyn Device,
+    app: &PhoneApp,
+    writer: &mut PartSeriesWriter,
+    progress: &mut dyn FnMut(u64),
+) -> Result<ApkStats> {
+    let dir = app.apk_dir().ok_or_else(|| {
+        Error::Format(format!(
+            "{}: its APK files are not in one folder",
+            app.package()
+        ))
+    })?;
+    let names = app.apk_names();
+    let cmd = Cmd::new("tar")
+        .args(["-c", "-f", "-", "-C", dir.as_str()])
+        .args(names.iter().cloned());
+    let mut stream = dev.read_stream(&cmd)?;
+    let copied = copy_apks(&mut *stream, &names, writer, progress);
+    let finished = stream.finish();
+    match (copied, finished) {
+        (_, Err(e @ Error::DeviceGone(_))) => Err(e),
+        (Err(e), _) => Err(e),
+        (Ok(_), Err(e)) => Err(e),
+        (Ok(_), Ok(out)) if out.code != 0 => Err(Error::Command {
+            cmd: cmd.render(),
+            code: out.code,
+            stderr: out.stderr,
+        }),
+        (Ok(stats), Ok(_)) if stats.names.len() != names.len() => Err(Error::Format(format!(
+            "{}: only {} of {} APK files could be read",
+            app.package(),
+            stats.names.len(),
+            names.len()
+        ))),
+        (Ok(stats), Ok(_)) => Ok(stats),
+    }
+}
+
+/// The manifest record of an app (APK names and sizes are updated from what was written).
+pub fn record_for(app: &PhoneApp, details: &PackageDetails, key: String) -> AppRecord {
+    AppRecord {
+        package: app.package().to_string(),
+        key,
+        version_code: if details.version_code > 0 {
+            details.version_code
+        } else {
+            app.listed.version_code
+        },
+        version_name: details.version_name.clone(),
+        min_sdk: details.min_sdk,
+        target_sdk: details.target_sdk,
+        installer: app
+            .listed
+            .installer
+            .clone()
+            .or_else(|| details.installer.clone()),
+        apks: app.apk_names(),
+        apk_bytes: app.apk_bytes(),
+        permissions: Vec::new(),
+        data_bytes: 0,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallDecision {
+    Install,
+    SameInstalled,
+    NewerInstalled(u64),
+    NeedsNewerAndroid,
+}
+
+/// Skip same or newer installed versions; never downgrade (spec §8.6).
+pub fn decide(rec: &AppRecord, installed: Option<u64>, target_sdk: u32) -> InstallDecision {
+    if rec.min_sdk > target_sdk {
+        return InstallDecision::NeedsNewerAndroid;
+    }
+    match installed {
+        Some(v) if v == rec.version_code => InstallDecision::SameInstalled,
+        Some(v) if v > rec.version_code => InstallDecision::NewerInstalled(v),
+        _ => InstallDecision::Install,
+    }
+}
+
+/// Plain words for `pm`'s answer. The phone prints `Failure [CODE: …]` on stdout (API 37),
+/// so callers pass stdout and stderr together.
+pub fn install_failure_message(text: &str) -> String {
+    let code = text
+        .split(|c: char| !(c.is_ascii_uppercase() || c == '_'))
+        .find(|w| w.starts_with("INSTALL_FAILED_") || w.starts_with("INSTALL_PARSE_FAILED_"))
+        .unwrap_or("");
+    let plain = match code {
+        "INSTALL_FAILED_UPDATE_INCOMPATIBLE" => {
+            "the phone has this app signed by someone else; uninstall it there first"
+        }
+        "INSTALL_FAILED_VERSION_DOWNGRADE" => "the phone has a newer version of this app",
+        "INSTALL_FAILED_OLDER_SDK" => "the app needs a newer Android version",
+        "INSTALL_FAILED_NO_MATCHING_ABIS" => "the app is made for another processor type",
+        "INSTALL_FAILED_INSUFFICIENT_STORAGE" => "the phone is full",
+        "INSTALL_FAILED_DEPRECATED_SDK_VERSION" => "the app is too old for this Android version",
+        "INSTALL_FAILED_USER_RESTRICTED" => {
+            "this phone blocks installs over USB (Xiaomi: turn on 'Install via USB'; Samsung: turn off Auto Blocker)"
+        }
+        "INSTALL_FAILED_VERIFICATION_FAILURE" | "INSTALL_FAILED_ABORTED" => {
+            "Play Protect or someone on the phone stopped the install"
+        }
+        _ => "",
+    };
+    let detail = text
+        .lines()
+        .find(|l| l.contains("Failure"))
+        .unwrap_or(text)
+        .trim();
+    if plain.is_empty() {
+        format!("install failed: {detail}")
+    } else {
+        format!("{plain} ({code})")
+    }
+}
+
+fn parse_session(text: &str) -> Option<u32> {
+    let s = text.split_once('[')?.1;
+    s.split_once(']')?.0.trim().parse().ok()
+}
+
+fn write_and_commit(
+    dev: &dyn Device,
+    session: u32,
+    root: &Path,
+    parts: &[PartInfo],
+    password: Option<&Password>,
+    rec: &AppRecord,
+    progress: &mut dyn FnMut(u64),
+) -> Result<()> {
+    let mut written = 0usize;
+    for part in parts {
+        let mut ar = open_part(root, part, password)?;
+        for entry in ar.entries()? {
+            let mut e = entry?;
+            let name = e.path()?.to_string_lossy().to_string();
+            if name.contains('/') || !name.ends_with(".apk") || !rec.apks.contains(&name) {
+                return Err(Error::UnsafePath(format!("{}: {name}", rec.package)));
+            }
+            let size = e.size();
+            let cmd = Cmd::new("pm")
+                .args(["install-write", "-S"])
+                .arg(size.to_string())
+                .arg(session.to_string())
+                .arg(name.as_str())
+                .arg("-");
+            let mut sink = dev.write_stream(&cmd)?;
+            let copied = std::io::copy(
+                &mut Counting {
+                    inner: &mut e,
+                    progress: &mut *progress,
+                },
+                &mut *sink,
+            );
+            let out = sink.finish()?;
+            copied?;
+            if out.code != 0 {
+                return Err(Error::Phone(install_failure_message(&format!(
+                    "{}{}",
+                    out.text(),
+                    out.stderr
+                ))));
+            }
+            written += 1;
+        }
+    }
+    if written != rec.apks.len() {
+        return Err(Error::Format(format!(
+            "{}: the backup has {written} of {} APK files",
+            rec.package,
+            rec.apks.len()
+        )));
+    }
+    let commit = Cmd::new("pm").args(["install-commit".to_string(), session.to_string()]);
+    let out = dev.run(&commit)?;
+    let text = format!("{}{}", out.text(), out.stderr);
+    if out.code == 0 && text.contains("Success") {
+        Ok(())
+    } else {
+        Err(Error::Phone(install_failure_message(&text)))
+    }
+}
+
+/// Installs one app from its APK series in one session (spec §8.6 steps 3–6). The session
+/// is journaled; on any failure it is abandoned, after a lost phone the next run does it.
+#[allow(clippy::too_many_arguments)]
+pub fn install(
+    dev: &dyn Device,
+    journal: &Journal,
+    root: &Path,
+    parts: &[PartInfo],
+    password: Option<&Password>,
+    rec: &AppRecord,
+    with_installer: bool,
+    progress: &mut dyn FnMut(u64),
+) -> Result<()> {
+    for p in parts {
+        verify_checksum(root, p)?;
+    }
+    let mut create = Cmd::new("pm")
+        .args(["install-create", "-r", "-S"])
+        .arg(rec.apk_bytes.to_string());
+    if with_installer {
+        if let Some(i) = &rec.installer {
+            create = create.args(["-i", i.as_str()]);
+        }
+    }
+    if dev.info().sdk >= 34 {
+        create = create.arg("--bypass-low-target-sdk-block");
+    }
+    let out = dev.run(&create)?;
+    let session = parse_session(&out.text()).ok_or_else(|| Error::Command {
+        cmd: create.render(),
+        code: out.code,
+        stderr: format!("{}{}", out.text(), out.stderr),
+    })?;
+    let id = journal.record(&dev.info().serial, Change::InstallSession { session })?;
+    let result = write_and_commit(dev, session, root, parts, password, rec, progress);
+    if matches!(result, Err(Error::DeviceGone(_))) {
+        return result; // the journal entry stays: the next run abandons the session
+    }
+    if result.is_err() {
+        // A failed commit already removed the session (the phone then answers 255): fine.
+        let _ = dev.run(&Cmd::new("pm").args(["install-abandon".to_string(), session.to_string()]));
+    }
+    journal.clear(id)?;
+    result
+}
+
+/// Play Protect's "Verify apps over USB" (spec §8.6).
+pub const PLAY_PROTECT_KEY: &str = "verifier_verify_adb_installs";
+
+/// Pauses it until `resume_play_protect`; the old value is journaled first. None when it
+/// was already off.
+pub fn pause_play_protect(dev: &dyn Device, journal: &Journal) -> Result<Option<u64>> {
+    let old = get_setting(dev, "global", PLAY_PROTECT_KEY)?;
+    if old.as_deref() == Some("0") {
+        return Ok(None);
+    }
+    let id = journal.record(
+        &dev.info().serial,
+        Change::Setting {
+            namespace: "global".into(),
+            key: PLAY_PROTECT_KEY.into(),
+            old,
+        },
+    )?;
+    put_setting(dev, "global", PLAY_PROTECT_KEY, Some("0"))?;
+    Ok(Some(id))
+}
+
+pub fn resume_play_protect(dev: &dyn Device, journal: &Journal, id: u64) -> Result<()> {
+    undo_now(dev, journal, id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capability::CategoryId;
     use crate::device::fake::{FakeApp, FakeDevice, apk_dir};
+    use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSeriesWriter, PartSpec, open_part};
+    use crate::format::{AppRecord, PartInfo};
+    use crate::journal::Journal;
+
+    const CAMERA: &str = "android.permission.CAMERA";
+
+    fn chat() -> FakeApp {
+        FakeApp::new("com.example.chat", 7)
+            .with_split("config.de")
+            .granted_now(&[CAMERA])
+            .from_store("com.android.vending")
+    }
+
+    fn store() -> FakeApp {
+        let mut s = FakeApp::new("com.android.vending", 1);
+        s.system = true;
+        s
+    }
+
+    /// Backs up chat's APKs from a source phone into `root`; returns its record and parts.
+    fn backed_up(root: &std::path::Path) -> (AppRecord, Vec<PartInfo>) {
+        let src = FakeDevice::android(34);
+        src.install_app(store());
+        src.install_app(chat());
+        let app = list_apps(&src).unwrap().remove(0);
+        let details = package_details(&src, app.package()).unwrap();
+        let rec = record_for(&app, &details, "com.example.chat".into());
+        let mut w = PartSeriesWriter::new(PartSpec {
+            root: root.into(),
+            series: rec.apk_series(),
+            category: CategoryId::Apps,
+            level: 3,
+            split_bytes: DEFAULT_SPLIT_BYTES,
+            password: None,
+            work_factor: None,
+        });
+        let mut seen = 0;
+        let stats = backup_apks(&src, &app, &mut w, &mut |n| seen += n).unwrap();
+        assert_eq!(stats.names, vec!["base.apk", "split_config.de.apk"]);
+        assert_eq!(seen, stats.bytes);
+        (rec, w.finish().unwrap())
+    }
 
     fn fixture(name: &str) -> String {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -494,5 +854,186 @@ mod tests {
             parse_app_list("com.a.b,bad"),
             Err(Error::Usage(_))
         ));
+    }
+
+    #[test]
+    fn backs_up_base_and_split_apks_and_records_the_app() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rec, parts) = backed_up(tmp.path());
+        assert_eq!(parts[0].path, "apps/com.example.chat/apk.0001.tar.zst");
+        let mut ar = open_part(tmp.path(), &parts[0], None).unwrap();
+        let names: Vec<String> = ar
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["base.apk", "split_config.de.apk"]);
+        assert_eq!(rec.version_code, 7);
+        assert_eq!(rec.version_name, "1.7");
+        assert_eq!(rec.installer.as_deref(), Some("com.android.vending"));
+        assert_eq!(rec.apks, vec!["base.apk", "split_config.de.apk"]);
+        assert!(
+            rec.permissions.is_empty(),
+            "permissions are added by the engine when picked"
+        );
+    }
+
+    #[test]
+    fn installs_with_the_original_installer_and_clears_the_journal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rec, parts) = backed_up(tmp.path());
+        let target = FakeDevice::android(35).with_serial("NEW");
+        target.install_app(store());
+        let journal = Journal::new(tmp.path().join(".state"));
+        let mut sent = 0;
+        install(
+            &target,
+            &journal,
+            tmp.path(),
+            &parts,
+            None,
+            &rec,
+            true,
+            &mut |n| sent += n,
+        )
+        .unwrap();
+        let got = target.app("com.example.chat").unwrap();
+        assert_eq!(got.version_code, 7);
+        assert_eq!(got.installer.as_deref(), Some("com.android.vending"));
+        assert_eq!(got.splits, vec!["config.de".to_string()]);
+        assert_eq!(sent, rec.apk_bytes);
+        assert!(journal.pending("NEW").unwrap().is_empty());
+        assert!(
+            target
+                .log()
+                .iter()
+                .any(|c| c.contains("--bypass-low-target-sdk-block"))
+        );
+        let old = FakeDevice::android(33).with_serial("OLD");
+        install(
+            &old,
+            &journal,
+            tmp.path(),
+            &parts,
+            None,
+            &rec,
+            false,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(old.app("com.example.chat").unwrap().installer, None);
+        assert!(!old.log().iter().any(|c| c.contains("bypass")));
+    }
+
+    /// The phone prints the refusal on stdout (spike 2026-12-21); the words come from it.
+    #[test]
+    fn a_refused_install_is_abandoned_and_explained() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rec, parts) = backed_up(tmp.path());
+        let target = FakeDevice::android(34);
+        target.install_app(FakeApp::new("com.example.chat", 5).signed_by("someone-else"));
+        let journal = Journal::new(tmp.path().join(".state"));
+        let err = install(
+            &target,
+            &journal,
+            tmp.path(),
+            &parts,
+            None,
+            &rec,
+            false,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Phone(_)), "{err:?}");
+        let err = err.to_string();
+        assert!(err.contains("signed by someone else"), "{err}");
+        assert!(err.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE"), "{err}");
+        assert_eq!(target.open_sessions(), 0);
+        assert!(journal.pending(&target.info().serial).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_lost_phone_leaves_the_session_for_the_next_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rec, parts) = backed_up(tmp.path());
+        let target = FakeDevice::android(34);
+        target.disconnect_next_stream(1);
+        let journal = Journal::new(tmp.path().join(".state"));
+        let r = install(
+            &target,
+            &journal,
+            tmp.path(),
+            &parts,
+            None,
+            &rec,
+            false,
+            &mut |_| {},
+        );
+        assert!(matches!(r, Err(Error::DeviceGone(_))), "{r:?}");
+        assert_eq!(journal.pending(&target.info().serial).unwrap().len(), 1);
+        crate::journal::recover(&target, &journal).unwrap();
+        assert_eq!(target.open_sessions(), 0);
+    }
+
+    #[test]
+    fn decides_what_to_do_with_an_app() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rec, _) = backed_up(tmp.path());
+        assert_eq!(decide(&rec, None, 34), InstallDecision::Install);
+        assert_eq!(decide(&rec, Some(6), 34), InstallDecision::Install);
+        assert_eq!(decide(&rec, Some(7), 34), InstallDecision::SameInstalled);
+        assert_eq!(
+            decide(&rec, Some(9), 34),
+            InstallDecision::NewerInstalled(9)
+        );
+        assert_eq!(decide(&rec, None, 27), InstallDecision::NeedsNewerAndroid);
+    }
+
+    #[test]
+    fn failure_codes_become_plain_words() {
+        let m = install_failure_message(
+            "Failure [INSTALL_FAILED_USER_RESTRICTED: Install canceled by user]\n",
+        );
+        assert!(
+            m.contains("Install via USB") && m.contains("INSTALL_FAILED_USER_RESTRICTED"),
+            "{m}"
+        );
+        let m = install_failure_message("Failure [INSTALL_FAILED_SOMETHING_NEW: x]");
+        assert_eq!(
+            m,
+            "install failed: Failure [INSTALL_FAILED_SOMETHING_NEW: x]"
+        );
+        let fixture = fixture("install-commit-fail.stdout");
+        let m = install_failure_message(&fixture);
+        assert!(
+            m.starts_with("the phone has this app signed by someone else"),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn play_protect_is_paused_and_always_put_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = Journal::new(tmp.path());
+        let d = FakeDevice::android(34);
+        d.set_setting("global", PLAY_PROTECT_KEY, "1");
+        let id = pause_play_protect(&d, &journal).unwrap().unwrap();
+        assert_eq!(d.setting("global", PLAY_PROTECT_KEY).as_deref(), Some("0"));
+        assert_eq!(journal.pending(&d.info().serial).unwrap().len(), 1);
+        resume_play_protect(&d, &journal, id).unwrap();
+        assert_eq!(d.setting("global", PLAY_PROTECT_KEY).as_deref(), Some("1"));
+        assert!(journal.pending(&d.info().serial).unwrap().is_empty());
+
+        assert!(pause_play_protect(&d, &journal).unwrap().is_some());
+        crate::journal::recover(&d, &journal).unwrap(); // a crash: the next run puts it back
+        assert_eq!(d.setting("global", PLAY_PROTECT_KEY).as_deref(), Some("1"));
+
+        let off = FakeDevice::android(34);
+        off.set_setting("global", PLAY_PROTECT_KEY, "0");
+        assert_eq!(pause_play_protect(&off, &journal).unwrap(), None);
+        let unset = FakeDevice::android(34).with_serial("U");
+        let id = pause_play_protect(&unset, &journal).unwrap().unwrap();
+        resume_play_protect(&unset, &journal, id).unwrap();
+        assert_eq!(unset.setting("global", PLAY_PROTECT_KEY), None);
     }
 }

@@ -115,9 +115,9 @@ pub struct SeriesStats {
     pub warnings: Vec<String>,
 }
 
-struct Counting<'a, R: Read> {
-    inner: R,
-    progress: &'a mut dyn FnMut(u64),
+pub(crate) struct Counting<'a, R: Read> {
+    pub(crate) inner: R,
+    pub(crate) progress: &'a mut dyn FnMut(u64),
 }
 
 impl<R: Read> Read for Counting<'_, R> {

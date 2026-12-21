@@ -23,6 +23,8 @@ pub enum Error {
     },
     Download(String),
     Usage(String),
+    /// The phone refused a step, in plain words (e.g. an app install).
+    Phone(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -58,6 +60,7 @@ impl fmt::Display for Error {
             ),
             Error::Download(m) => write!(f, "download failed: {m}"),
             Error::Usage(m) => write!(f, "{m}"),
+            Error::Phone(m) => write!(f, "{m}"),
         }
     }
 }
