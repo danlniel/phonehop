@@ -120,6 +120,8 @@ struct OpenPart {
 
 pub struct PartSeriesWriter {
     spec: PartSpec,
+    /// File name stem of this series' parts, chosen when the first part opens.
+    stem: Option<String>,
     next_index: u32,
     open: Option<OpenPart>,
     done: Vec<PartInfo>,
@@ -129,6 +131,7 @@ impl PartSeriesWriter {
     pub fn new(spec: PartSpec) -> Self {
         PartSeriesWriter {
             spec,
+            stem: None,
             next_index: 1,
             open: None,
             done: Vec::new(),
@@ -141,11 +144,29 @@ impl PartSeriesWriter {
         } else {
             ""
         };
-        let rel = format!(
-            "{}.{:04}.tar.zst{suffix}",
-            file_safe(&self.spec.series),
-            self.next_index
-        );
+        let stem = match &self.stem {
+            Some(s) => s.clone(),
+            None => {
+                // Different folder names can map to one file name ("Notes " and "Notes_"):
+                // never write over another series' parts.
+                let base = file_safe(&self.spec.series);
+                let taken = |stem: &str| {
+                    let first = self.spec.root.join(format!("{stem}.0001.tar.zst{suffix}"));
+                    let mut partial = first.clone().into_os_string();
+                    partial.push(".partial");
+                    first.exists() || Path::new(&partial).exists()
+                };
+                let mut stem = base.clone();
+                let mut n = 2;
+                while taken(&stem) {
+                    stem = format!("{base}~{n}");
+                    n += 1;
+                }
+                self.stem = Some(stem.clone());
+                stem
+            }
+        };
+        let rel = format!("{stem}.{:04}.tar.zst{suffix}", self.next_index);
         let fin = self.spec.root.join(&rel);
         if let Some(parent) = fin.parent() {
             fs::create_dir_all(parent)?;
@@ -417,6 +438,20 @@ mod tests {
         assert_eq!(file_safe("media/DCIM"), "media/DCIM");
         assert_eq!(file_safe("media/Notes: 2020?"), "media/Notes_ 2020_");
         assert_eq!(file_safe("media/odd."), "media/odd_");
+    }
+
+    #[test]
+    fn series_whose_file_names_collide_both_survive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut a = spec(tmp.path(), DEFAULT_SPLIT_BYTES, None);
+        a.series = "media/Notes ".into();
+        let mut b = a.clone();
+        b.series = "media/Notes_".into();
+        let pa = write(a, &[file("Notes /a.txt", b"first", 1)]);
+        let pb = write(b, &[file("Notes_/b.txt", b"second", 2)]);
+        assert_ne!(pa[0].path, pb[0].path);
+        assert_eq!(read_all(tmp.path(), &pa, None)[0].1, b"first");
+        assert_eq!(read_all(tmp.path(), &pb, None)[0].1, b"second");
     }
 
     #[test]
