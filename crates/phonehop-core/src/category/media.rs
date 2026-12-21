@@ -375,8 +375,10 @@ pub fn rescan(dev: &dyn Device, restored: &[String]) -> Result<()> {
             "external_primary",
         ]);
         let out = dev.run(&cmd)?;
-        // `content` prints a Java exception and still exits 0 when the call is unsupported.
-        if out.code == 0 && !out.text().contains("Exception") {
+        // `content` prints a Java exception (to stderr) and still exits 0 when the call is
+        // unsupported; check both streams.
+        let threw = out.text().contains("Exception") || out.stderr.contains("Exception");
+        if out.code == 0 && !threw {
             return Ok(());
         }
     }

@@ -352,10 +352,11 @@ impl Device for FakeDevice {
                 Self::out(0, "", "")
             }
             // Spike 2026-12-21: API 28 throws for scan_volume but still exits 0; 29/30 untested.
+            // `content` reports the error with System.err + printStackTrace, so it lands on stderr.
             ["content", "call", ..] if self.info.sdk < 31 => Self::out(
                 0,
-                "Error while accessing provider:media\njava.lang.IllegalArgumentException: Unsupported call: scan_volume\n",
                 "",
+                "Error while accessing provider:media\njava.lang.UnsupportedOperationException: Unsupported call: scan_volume\n",
             ),
             ["content", "call", ..] | ["am", "broadcast", ..] | ["sh", "-c", _] => {
                 Self::out(0, "", "")
