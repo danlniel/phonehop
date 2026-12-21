@@ -464,10 +464,10 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         sink.emit(&Event::ItemFinished { report: it.clone() });
     }
 
-    let mut existing = media::existing_files(dev, &tops)?;
+    let existing = media::existing_files(dev, &tops)?;
     let mut restored_all: Vec<String> = Vec::new();
     let mut stopped: Option<String> = None;
-    for (((_, parts), top), item) in series.iter().zip(&tops).zip(&names) {
+    for ((_, parts), item) in series.iter().zip(&names) {
         let category = parts[0].category;
         if stopped.is_some() {
             items.push(not_reached(item, category));
@@ -522,15 +522,11 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
                             job.reconnect_timeout.as_secs()
                         ),
                     });
-                    let back = dev
-                        .wait_until_back(job.reconnect_timeout)
-                        .and_then(|_| media::existing_files(dev, std::slice::from_ref(top)));
-                    match back {
-                        Ok(now_there) => existing.extend(now_there),
-                        Err(e) => {
-                            stopped = Some(e.to_string());
-                            break failed(item, category, &e);
-                        }
+                    // Retry against what the phone had before this job: a file the broken
+                    // stream left half-written is ours to replace, not the phone's own version.
+                    if let Err(e) = dev.wait_until_back(job.reconnect_timeout) {
+                        stopped = Some(e.to_string());
+                        break failed(item, category, &e);
                     }
                 }
                 Err(e) => {
@@ -828,6 +824,23 @@ mod tests {
         let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
         assert_eq!(report.exit_code(), 0);
         assert!(target.exists(&format!("{R}/DCIM/Camera/a.jpg")));
+    }
+
+    #[test]
+    fn a_file_cut_off_by_a_disconnect_is_restored_whole_on_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = FakeDevice::android(34);
+        let video = vec![5u8; 20_000];
+        src.put_file(&format!("{R}/DCIM/Camera/v.mp4"), &video, 1_600_000_000);
+        let backup = backup_of(&src, tmp.path(), None);
+        let target = FakeDevice::android(34);
+        // Headers of DCIM, DCIM/Camera and v.mp4, then 8000 of its 20000 bytes.
+        target.cut_next_restore_after(3 * 512 + 8_000);
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        let (data, mtime) = target.file(&format!("{R}/DCIM/Camera/v.mp4")).unwrap();
+        assert_eq!((data.len(), mtime), (video.len(), 1_600_000_000));
+        assert!(data == video);
     }
 
     #[test]

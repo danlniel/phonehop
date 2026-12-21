@@ -23,6 +23,7 @@ struct State {
     free_kb: u64,
     gone_for: u32,
     stream_gone_for: u32,
+    cut_restore_after: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +44,9 @@ fn release_for(sdk: u32) -> &'static str {
         _ => "16",
     }
 }
+
+/// mtime of a file tar was still writing when the stream broke (tar sets the real one last).
+pub const PARTIAL_MTIME: u64 = 1_900_000_000;
 
 fn parent(p: &str) -> Option<&str> {
     p.rfind('/').filter(|&i| i > 0).map(|i| &p[..i])
@@ -67,6 +71,7 @@ impl FakeDevice {
                 free_kb: 50_000_000,
                 gone_for: 0,
                 stream_gone_for: 0,
+                cut_restore_after: None,
             })),
         };
         d.put_dir(STORAGE_ROOT, 0);
@@ -137,6 +142,12 @@ impl FakeDevice {
     /// Like `disconnect_next`, but only streams fail (short commands still work).
     pub fn disconnect_next_stream(&self, streams: u32) {
         self.state.lock().unwrap().stream_gone_for = streams;
+    }
+
+    /// The next `tar -x` stream takes `bytes` bytes, then the phone drops off: tar has
+    /// extracted what arrived, and a file it was writing stays behind, cut short.
+    pub fn cut_next_restore_after(&self, bytes: usize) {
+        self.state.lock().unwrap().cut_restore_after = Some(bytes);
     }
 
     /// A fake phone whose shared storage holds the files of a host folder:
@@ -316,6 +327,11 @@ impl FakeDevice {
                 _ => {
                     let mut data = Vec::new();
                     e.read_to_end(&mut data).unwrap();
+                    if (data.len() as u64) < e.size() {
+                        // Input ended inside this file: tar leaves it cut short, stamped "now".
+                        self.put_file(&full, &data, PARTIAL_MTIME);
+                        return Self::out(1, "", "tar: short read");
+                    }
                     self.put_file(&full, &data, mtime);
                 }
             }
@@ -450,10 +466,13 @@ impl Device for FakeDevice {
             ["tar", "-x", "-f", "-", "-C", root] => Some(root.to_string()),
             _ => None,
         };
+        let cut_at = self.state.lock().unwrap().cut_restore_after.take();
         Ok(Box::new(FakeSink {
             dev: self.clone(),
             root,
             buf: Vec::new(),
+            cut_at,
+            cut: false,
         }))
     }
 
@@ -488,10 +507,22 @@ struct FakeSink {
     dev: FakeDevice,
     root: Option<String>,
     buf: Vec<u8>,
+    cut_at: Option<usize>,
+    cut: bool,
 }
 
 impl Write for FakeSink {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if let Some(limit) = self.cut_at {
+            let room = limit.saturating_sub(self.buf.len());
+            if room == 0 {
+                self.cut = true;
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            let n = room.min(b.len());
+            self.buf.extend_from_slice(&b[..n]);
+            return Ok(n);
+        }
         self.buf.extend_from_slice(b);
         Ok(b.len())
     }
@@ -502,6 +533,12 @@ impl Write for FakeSink {
 
 impl SinkStream for FakeSink {
     fn finish(self: Box<Self>) -> Result<CmdOutput> {
+        if self.cut {
+            if let Some(root) = &self.root {
+                self.dev.untar(root, self.buf);
+            }
+            return Err(Error::DeviceGone(self.dev.info.serial.clone()));
+        }
         match &self.root {
             Some(root) => Ok(self.dev.untar(root, self.buf)),
             None => Ok(FakeDevice::out(127, "", "fake: unknown command")),
