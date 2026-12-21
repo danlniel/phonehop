@@ -1,0 +1,1 @@
+package:org.phonehop.e2e versionCode:1  installer=com.google.android.packageinstaller uid:10234

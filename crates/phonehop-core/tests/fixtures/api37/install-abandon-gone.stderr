@@ -1,0 +1,17 @@
+
+Exception occurred while executing 'install-abandon':
+java.lang.SecurityException: Caller has no access to session 1620464518
+	at com.android.server.pm.PackageInstallerService.openSessionInternal(PackageInstallerService.java:1448)
+	at com.android.server.pm.PackageInstallerService.openSession(PackageInstallerService.java:1420)
+	at com.android.server.pm.PackageManagerShellCommand.doAbandonSession(PackageManagerShellCommand.java:4578)
+	at com.android.server.pm.PackageManagerShellCommand.runInstallAbandon(PackageManagerShellCommand.java:1811)
+	at com.android.server.pm.PackageManagerShellCommand.onCommand(PackageManagerShellCommand.java:258)
+	at com.android.modules.utils.BasicShellCommandHandler.exec(BasicShellCommandHandler.java:97)
+	at android.os.ShellCommand.exec(ShellCommand.java:40)
+	at com.android.server.pm.PackageManagerService$IPackageManagerImpl.onShellCommand(PackageManagerService.java:7439)
+	at android.os.Binder.shellCommand(Binder.java:1061)
+	at android.os.Binder.onTransact(Binder.java:921)
+	at android.content.pm.IPackageManager$Stub.onTransact(IPackageManager.java:4767)
+	at com.android.server.pm.PackageManagerService$IPackageManagerImpl.onTransact(PackageManagerService.java:7423)
+	at android.os.Binder.execTransactInternal(Binder.java:1347)
+	at android.os.Binder.execTransact(Binder.java:1301)

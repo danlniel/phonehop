@@ -1,0 +1,16 @@
+chown=0
+rc=0
+/data/media/0/Android/data/org.phonehop.e2e:
+drwxrws--- 3 10235 1078 u:object_r:media_rw_data_file:s0  4096 2026-12-21 15:01 .
+drwxrws--x 3 1023  1078 u:object_r:media_rw_data_file:s0  4096 2026-12-21 15:00 ..
+drwxrws--- 2 10235 1078 u:object_r:media_rw_data_file:s0  4096 2026-12-21 14:58 files
+
+/data/media/0/Android/data/org.phonehop.e2e/files:
+drwxrws--- 2 10235 1078 u:object_r:media_rw_data_file:s0  4096 2026-12-21 14:58 .
+drwxrws--- 3 10235 1078 u:object_r:media_rw_data_file:s0  4096 2026-12-21 15:01 ..
+-rw-rw---- 1 10235 1078 u:object_r:media_rw_data_file:s0     4 2026-12-21 14:58 ext.txt
+
+/data/media/0/Android/obb/org.phonehop.e2e:
+drwxrws--x 2 10235 1079 u:object_r:media_rw_data_file:s0  4096 2026-12-21 14:58 .
+drwxrws--x 3 1023  1079 u:object_r:media_rw_data_file:s0  4096 2026-12-21 15:00 ..
+-rw-rw---- 1 10235 1079 u:object_r:media_rw_data_file:s0     4 2026-12-21 14:58 main.1.org.phonehop.e2e.obb

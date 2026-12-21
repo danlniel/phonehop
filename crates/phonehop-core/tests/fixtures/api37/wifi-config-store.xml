@@ -1,0 +1,761 @@
+<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<WifiConfigStoreData>
+<int name="Version" value="3" />
+<WifiCarrierInfoStoreManagerDataStores>
+<map name="MergedCarrierNetworkOffloadMap" />
+<map name="UnmergedCarrierNetworkOffloadMap" />
+<boolean name="AutoJoinFlippedOnOobPseudonymEnabled" value="true" />
+</WifiCarrierInfoStoreManagerDataStores>
+<NetworkList>
+<Network>
+<WifiConfiguration>
+<string name="ConfigKey">&quot;AndroidWifi&quot;NONE</string>
+<string name="SSID">&quot;AndroidWifi&quot;</string>
+<null name="PreSharedKey" />
+<null name="WEPKeys" />
+<int name="WEPTxKeyIndex" value="0" />
+<boolean name="HiddenSSID" value="false" />
+<boolean name="RequirePMF" value="false" />
+<byte-array name="AllowedKeyMgmt" num="1">01</byte-array>
+<byte-array name="AllowedProtocols" num="1">03</byte-array>
+<byte-array name="AllowedAuthAlgos" num="0"></byte-array>
+<byte-array name="AllowedGroupCiphers" num="0"></byte-array>
+<byte-array name="AllowedPairwiseCiphers" num="0"></byte-array>
+<byte-array name="AllowedGroupMgmtCiphers" num="0"></byte-array>
+<byte-array name="AllowedSuiteBCiphers" num="0"></byte-array>
+<boolean name="Shared" value="true" />
+<boolean name="AutoJoinEnabled" value="true" />
+<int name="Priority" value="0" />
+<int name="DeletionPriority" value="0" />
+<int name="NumRebootsSinceLastUse" value="0" />
+<boolean name="RepeaterEnabled" value="false" />
+<boolean name="EnableWifi7" value="true" />
+<boolean name="AllowedToUpdateByOtherUsers" value="true" />
+<boolean name="AllowedAutoJoinInAdvancedProtection" value="false" />
+<SecurityParamsList>
+<SecurityParams>
+<int name="SecurityType" value="0" />
+<boolean name="IsEnabled" value="true" />
+<boolean name="SaeIsH2eOnlyMode" value="false" />
+<boolean name="SaeIsPkOnlyMode" value="false" />
+<boolean name="IsAddedByAutoUpgrade" value="false" />
+<byte-array name="AllowedSuiteBCiphers" num="0"></byte-array>
+</SecurityParams>
+<SecurityParams>
+<int name="SecurityType" value="6" />
+<boolean name="IsEnabled" value="true" />
+<boolean name="SaeIsH2eOnlyMode" value="false" />
+<boolean name="SaeIsPkOnlyMode" value="false" />
+<boolean name="IsAddedByAutoUpgrade" value="true" />
+<byte-array name="AllowedSuiteBCiphers" num="0"></byte-array>
+</SecurityParams>
+</SecurityParamsList>
+<boolean name="SendDhcpHostname" value="true" />
+<boolean name="Trusted" value="true" />
+<boolean name="IsRestricted" value="false" />
+<boolean name="OemPaid" value="false" />
+<boolean name="OemPrivate" value="false" />
+<boolean name="CarrierMerged" value="false" />
+<null name="BSSID" />
+<int name="Status" value="0" />
+<null name="FQDN" />
+<null name="ProviderFriendlyName" />
+<null name="LinkedNetworksList" />
+<string name="DefaultGwMacAddress">52:55:0a:00:02:02</string>
+<boolean name="ValidatedInternetAccess" value="true" />
+<boolean name="NoInternetAccessExpected" value="false" />
+<boolean name="MeteredHint" value="false" />
+<int name="MeteredOverride" value="0" />
+<boolean name="UseExternalScores" value="false" />
+<int name="CreatorUid" value="10202" />
+<string name="CreatorName">com.google.android.googlesdksetup</string>
+<int name="LastUpdateUid" value="10202" />
+<string name="LastUpdateName">com.google.android.googlesdksetup</string>
+<int name="LastConnectUid" value="10202" />
+<boolean name="IsLegacyPasspointConfig" value="false" />
+<long-array name="RoamingConsortiumOIs" num="0" />
+<string name="RandomizedMacAddress">26:73:81:a8:86:98</string>
+<int name="MacRandomizationSetting" value="3" />
+<int name="CarrierId" value="-1" />
+<boolean name="IsMostRecentlyConnected" value="true" />
+<int name="SubscriptionId" value="-1" />
+<byte-array name="DppPrivateEcKey" num="0"></byte-array>
+<byte-array name="DppConnector" num="0"></byte-array>
+<byte-array name="DppCSignKey" num="0"></byte-array>
+<byte-array name="DppNetAccessKey" num="0"></byte-array>
+<int name="PersistentMacRandomizationSeed" value="0" />
+<int name="CreatorUserId" value="0" />
+</WifiConfiguration>
+<NetworkStatus>
+<string name="SelectionStatus">NETWORK_SELECTION_ENABLED</string>
+<string name="DisableReason">NETWORK_SELECTION_ENABLE</string>
+<null name="ConnectChoice" />
+<int name="ConnectChoiceRssi" value="0" />
+<boolean name="HasEverConnected" value="true" />
+<boolean name="CaptivePortalNeverDetected" value="true" />
+<boolean name="HasEverValidatedInternetAccess" value="true" />
+</NetworkStatus>
+<IpConfiguration>
+<string name="IpAssignment">DHCP</string>
+<string name="ProxySettings">NONE</string>
+</IpConfiguration>
+</Network>
+<Network>
+<WifiConfiguration>
+<string name="ConfigKey">&quot;Cafe 'Bob' &quot;5G&quot;&quot;WPA_PSK</string>
+<string name="SSID">&quot;Cafe 'Bob' &quot;5G&quot;&quot;</string>
+<string name="PreSharedKey">&quot;p$ss w0rd\&quot;'x&quot;</string>
+<null name="WEPKeys" />
+<int name="WEPTxKeyIndex" value="0" />
+<boolean name="HiddenSSID" value="false" />
+<boolean name="RequirePMF" value="false" />
+<byte-array name="AllowedKeyMgmt" num="1">02</byte-array>
+<byte-array name="AllowedProtocols" num="1">03</byte-array>
+<byte-array name="AllowedAuthAlgos" num="0"></byte-array>
+<byte-array name="AllowedGroupCiphers" num="1">0f</byte-array>
+<byte-array name="AllowedPairwiseCiphers" num="1">06</byte-array>
+<byte-array name="AllowedGroupMgmtCiphers" num="0"></byte-array>
+<byte-array name="AllowedSuiteBCiphers" num="0"></byte-array>
+<boolean name="Shared" value="true" />
+<boolean name="AutoJoinEnabled" value="true" />
+<int name="Priority" value="0" />
+<int name="DeletionPriority" value="0" />
+<int name="NumRebootsSinceLastUse" value="0" />
+<boolean name="RepeaterEnabled" value="false" />
+<boolean name="EnableWifi7" value="true" />
+<boolean name="AllowedToUpdateByOtherUsers" value="true" />
+<boolean name="AllowedAutoJoinInAdvancedProtection" value="true" />
+<SecurityParamsList>
+<SecurityParams>
+<int name="SecurityType" value="2" />
+<boolean name="IsEnabled" value="true" />
+<boolean name="SaeIsH2eOnlyMode" value="false" />
+<boolean name="SaeIsPkOnlyMode" value="false" />
+<boolean name="IsAddedByAutoUpgrade" value="false" />
+<byte-array name="AllowedSuiteBCiphers" num="0"></byte-array>
+</SecurityParams>
+<SecurityParams>
+<int name="SecurityType" value="4" />
+<boolean name="IsEnabled" value="true" />
+<boolean name="SaeIsH2eOnlyMode" value="false" />
+<boolean name="SaeIsPkOnlyMode" value="false" />
+<boolean name="IsAddedByAutoUpgrade" value="true" />
+<byte-array name="AllowedSuiteBCiphers" num="0"></byte-array>
+</SecurityParams>
+</SecurityParamsList>
+<boolean name="SendDhcpHostname" value="true" />
+<boolean name="Trusted" value="true" />
+<boolean name="IsRestricted" value="false" />
+<boolean name="OemPaid" value="false" />
+<boolean name="OemPrivate" value="false" />
+<boolean name="CarrierMerged" value="false" />
+<null name="BSSID" />
+<int name="Status" value="2" />
+<null name="FQDN" />
+<null name="ProviderFriendlyName" />
+<null name="LinkedNetworksList" />
+<null name="DefaultGwMacAddress" />
+<boolean name="ValidatedInternetAccess" value="false" />
+<boolean name="NoInternetAccessExpected" value="false" />
+<boolean name="MeteredHint" value="false" />
+<int name="MeteredOverride" value="0" />
+<boolean name="UseExternalScores" value="false" />
+<int name="CreatorUid" value="2000" />
+<string name="CreatorName">android.uid.shell:2000</string>
+<int name="LastUpdateUid" value="2000" />
+<string name="LastUpdateName">android.uid.shell:2000</string>
+<int name="LastConnectUid" value="0" />
+<boolean name="IsLegacyPasspointConfig" value="false" />
+<long-array name="RoamingConsortiumOIs" num="0" />
+<string name="RandomizedMacAddress">3e:15:ae:98:8c:2e</string>
+<int name="MacRandomizationSetting" value="3" />
+<int name="CarrierId" value="-1" />
+<boolean name="IsMostRecentlyConnected" value="false" />
+<int name="SubscriptionId" value="-1" />
+<byte-array name="DppPrivateEcKey" num="0"></byte-array>
+<byte-array name="DppConnector" num="0"></byte-array>
+<byte-array name="DppCSignKey" num="0"></byte-array>
+<byte-array name="DppNetAccessKey" num="0"></byte-array>
+<int name="PersistentMacRandomizationSeed" value="0" />
+<int name="CreatorUserId" value="0" />
+</WifiConfiguration>
+<NetworkStatus>
+<string name="SelectionStatus">NETWORK_SELECTION_ENABLED</string>
+<string name="DisableReason">NETWORK_SELECTION_ENABLE</string>
+<null name="ConnectChoice" />
+<int name="ConnectChoiceRssi" value="0" />
+<boolean name="HasEverConnected" value="false" />
+<boolean name="CaptivePortalNeverDetected" value="true" />
+<boolean name="HasEverValidatedInternetAccess" value="false" />
+</NetworkStatus>
+<IpConfiguration>
+<string name="IpAssignment">DHCP</string>
+<string name="ProxySettings">NONE</string>
+</IpConfiguration>
+</Network>
+<Network>
+<WifiConfiguration>
+<string name="ConfigKey">&quot;Café-ü&quot;SAE</string>
+<string name="SSID">&quot;Café-ü&quot;</string>
+<string name="PreSharedKey">&quot;pässwörd123&quot;</string>
+<null name="WEPKeys" />
+<int name="WEPTxKeyIndex" value="0" />
+<boolean name="HiddenSSID" value="false" />
+<boolean name="RequirePMF" value="true" />
+<byte-array name="AllowedKeyMgmt" num="2">0001</byte-array>
+<byte-array name="AllowedProtocols" num="1">02</byte-array>
+<byte-array name="AllowedAuthAlgos" num="0"></byte-array>
+<byte-array name="AllowedGroupCiphers" num="1">a8</byte-array>
+<byte-array name="AllowedPairwiseCiphers" num="1">2c</byte-array>
+<byte-array name="AllowedGroupMgmtCiphers" num="0"></byte-array>
+<byte-array name="AllowedSuiteBCiphers" num="0"></byte-array>
+<boolean name="Shared" value="true" />
+<boolean name="AutoJoinEnabled" value="true" />
+<int name="Priority" value="0" />
+<int name="DeletionPriority" value="0" />
+<int name="NumRebootsSinceLastUse" value="0" />
+<boolean name="RepeaterEnabled" value="false" />
+<boolean name="EnableWifi7" value="true" />
+<boolean name="AllowedToUpdateByOtherUsers" value="true" />
+<boolean name="AllowedAutoJoinInAdvancedProtection" value="true" />
+<SecurityParamsList>
+<SecurityParams>
+<int name="SecurityType" value="4" />
+<boolean name="IsEnabled" value="true" />
+<boolean name="SaeIsH2eOnlyMode" value="false" />
+<boolean name="SaeIsPkOnlyMode" value="false" />
+<boolean name="IsAddedByAutoUpgrade" value="false" />
+<byte-array name="AllowedSuiteBCiphers" num="0"></byte-array>
+</SecurityParams>
+</SecurityParamsList>
+<boolean name="SendDhcpHostname" value="true" />
+<boolean name="Trusted" value="true" />
+<boolean name="IsRestricted" value="false" />
+<boolean name="OemPaid" value="false" />
+<boolean name="OemPrivate" value="false" />
+<boolean name="CarrierMerged" value="false" />
+<null name="BSSID" />
+<int name="Status" value="2" />
+<null name="FQDN" />
+<null name="ProviderFriendlyName" />
+<null name="LinkedNetworksList" />
+<null name="DefaultGwMacAddress" />
+<boolean name="ValidatedInternetAccess" value="false" />
+<boolean name="NoInternetAccessExpected" value="false" />
+<boolean name="MeteredHint" value="false" />
+<int name="MeteredOverride" value="0" />
+<boolean name="UseExternalScores" value="false" />
+<int name="CreatorUid" value="2000" />
+<string name="CreatorName">android.uid.shell:2000</string>
+<int name="LastUpdateUid" value="2000" />
+<string name="LastUpdateName">android.uid.shell:2000</string>
+<int name="LastConnectUid" value="0" />
+<boolean name="IsLegacyPasspointConfig" value="false" />
+<long-array name="RoamingConsortiumOIs" num="0" />
+<string name="RandomizedMacAddress">6a:08:52:10:87:73</string>
+<int name="MacRandomizationSetting" value="3" />
+<int name="CarrierId" value="-1" />
+<boolean name="IsMostRecentlyConnected" value="false" />
+<int name="SubscriptionId" value="-1" />
+<byte-array name="DppPrivateEcKey" num="0"></byte-array>
+<byte-array name="DppConnector" num="0"></byte-array>
+<byte-array name="DppCSignKey" num="0"></byte-array>
+<byte-array name="DppNetAccessKey" num="0"></byte-array>
+<int name="PersistentMacRandomizationSeed" value="0" />
+<int name="CreatorUserId" value="0" />
+</WifiConfiguration>
+<NetworkStatus>
+<string name="SelectionStatus">NETWORK_SELECTION_ENABLED</string>
+<string name="DisableReason">NETWORK_SELECTION_ENABLE</string>
+<null name="ConnectChoice" />
+<int name="ConnectChoiceRssi" value="0" />
+<boolean name="HasEverConnected" value="false" />
+<boolean name="CaptivePortalNeverDetected" value="true" />
+<boolean name="HasEverValidatedInternetAccess" value="false" />
+</NetworkStatus>
+<IpConfiguration>
+<string name="IpAssignment">DHCP</string>
+<string name="ProxySettings">NONE</string>
+</IpConfiguration>
+</Network>
+<Network>
+<WifiConfiguration>
+<string name="ConfigKey">&quot;e2e-hidden&quot;WPA_PSK</string>
+<string name="SSID">&quot;e2e-hidden&quot;</string>
+<string name="PreSharedKey">&quot;e2epass123&quot;</string>
+<null name="WEPKeys" />
+<int name="WEPTxKeyIndex" value="0" />
+<boolean name="HiddenSSID" value="true" />
+<boolean name="RequirePMF" value="false" />
+<byte-array name="AllowedKeyMgmt" num="1">02</byte-array>
+<byte-array name="AllowedProtocols" num="1">03</byte-array>
+<byte-array name="AllowedAuthAlgos" num="0"></byte-array>
+<byte-array name="AllowedGroupCiphers" num="1">0f</byte-array>
+<byte-array name="AllowedPairwiseCiphers" num="1">06</byte-array>
+<byte-array name="AllowedGroupMgmtCiphers" num="0"></byte-array>
+<byte-array name="AllowedSuiteBCiphers" num="0"></byte-array>
+<boolean name="Shared" value="true" />
+<boolean name="AutoJoinEnabled" value="true" />
+<int name="Priority" value="0" />
+<int name="DeletionPriority" value="0" />
+<int name="NumRebootsSinceLastUse" value="0" />
+<boolean name="RepeaterEnabled" value="false" />
+<boolean name="EnableWifi7" value="true" />
+<boolean name="AllowedToUpdateByOtherUsers" value="true" />
+<boolean name="AllowedAutoJoinInAdvancedProtection" value="true" />
+<SecurityParamsList>
+<SecurityParams>
+<int name="SecurityType" value="2" />
+<boolean name="IsEnabled" value="true" />
+<boolean name="SaeIsH2eOnlyMode" value="false" />
+<boolean name="SaeIsPkOnlyMode" value="false" />
+<boolean name="IsAddedByAutoUpgrade" value="false" />
+<byte-array name="AllowedSuiteBCiphers" num="0"></byte-array>
+</SecurityParams>
+<SecurityParams>
+<int name="SecurityType" value="4" />
+<boolean name="IsEnabled" value="true" />
+<boolean name="SaeIsH2eOnlyMode" value="false" />
+<boolean name="SaeIsPkOnlyMode" value="false" />
+<boolean name="IsAddedByAutoUpgrade" value="true" />
+<byte-array name="AllowedSuiteBCiphers" num="0"></byte-array>
+</SecurityParams>
+</SecurityParamsList>
+<boolean name="SendDhcpHostname" value="true" />
+<boolean name="Trusted" value="true" />
+<boolean name="IsRestricted" value="false" />
+<boolean name="OemPaid" value="false" />
+<boolean name="OemPrivate" value="false" />
+<boolean name="CarrierMerged" value="false" />
+<null name="BSSID" />
+<int name="Status" value="2" />
+<null name="FQDN" />
+<null name="ProviderFriendlyName" />
+<null name="LinkedNetworksList" />
+<null name="DefaultGwMacAddress" />
+<boolean name="ValidatedInternetAccess" value="false" />
+<boolean name="NoInternetAccessExpected" value="false" />
+<boolean name="MeteredHint" value="false" />
+<int name="MeteredOverride" value="0" />
+<boolean name="UseExternalScores" value="false" />
+<int name="CreatorUid" value="2000" />
+<string name="CreatorName">android.uid.shell:2000</string>
+<int name="LastUpdateUid" value="2000" />
+<string name="LastUpdateName">android.uid.shell:2000</string>
+<int name="LastConnectUid" value="0" />
+<boolean name="IsLegacyPasspointConfig" value="false" />
+<long-array name="RoamingConsortiumOIs" num="0" />
+<string name="RandomizedMacAddress">7a:b8:9f:f9:af:8a</string>
+<int name="MacRandomizationSetting" value="3" />
+<int name="CarrierId" value="-1" />
+<boolean name="IsMostRecentlyConnected" value="false" />
+<int name="SubscriptionId" value="-1" />
+<byte-array name="DppPrivateEcKey" num="0"></byte-array>
+<byte-array name="DppConnector" num="0"></byte-array>
+<byte-array name="DppCSignKey" num="0"></byte-array>
+<byte-array name="DppNetAccessKey" num="0"></byte-array>
+<int name="PersistentMacRandomizationSeed" value="0" />
+<int name="CreatorUserId" value="0" />
+</WifiConfiguration>
+<NetworkStatus>
+<string name="SelectionStatus">NETWORK_SELECTION_ENABLED</string>
+<string name="DisableReason">NETWORK_SELECTION_ENABLE</string>
+<null name="ConnectChoice" />
+<int name="ConnectChoiceRssi" value="0" />
+<boolean name="HasEverConnected" value="false" />
+<boolean name="CaptivePortalNeverDetected" value="true" />
+<boolean name="HasEverValidatedInternetAccess" value="false" />
+</NetworkStatus>
+<IpConfiguration>
+<string name="IpAssignment">DHCP</string>
+<string name="ProxySettings">NONE</string>
+</IpConfiguration>
+</Network>
+<Network>
+<WifiConfiguration>
+<string name="ConfigKey">&quot;e2e-open&quot;NONE</string>
+<string name="SSID">&quot;e2e-open&quot;</string>
+<null name="PreSharedKey" />
+<null name="WEPKeys" />
+<int name="WEPTxKeyIndex" value="0" />
+<boolean name="HiddenSSID" value="false" />
+<boolean name="RequirePMF" value="false" />
+<byte-array name="AllowedKeyMgmt" num="1">01</byte-array>
+<byte-array name="AllowedProtocols" num="1">03</byte-array>
+<byte-array name="AllowedAuthAlgos" num="0"></byte-array>
+<byte-array name="AllowedGroupCiphers" num="0"></byte-array>
+<byte-array name="AllowedPairwiseCiphers" num="0"></byte-array>
+<byte-array name="AllowedGroupMgmtCiphers" num="0"></byte-array>
+<byte-array name="AllowedSuiteBCiphers" num="0"></byte-array>
+<boolean name="Shared" value="true" />
+<boolean name="AutoJoinEnabled" value="true" />
+<int name="Priority" value="0" />
+<int name="DeletionPriority" value="0" />
+<int name="NumRebootsSinceLastUse" value="0" />
+<boolean name="RepeaterEnabled" value="false" />
+<boolean name="EnableWifi7" value="true" />
+<boolean name="AllowedToUpdateByOtherUsers" value="true" />
+<boolean name="AllowedAutoJoinInAdvancedProtection" value="false" />
+<SecurityParamsList>
+<SecurityParams>
+<int name="SecurityType" value="0" />
+<boolean name="IsEnabled" value="true" />
+<boolean name="SaeIsH2eOnlyMode" value="false" />
+<boolean name="SaeIsPkOnlyMode" value="false" />
+<boolean name="IsAddedByAutoUpgrade" value="false" />
+<byte-array name="AllowedSuiteBCiphers" num="0"></byte-array>
+</SecurityParams>
+<SecurityParams>
+<int name="SecurityType" value="6" />
+<boolean name="IsEnabled" value="true" />
+<boolean name="SaeIsH2eOnlyMode" value="false" />
+<boolean name="SaeIsPkOnlyMode" value="false" />
+<boolean name="IsAddedByAutoUpgrade" value="true" />
+<byte-array name="AllowedSuiteBCiphers" num="0"></byte-array>
+</SecurityParams>
+</SecurityParamsList>
+<boolean name="SendDhcpHostname" value="true" />
+<boolean name="Trusted" value="true" />
+<boolean name="IsRestricted" value="false" />
+<boolean name="OemPaid" value="false" />
+<boolean name="OemPrivate" value="false" />
+<boolean name="CarrierMerged" value="false" />
+<null name="BSSID" />
+<int name="Status" value="2" />
+<null name="FQDN" />
+<null name="ProviderFriendlyName" />
+<null name="LinkedNetworksList" />
+<null name="DefaultGwMacAddress" />
+<boolean name="ValidatedInternetAccess" value="false" />
+<boolean name="NoInternetAccessExpected" value="false" />
+<boolean name="MeteredHint" value="false" />
+<int name="MeteredOverride" value="0" />
+<boolean name="UseExternalScores" value="false" />
+<int name="CreatorUid" value="2000" />
+<string name="CreatorName">android.uid.shell:2000</string>
+<int name="LastUpdateUid" value="2000" />
+<string name="LastUpdateName">android.uid.shell:2000</string>
+<int name="LastConnectUid" value="0" />
+<boolean name="IsLegacyPasspointConfig" value="false" />
+<long-array name="RoamingConsortiumOIs" num="0" />
+<string name="RandomizedMacAddress">7a:10:11:9b:f4:f3</string>
+<int name="MacRandomizationSetting" value="3" />
+<int name="CarrierId" value="-1" />
+<boolean name="IsMostRecentlyConnected" value="false" />
+<int name="SubscriptionId" value="-1" />
+<byte-array name="DppPrivateEcKey" num="0"></byte-array>
+<byte-array name="DppConnector" num="0"></byte-array>
+<byte-array name="DppCSignKey" num="0"></byte-array>
+<byte-array name="DppNetAccessKey" num="0"></byte-array>
+<int name="PersistentMacRandomizationSeed" value="0" />
+<int name="CreatorUserId" value="0" />
+</WifiConfiguration>
+<NetworkStatus>
+<string name="SelectionStatus">NETWORK_SELECTION_ENABLED</string>
+<string name="DisableReason">NETWORK_SELECTION_ENABLE</string>
+<null name="ConnectChoice" />
+<int name="ConnectChoiceRssi" value="0" />
+<boolean name="HasEverConnected" value="false" />
+<boolean name="CaptivePortalNeverDetected" value="true" />
+<boolean name="HasEverValidatedInternetAccess" value="false" />
+</NetworkStatus>
+<IpConfiguration>
+<string name="IpAssignment">DHCP</string>
+<string name="ProxySettings">NONE</string>
+</IpConfiguration>
+</Network>
+<Network>
+<WifiConfiguration>
+<string name="ConfigKey">&quot;e2e-owe&quot;OWE</string>
+<string name="SSID">&quot;e2e-owe&quot;</string>
+<null name="PreSharedKey" />
+<null name="WEPKeys" />
+<int name="WEPTxKeyIndex" value="0" />
+<boolean name="HiddenSSID" value="false" />
+<boolean name="RequirePMF" value="true" />
+<byte-array name="AllowedKeyMgmt" num="2">0002</byte-array>
+<byte-array name="AllowedProtocols" num="1">02</byte-array>
+<byte-array name="AllowedAuthAlgos" num="0"></byte-array>
+<byte-array name="AllowedGroupCiphers" num="1">a8</byte-array>
+<byte-array name="AllowedPairwiseCiphers" num="1">2c</byte-array>
+<byte-array name="AllowedGroupMgmtCiphers" num="0"></byte-array>
+<byte-array name="AllowedSuiteBCiphers" num="0"></byte-array>
+<boolean name="Shared" value="true" />
+<boolean name="AutoJoinEnabled" value="true" />
+<int name="Priority" value="0" />
+<int name="DeletionPriority" value="0" />
+<int name="NumRebootsSinceLastUse" value="0" />
+<boolean name="RepeaterEnabled" value="false" />
+<boolean name="EnableWifi7" value="true" />
+<boolean name="AllowedToUpdateByOtherUsers" value="true" />
+<boolean name="AllowedAutoJoinInAdvancedProtection" value="false" />
+<SecurityParamsList>
+<SecurityParams>
+<int name="SecurityType" value="6" />
+<boolean name="IsEnabled" value="true" />
+<boolean name="SaeIsH2eOnlyMode" value="false" />
+<boolean name="SaeIsPkOnlyMode" value="false" />
+<boolean name="IsAddedByAutoUpgrade" value="false" />
+<byte-array name="AllowedSuiteBCiphers" num="0"></byte-array>
+</SecurityParams>
+</SecurityParamsList>
+<boolean name="SendDhcpHostname" value="true" />
+<boolean name="Trusted" value="true" />
+<boolean name="IsRestricted" value="false" />
+<boolean name="OemPaid" value="false" />
+<boolean name="OemPrivate" value="false" />
+<boolean name="CarrierMerged" value="false" />
+<null name="BSSID" />
+<int name="Status" value="2" />
+<null name="FQDN" />
+<null name="ProviderFriendlyName" />
+<null name="LinkedNetworksList" />
+<null name="DefaultGwMacAddress" />
+<boolean name="ValidatedInternetAccess" value="false" />
+<boolean name="NoInternetAccessExpected" value="false" />
+<boolean name="MeteredHint" value="false" />
+<int name="MeteredOverride" value="0" />
+<boolean name="UseExternalScores" value="false" />
+<int name="CreatorUid" value="2000" />
+<string name="CreatorName">android.uid.shell:2000</string>
+<int name="LastUpdateUid" value="2000" />
+<string name="LastUpdateName">android.uid.shell:2000</string>
+<int name="LastConnectUid" value="0" />
+<boolean name="IsLegacyPasspointConfig" value="false" />
+<long-array name="RoamingConsortiumOIs" num="0" />
+<string name="RandomizedMacAddress">ee:62:6f:11:e8:fa</string>
+<int name="MacRandomizationSetting" value="3" />
+<int name="CarrierId" value="-1" />
+<boolean name="IsMostRecentlyConnected" value="false" />
+<int name="SubscriptionId" value="-1" />
+<byte-array name="DppPrivateEcKey" num="0"></byte-array>
+<byte-array name="DppConnector" num="0"></byte-array>
+<byte-array name="DppCSignKey" num="0"></byte-array>
+<byte-array name="DppNetAccessKey" num="0"></byte-array>
+<int name="PersistentMacRandomizationSeed" value="0" />
+<int name="CreatorUserId" value="0" />
+</WifiConfiguration>
+<NetworkStatus>
+<string name="SelectionStatus">NETWORK_SELECTION_ENABLED</string>
+<string name="DisableReason">NETWORK_SELECTION_ENABLE</string>
+<null name="ConnectChoice" />
+<int name="ConnectChoiceRssi" value="0" />
+<boolean name="HasEverConnected" value="false" />
+<boolean name="CaptivePortalNeverDetected" value="true" />
+<boolean name="HasEverValidatedInternetAccess" value="false" />
+</NetworkStatus>
+<IpConfiguration>
+<string name="IpAssignment">DHCP</string>
+<string name="ProxySettings">NONE</string>
+</IpConfiguration>
+</Network>
+<Network>
+<WifiConfiguration>
+<string name="ConfigKey">&quot;e2e-wpa2&quot;WPA_PSK</string>
+<string name="SSID">&quot;e2e-wpa2&quot;</string>
+<string name="PreSharedKey">&quot;e2epass123&quot;</string>
+<null name="WEPKeys" />
+<int name="WEPTxKeyIndex" value="0" />
+<boolean name="HiddenSSID" value="false" />
+<boolean name="RequirePMF" value="false" />
+<byte-array name="AllowedKeyMgmt" num="1">02</byte-array>
+<byte-array name="AllowedProtocols" num="1">03</byte-array>
+<byte-array name="AllowedAuthAlgos" num="0"></byte-array>
+<byte-array name="AllowedGroupCiphers" num="1">0f</byte-array>
+<byte-array name="AllowedPairwiseCiphers" num="1">06</byte-array>
+<byte-array name="AllowedGroupMgmtCiphers" num="0"></byte-array>
+<byte-array name="AllowedSuiteBCiphers" num="0"></byte-array>
+<boolean name="Shared" value="true" />
+<boolean name="AutoJoinEnabled" value="true" />
+<int name="Priority" value="0" />
+<int name="DeletionPriority" value="0" />
+<int name="NumRebootsSinceLastUse" value="0" />
+<boolean name="RepeaterEnabled" value="false" />
+<boolean name="EnableWifi7" value="true" />
+<boolean name="AllowedToUpdateByOtherUsers" value="true" />
+<boolean name="AllowedAutoJoinInAdvancedProtection" value="true" />
+<SecurityParamsList>
+<SecurityParams>
+<int name="SecurityType" value="2" />
+<boolean name="IsEnabled" value="true" />
+<boolean name="SaeIsH2eOnlyMode" value="false" />
+<boolean name="SaeIsPkOnlyMode" value="false" />
+<boolean name="IsAddedByAutoUpgrade" value="false" />
+<byte-array name="AllowedSuiteBCiphers" num="0"></byte-array>
+</SecurityParams>
+<SecurityParams>
+<int name="SecurityType" value="4" />
+<boolean name="IsEnabled" value="true" />
+<boolean name="SaeIsH2eOnlyMode" value="false" />
+<boolean name="SaeIsPkOnlyMode" value="false" />
+<boolean name="IsAddedByAutoUpgrade" value="true" />
+<byte-array name="AllowedSuiteBCiphers" num="0"></byte-array>
+</SecurityParams>
+</SecurityParamsList>
+<boolean name="SendDhcpHostname" value="true" />
+<boolean name="Trusted" value="true" />
+<boolean name="IsRestricted" value="false" />
+<boolean name="OemPaid" value="false" />
+<boolean name="OemPrivate" value="false" />
+<boolean name="CarrierMerged" value="false" />
+<null name="BSSID" />
+<int name="Status" value="2" />
+<null name="FQDN" />
+<null name="ProviderFriendlyName" />
+<null name="LinkedNetworksList" />
+<null name="DefaultGwMacAddress" />
+<boolean name="ValidatedInternetAccess" value="false" />
+<boolean name="NoInternetAccessExpected" value="false" />
+<boolean name="MeteredHint" value="false" />
+<int name="MeteredOverride" value="0" />
+<boolean name="UseExternalScores" value="false" />
+<int name="CreatorUid" value="2000" />
+<string name="CreatorName">android.uid.shell:2000</string>
+<int name="LastUpdateUid" value="0" />
+<null name="LastUpdateName" />
+<int name="LastConnectUid" value="0" />
+<boolean name="IsLegacyPasspointConfig" value="false" />
+<long-array name="RoamingConsortiumOIs" num="0" />
+<string name="RandomizedMacAddress">de:2e:b5:37:a7:89</string>
+<int name="MacRandomizationSetting" value="3" />
+<int name="CarrierId" value="-1" />
+<boolean name="IsMostRecentlyConnected" value="false" />
+<int name="SubscriptionId" value="-1" />
+<byte-array name="DppPrivateEcKey" num="0"></byte-array>
+<byte-array name="DppConnector" num="0"></byte-array>
+<byte-array name="DppCSignKey" num="0"></byte-array>
+<byte-array name="DppNetAccessKey" num="0"></byte-array>
+<int name="PersistentMacRandomizationSeed" value="0" />
+<int name="CreatorUserId" value="0" />
+</WifiConfiguration>
+<NetworkStatus>
+<string name="SelectionStatus">NETWORK_SELECTION_ENABLED</string>
+<string name="DisableReason">NETWORK_SELECTION_ENABLE</string>
+<null name="ConnectChoice" />
+<int name="ConnectChoiceRssi" value="0" />
+<boolean name="HasEverConnected" value="false" />
+<boolean name="CaptivePortalNeverDetected" value="true" />
+<boolean name="HasEverValidatedInternetAccess" value="false" />
+</NetworkStatus>
+<IpConfiguration>
+<string name="IpAssignment">DHCP</string>
+<string name="ProxySettings">NONE</string>
+</IpConfiguration>
+</Network>
+<Network>
+<WifiConfiguration>
+<string name="ConfigKey">&quot;e2e-wpa3&quot;SAE</string>
+<string name="SSID">&quot;e2e-wpa3&quot;</string>
+<string name="PreSharedKey">&quot;e2epass123&quot;</string>
+<null name="WEPKeys" />
+<int name="WEPTxKeyIndex" value="0" />
+<boolean name="HiddenSSID" value="false" />
+<boolean name="RequirePMF" value="true" />
+<byte-array name="AllowedKeyMgmt" num="2">0001</byte-array>
+<byte-array name="AllowedProtocols" num="1">02</byte-array>
+<byte-array name="AllowedAuthAlgos" num="0"></byte-array>
+<byte-array name="AllowedGroupCiphers" num="1">a8</byte-array>
+<byte-array name="AllowedPairwiseCiphers" num="1">2c</byte-array>
+<byte-array name="AllowedGroupMgmtCiphers" num="0"></byte-array>
+<byte-array name="AllowedSuiteBCiphers" num="0"></byte-array>
+<boolean name="Shared" value="true" />
+<boolean name="AutoJoinEnabled" value="true" />
+<int name="Priority" value="0" />
+<int name="DeletionPriority" value="0" />
+<int name="NumRebootsSinceLastUse" value="0" />
+<boolean name="RepeaterEnabled" value="false" />
+<boolean name="EnableWifi7" value="true" />
+<boolean name="AllowedToUpdateByOtherUsers" value="true" />
+<boolean name="AllowedAutoJoinInAdvancedProtection" value="true" />
+<SecurityParamsList>
+<SecurityParams>
+<int name="SecurityType" value="4" />
+<boolean name="IsEnabled" value="true" />
+<boolean name="SaeIsH2eOnlyMode" value="false" />
+<boolean name="SaeIsPkOnlyMode" value="false" />
+<boolean name="IsAddedByAutoUpgrade" value="false" />
+<byte-array name="AllowedSuiteBCiphers" num="0"></byte-array>
+</SecurityParams>
+</SecurityParamsList>
+<boolean name="SendDhcpHostname" value="true" />
+<boolean name="Trusted" value="true" />
+<boolean name="IsRestricted" value="false" />
+<boolean name="OemPaid" value="false" />
+<boolean name="OemPrivate" value="false" />
+<boolean name="CarrierMerged" value="false" />
+<null name="BSSID" />
+<int name="Status" value="2" />
+<null name="FQDN" />
+<null name="ProviderFriendlyName" />
+<null name="LinkedNetworksList" />
+<null name="DefaultGwMacAddress" />
+<boolean name="ValidatedInternetAccess" value="false" />
+<boolean name="NoInternetAccessExpected" value="false" />
+<boolean name="MeteredHint" value="false" />
+<int name="MeteredOverride" value="0" />
+<boolean name="UseExternalScores" value="false" />
+<int name="CreatorUid" value="2000" />
+<string name="CreatorName">android.uid.shell:2000</string>
+<int name="LastUpdateUid" value="2000" />
+<string name="LastUpdateName">android.uid.shell:2000</string>
+<int name="LastConnectUid" value="0" />
+<boolean name="IsLegacyPasspointConfig" value="false" />
+<long-array name="RoamingConsortiumOIs" num="0" />
+<string name="RandomizedMacAddress">da:9a:28:34:7b:b6</string>
+<int name="MacRandomizationSetting" value="3" />
+<int name="CarrierId" value="-1" />
+<boolean name="IsMostRecentlyConnected" value="false" />
+<int name="SubscriptionId" value="-1" />
+<byte-array name="DppPrivateEcKey" num="0"></byte-array>
+<byte-array name="DppConnector" num="0"></byte-array>
+<byte-array name="DppCSignKey" num="0"></byte-array>
+<byte-array name="DppNetAccessKey" num="0"></byte-array>
+<int name="PersistentMacRandomizationSeed" value="0" />
+<int name="CreatorUserId" value="0" />
+</WifiConfiguration>
+<NetworkStatus>
+<string name="SelectionStatus">NETWORK_SELECTION_ENABLED</string>
+<string name="DisableReason">NETWORK_SELECTION_ENABLE</string>
+<null name="ConnectChoice" />
+<int name="ConnectChoiceRssi" value="0" />
+<boolean name="HasEverConnected" value="false" />
+<boolean name="CaptivePortalNeverDetected" value="true" />
+<boolean name="HasEverValidatedInternetAccess" value="false" />
+</NetworkStatus>
+<IpConfiguration>
+<string name="IpAssignment">DHCP</string>
+<string name="ProxySettings">NONE</string>
+</IpConfiguration>
+</Network>
+</NetworkList>
+<MacAddressMap>
+<map name="MacMapEntry" />
+</MacAddressMap>
+<Settings>
+<map name="Values">
+<int name="wifi_native_supported_sta_bands" value="3" />
+<boolean name="wifi_p2p_pending_factory_reset" value="false" />
+<null name="wifi_p2p_device_name" />
+<boolean name="default_wifi_networks_available_notification_on" value="true" />
+<string name="wifi_sta_factory_mac_address">02:15:b2:00:00:00</string>
+<string name="wifi_static_chip_info">[{&quot;chipId&quot;:0,&quot;availableModes&quot;:[{&quot;id&quot;:0,&quot;availableCombinations&quot;:[{&quot;limits&quot;:[{&quot;maxIfaces&quot;:1,&quot;types&quot;:[0]},{&quot;maxIfaces&quot;:1,&quot;types&quot;:[3]}]}]},{&quot;id&quot;:1,&quot;availableCombinations&quot;:[{&quot;limits&quot;:[{&quot;maxIfaces&quot;:1,&quot;types&quot;:[1]}]}]}]}]</string>
+<boolean name="wifi_scan_throttle_enabled" value="true" />
+<boolean name="wifi_verbose_logging_enabled" value="false" />
+<boolean name="default_wifi_wakeup_enabled" value="true" />
+<long-array name="wifi_native_extended_supported_features" num="1">
+<item value="116391864461951001" />
+</long-array>
+<string name="wifi_available_soft_ap_freqs_mhz">[2412,2417,2422,2427,2432,2437,2442,2447,2452,2457,2462]</string>
+<boolean name="default_wifi_scan_always_enabled" value="false" />
+<string name="wifi_last_country_code">US</string>
+<int name="supplicant_hal_aidl_service_version" value="5" />
+</map>
+</Settings>
+<PasspointConfigData>
+<long name="ProviderIndex" value="0" />
+</PasspointConfigData>
+<RoamingPolicies>
+<map name="DeviceAdminPolicies" />
+<map name="NonAdminPolicies" />
+</RoamingPolicies>
+</WifiConfigStoreData>

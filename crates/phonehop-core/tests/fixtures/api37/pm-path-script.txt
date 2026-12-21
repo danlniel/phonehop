@@ -1,0 +1,5 @@
+@pkg org.phonehop.e2e
+package:/data/app/~~VxFwehn4gqeAcMxmX0i7GQ==/org.phonehop.e2e-28fKd_Fn9_0iKrv6c_GENQ==/base.apk
+package:/data/app/~~VxFwehn4gqeAcMxmX0i7GQ==/org.phonehop.e2e-28fKd_Fn9_0iKrv6c_GENQ==/split_config.de.apk
+@pkg com.android.chrome
+package:/data/app/~~uvbATGlnoQ4Rkci0XJ7EIA==/com.android.chrome-qSWNC9sQSEQwTHFsmetiHA==/Chrome.apk

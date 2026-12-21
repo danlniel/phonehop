@@ -1,0 +1,21 @@
+== e2e-wpa2 wpa2 e2epass123
+exit=0
+== e2e-wpa3 wpa3 e2epass123
+exit=0
+== e2e-open open
+exit=0
+== e2e-owe owe
+exit=0
+== e2e-hidden wpa2 e2epass123 -h
+exit=0
+Network Id      SSID                         Security type
+0            AndroidWifi                      open
+0            AndroidWifi                      owe^
+1            e2e-wpa2                         wpa2-psk
+1            e2e-wpa2                         wpa3-sae^
+2            e2e-wpa3                         wpa3-sae
+3            e2e-open                         open
+3            e2e-open                         owe^
+4            e2e-owe                          owe 
+5            e2e-hidden                       wpa2-psk
+5            e2e-hidden                       wpa3-sae^
