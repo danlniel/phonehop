@@ -6,6 +6,9 @@ PH="$2"
 ADB="${ADB:-adb}"
 R=/storage/emulated/0
 OUT="$(mktemp -d)"
+# A real 8x8 JPEG (369 bytes): Android 9's scanner keeps undecodable "images"
+# out of MediaStore's image list (media_type 0), so a placeholder would fail.
+PHOTO_B64='/9j/4AAQSkZJRgABAQAASABIAAD/wAALCAAIAAgBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9sAQwAGBgYGBgYKBgYKDgoKCg4SDg4ODhIXEhISEhIXHBcXFxcXFxwcHBwcHBwcIiIiIiIiJycnJycsLCwsLCwsLCws/90ABAAB/9oACAEBAAA/AKmmL/whfg+TVYRi7l229pxn9/IDhuVZfkUM+GGDt255r//Z'
 trap 'rm -rf "$OUT"' EXIT
 
 sh_phone() { "$ADB" -s "$S" shell "$1"; }
@@ -50,7 +53,7 @@ wait_for_media() {
 seed() {
   sh_phone "rm -rf '$R/DCIM/Camera' '$R/Download/ph e2e' '$R/Pictures/.thumbnails'"
   sh_phone "mkdir -p '$R/DCIM/Camera' '$R/Download/ph e2e' '$R/Pictures/.thumbnails'"
-  printf 'jpeg-a' > "$OUT/a.jpg"
+  printf '%s' "$PHOTO_B64" | base64 --decode > "$OUT/a.jpg"
   head -c 3000000 /dev/urandom > "$OUT/big.bin"
   "$ADB" -s "$S" push "$OUT/a.jpg" "$R/DCIM/Camera/e2e photo.jpg" >/dev/null
   "$ADB" -s "$S" push "$OUT/big.bin" "$R/Download/ph e2e/big file.bin" >/dev/null
