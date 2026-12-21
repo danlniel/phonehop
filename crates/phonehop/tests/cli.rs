@@ -97,13 +97,16 @@ mod with_fake_phone {
     }
 
     #[test]
-    fn check_shows_no_root_hint_when_no_row_needs_root() {
+    fn check_shows_the_root_hint_for_root_only_rows() {
         let p = phone_dir();
         let out = fake(&mut bin(), p.path()).arg("check").output().unwrap();
         let t = text(&out);
         assert!(out.status.success(), "{t}");
-        assert!(t.contains("not rooted") && t.contains("locked"), "{t}");
-        assert!(!t.contains("become available on a rooted phone"), "{t}");
+        assert!(
+            t.contains("not rooted") && t.contains("Needs a rooted phone"),
+            "{t}"
+        );
+        assert!(t.contains("become available on a rooted phone"), "{t}");
     }
 
     #[test]
@@ -257,7 +260,7 @@ mod with_fake_phone {
         assert_eq!(lines.last().unwrap()["event"], "finished");
 
         let out = fake(&mut bin(), phone.path())
-            .args(["backup", "--no-encrypt", "--only", "apps", "--to"])
+            .args(["backup", "--no-encrypt", "--only", "contacts", "--to"])
             .arg(dest.path())
             .output()
             .unwrap();

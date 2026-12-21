@@ -21,6 +21,9 @@ use crate::journal::{self, Change, Journal, RestoreLog};
 use crate::time::{now_secs, utc_iso};
 use crate::{Error, Result};
 
+mod apps;
+mod system;
+
 pub const RECONNECT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Progress events go out once per this many bytes: about 10 000 for a 10 GB job, not one
@@ -249,6 +252,8 @@ pub struct BackupJob<'a> {
     pub device: &'a dyn Device,
     pub dest_parent: PathBuf,
     pub only: Option<Vec<CategoryId>>,
+    /// Packages to back up (None: every third-party app).
+    pub apps: Option<Vec<String>>,
     pub excludes: Vec<String>,
     pub level: i32,
     pub password: Option<Password>,
@@ -266,6 +271,7 @@ impl<'a> BackupJob<'a> {
             device,
             dest_parent,
             only: None,
+            apps: None,
             excludes: Vec::new(),
             level: 3,
             password: None,
@@ -283,6 +289,143 @@ fn item_name(top: &TopEntry) -> String {
     format!("{}:{}", top.category.id(), top.name)
 }
 
+/// What the steps of one job share.
+pub(crate) struct Ctx<'a, 's> {
+    pub dev: &'a dyn Device,
+    pub sink: &'s mut dyn EventSink,
+    pub items: Vec<ItemReport>,
+    pub stopped: Option<String>,
+    pub reconnect_timeout: Duration,
+}
+
+impl Ctx<'_, '_> {
+    pub fn finish(&mut self, report: ItemReport) {
+        self.sink.emit(&Event::ItemFinished {
+            report: report.clone(),
+        });
+        self.items.push(report);
+    }
+
+    pub fn started(&mut self, item: &str, bytes_total: u64) {
+        self.sink.emit(&Event::ItemStarted {
+            item: item.to_string(),
+            bytes_total,
+        });
+    }
+
+    pub fn done(
+        &mut self,
+        item: &str,
+        category: CategoryId,
+        detail: String,
+        warnings: Vec<String>,
+    ) {
+        self.finish(ItemReport {
+            item: item.to_string(),
+            category,
+            outcome: Outcome::Done { detail },
+            warnings,
+        });
+    }
+
+    pub fn fail(&mut self, item: &str, category: CategoryId, e: &Error) {
+        if is_fatal(e) {
+            self.stopped = Some(e.to_string());
+        }
+        self.finish(failed(item, category, e));
+    }
+
+    /// Once the job has stopped, every later item is reported as not reached.
+    pub fn stopped_before(&mut self, item: &str, category: CategoryId) -> bool {
+        if self.stopped.is_none() {
+            return false;
+        }
+        self.finish(not_reached(item, category));
+        true
+    }
+}
+
+/// One part series of a backup.
+pub(crate) struct SeriesSpec<'a> {
+    pub series: &'a str,
+    pub category: CategoryId,
+    pub level: i32,
+    pub split_bytes: u64,
+    pub item: &'a str,
+    pub bytes_total: u64,
+}
+
+/// Runs one step, retrying it once from its start after a disconnect (spec §10).
+pub(crate) fn with_retry<T>(
+    ctx: &mut Ctx<'_, '_>,
+    item: &str,
+    bytes_total: u64,
+    mut body: impl FnMut(&mut dyn FnMut(u64)) -> Result<T>,
+) -> Result<T> {
+    let mut retried = false;
+    loop {
+        let (mut done, mut shown) = (0u64, 0u64);
+        let result = {
+            let sink = &mut *ctx.sink;
+            body(&mut |n| {
+                done += n;
+                if done - shown >= PROGRESS_STEP {
+                    shown = done;
+                    sink.emit(&Event::Progress {
+                        item: item.to_string(),
+                        bytes_done: done,
+                        bytes_total,
+                    });
+                }
+            })
+        };
+        if done > shown {
+            ctx.sink.emit(&Event::Progress {
+                item: item.to_string(),
+                bytes_done: done,
+                bytes_total,
+            });
+        }
+        match result {
+            Err(Error::DeviceGone(serial)) if !retried => {
+                retried = true;
+                ctx.sink.emit(&Event::Waiting {
+                    reason: format!(
+                        "Phone {serial} disconnected. Plug it back in; waiting up to {} seconds.",
+                        ctx.reconnect_timeout.as_secs()
+                    ),
+                });
+                ctx.dev.wait_until_back(ctx.reconnect_timeout)?;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Writes one part series; a failed attempt leaves no parts behind.
+pub(crate) fn write_series<T>(
+    ctx: &mut Ctx<'_, '_>,
+    dir: &BackupDir,
+    spec: SeriesSpec<'_>,
+    mut body: impl FnMut(&mut PartSeriesWriter, &mut dyn FnMut(u64)) -> Result<T>,
+) -> Result<(T, Vec<PartInfo>)> {
+    with_retry(ctx, spec.item, spec.bytes_total, |progress| {
+        let mut w = PartSeriesWriter::new(dir.part_spec(
+            spec.series,
+            spec.category,
+            spec.level,
+            spec.split_bytes,
+        ));
+        match body(&mut w, progress) {
+            Ok(v) => w.finish().map(|parts| (v, parts)),
+            Err(e) => {
+                w.abort();
+                Err(e)
+            }
+        }
+    })
+}
+
 pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathBuf, Report)> {
     let dev = job.device;
     let info = dev.info().clone();
@@ -295,11 +438,19 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
     if selected.is_empty() {
         return Err(nothing_to_do("back up", &items));
     }
-    let tops: Vec<TopEntry> = media::scan(dev)?
-        .into_iter()
-        .filter(|t| selected.contains(&t.category))
-        .collect();
-    let total: u64 = tops.iter().map(|t| t.bytes).sum();
+    let wants_media = selected
+        .iter()
+        .any(|c| matches!(c, CategoryId::Photos | CategoryId::Files));
+    let tops: Vec<TopEntry> = if wants_media {
+        media::scan(dev)?
+            .into_iter()
+            .filter(|t| selected.contains(&t.category))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let app_plan = apps::plan_backup(dev, &selected, job.apps.as_deref())?;
+    let total: u64 = tops.iter().map(|t| t.bytes).sum::<u64>() + app_plan.bytes();
     std::fs::create_dir_all(&job.dest_parent)?;
     let free = (job.free_space)(&job.dest_parent)?;
     if free < total {
@@ -315,7 +466,12 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
     sink.emit(&Event::Started {
         job: "backup".into(),
         device: device_label(&info),
-        items: tops.iter().map(item_name).collect(),
+        items: tops
+            .iter()
+            .map(item_name)
+            .chain(app_plan.item_names())
+            .chain(system::item_names(&selected))
+            .collect(),
         total_bytes: total,
     });
     for it in &items {
@@ -416,6 +572,18 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
         items.push(report);
     }
 
+    // Apps, then Wi-Fi and device ID (spec §8.1 step 6).
+    let mut ctx = Ctx {
+        dev,
+        sink: &mut *sink,
+        items,
+        stopped,
+        reconnect_timeout: job.reconnect_timeout,
+    };
+    let records = apps::backup_apps(&mut ctx, &dir, &job, &app_plan, &mut parts);
+    system::backup_system(&mut ctx, &dir, &job, &selected, &app_plan, &mut parts);
+    let Ctx { items, stopped, .. } = ctx;
+
     let categories = states
         .iter()
         .map(|s| {
@@ -437,7 +605,7 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
             compression_level: job.level,
             excludes: job.excludes.clone(),
         },
-        apps: Vec::new(),
+        apps: records,
     };
     dir.write_json("manifest.json", &manifest)?;
     dir.write_checksums(&parts)?;
@@ -798,13 +966,23 @@ mod tests {
         ] {
             assert!(dir.join(f).is_file(), "{f}");
         }
-        let names: Vec<&str> = report.items.iter().map(|i| i.item.as_str()).collect();
-        assert_eq!(names, vec!["photos:DCIM", "files:Download"]);
-        assert!(
-            report
-                .items
-                .iter()
-                .all(|i| matches!(i.outcome, Outcome::Done { .. }))
+        let done: Vec<&str> = report
+            .items
+            .iter()
+            .filter(|i| matches!(i.outcome, Outcome::Done { .. }))
+            .map(|i| i.item.as_str())
+            .collect();
+        assert_eq!(done, vec!["photos:DCIM", "files:Download"]);
+        let skipped: Vec<&str> = report
+            .items
+            .iter()
+            .filter(|i| matches!(i.outcome, Outcome::Skipped { .. }))
+            .map(|i| i.item.as_str())
+            .collect();
+        assert_eq!(
+            skipped,
+            vec!["appdata", "wifi"],
+            "root-only rows, shown with their reason"
         );
         assert_eq!(report.exit_code(), 0);
         assert!(matches!(events.first(), Some(Event::Started { .. })));
@@ -818,7 +996,10 @@ mod tests {
         )));
         for cmd in dev.log() {
             assert!(
-                cmd.starts_with("ls ") || cmd.starts_with("du ") || cmd.starts_with("tar -c"),
+                cmd.starts_with("ls ")
+                    || cmd.starts_with("du ")
+                    || cmd.starts_with("tar -c")
+                    || cmd.starts_with("pm list packages"),
                 "backup must only read: {cmd}"
             );
         }
@@ -829,7 +1010,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dev = source_phone();
         let mut j = job(&dev, tmp.path());
-        j.only = Some(vec![CategoryId::Apps]);
+        j.only = Some(vec![CategoryId::Contacts]);
         let err = run_backup(j, &mut |_: &Event| {}).unwrap_err().to_string();
         assert!(err.contains("Coming in a later version"), "{err}");
     }
@@ -880,8 +1061,15 @@ mod tests {
         let (_dir, report) = run_backup(job(&dev, tmp.path()), &mut |_: &Event| {}).unwrap();
         assert!(report.stopped.is_some());
         assert_eq!(report.exit_code(), 1);
-        assert!(matches!(report.items[0].outcome, Outcome::Failed { .. }));
-        assert!(matches!(report.items[1].outcome, Outcome::Skipped { .. }));
+        let item = |n: &str| report.items.iter().find(|i| i.item == n).unwrap();
+        assert!(matches!(
+            item("photos:DCIM").outcome,
+            Outcome::Failed { .. }
+        ));
+        assert!(matches!(
+            item("files:Download").outcome,
+            Outcome::Skipped { .. }
+        ));
     }
 
     #[test]
@@ -1395,5 +1583,182 @@ mod tests {
                 .as_deref(),
             Some("1")
         );
+    }
+
+    use crate::category::{deviceid::SSAID_PATH, wifi::STORE_NEW};
+    use crate::cmd::RootMode;
+    use crate::device::fake::FakeApp;
+    use crate::format::BackupDir;
+
+    const CHAT: &str = "com.example.chat";
+    const CAMERA: &str = "android.permission.CAMERA";
+    const WIFI_XML: &str = "<WifiConfigStoreData><NetworkList><Network><WifiConfiguration><string name=\"ConfigKey\">&quot;Home&quot;WPA_PSK</string><string name=\"SSID\">&quot;Home&quot;</string><string name=\"PreSharedKey\">&quot;homepass1&quot;</string></WifiConfiguration></Network></NetworkList></WifiConfigStoreData>";
+    const SSAID_XML: &str = "<settings version=\"-1\">\n<setting id=\"1\" name=\"10102\" value=\"abcdef0123456789\" package=\"com.example.chat\" defaultValue=\"abcdef0123456789\" defaultSysSet=\"false\" tag=\"null\" />\n</settings>\n";
+
+    fn store() -> FakeApp {
+        let mut s = FakeApp::new("com.android.vending", 1);
+        s.system = true;
+        s
+    }
+
+    /// A rooted phone with photos, one store app, its data, a Wi-Fi network and its ID.
+    pub(crate) fn app_phone() -> FakeDevice {
+        let d = source_phone().with_root(RootMode::Adbd);
+        d.install_app(store());
+        d.install_app(
+            FakeApp::new(CHAT, 7)
+                .with_split("config.de")
+                .granted_now(&[CAMERA])
+                .from_store("com.android.vending"),
+        );
+        d.put_file(
+            &format!("/data/data/{CHAT}/files/hello.txt"),
+            b"hello",
+            1_600_000_000,
+        );
+        d.put_file(STORE_NEW, WIFI_XML.as_bytes(), 1);
+        d.put_file(SSAID_PATH, SSAID_XML.as_bytes(), 1);
+        d
+    }
+
+    const EVERYTHING: [CategoryId; 7] = [
+        CategoryId::Photos,
+        CategoryId::Files,
+        CategoryId::Apps,
+        CategoryId::Permissions,
+        CategoryId::AppData,
+        CategoryId::Wifi,
+        CategoryId::DeviceId,
+    ];
+
+    #[test]
+    fn an_encrypted_root_backup_holds_apps_data_wifi_and_device_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = app_phone();
+        let mut j = job(&dev, tmp.path());
+        j.password = Some(Password::new("pw"));
+        j.work_factor = Some(10);
+        j.only = Some(EVERYTHING.to_vec());
+        let (dir, report) = run_backup(j, &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        let names: Vec<&str> = report.items.iter().map(|i| i.item.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "photos:DCIM",
+                "files:Download",
+                "apps:com.example.chat",
+                "permissions:com.example.chat",
+                "appdata:com.example.chat",
+                "wifi",
+                "deviceid"
+            ]
+        );
+        let d = BackupDir::open(&dir, Some(Password::new("pw"))).unwrap();
+        let m: Manifest = d.read_json("manifest.json").unwrap();
+        assert_eq!(m.apps.len(), 1, "the store is a system app");
+        let a = &m.apps[0];
+        assert_eq!(
+            (a.key.as_str(), a.version_code, a.installer.as_deref()),
+            ("0001", 7, Some("com.android.vending"))
+        );
+        assert_eq!(a.apks, vec!["base.apk", "split_config.de.apk"]);
+        assert_eq!(a.permissions, vec![CAMERA]);
+        assert_eq!(a.data_bytes, 5);
+        let paths: Vec<&str> = m.parts.iter().map(|p| p.path.as_str()).collect();
+        for want in [
+            "apps/0001/apk.0001.tar.zst.age",
+            "apps/0001/data.0001.tar.zst.age",
+            "wifi.0001.tar.zst.age",
+            "deviceid.0001.tar.zst.age",
+        ] {
+            assert!(paths.contains(&want), "{want} in {paths:?}");
+        }
+        assert!(
+            paths.iter().all(|p| !p.contains("example")),
+            "no package names leak: {paths:?}"
+        );
+        assert!(crate::format::verify::verify(&d).unwrap().ok());
+        let text = serde_json::to_string(&m).unwrap();
+        assert!(
+            !text.contains("homepass1") && !text.contains("abcdef0123456789"),
+            "no secrets in the manifest"
+        );
+    }
+
+    #[test]
+    fn a_backup_without_password_leaves_secrets_out_and_names_app_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = app_phone();
+        let (dir, report) = run_backup(job(&dev, tmp.path()), &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        let skipped: Vec<&str> = report
+            .items
+            .iter()
+            .filter(|i| matches!(i.outcome, Outcome::Skipped { .. }))
+            .map(|i| i.item.as_str())
+            .collect();
+        assert_eq!(
+            skipped,
+            vec!["appdata", "wifi"],
+            "device IDs are only backed up when asked for"
+        );
+        let m: Manifest = BackupDir::open(&dir, None)
+            .unwrap()
+            .read_json("manifest.json")
+            .unwrap();
+        assert_eq!(m.apps[0].key, CHAT);
+        assert_eq!(m.apps[0].data_bytes, 0);
+        let wifi = m
+            .categories
+            .iter()
+            .find(|c| c.category == CategoryId::Wifi)
+            .unwrap();
+        assert_eq!(
+            (wifi.reason, wifi.newer_reason),
+            (None, Some(Reason::NeedsPassword))
+        );
+        assert!(
+            m.parts
+                .iter()
+                .any(|p| p.path == "apps/com.example.chat/apk.0001.tar.zst")
+        );
+        assert!(m.parts.iter().all(|p| !p.path.starts_with("wifi")));
+    }
+
+    #[test]
+    fn only_the_apps_asked_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = app_phone();
+        dev.install_app(FakeApp::new("org.example.notes", 2));
+        let mut j = job(&dev, tmp.path());
+        j.only = Some(vec![CategoryId::Apps]);
+        j.apps = Some(vec!["org.example.notes".into()]);
+        let (_, report) = run_backup(j, &mut |_: &Event| {}).unwrap();
+        let names: Vec<&str> = report.items.iter().map(|i| i.item.as_str()).collect();
+        assert_eq!(names, vec!["apps:org.example.notes"]);
+        let mut j = job(&dev, tmp.path());
+        j.apps = Some(vec!["com.not.there".into()]);
+        assert!(matches!(
+            run_backup(j, &mut |_: &Event| {}),
+            Err(Error::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn a_disconnect_during_an_apk_is_retried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = app_phone();
+        dev.disconnect_next_stream(1);
+        let mut j = job(&dev, tmp.path());
+        j.only = Some(vec![CategoryId::Apps]);
+        let mut waited = 0;
+        let (_, report) = run_backup(j, &mut |e: &Event| {
+            if matches!(e, Event::Waiting { .. }) {
+                waited += 1;
+            }
+        })
+        .unwrap();
+        assert_eq!((report.exit_code(), waited), (0, 1), "{report:?}");
     }
 }

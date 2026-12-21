@@ -120,7 +120,16 @@ impl CategoryId {
 
     /// This build can back it up.
     pub fn backup_ready(self) -> bool {
-        matches!(self, CategoryId::Photos | CategoryId::Files)
+        matches!(
+            self,
+            CategoryId::Photos
+                | CategoryId::Files
+                | CategoryId::Apps
+                | CategoryId::Permissions
+                | CategoryId::AppData
+                | CategoryId::Wifi
+                | CategoryId::DeviceId
+        )
     }
 
     /// This build can restore it.
