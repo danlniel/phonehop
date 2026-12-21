@@ -511,7 +511,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
                         item: item.clone(),
                         category,
                         outcome: Outcome::Done { detail },
-                        warnings: vec![],
+                        warnings: s.warnings,
                     };
                 }
                 Err(Error::DeviceGone(serial)) if !retried => {
@@ -841,6 +841,19 @@ mod tests {
         let (data, mtime) = target.file(&format!("{R}/DCIM/Camera/v.mp4")).unwrap();
         assert_eq!((data.len(), mtime), (video.len(), 1_600_000_000));
         assert!(data == video);
+    }
+
+    #[test]
+    fn a_skipped_link_shows_in_the_restore_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = source_phone();
+        src.put_link(&format!("{R}/DCIM/Camera/latest.jpg"), "a.jpg");
+        let backup = backup_of(&src, tmp.path(), None);
+        let target = FakeDevice::android(34);
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.items[0].item, "photos:DCIM");
+        assert_eq!(report.items[0].warnings.len(), 1, "{report:?}");
+        assert!(!target.exists(&format!("{R}/DCIM/Camera/latest.jpg")));
     }
 
     #[test]

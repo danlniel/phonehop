@@ -279,6 +279,7 @@ pub struct RestoreStats {
     pub identical: u64,
     pub conflicts: u64,
     pub restored: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 /// The top-level folder a media series restores into: one plain name, never `Android`.
@@ -318,17 +319,19 @@ fn send_parts<W: std::io::Write>(
             }
             let mtime = e.header().mtime().unwrap_or(0);
             let mode = e.header().mode().unwrap_or(0o660);
+            // Shared storage holds only folders and files. tar -x would first remove what the
+            // phone has at a link's path, so links and special entries are never sent.
             let kind = match e.header().entry_type() {
                 tar::EntryType::Directory => EntryKind::Dir,
-                tar::EntryType::Symlink => {
-                    let target = e
-                        .link_name()?
-                        .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    check_link_target(&rel, &target)?;
-                    EntryKind::Symlink { target }
+                tar::EntryType::Regular | tar::EntryType::Continuous => {
+                    EntryKind::File { size: e.size() }
                 }
-                _ => EntryKind::File { size: e.size() },
+                other => {
+                    stats
+                        .warnings
+                        .push(format!("skipped {rel}: {other:?} entries are not restored"));
+                    continue;
+                }
             };
             if let EntryKind::File { size } = kind {
                 if let Some(&(have_size, have_mtime)) = existing.get(&rel.to_lowercase()) {
@@ -674,6 +677,45 @@ mod tests {
         };
         w.append(&meta, &mut &b"evil"[..]).unwrap();
         w.finish().unwrap()
+    }
+
+    #[test]
+    fn restore_skips_links_and_keeps_the_phone_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut w = Writer::new(PartSpec {
+            root: tmp.path().into(),
+            series: "media/DCIM".into(),
+            category: CategoryId::Photos,
+            level: 3,
+            split_bytes: DEFAULT_SPLIT_BYTES,
+            password: None,
+            work_factor: None,
+        });
+        let link = EntryMeta {
+            path: "DCIM/a.jpg".into(),
+            mtime: 1,
+            mode: 0o777,
+            kind: EntryKind::Symlink {
+                target: "b.jpg".into(),
+            },
+        };
+        w.append(&link, &mut std::io::empty()).unwrap();
+        let parts = w.finish().unwrap();
+        let target = FakeDevice::android(34);
+        target.put_file(&format!("{R}/DCIM/a.jpg"), b"mine", 1);
+        let existing = existing_files(&target, &["DCIM".into()]).unwrap();
+        let s = restore_series(
+            &target,
+            tmp.path(),
+            &parts,
+            None,
+            &existing,
+            Conflict::KeepPhone,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(target.file(&format!("{R}/DCIM/a.jpg")).unwrap().0, b"mine");
+        assert_eq!(s.warnings.len(), 1, "{:?}", s.warnings);
     }
 
     #[test]
