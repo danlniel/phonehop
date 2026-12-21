@@ -25,6 +25,18 @@ fn usage_errors_exit_64() {
     assert_eq!(out.status.code(), Some(64));
 }
 
+#[test]
+fn a_path_that_is_not_a_backup_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let wrong = dir.path().join("not-a-backup");
+    for cmd in ["verify", "inspect", "restore"] {
+        let out = bin().arg(cmd).arg(&wrong).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(64), "{cmd}: {err}");
+        assert!(err.contains("not-a-backup"), "{cmd}: {err}");
+    }
+}
+
 #[cfg(feature = "fake")]
 mod with_fake_phone {
     use super::*;

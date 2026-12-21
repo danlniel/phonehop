@@ -94,8 +94,14 @@ impl BackupDir {
     }
 
     pub fn open(root: &Path, password: Option<Password>) -> Result<Self> {
-        let header: Header =
-            serde_json::from_reader(BufReader::new(File::open(root.join("header.json"))?))?;
+        let f = File::open(root.join("header.json")).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => Error::Usage(format!(
+                "{}: not a phonehop backup (no header.json)",
+                root.display()
+            )),
+            _ => Error::Io(e),
+        })?;
+        let header: Header = serde_json::from_reader(BufReader::new(f))?;
         header.validate()?;
         Ok(BackupDir {
             root: root.to_path_buf(),
