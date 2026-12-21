@@ -281,6 +281,14 @@ pub struct RestoreStats {
     pub restored: Vec<String>,
 }
 
+/// The top-level folder a media series restores into: one plain name, never `Android`.
+fn series_top(series: &str) -> Result<&str> {
+    series
+        .strip_prefix("media/")
+        .filter(|t| !t.is_empty() && !t.contains(['/', '\0']) && classify(t).is_some())
+        .ok_or_else(|| Error::UnsafePath(series.to_string()))
+}
+
 fn send_parts<W: std::io::Write>(
     out: W,
     root: &Path,
@@ -298,10 +306,16 @@ fn send_parts<W: std::io::Write>(
         .collect();
     let mut b = tar::Builder::new(out);
     for part in parts {
+        let top = series_top(&part.series)?;
         let mut ar = open_part(root, part, password)?;
         for entry in ar.entries()? {
             let mut e = entry?;
             let rel = safe_rel_path(&e.path()?.to_string_lossy())?;
+            // Only `existing` (the series' own folder) guards against overwriting, and
+            // Android/ is never restored: an entry anywhere else is refused.
+            if rel != top && !rel.starts_with(&format!("{top}/")) {
+                return Err(Error::UnsafePath(rel));
+            }
             let mtime = e.header().mtime().unwrap_or(0);
             let mode = e.header().mode().unwrap_or(0o660);
             let kind = match e.header().entry_type() {
@@ -638,6 +652,63 @@ mod tests {
         // What AdbDevice::run returns when `find` outlives its timeout.
         target.fail_next_run(-1, "timed out");
         assert!(existing_files(&target, &["DCIM".into()]).is_err());
+    }
+
+    /// A hand-made part for `series` holding one file entry at `path`.
+    fn crafted_part(root: &Path, series: &str, path: &str) -> Vec<PartInfo> {
+        let spec = PartSpec {
+            root: root.into(),
+            series: series.into(),
+            category: CategoryId::Files,
+            level: 3,
+            split_bytes: DEFAULT_SPLIT_BYTES,
+            password: None,
+            work_factor: None,
+        };
+        let mut w = Writer::new(spec);
+        let meta = EntryMeta {
+            path: path.into(),
+            mtime: 1,
+            mode: 0o660,
+            kind: EntryKind::File { size: 4 },
+        };
+        w.append(&meta, &mut &b"evil"[..]).unwrap();
+        w.finish().unwrap()
+    }
+
+    #[test]
+    fn restore_writes_only_inside_the_series_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = FakeDevice::android(34);
+        target.put_file(&format!("{R}/Download/doc.pdf"), b"mine", 1);
+        for (series, path) in [
+            ("media/DCIM", "Download/doc.pdf"),
+            ("media/DCIM", "DCIMx/a.jpg"),
+            ("media/Android", "Android/data/com.x/f"),
+        ] {
+            let dir = tmp.path().join(path.replace('/', "_"));
+            let parts = crafted_part(&dir, series, path);
+            let existing = existing_files(&target, &["DCIM".into()]).unwrap();
+            let r = restore_series(
+                &target,
+                &dir,
+                &parts,
+                None,
+                &existing,
+                Conflict::KeepPhone,
+                &mut |_| {},
+            );
+            assert!(
+                matches!(r, Err(Error::UnsafePath(_))),
+                "{series} {path}: {r:?}"
+            );
+        }
+        assert_eq!(
+            target.file(&format!("{R}/Download/doc.pdf")).unwrap().0,
+            b"mine"
+        );
+        assert!(!target.exists(&format!("{R}/DCIMx/a.jpg")));
+        assert!(!target.exists(&format!("{R}/Android/data/com.x/f")));
     }
 
     #[test]
