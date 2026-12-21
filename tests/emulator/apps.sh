@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# Apps end-to-end (spec §12): a non-root, then a root round trip of the test app.
+# Usage: apps.sh <serial> <phonehop>   (ANDROID_HOME must point at an SDK with build-tools;
+# a JDK must be on PATH)
+set -euo pipefail
+S="$1"
+PH="$2"
+ADB="${ADB:-adb}"
+PKG=org.phonehop.e2e
+HERE="$(cd "$(dirname "$0")" && pwd)"
+OUT="$(mktemp -d)"
+trap 'rm -rf "$OUT"' EXIT
+
+sh_phone() { "$ADB" -s "$S" shell "$1" | tr -d '\r'; }
+fail() { echo "FAIL: $*" >&2; exit 1; }
+latest() { ls -d "$1"/phonehop_* | tail -1; }
+SDK=$(sh_phone "getprop ro.build.version.sdk")
+
+"$HERE/build-test-apk.sh" "$OUT/apk" 1 "$OUT/e2e.jks" >/dev/null
+INSTALLER=$(sh_phone "pm list packages" | sed -n 's/^package:\(.*packageinstaller\)$/\1/p' | head -1)
+[ -n "$INSTALLER" ] || fail "no package installer app on this image"
+
+install_test_app() {
+  "$ADB" -s "$S" push "$OUT/apk/base.apk" "$OUT/apk/split_config.de.apk" /data/local/tmp/ >/dev/null
+  local sid
+  sid=$(sh_phone "pm install-create -r -i $INSTALLER" | sed -n 's/.*\[\([0-9]*\)\].*/\1/p')
+  sh_phone "pm install-write $sid base.apk /data/local/tmp/base.apk" >/dev/null
+  sh_phone "pm install-write $sid split_config.de.apk /data/local/tmp/split_config.de.apk" >/dev/null
+  sh_phone "pm install-commit $sid" | grep -q Success || fail "installing the test app"
+  sh_phone "rm -f /data/local/tmp/base.apk /data/local/tmp/split_config.de.apk"
+}
+
+check_app() {
+  [ "$(sh_phone "pm path $PKG" | grep -c '^package:')" = 2 ] || fail "base and split are not both installed"
+  local d
+  d=$(sh_phone "dumpsys package $PKG")
+  grep -q "versionCode=1 " <<<"$d" || fail "wrong version"
+  grep -q "installerPackageName=$INSTALLER" <<<"$d" || fail "installer not kept: $(grep installerPackageName <<<"$d")"
+  grep -q "android.permission.CAMERA: granted=true" <<<"$d" || fail "CAMERA not granted again"
+}
+
+# Starts the test app's Probe activity and prints its report (see Probe.java). The nonce
+# tells this run's report from an older probe.txt (app data restores bring one back).
+probe() {
+  local nonce="n$RANDOM$RANDOM" i out=""
+  for i in $(seq 0 44); do
+    if [ $((i % 15)) = 0 ]; then
+      sh_phone "am start -W -n $PKG/.Probe --es nonce $nonce${1:+ --es mode $1}" >/dev/null || true
+    fi
+    out=$(sh_phone "run-as $PKG cat files/probe.txt 2>/dev/null" || true)
+    if grep -qx "nonce=$nonce" <<<"$out"; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+    sleep 1
+  done
+  fail "the test app did not report within 45 s (last report: $out)"
+}
+
+field() { sed -n "s/^$1=//p" <<<"$2"; }
+
+# Each data place holds the file the app wrote there, readable, and the app can add files.
+check_places() {
+  local p
+  for p in ce de ext obb; do
+    [ "$(field "$p" "$1")" = "$p|ok" ] || fail "the app cannot use its $p data: $(field "$p" "$1")"
+  done
+}
+
+# Spec §8.6 / spike change 5d: a restored file has its folder's owner and SELinux label
+# (run-as cannot tell: it reads files even without the app's MCS categories).
+same_owner_and_label() {
+  local dir="$1" file="$2" uid a b
+  uid=$(sh_phone "stat -c %u $dir")
+  b=$(sh_phone "stat -c %u $file")
+  [ -n "$uid" ] && [ "$uid" = "$b" ] || fail "$file belongs to uid '$b', its folder $dir to '$uid'"
+  a=$(sh_phone "ls -dZ $dir" | awk '{print $1}')
+  b=$(sh_phone "ls -dZ $file" | awk '{print $1}')
+  [ -n "$a" ] && [ "$a" = "$b" ] || fail "$file has label '$b', its folder $dir has '$a'"
+  echo "  $file: uid $uid, label $b"
+}
+
+SSAID_FILE=/data/system/users/0/settings_ssaid.xml
+
+# Waits until the framework answers again after `start` (sys.boot_completed stays 1 across
+# stop/start, so the package manager is what tells).
+wait_for_framework() {
+  local i
+  for i in $(seq 0 120); do
+    sh_phone "pm path android >/dev/null 2>&1 && echo up" | grep -q up && return 0
+    sleep 1
+  done
+  fail "the framework did not come back within 120 s"
+}
+
+# Gives the test app the device ID $1, as if it came from another phone: Android derives an
+# app's ID from a per-phone key and the app's signer, so on one emulator a reinstall gets the
+# same ID back by itself and only a different value shows that the restore wrote it.
+# Same steps as phonehop's own restore, done here with the phone's tools (root).
+set_device_id() {
+  local out
+  out=$("$ADB" -s "$S" shell -T "sh -s" <<EOF | tr -d '\r'
+f=$SSAID_FILE
+t=/data/local/tmp/phonehop-e2e-ssaid.xml
+abx=\$(head -c 3 \$f)
+stop
+if { if [ "\$abx" = ABX ]; then abx2xml \$f \$t; else cp \$f \$t; fi; } &&
+  sed -i '/package="$PKG"/s/alue="[0-9a-f]*"/alue="$1"/g' \$t &&
+  grep -q 'value="$1"' \$t &&
+  { if [ "\$abx" = ABX ]; then xml2abx -i \$t; fi; } &&
+  chown system:system \$t && chmod 600 \$t && mv \$t \$f && restorecon \$f 2>/dev/null
+then echo "@ok"; else echo "@fail"; rm -f \$t; fi
+start
+EOF
+)
+  wait_for_framework
+  grep -qx "@ok" <<<"$out" || fail "could not set the test app's device ID: $out"
+}
+
+# Non-root: APKs with their installer, and permissions.
+"$ADB" -s "$S" unroot >/dev/null 2>&1 || true
+"$ADB" -s "$S" wait-for-device
+sh_phone "pm uninstall $PKG" >/dev/null || true
+install_test_app
+sh_phone "pm grant $PKG android.permission.CAMERA"
+"$PH" backup -d "$S" --only apps,permissions --apps "$PKG" --no-encrypt --to "$OUT/plain"
+B="$(latest "$OUT/plain")"
+"$PH" verify "$B"
+"$PH" inspect "$B" > "$OUT/inspect.txt"
+grep -q "$PKG" "$OUT/inspect.txt" || { cat "$OUT/inspect.txt"; fail "inspect does not list the app"; }
+sh_phone "pm uninstall $PKG" >/dev/null
+"$PH" restore -d "$S" --yes "$B"
+check_app
+"$PH" restore -d "$S" --yes "$B" > "$OUT/again.txt" 2>&1
+grep -q "already has version" "$OUT/again.txt" || { cat "$OUT/again.txt"; fail "a second restore did not skip the installed app"; }
+echo "apps non-root OK"
+
+# Root: app data in all four places, device ID, Wi-Fi (Android 11+). Secrets need a password.
+"$ADB" -s "$S" root >/dev/null
+sleep 3
+"$ADB" -s "$S" wait-for-device
+CE=/data/data/$PKG
+DE=/data/user_de/0/$PKG
+EXT=/data/media/0/Android/data/$PKG
+if [ "$SDK" -le 29 ]; then OBB=/data/media/obb/$PKG; else OBB=/data/media/0/Android/obb/$PKG; fi
+BEFORE=$(probe write)
+check_places "$BEFORE"
+OWN_ID=$(field android_id "$BEFORE")
+[ -n "$OWN_ID" ] && [ "$OWN_ID" != null ] || fail "the test app has no ANDROID_ID: $BEFORE"
+# The settings provider writes the new device ID to its file a little later.
+for i in $(seq 0 30); do
+  sh_phone "grep -q $PKG $SSAID_FILE && echo saved" | grep -q saved && break
+  [ "$i" = 30 ] && fail "the device ID of $PKG was not saved within 30 s"
+  sleep 1
+done
+OLD_ID=0123456789abcdef
+[ "$OWN_ID" != "$OLD_ID" ] || OLD_ID=fedcba9876543210
+set_device_id "$OLD_ID"
+[ "$(field android_id "$(probe)")" = "$OLD_ID" ] || fail "the test app does not see the device ID written into $SSAID_FILE"
+ONLY=apps,permissions,appdata,deviceid
+if [ "$SDK" -ge 30 ]; then
+  sh_phone "cmd wifi add-network phonehop-e2e wpa2 e2epass123" >/dev/null
+  # Android writes its Wi-Fi store 10–15 s after a change (spike 2026-12-21).
+  for i in $(seq 0 60); do
+    sh_phone "grep -q phonehop-e2e /data/misc/apexdata/com.android.wifi/WifiConfigStore.xml && echo saved" | grep -q saved && break
+    [ "$i" = 60 ] && fail "the Wi-Fi network was not saved within 60 s"
+    sleep 1
+  done
+  ONLY="$ONLY,wifi"
+fi
+export PHONEHOP_PASSWORD="e2e secret"
+"$PH" backup -d "$S" --only "$ONLY" --apps "$PKG" --to "$OUT/root"
+B="$(latest "$OUT/root")"
+"$PH" verify "$B"
+sh_phone "pm uninstall $PKG" >/dev/null
+# A new phone has none of the app's folders (uninstall removes them; make sure).
+sh_phone "rm -rf $CE $DE $EXT $OBB"
+forget_wifi() {
+  local id
+  id=$(sh_phone "cmd wifi list-networks" | awk '/phonehop-e2e/ && id == "" {id = $1} END {print id}')  # its upgrade twin (^) has the same id
+  [ -z "$id" ] || sh_phone "cmd wifi forget-network $id" >/dev/null
+}
+if [ "$SDK" -ge 30 ]; then forget_wifi; fi
+"$PH" restore -d "$S" --yes --only "$ONLY" "$B"   # device IDs only when asked for
+unset PHONEHOP_PASSWORD
+check_app
+same_owner_and_label "$CE" "$CE/files/ce.txt"
+same_owner_and_label "$DE" "$DE/files/de.txt"
+same_owner_and_label "$EXT" "$EXT/files/ext.txt"
+same_owner_and_label "$OBB" "$OBB/obb.txt"
+AFTER=$(probe)
+check_places "$AFTER"
+[ "$(field android_id "$AFTER")" = "$OLD_ID" ] || fail "the app sees device ID $(field android_id "$AFTER") after the restore, not the backup's"
+echo "  the app reads its restored files and sees its old device ID"
+if [ "$SDK" -ge 30 ]; then
+  sh_phone "cmd wifi list-networks" | grep -q phonehop-e2e || fail "Wi-Fi network not added back"
+  forget_wifi
+fi
+sh_phone "pm uninstall $PKG" >/dev/null
+"$ADB" -s "$S" unroot >/dev/null 2>&1 || true
+echo "APPS E2E OK"
