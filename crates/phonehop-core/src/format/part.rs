@@ -392,7 +392,9 @@ pub fn open_part(
     } else {
         Box::new(f)
     };
-    let z: Box<dyn Read> = Box::new(zstd::stream::read::Decoder::new(plain)?);
+    let z: Box<dyn Read> = Box::new(super::targuard::TarGuard::new(
+        zstd::stream::read::Decoder::new(plain)?,
+    ));
     Ok(tar::Archive::new(z))
 }
 
@@ -621,6 +623,35 @@ mod tests {
             matches!(&big, Err(Error::Format(m)) if m.contains("too big")),
             "{big:?}"
         );
+    }
+
+    /// A hand-made part whose tar claims a 10 MiB file name: refused while reading, before
+    /// the tar crate would read the whole name into memory.
+    #[test]
+    fn a_hand_made_part_with_a_huge_header_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let raw = crate::format::targuard::tests::long_name_header(10 << 20);
+        let z = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+        std::fs::write(tmp.path().join("evil.tar.zst"), &z).unwrap();
+        let part = PartInfo {
+            path: "evil.tar.zst".into(),
+            series: "media/DCIM".into(),
+            category: CategoryId::Photos,
+            sha256: sha256_file(&tmp.path().join("evil.tar.zst")).unwrap(),
+            bytes: z.len() as u64,
+            entries: 1,
+            uncompressed_bytes: raw.len() as u64,
+        };
+        let mut ar = open_part(tmp.path(), &part, None).unwrap();
+        let err = ar
+            .entries()
+            .unwrap()
+            .next()
+            .unwrap()
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        assert!(err.to_string().contains("10485760"), "{err}");
     }
 
     #[test]

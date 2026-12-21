@@ -4,6 +4,7 @@ pub mod header;
 pub mod manifest;
 pub mod part;
 pub mod safety;
+pub mod targuard;
 pub mod verify;
 
 pub use backup_dir::BackupDir;
