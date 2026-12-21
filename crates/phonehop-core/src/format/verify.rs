@@ -2,9 +2,9 @@ use serde::Serialize;
 
 use super::backup_dir::BackupDir;
 use super::manifest::{Manifest, PartInfo};
-use super::part::{open_part, sha256_file};
+use super::part::{open_part, part_file, sha256_file, verify_checksum};
 use super::safety::safe_rel_path;
-use crate::Result;
+use crate::{Error, Result};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct VerifyReport {
@@ -26,7 +26,10 @@ pub fn verify(dir: &BackupDir) -> Result<VerifyReport> {
     let listed = dir.read_checksums()?;
     for (sha, path) in &listed {
         r.parts_checked += 1;
-        let full = dir.root().join(path);
+        let Ok(full) = part_file(dir.root(), path) else {
+            r.damaged.push(path.clone()); // points outside the backup: never read
+            continue;
+        };
         if !full.is_file() {
             r.missing.push(path.clone());
         } else if &sha256_file(&full)? != sha {
@@ -41,6 +44,15 @@ pub fn verify(dir: &BackupDir) -> Result<VerifyReport> {
     for part in &manifest.parts {
         if !listed.iter().any(|(_, p)| p == &part.path) && !r.missing.contains(&part.path) {
             r.missing.push(part.path.clone());
+        }
+        if r.missing.contains(&part.path) || r.damaged.contains(&part.path) {
+            continue;
+        }
+        // The same check restore makes: against the manifest (authenticated when encrypted).
+        match verify_checksum(dir.root(), part) {
+            Ok(()) => {}
+            Err(Error::Checksum(_) | Error::UnsafePath(_)) => r.damaged.push(part.path.clone()),
+            Err(e) => return Err(e),
         }
     }
     let good: Vec<&PartInfo> = manifest
@@ -133,6 +145,33 @@ mod tests {
         assert!(r.ok() && !r.deep);
         let deep = BackupDir::open(d.root(), Some(Password::new("pw"))).unwrap();
         assert!(verify(&deep).unwrap().deep);
+    }
+
+    #[test]
+    fn a_listed_path_outside_the_backup_is_not_read() {
+        let (t, d) = make(None);
+        // A file next to the backup folder, listed with its correct checksum.
+        let outside = t.path().join("outside.bin");
+        std::fs::write(&outside, b"secret").unwrap();
+        let sha = sha256_file(&outside).unwrap();
+        let list = d.root().join("checksums.sha256");
+        let mut text = std::fs::read_to_string(&list).unwrap();
+        text.push_str(&format!(
+            "{sha}  ../outside.bin\n{sha}  {}\n",
+            outside.display()
+        ));
+        std::fs::write(&list, text).unwrap();
+        let r = verify(&d).unwrap();
+        assert_eq!(r.damaged.len(), 2, "{r:?}");
+    }
+
+    #[test]
+    fn deep_verify_compares_the_manifest_checksums() {
+        let (_t, d) = make(None);
+        let mut m: Manifest = d.read_json("manifest.json").unwrap();
+        m.parts[0].sha256 = "0".repeat(64);
+        d.write_json("manifest.json", &m).unwrap();
+        assert_eq!(verify(&d).unwrap().damaged, vec!["media/DCIM.0001.tar.zst"]);
     }
 
     #[test]

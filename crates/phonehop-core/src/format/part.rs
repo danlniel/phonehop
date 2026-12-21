@@ -304,8 +304,22 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex(&h.finalize()))
 }
 
+/// The file of a part a backup lists: only a plain relative path inside the backup folder
+/// (no `..`, no root, no drive), since the backup may come from anyone.
+pub fn part_file(root: &Path, rel: &str) -> Result<PathBuf> {
+    let p = Path::new(rel);
+    let plain = !rel.is_empty()
+        && p.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+    if plain {
+        Ok(root.join(p))
+    } else {
+        Err(Error::UnsafePath(rel.to_string()))
+    }
+}
+
 pub fn verify_checksum(root: &Path, part: &PartInfo) -> Result<()> {
-    let path = root.join(&part.path);
+    let path = part_file(root, &part.path)?;
     let ok = path.is_file()
         && fs::metadata(&path)?.len() == part.bytes
         && sha256_file(&path)? == part.sha256;
@@ -321,7 +335,7 @@ pub fn open_part(
     part: &PartInfo,
     password: Option<&Password>,
 ) -> Result<tar::Archive<Box<dyn Read>>> {
-    let f = BufReader::new(File::open(root.join(&part.path))?);
+    let f = BufReader::new(File::open(part_file(root, &part.path)?)?);
     let plain: Box<dyn Read> = if part.path.ends_with(".age") {
         let pw = password
             .ok_or_else(|| Error::Usage("this backup is encrypted; a password is needed".into()))?;
@@ -452,6 +466,34 @@ mod tests {
         assert_ne!(pa[0].path, pb[0].path);
         assert_eq!(read_all(tmp.path(), &pa, None)[0].1, b"first");
         assert_eq!(read_all(tmp.path(), &pb, None)[0].1, b"second");
+    }
+
+    #[test]
+    fn part_paths_must_stay_inside_the_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("backup");
+        let parts = write(
+            spec(&root, DEFAULT_SPLIT_BYTES, None),
+            &[file("DCIM/a.jpg", b"a", 1)],
+        );
+        let outside = tmp.path().join("outside.tar.zst");
+        std::fs::copy(root.join(&parts[0].path), &outside).unwrap();
+        for path in [
+            "../outside.tar.zst".to_string(),
+            outside.display().to_string(),
+        ] {
+            let mut p = parts[0].clone();
+            p.path = path;
+            assert!(
+                matches!(verify_checksum(&root, &p), Err(Error::UnsafePath(_))),
+                "{}",
+                p.path
+            );
+            assert!(matches!(
+                open_part(&root, &p, None),
+                Err(Error::UnsafePath(_))
+            ));
+        }
     }
 
     #[test]
