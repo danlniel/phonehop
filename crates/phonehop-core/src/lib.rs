@@ -1,3 +1,10 @@
 //! phonehop core: device access, capability model, backup format, engine.
 
+pub mod cmd;
+pub mod error;
+pub mod quote;
+pub mod time;
+
+pub use error::{Error, Result};
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
