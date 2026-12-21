@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::FakeDevice;
 use crate::Result;
 use crate::category::apps::APK_PATHS_SCRIPT;
+use crate::category::permissions::GRANT_SCRIPT;
 use crate::cmd::Cmd;
 use crate::device::{CmdOutput, SinkStream};
 
@@ -436,6 +437,25 @@ fn install_abandon(dev: &FakeDevice, sid: &str) -> CmdOutput {
     FakeDevice::out(0, "Success\n", "")
 }
 
+/// GRANT_SCRIPT like API 37: a permission the app asks for is granted; any other one
+/// also answers `@ok` but nothing is granted; an unknown package fails.
+fn grant(dev: &FakeDevice, pkg: &str, perms: &[&str]) -> CmdOutput {
+    let mut out = String::new();
+    let mut st = dev.state.lock().unwrap();
+    for p in perms {
+        match st.pkg.apps.get_mut(pkg) {
+            Some(a) => {
+                if a.requested.iter().any(|r| r == p) && !a.granted.iter().any(|g| g == p) {
+                    a.granted.push(p.to_string());
+                }
+                out.push_str(&format!("@ok {p}\n"));
+            }
+            None => out.push_str(&format!("@fail {p} Failure [package not found]\n")),
+        }
+    }
+    FakeDevice::out(0, out, "")
+}
+
 pub(super) fn run(dev: &FakeDevice, _cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> {
     let out = match a {
         ["pm", "list", "packages", flags @ ..] => list_packages(dev, flags),
@@ -447,6 +467,9 @@ pub(super) fn run(dev: &FakeDevice, _cmd: &Cmd, a: &[&str]) -> Option<CmdOutput>
         ["pm", "install-create", flags @ ..] => install_create(dev, flags),
         ["pm", "install-commit", sid] => install_commit(dev, sid),
         ["pm", "install-abandon", sid] => install_abandon(dev, sid),
+        ["sh", "-c", script, "sh", pkg, perms @ ..] if *script == GRANT_SCRIPT => {
+            grant(dev, pkg, perms)
+        }
         _ => return None,
     };
     Some(out)
