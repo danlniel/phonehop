@@ -10,6 +10,39 @@ trap 'rm -rf "$OUT"' EXIT
 
 sh_phone() { "$ADB" -s "$S" shell "$1"; }
 
+# A freshly created emulator reports sys.boot_completed a few seconds before
+# shared storage accepts writes (mkdir there says "Permission denied").
+wait_for_storage() {
+  local i
+  for i in $(seq 0 60); do
+    if sh_phone "mkdir -p '$R/DCIM' && touch '$R/DCIM/.phonehop-probe' && rm '$R/DCIM/.phonehop-probe'" >/dev/null 2>&1; then
+      echo "shared storage writable after $((i * 2)) s"
+      return 0
+    fi
+    sleep 2
+  done
+  echo "FAIL: shared storage not writable after 120 s"
+  sh_phone "ls -la '$R'" || true
+  exit 1
+}
+
+# Android 9 rescans restored files in the background after the broadcast, so
+# MediaStore can lag behind the restore; Android 10+ scans before restore ends.
+wait_for_media() {
+  local name="$1" i out
+  for i in $(seq 0 30); do
+    out="$(sh_phone "content query --uri content://media/external/images/media --projection _display_name")"
+    if grep -qF "$name" <<<"$out"; then
+      echo "MediaStore lists '$name' after $((i * 2)) s"
+      return 0
+    fi
+    sleep 2
+  done
+  echo "FAIL: MediaStore does not list '$name' after 60 s. It lists:"
+  echo "$out"
+  exit 1
+}
+
 seed() {
   sh_phone "rm -rf '$R/DCIM/Camera' '$R/Download/ph e2e' '$R/Pictures/.thumbnails'"
   sh_phone "mkdir -p '$R/DCIM/Camera' '$R/Download/ph e2e' '$R/Pictures/.thumbnails'"
@@ -44,10 +77,11 @@ round_trip() {
   if sh_phone "ls '$R/Pictures/.thumbnails' 2>/dev/null" | grep -q t.jpg; then
     echo "FAIL: .thumbnails was restored"; exit 1
   fi
-  sh_phone "content query --uri content://media/external/images/media --projection _display_name" | grep -q "e2e photo.jpg"
+  wait_for_media "e2e photo.jpg"
   echo "round trip '$label' OK"
 }
 
+wait_for_storage
 round_trip plain --no-encrypt
 export PHONEHOP_PASSWORD="e2e secret"
 round_trip encrypted
