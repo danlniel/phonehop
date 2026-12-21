@@ -1,0 +1,550 @@
+//! In-memory phone for tests. Interprets the exact commands phonehop sends.
+
+use std::collections::BTreeMap;
+use std::io::{Cursor, Read, Write};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::{CmdOutput, Device, DeviceInfo, STORAGE_ROOT, SinkStream, SourceStream};
+use crate::cmd::{Cmd, RootMode};
+use crate::{Error, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Node {
+    Dir { mtime: u64 },
+    File { data: Vec<u8>, mtime: u64 },
+    Link { target: String, mtime: u64 },
+}
+
+#[derive(Debug)]
+struct State {
+    fs: BTreeMap<String, Node>,
+    log: Vec<String>,
+    free_kb: u64,
+    gone_for: u32,
+    stream_gone_for: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct FakeDevice {
+    info: DeviceInfo,
+    state: Arc<Mutex<State>>,
+}
+
+fn release_for(sdk: u32) -> &'static str {
+    match sdk {
+        28 => "9",
+        29 => "10",
+        30 => "11",
+        31 | 32 => "12",
+        33 => "13",
+        34 => "14",
+        35 => "15",
+        _ => "16",
+    }
+}
+
+fn parent(p: &str) -> Option<&str> {
+    p.rfind('/').filter(|&i| i > 0).map(|i| &p[..i])
+}
+
+impl FakeDevice {
+    pub fn android(sdk: u32) -> Self {
+        let info = DeviceInfo {
+            serial: "FAKE01".into(),
+            model: "Pixel 7".into(),
+            manufacturer: "Google".into(),
+            android_release: release_for(sdk).into(),
+            sdk,
+            abi: "arm64-v8a".into(),
+            root: RootMode::None,
+        };
+        let d = FakeDevice {
+            info,
+            state: Arc::new(Mutex::new(State {
+                fs: BTreeMap::new(),
+                log: Vec::new(),
+                free_kb: 50_000_000,
+                gone_for: 0,
+                stream_gone_for: 0,
+            })),
+        };
+        d.put_dir(STORAGE_ROOT, 0);
+        d
+    }
+
+    pub fn with_root(mut self, mode: RootMode) -> Self {
+        self.info.root = mode;
+        self
+    }
+
+    pub fn with_serial(mut self, serial: &str) -> Self {
+        self.info.serial = serial.into();
+        self
+    }
+
+    fn insert(&self, path: &str, node: Node) {
+        let mut st = self.state.lock().unwrap();
+        let mut p = path;
+        while let Some(par) = parent(p) {
+            st.fs
+                .entry(par.to_string())
+                .or_insert(Node::Dir { mtime: 0 });
+            p = par;
+        }
+        st.fs.insert(path.to_string(), node);
+    }
+
+    pub fn put_dir(&self, path: &str, mtime: u64) {
+        self.insert(path, Node::Dir { mtime });
+    }
+    pub fn put_file(&self, path: &str, data: &[u8], mtime: u64) {
+        self.insert(
+            path,
+            Node::File {
+                data: data.to_vec(),
+                mtime,
+            },
+        );
+    }
+    pub fn put_link(&self, path: &str, target: &str) {
+        self.insert(
+            path,
+            Node::Link {
+                target: target.into(),
+                mtime: 0,
+            },
+        );
+    }
+    pub fn file(&self, path: &str) -> Option<(Vec<u8>, u64)> {
+        match self.state.lock().unwrap().fs.get(path) {
+            Some(Node::File { data, mtime }) => Some((data.clone(), *mtime)),
+            _ => None,
+        }
+    }
+    pub fn exists(&self, path: &str) -> bool {
+        self.state.lock().unwrap().fs.contains_key(path)
+    }
+    pub fn log(&self) -> Vec<String> {
+        self.state.lock().unwrap().log.clone()
+    }
+    pub fn set_free_kb(&self, kb: u64) {
+        self.state.lock().unwrap().free_kb = kb;
+    }
+    pub fn disconnect_next(&self, calls: u32) {
+        self.state.lock().unwrap().gone_for = calls;
+    }
+    /// Like `disconnect_next`, but only streams fail (short commands still work).
+    pub fn disconnect_next_stream(&self, streams: u32) {
+        self.state.lock().unwrap().stream_gone_for = streams;
+    }
+
+    fn enter_stream(&self, cmd: &Cmd) -> Result<()> {
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.stream_gone_for > 0 {
+                st.stream_gone_for -= 1;
+                st.log.push(cmd.render_for(self.info.root));
+                return Err(Error::DeviceGone(self.info.serial.clone()));
+            }
+        }
+        self.enter(cmd)
+    }
+
+    /// Records the command and simulates a disconnect if one is pending.
+    fn enter(&self, cmd: &Cmd) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        st.log.push(cmd.render_for(self.info.root));
+        if st.gone_for > 0 {
+            st.gone_for -= 1;
+            return Err(Error::DeviceGone(self.info.serial.clone()));
+        }
+        Ok(())
+    }
+
+    fn out(code: i32, stdout: impl Into<Vec<u8>>, stderr: &str) -> CmdOutput {
+        CmdOutput {
+            code,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }
+    }
+
+    fn under<'a>(fs: &'a BTreeMap<String, Node>, base: &str) -> Vec<(&'a String, &'a Node)> {
+        let prefix = format!("{base}/");
+        fs.iter()
+            .filter(|(p, _)| p.as_str() == base || p.starts_with(&prefix))
+            .collect()
+    }
+
+    fn getprop(&self) -> String {
+        let i = &self.info;
+        format!(
+            "[ro.product.model]: [{}]\n[ro.product.manufacturer]: [{}]\n[ro.build.version.release]: [{}]\n[ro.build.version.sdk]: [{}]\n[ro.product.cpu.abi]: [{}]\n",
+            i.model, i.manufacturer, i.android_release, i.sdk, i.abi
+        )
+    }
+
+    fn tar_subtree(&self, root: &str, name: &str) -> Option<Vec<u8>> {
+        let st = self.state.lock().unwrap();
+        let base = format!("{root}/{name}");
+        if !st.fs.contains_key(&base) {
+            return None;
+        }
+        let mut b = tar::Builder::new(Vec::new());
+        for (path, node) in Self::under(&st.fs, &base) {
+            let rel = &path[root.len() + 1..];
+            let mut h = tar::Header::new_gnu();
+            match node {
+                Node::Dir { mtime } => {
+                    h.set_entry_type(tar::EntryType::Directory);
+                    h.set_size(0);
+                    h.set_mode(0o771);
+                    h.set_mtime(*mtime);
+                    b.append_data(&mut h, rel, std::io::empty()).unwrap();
+                }
+                Node::File { data, mtime } => {
+                    h.set_entry_type(tar::EntryType::Regular);
+                    h.set_size(data.len() as u64);
+                    h.set_mode(0o660);
+                    h.set_mtime(*mtime);
+                    b.append_data(&mut h, rel, data.as_slice()).unwrap();
+                }
+                Node::Link { target, mtime } => {
+                    h.set_entry_type(tar::EntryType::Symlink);
+                    h.set_size(0);
+                    h.set_mode(0o777);
+                    h.set_mtime(*mtime);
+                    b.append_link(&mut h, rel, target).unwrap();
+                }
+            }
+        }
+        Some(b.into_inner().unwrap())
+    }
+
+    fn untar(&self, root: &str, bytes: Vec<u8>) -> CmdOutput {
+        let mut ar = tar::Archive::new(Cursor::new(bytes));
+        let entries = match ar.entries() {
+            Ok(e) => e,
+            Err(e) => return Self::out(1, "", &e.to_string()),
+        };
+        for entry in entries {
+            let mut e = match entry {
+                Ok(e) => e,
+                Err(e) => return Self::out(1, "", &e.to_string()),
+            };
+            let rel = e
+                .path()
+                .unwrap()
+                .to_string_lossy()
+                .trim_end_matches('/')
+                .to_string();
+            let full = format!("{root}/{rel}");
+            let mtime = e.header().mtime().unwrap_or(0);
+            match e.header().entry_type() {
+                tar::EntryType::Directory => self.put_dir(&full, mtime),
+                tar::EntryType::Symlink => {
+                    let t = e
+                        .link_name()
+                        .unwrap()
+                        .unwrap()
+                        .to_string_lossy()
+                        .to_string();
+                    self.insert(&full, Node::Link { target: t, mtime });
+                }
+                _ => {
+                    let mut data = Vec::new();
+                    e.read_to_end(&mut data).unwrap();
+                    self.put_file(&full, &data, mtime);
+                }
+            }
+        }
+        Self::out(0, "", "")
+    }
+}
+
+impl Device for FakeDevice {
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    fn run(&self, cmd: &Cmd) -> Result<CmdOutput> {
+        self.enter(cmd)?;
+        if cmd.is_root() && self.info.root == RootMode::None {
+            return Ok(Self::out(1, "", "su: not found"));
+        }
+        let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
+        let out = match a.as_slice() {
+            ["getprop"] => Self::out(0, self.getprop(), ""),
+            ["id"] if self.info.root == RootMode::Adbd => {
+                Self::out(0, "uid=0(root) gid=0(root)\n", "")
+            }
+            ["id"] => Self::out(0, "uid=2000(shell) gid=2000(shell)\n", ""),
+            ["ls", "-1a", dir] => {
+                let st = self.state.lock().unwrap();
+                if !st.fs.contains_key(*dir) {
+                    return Ok(Self::out(1, "", "No such file or directory"));
+                }
+                let prefix = format!("{dir}/");
+                let mut s = String::from(".\n..\n");
+                for p in st.fs.keys() {
+                    if let Some(rest) = p.strip_prefix(&prefix) {
+                        if !rest.contains('/') {
+                            s.push_str(rest);
+                            s.push('\n');
+                        }
+                    }
+                }
+                Self::out(0, s, "")
+            }
+            ["du", "-s", "-k", paths @ ..] => {
+                let st = self.state.lock().unwrap();
+                let mut s = String::new();
+                for p in paths {
+                    let bytes: u64 = Self::under(&st.fs, p)
+                        .iter()
+                        .map(|(_, n)| match n {
+                            Node::File { data, .. } => data.len() as u64,
+                            _ => 0,
+                        })
+                        .sum();
+                    s.push_str(&format!("{}\t{p}\n", bytes.div_ceil(1024)));
+                }
+                Self::out(0, s, "")
+            }
+            ["df", "-k", path] => {
+                let st = self.state.lock().unwrap();
+                Self::out(
+                    0,
+                    format!(
+                        "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/fuse 64000000 1000 {} 1% {path}\n",
+                        st.free_kb
+                    ),
+                    "",
+                )
+            }
+            [
+                "find",
+                dir,
+                "-type",
+                "f",
+                "-exec",
+                "stat",
+                "-c",
+                "%s %Y %n",
+                "{}",
+                "+",
+            ] => {
+                let st = self.state.lock().unwrap();
+                if !st.fs.contains_key(*dir) {
+                    return Ok(Self::out(1, "", "No such file or directory"));
+                }
+                let mut s = String::new();
+                for (p, n) in Self::under(&st.fs, dir) {
+                    if let Node::File { data, mtime } = n {
+                        s.push_str(&format!("{} {mtime} {p}\n", data.len()));
+                    }
+                }
+                Self::out(0, s, "")
+            }
+            ["mkdir", "-p", dir] => {
+                self.put_dir(dir, 0);
+                Self::out(0, "", "")
+            }
+            // Spike 2026-12-21: API 28 throws for scan_volume but still exits 0; 29/30 untested.
+            ["content", "call", ..] if self.info.sdk < 31 => Self::out(
+                0,
+                "Error while accessing provider:media\njava.lang.IllegalArgumentException: Unsupported call: scan_volume\n",
+                "",
+            ),
+            ["content", "call", ..] | ["am", "broadcast", ..] | ["sh", "-c", _] => {
+                Self::out(0, "", "")
+            }
+            _ => Self::out(127, "", "fake: unknown command"),
+        };
+        Ok(out)
+    }
+
+    fn read_stream(&self, cmd: &Cmd) -> Result<Box<dyn SourceStream>> {
+        self.enter_stream(cmd)?;
+        let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
+        let (bytes, code) = match a.as_slice() {
+            ["tar", "-c", "-f", "-", "-C", root, name] => match self.tar_subtree(root, name) {
+                Some(b) => (b, 0),
+                None => (Vec::new(), 2),
+            },
+            _ => (Vec::new(), 127),
+        };
+        Ok(Box::new(FakeSource {
+            data: Cursor::new(bytes),
+            code,
+        }))
+    }
+
+    fn write_stream(&self, cmd: &Cmd) -> Result<Box<dyn SinkStream>> {
+        self.enter_stream(cmd)?;
+        let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
+        let root = match a.as_slice() {
+            ["tar", "-x", "-f", "-", "-C", root] => Some(root.to_string()),
+            _ => None,
+        };
+        Ok(Box::new(FakeSink {
+            dev: self.clone(),
+            root,
+            buf: Vec::new(),
+        }))
+    }
+
+    fn wait_until_back(&self, _timeout: Duration) -> Result<()> {
+        self.state.lock().unwrap().gone_for = 0;
+        Ok(())
+    }
+}
+
+struct FakeSource {
+    data: Cursor<Vec<u8>>,
+    code: i32,
+}
+
+impl Read for FakeSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.data.read(buf)
+    }
+}
+
+impl SourceStream for FakeSource {
+    fn finish(self: Box<Self>) -> Result<CmdOutput> {
+        Ok(FakeDevice::out(
+            self.code,
+            "",
+            if self.code == 0 { "" } else { "tar: failed" },
+        ))
+    }
+}
+
+struct FakeSink {
+    dev: FakeDevice,
+    root: Option<String>,
+    buf: Vec<u8>,
+}
+
+impl Write for FakeSink {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl SinkStream for FakeSink {
+    fn finish(self: Box<Self>) -> Result<CmdOutput> {
+        match &self.root {
+            Some(root) => Ok(self.dev.untar(root, self.buf)),
+            None => Ok(FakeDevice::out(127, "", "fake: unknown command")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cmd::{Cmd, RootMode};
+    use std::io::{Read, Write};
+
+    const R: &str = "/storage/emulated/0";
+
+    #[test]
+    fn getprop_and_id() {
+        let d = FakeDevice::android(34);
+        let out = d.run(&Cmd::new("getprop")).unwrap().text();
+        assert!(out.contains("[ro.build.version.sdk]: [34]"));
+        assert!(d.run(&Cmd::new("id")).unwrap().text().contains("uid=2000"));
+        let d = FakeDevice::android(34).with_root(RootMode::Adbd);
+        assert!(d.run(&Cmd::new("id")).unwrap().text().contains("uid=0"));
+    }
+
+    #[test]
+    fn root_command_fails_without_root() {
+        let d = FakeDevice::android(34);
+        assert_ne!(
+            d.run(&Cmd::new("ls").args(["-1a", "/data"]).root())
+                .unwrap()
+                .code,
+            0
+        );
+    }
+
+    #[test]
+    fn ls_du_df_and_listing() {
+        let d = FakeDevice::android(34);
+        d.put_file(
+            &format!("{R}/DCIM/Camera/a.jpg"),
+            &[0u8; 2048],
+            1_600_000_000,
+        );
+        d.put_file(&format!("{R}/Download/b c.pdf"), b"pdf", 1_600_000_001);
+        let ls = d.run(&Cmd::new("ls").args(["-1a", R])).unwrap().text();
+        assert_eq!(ls, ".\n..\nDCIM\nDownload\n");
+        let du = d
+            .run(&Cmd::new("du").args(["-s", "-k", &format!("{R}/DCIM")]))
+            .unwrap()
+            .text();
+        assert_eq!(du, format!("2\t{R}/DCIM\n"));
+        d.set_free_kb(5000);
+        let df = d.run(&Cmd::new("df").args(["-k", R])).unwrap().text();
+        assert!(df.lines().nth(1).unwrap().contains(" 5000 "));
+        let find = Cmd::new("find").args([
+            &format!("{R}/Download"),
+            "-type",
+            "f",
+            "-exec",
+            "stat",
+            "-c",
+            "%s %Y %n",
+            "{}",
+            "+",
+        ]);
+        assert_eq!(
+            d.run(&find).unwrap().text(),
+            format!("3 1600000001 {R}/Download/b c.pdf\n")
+        );
+    }
+
+    #[test]
+    fn tar_create_then_extract_keeps_content_and_mtime() {
+        let src = FakeDevice::android(34);
+        src.put_file(&format!("{R}/DCIM/x/y.jpg"), b"jpeg", 1_577_934_245);
+        let mut s = src
+            .read_stream(&Cmd::new("tar").args(["-c", "-f", "-", "-C", R, "DCIM"]))
+            .unwrap();
+        let mut bytes = Vec::new();
+        s.read_to_end(&mut bytes).unwrap();
+        assert_eq!(s.finish().unwrap().code, 0);
+
+        let dst = FakeDevice::android(34);
+        let mut w = dst
+            .write_stream(&Cmd::new("tar").args(["-x", "-f", "-", "-C", R]))
+            .unwrap();
+        w.write_all(&bytes).unwrap();
+        assert_eq!(w.finish().unwrap().code, 0);
+        assert_eq!(
+            dst.file(&format!("{R}/DCIM/x/y.jpg")),
+            Some((b"jpeg".to_vec(), 1_577_934_245))
+        );
+    }
+
+    #[test]
+    fn disconnect_then_back() {
+        let d = FakeDevice::android(34);
+        d.disconnect_next(1);
+        assert!(matches!(
+            d.run(&Cmd::new("id")),
+            Err(crate::Error::DeviceGone(_))
+        ));
+        d.wait_until_back(std::time::Duration::from_secs(1))
+            .unwrap();
+        assert!(d.run(&Cmd::new("id")).is_ok());
+    }
+}
