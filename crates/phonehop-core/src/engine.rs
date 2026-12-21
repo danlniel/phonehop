@@ -481,13 +481,18 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         let mut retried = false;
         let report = loop {
             let mut done = 0u64;
+            let rules = media::RestoreRules {
+                existing: &existing,
+                conflict: job.conflict,
+            };
+            let mut s = media::RestoreStats::default();
             let result = media::restore_series(
                 dev,
                 dir.root(),
                 parts,
                 dir.password(),
-                &existing,
-                job.conflict,
+                &rules,
+                &mut s,
                 &mut |n| {
                     done += n;
                     sink.emit(&Event::Progress {
@@ -498,7 +503,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
                 },
             );
             match result {
-                Ok(s) => {
+                Ok(()) => {
                     restored_all.extend(s.restored.iter().cloned());
                     let detail = format!(
                         "{} files restored ({}), {} already there, {} kept the phone's own version",

@@ -272,6 +272,14 @@ pub enum Conflict {
     Overwrite,
 }
 
+/// How a restore treats the phone: what it already has, and what to do about it.
+#[derive(Debug, Clone, Copy)]
+pub struct RestoreRules<'a> {
+    /// Files on the phone before the job (rel path → size, mtime).
+    pub existing: &'a HashMap<String, (u64, u64)>,
+    pub conflict: Conflict,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RestoreStats {
     pub files: u64,
@@ -295,13 +303,13 @@ fn send_parts<W: std::io::Write>(
     root: &Path,
     parts: &[PartInfo],
     password: Option<&Password>,
-    existing: &HashMap<String, (u64, u64)>,
-    conflict: Conflict,
+    rules: &RestoreRules,
+    stats: &mut RestoreStats,
     progress: &mut dyn FnMut(u64),
-) -> Result<RestoreStats> {
-    let mut stats = RestoreStats::default();
+) -> Result<()> {
     // Shared storage ignores case: Report.pdf on the phone is the same file as report.pdf.
-    let existing: HashMap<String, (u64, u64)> = existing
+    let existing: HashMap<String, (u64, u64)> = rules
+        .existing
         .iter()
         .map(|(k, v)| (k.to_lowercase(), *v))
         .collect();
@@ -339,7 +347,7 @@ fn send_parts<W: std::io::Write>(
                         stats.identical += 1;
                         continue;
                     }
-                    if conflict == Conflict::KeepPhone {
+                    if rules.conflict == Conflict::KeepPhone {
                         stats.conflicts += 1;
                         continue;
                     }
@@ -362,26 +370,26 @@ fn send_parts<W: std::io::Write>(
         }
     }
     b.finish()?;
-    Ok(stats)
+    Ok(())
 }
 
+/// Streams one series into the phone's `tar -x`. `stats` is filled as it goes, so it also
+/// says what was sent when the series fails.
 pub fn restore_series(
     dev: &dyn Device,
     root: &Path,
     parts: &[PartInfo],
     password: Option<&Password>,
-    existing: &HashMap<String, (u64, u64)>,
-    conflict: Conflict,
+    rules: &RestoreRules,
+    stats: &mut RestoreStats,
     progress: &mut dyn FnMut(u64),
-) -> Result<RestoreStats> {
+) -> Result<()> {
     for p in parts {
         verify_checksum(root, p)?;
     }
     let cmd = Cmd::new("tar").args(["-x", "-f", "-", "-C", STORAGE_ROOT]);
     let mut sink = dev.write_stream(&cmd)?;
-    let sent = send_parts(
-        &mut *sink, root, parts, password, existing, conflict, progress,
-    );
+    let sent = send_parts(&mut *sink, root, parts, password, rules, stats, progress);
     let finished = sink.finish();
     match (sent, finished) {
         (_, Err(e @ Error::DeviceGone(_))) => Err(e),
@@ -392,7 +400,7 @@ pub fn restore_series(
             code: out.code,
             stderr: out.stderr,
         }),
-        (Ok(stats), Ok(_)) => Ok(stats),
+        (Ok(()), Ok(_)) => Ok(()),
     }
 }
 
@@ -623,6 +631,19 @@ mod tests {
         assert_eq!(names, vec!["-notes", "-notes/todo.txt"]);
     }
 
+    fn restore(
+        dev: &FakeDevice,
+        root: &Path,
+        parts: &[PartInfo],
+        pw: Option<&Password>,
+        existing: &HashMap<String, (u64, u64)>,
+        conflict: Conflict,
+    ) -> Result<RestoreStats> {
+        let rules = RestoreRules { existing, conflict };
+        let mut s = RestoreStats::default();
+        restore_series(dev, root, parts, pw, &rules, &mut s, &mut |_| {}).map(|()| s)
+    }
+
     #[test]
     fn restore_round_trip_keeps_content_and_dates() {
         let tmp = tempfile::tempdir().unwrap();
@@ -630,14 +651,13 @@ mod tests {
         let target = FakeDevice::android(34);
         let existing = existing_files(&target, &["DCIM".into()]).unwrap();
         assert!(existing.is_empty());
-        let s = restore_series(
+        let s = restore(
             &target,
             tmp.path(),
             &parts,
             None,
             &existing,
             Conflict::KeepPhone,
-            &mut |_| {},
         )
         .unwrap();
         assert_eq!((s.files, s.identical, s.conflicts), (1, 0, 0));
@@ -704,14 +724,13 @@ mod tests {
         let target = FakeDevice::android(34);
         target.put_file(&format!("{R}/DCIM/a.jpg"), b"mine", 1);
         let existing = existing_files(&target, &["DCIM".into()]).unwrap();
-        let s = restore_series(
+        let s = restore(
             &target,
             tmp.path(),
             &parts,
             None,
             &existing,
             Conflict::KeepPhone,
-            &mut |_| {},
         )
         .unwrap();
         assert_eq!(target.file(&format!("{R}/DCIM/a.jpg")).unwrap().0, b"mine");
@@ -731,15 +750,7 @@ mod tests {
             let dir = tmp.path().join(path.replace('/', "_"));
             let parts = crafted_part(&dir, series, path);
             let existing = existing_files(&target, &["DCIM".into()]).unwrap();
-            let r = restore_series(
-                &target,
-                &dir,
-                &parts,
-                None,
-                &existing,
-                Conflict::KeepPhone,
-                &mut |_| {},
-            );
+            let r = restore(&target, &dir, &parts, None, &existing, Conflict::KeepPhone);
             assert!(
                 matches!(r, Err(Error::UnsafePath(_))),
                 "{series} {path}: {r:?}"
@@ -763,14 +774,13 @@ mod tests {
         let target = FakeDevice::android(34);
         target.put_file(&format!("{R}/Download/Report.pdf"), b"phone-own", 9);
         let existing = existing_files(&target, &["Download".into()]).unwrap();
-        let s = restore_series(
+        let s = restore(
             &target,
             tmp.path(),
             &parts,
             None,
             &existing,
             Conflict::KeepPhone,
-            &mut |_| {},
         )
         .unwrap();
         assert_eq!((s.files, s.conflicts), (0, 1));
@@ -791,14 +801,13 @@ mod tests {
         let existing = existing_files(&target, &["DCIM".into(), "Missing".into()]).unwrap();
         assert_eq!(existing.get("DCIM/Camera/same.jpg"), Some(&(4, 5)));
 
-        let s = restore_series(
+        let s = restore(
             &target,
             tmp.path(),
             &parts,
             None,
             &existing,
             Conflict::KeepPhone,
-            &mut |_| {},
         )
         .unwrap();
         assert_eq!((s.files, s.identical, s.conflicts), (1, 1, 1));
@@ -807,14 +816,13 @@ mod tests {
             b"phone-own"
         );
 
-        let s = restore_series(
+        let s = restore(
             &target,
             tmp.path(),
             &parts,
             None,
             &existing,
             Conflict::Overwrite,
-            &mut |_| {},
         )
         .unwrap();
         assert_eq!((s.files, s.identical, s.conflicts), (2, 1, 0));
@@ -833,14 +841,13 @@ mod tests {
         b[10] ^= 1;
         std::fs::write(&p, b).unwrap();
         let target = FakeDevice::android(34);
-        let r = restore_series(
+        let r = restore(
             &target,
             tmp.path(),
             &parts,
             None,
             &HashMap::new(),
             Conflict::KeepPhone,
-            &mut |_| {},
         );
         assert!(matches!(r, Err(Error::Checksum(_))));
         assert!(target.log().iter().all(|c| !c.starts_with("tar -x")));
