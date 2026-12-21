@@ -1,5 +1,6 @@
 //! phonehop core: device access, capability model, backup format, engine.
 
+pub mod adbfetch;
 pub mod cmd;
 pub mod device;
 pub mod error;

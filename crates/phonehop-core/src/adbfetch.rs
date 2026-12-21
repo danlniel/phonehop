@@ -1,0 +1,275 @@
+//! Find adb, or download Google's platform-tools at a pinned version with a pinned checksum.
+
+use std::ffi::OsString;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use crate::{Error, Result};
+
+pub const PLATFORM_TOOLS_VERSION: &str = "37.0.4";
+
+pub struct Pinned<'a> {
+    pub url: &'a str,
+    pub sha256: &'a str,
+}
+
+pub fn pinned_for_host() -> Option<Pinned<'static>> {
+    if cfg!(target_os = "macos") {
+        Some(Pinned {
+            url: "https://dl.google.com/android/repository/platform-tools_r37.0.4-darwin.zip",
+            sha256: "afc79bd65189cd57bbd55ee86cecbf5ceac7df986eb44c089fe20b2797112045",
+        })
+    } else if cfg!(target_os = "linux") {
+        Some(Pinned {
+            url: "https://dl.google.com/android/repository/platform-tools_r37.0.4-linux.zip",
+            sha256: "dc3b78d8707b2163a510bc6a4715315e7735df71282d5112544fceeb96ad9ec8",
+        })
+    } else if cfg!(target_os = "windows") {
+        Some(Pinned {
+            url: "https://dl.google.com/android/repository/platform-tools_r37.0.4-win.zip",
+            sha256: "03970b47fa3fa4115287c1ed1a47226bbee4d7af467abf42b31ddcdbac02722a",
+        })
+    } else {
+        None
+    }
+}
+
+pub fn adb_file_name() -> &'static str {
+    if cfg!(windows) { "adb.exe" } else { "adb" }
+}
+
+pub fn state_dir() -> PathBuf {
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(p) = env("PHONEHOP_STATE_DIR") {
+        return p;
+    }
+    if cfg!(windows) {
+        if let Some(p) = env("LOCALAPPDATA") {
+            return p.join("phonehop");
+        }
+    } else if cfg!(target_os = "macos") {
+        if let Some(h) = env("HOME") {
+            return h.join("Library/Application Support/phonehop");
+        }
+    } else {
+        if let Some(x) = env("XDG_STATE_HOME") {
+            return x.join("phonehop");
+        }
+        if let Some(h) = env("HOME") {
+            return h.join(".local/state/phonehop");
+        }
+    }
+    PathBuf::from(".phonehop")
+}
+
+pub fn locate(
+    explicit: Option<&Path>,
+    env_adb: Option<PathBuf>,
+    path_var: Option<OsString>,
+    state_dir: &Path,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit.filter(|p| p.is_file()) {
+        return Some(p.to_path_buf());
+    }
+    if let Some(p) = env_adb.filter(|p| p.is_file()) {
+        return Some(p);
+    }
+    if let Some(pv) = path_var {
+        for dir in std::env::split_paths(&pv) {
+            let c = dir.join(adb_file_name());
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+    }
+    let c = state_dir.join("platform-tools").join(adb_file_name());
+    c.is_file().then_some(c)
+}
+
+pub fn locate_from_env(explicit: Option<&Path>) -> Option<PathBuf> {
+    locate(
+        explicit,
+        std::env::var_os("PHONEHOP_ADB").map(PathBuf::from),
+        std::env::var_os("PATH"),
+        &state_dir(),
+    )
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn install(
+    state_dir: &Path,
+    pinned: &Pinned,
+    fetch: &dyn Fn(&str) -> Result<Vec<u8>>,
+) -> Result<PathBuf> {
+    let bytes = fetch(pinned.url)?;
+    let got = hex(&Sha256::digest(&bytes));
+    if got != pinned.sha256 {
+        return Err(Error::Download(format!(
+            "checksum mismatch for {} (expected {}, got {got})",
+            pinned.url, pinned.sha256
+        )));
+    }
+    let mut zip =
+        zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| Error::Download(e.to_string()))?;
+    for i in 0..zip.len() {
+        let mut f = zip
+            .by_index(i)
+            .map_err(|e| Error::Download(e.to_string()))?;
+        let Some(rel) = f.enclosed_name() else {
+            continue;
+        };
+        let out = state_dir.join(rel);
+        if f.is_dir() {
+            std::fs::create_dir_all(&out)?;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut w = std::fs::File::create(&out)?;
+        std::io::copy(&mut f, &mut w)?;
+        #[cfg(unix)]
+        if let Some(mode) = f.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode))?;
+        }
+    }
+    let adb = state_dir.join("platform-tools").join(adb_file_name());
+    if adb.is_file() {
+        Ok(adb)
+    } else {
+        Err(Error::Download(
+            "adb missing from the downloaded archive".into(),
+        ))
+    }
+}
+
+pub fn http_fetch(url: &str) -> Result<Vec<u8>> {
+    let mut resp = ureq::get(url)
+        .call()
+        .map_err(|e| Error::Download(e.to_string()))?;
+    resp.body_mut()
+        .with_config()
+        .limit(200 * 1024 * 1024)
+        .read_to_vec()
+        .map_err(|e| Error::Download(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn zip_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)
+            .unix_permissions(0o755);
+        for (name, data) in entries {
+            w.start_file(*name, opts).unwrap();
+            w.write_all(data).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    fn sha(b: &[u8]) -> String {
+        hex(&Sha256::digest(b))
+    }
+
+    #[test]
+    fn installs_verified_zip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = format!("platform-tools/{}", adb_file_name());
+        let z = zip_with(&[(&name, b"#!/bin/sh\necho fake\n")]);
+        let digest = sha(&z);
+        let pinned = Pinned {
+            url: "https://example.invalid/pt.zip",
+            sha256: &digest,
+        };
+        let path = install(tmp.path(), &pinned, &|_| Ok(z.clone())).unwrap();
+        assert!(path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o111,
+                0o111
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_checksum_mismatch_and_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let z = zip_with(&[("platform-tools/adb", b"x")]);
+        let pinned = Pinned {
+            url: "u",
+            sha256: "00",
+        };
+        assert!(matches!(
+            install(tmp.path(), &pinned, &|_| Ok(z.clone())),
+            Err(Error::Download(_))
+        ));
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn skips_entries_escaping_the_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = format!("platform-tools/{}", adb_file_name());
+        let z = zip_with(&[("../evil", b"x"), (&name, b"x")]);
+        let digest = sha(&z);
+        install(
+            tmp.path(),
+            &Pinned {
+                url: "u",
+                sha256: &digest,
+            },
+            &|_| Ok(z.clone()),
+        )
+        .unwrap();
+        assert!(!tmp.path().parent().unwrap().join("evil").exists());
+    }
+
+    #[test]
+    fn locate_prefers_explicit_then_env_then_path_then_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mk = |p: &Path| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"x").unwrap();
+            p.to_path_buf()
+        };
+        let explicit = mk(&tmp.path().join("e").join(adb_file_name()));
+        let env_adb = mk(&tmp.path().join("v").join(adb_file_name()));
+        let in_path = mk(&tmp.path().join("p").join(adb_file_name()));
+        let state = tmp.path().join("s");
+        let in_state = mk(&state.join("platform-tools").join(adb_file_name()));
+        let path_var = Some(std::env::join_paths([tmp.path().join("p")]).unwrap());
+
+        assert_eq!(
+            locate(
+                Some(&explicit),
+                Some(env_adb.clone()),
+                path_var.clone(),
+                &state
+            ),
+            Some(explicit)
+        );
+        assert_eq!(
+            locate(None, Some(env_adb.clone()), path_var.clone(), &state),
+            Some(env_adb)
+        );
+        assert_eq!(locate(None, None, path_var, &state), Some(in_path));
+        assert_eq!(locate(None, None, None, &state), Some(in_state));
+        assert_eq!(locate(None, None, None, &tmp.path().join("none")), None);
+    }
+}
