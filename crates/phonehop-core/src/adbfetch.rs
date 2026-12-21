@@ -130,6 +130,29 @@ pub fn install(
             pinned.url, pinned.sha256
         )));
     }
+    // Extract next to the final folder and move it into place only when every file is
+    // written: a half-extracted adb would otherwise be found and used on every later run.
+    let staging = state_dir.join("platform-tools.download");
+    let _ = std::fs::remove_dir_all(&staging);
+    let result = extract(&bytes, &staging).and_then(|()| {
+        let fresh = staging.join("platform-tools");
+        if !fresh.join(adb_file_name()).is_file() {
+            return Err(Error::Download(
+                "adb missing from the downloaded archive".into(),
+            ));
+        }
+        let dest = state_dir.join("platform-tools");
+        if dest.exists() {
+            std::fs::remove_dir_all(&dest)?;
+        }
+        std::fs::rename(&fresh, &dest)?;
+        Ok(dest.join(adb_file_name()))
+    });
+    let _ = std::fs::remove_dir_all(&staging);
+    result
+}
+
+fn extract(bytes: &[u8], into: &Path) -> Result<()> {
     let mut zip =
         zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| Error::Download(e.to_string()))?;
     for i in 0..zip.len() {
@@ -139,7 +162,7 @@ pub fn install(
         let Some(rel) = f.enclosed_name() else {
             continue;
         };
-        let out = state_dir.join(rel);
+        let out = into.join(rel);
         if f.is_dir() {
             std::fs::create_dir_all(&out)?;
             continue;
@@ -155,14 +178,7 @@ pub fn install(
             std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode))?;
         }
     }
-    let adb = state_dir.join("platform-tools").join(adb_file_name());
-    if adb.is_file() {
-        Ok(adb)
-    } else {
-        Err(Error::Download(
-            "adb missing from the downloaded archive".into(),
-        ))
-    }
+    Ok(())
 }
 
 pub fn http_fetch(url: &str) -> Result<Vec<u8>> {
@@ -250,6 +266,26 @@ mod tests {
         )
         .unwrap();
         assert!(!tmp.path().parent().unwrap().join("evil").exists());
+    }
+
+    #[test]
+    fn a_failed_extraction_leaves_no_adb_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = format!("platform-tools/{}", adb_file_name());
+        let mut z = zip_with(&[
+            (&name, b"#!/bin/sh\necho fake\n"),
+            ("platform-tools/lib.so", b"LIBDATA-LIBDATA-LIBDATA"),
+        ]);
+        // Damage the second file's data: its CRC check fails while extracting.
+        let at = z.windows(7).position(|w| w == b"LIBDATA").unwrap();
+        z[at] ^= 1;
+        let digest = sha(&z);
+        let pinned = Pinned {
+            url: "https://example.invalid/pt.zip",
+            sha256: &digest,
+        };
+        assert!(install(tmp.path(), &pinned, &|_| Ok(z.clone())).is_err());
+        assert_eq!(locate(None, None, None, tmp.path()).unwrap(), None);
     }
 
     #[test]
