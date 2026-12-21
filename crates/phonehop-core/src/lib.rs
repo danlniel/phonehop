@@ -2,6 +2,7 @@
 
 pub mod adbfetch;
 pub mod capability;
+pub mod category;
 pub mod cmd;
 pub mod device;
 pub mod error;
