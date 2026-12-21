@@ -1,13 +1,18 @@
 //! Photos & videos and Files & downloads: everything under /storage/emulated/0 except Android/.
 
+use std::collections::HashMap;
 use std::io::Read;
+use std::path::Path;
 
 use crate::capability::CategoryId;
 use crate::cmd::Cmd;
-use crate::device::parse::{parse_du_k, parse_ls};
+use crate::device::parse::{parse_du_k, parse_ls, parse_stat_listing};
 use crate::device::{Device, STORAGE_ROOT};
-use crate::format::part::{EntryKind, EntryMeta, PartSeriesWriter};
+use crate::format::part::{
+    EntryKind, EntryMeta, PartSeriesWriter, append_entry, open_part, verify_checksum,
+};
 use crate::format::safety::{check_link_target, safe_rel_path};
+use crate::format::{PartInfo, Password};
 use crate::{Error, Result};
 
 pub const PHOTO_DIRS: [&str; 3] = ["DCIM", "Pictures", "Movies"];
@@ -230,6 +235,173 @@ pub fn backup_series(
     }
 }
 
+pub fn existing_files(dev: &dyn Device, tops: &[String]) -> Result<HashMap<String, (u64, u64)>> {
+    let mut out = HashMap::new();
+    let prefix = format!("{STORAGE_ROOT}/");
+    for top in tops {
+        let cmd = Cmd::new("find")
+            .arg(format!("{STORAGE_ROOT}/{top}"))
+            .args(["-type", "f", "-exec", "stat", "-c", "%s %Y %n", "{}", "+"]);
+        let o = dev.run(&cmd)?;
+        if o.code != 0 && o.stdout.is_empty() {
+            continue; // folder does not exist on this phone
+        }
+        for s in parse_stat_listing(&o.text()) {
+            if let Some(rel) = s.path.strip_prefix(&prefix) {
+                out.insert(rel.to_string(), (s.size, s.mtime));
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Conflict {
+    KeepPhone,
+    Overwrite,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RestoreStats {
+    pub files: u64,
+    pub bytes: u64,
+    pub identical: u64,
+    pub conflicts: u64,
+    pub restored: Vec<String>,
+}
+
+fn send_parts<W: std::io::Write>(
+    out: W,
+    root: &Path,
+    parts: &[PartInfo],
+    password: Option<&Password>,
+    existing: &HashMap<String, (u64, u64)>,
+    conflict: Conflict,
+    progress: &mut dyn FnMut(u64),
+) -> Result<RestoreStats> {
+    let mut stats = RestoreStats::default();
+    let mut b = tar::Builder::new(out);
+    for part in parts {
+        let mut ar = open_part(root, part, password)?;
+        for entry in ar.entries()? {
+            let mut e = entry?;
+            let rel = safe_rel_path(&e.path()?.to_string_lossy())?;
+            let mtime = e.header().mtime().unwrap_or(0);
+            let mode = e.header().mode().unwrap_or(0o660);
+            let kind = match e.header().entry_type() {
+                tar::EntryType::Directory => EntryKind::Dir,
+                tar::EntryType::Symlink => {
+                    let target = e
+                        .link_name()?
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    check_link_target(&rel, &target)?;
+                    EntryKind::Symlink { target }
+                }
+                _ => EntryKind::File { size: e.size() },
+            };
+            if let EntryKind::File { size } = kind {
+                if let Some(&(have_size, have_mtime)) = existing.get(&rel) {
+                    if have_size == size && have_mtime == mtime {
+                        stats.identical += 1;
+                        continue;
+                    }
+                    if conflict == Conflict::KeepPhone {
+                        stats.conflicts += 1;
+                        continue;
+                    }
+                }
+                stats.files += 1;
+                stats.bytes += size;
+                stats.restored.push(rel.clone());
+            }
+            let meta = EntryMeta {
+                path: rel,
+                mtime,
+                mode,
+                kind,
+            };
+            let mut counted = Counting {
+                inner: &mut e,
+                progress: &mut *progress,
+            };
+            append_entry(&mut b, &meta, &mut counted)?;
+        }
+    }
+    b.finish()?;
+    Ok(stats)
+}
+
+pub fn restore_series(
+    dev: &dyn Device,
+    root: &Path,
+    parts: &[PartInfo],
+    password: Option<&Password>,
+    existing: &HashMap<String, (u64, u64)>,
+    conflict: Conflict,
+    progress: &mut dyn FnMut(u64),
+) -> Result<RestoreStats> {
+    for p in parts {
+        verify_checksum(root, p)?;
+    }
+    let cmd = Cmd::new("tar").args(["-x", "-f", "-", "-C", STORAGE_ROOT]);
+    let mut sink = dev.write_stream(&cmd)?;
+    let sent = send_parts(
+        &mut *sink, root, parts, password, existing, conflict, progress,
+    );
+    let finished = sink.finish();
+    match (sent, finished) {
+        (_, Err(e @ Error::DeviceGone(_))) => Err(e),
+        (Err(e), _) => Err(e),
+        (Ok(_), Err(e)) => Err(e),
+        (Ok(_), Ok(out)) if out.code != 0 => Err(Error::Command {
+            cmd: cmd.render(),
+            code: out.code,
+            stderr: out.stderr,
+        }),
+        (Ok(stats), Ok(_)) => Ok(stats),
+    }
+}
+
+pub fn rescan(dev: &dyn Device, restored: &[String]) -> Result<()> {
+    if dev.info().sdk >= 29 {
+        let cmd = Cmd::new("content").args([
+            "call",
+            "--uri",
+            "content://media",
+            "--method",
+            "scan_volume",
+            "--arg",
+            "external_primary",
+        ]);
+        let out = dev.run(&cmd)?;
+        // `content` prints a Java exception and still exits 0 when the call is unsupported.
+        if out.code == 0 && !out.text().contains("Exception") {
+            return Ok(());
+        }
+    }
+    for chunk in restored.chunks(100) {
+        let script = chunk
+            .iter()
+            .map(|rel| {
+                Cmd::new("am")
+                    .args([
+                        "broadcast",
+                        "-a",
+                        "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+                        "-d",
+                    ])
+                    .arg(format!("file://{STORAGE_ROOT}/{rel}"))
+                    .render()
+            })
+            .collect::<Vec<_>>()
+            .join(" >/dev/null; ");
+        let cmd = Cmd::new("sh").arg("-c").arg(script);
+        dev.run(&cmd)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,5 +546,167 @@ mod tests {
             Err(Error::DeviceGone(_))
         ));
         w.abort();
+    }
+
+    use crate::format::PartInfo;
+    use crate::format::part::PartSeriesWriter as Writer;
+    use std::collections::HashMap;
+    use std::path::Path;
+
+    fn backup_of(dev: &FakeDevice, root: &Path, name: &str) -> Vec<PartInfo> {
+        let spec = PartSpec {
+            root: root.into(),
+            series: format!("media/{name}"),
+            category: CategoryId::Photos,
+            level: 3,
+            split_bytes: DEFAULT_SPLIT_BYTES,
+            password: None,
+            work_factor: None,
+        };
+        let mut w = Writer::new(spec);
+        let top = TopEntry {
+            name: name.into(),
+            category: CategoryId::Photos,
+            bytes: 0,
+        };
+        backup_series(dev, &top, &mut w, &[], &mut |_| {}).unwrap();
+        w.finish().unwrap()
+    }
+
+    #[test]
+    fn restore_round_trip_keeps_content_and_dates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = backup_of(&phone(), tmp.path(), "DCIM");
+        let target = FakeDevice::android(34);
+        let existing = existing_files(&target, &["DCIM".into()]).unwrap();
+        assert!(existing.is_empty());
+        let s = restore_series(
+            &target,
+            tmp.path(),
+            &parts,
+            None,
+            &existing,
+            Conflict::KeepPhone,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!((s.files, s.identical, s.conflicts), (1, 0, 0));
+        assert_eq!(s.restored, vec!["DCIM/Camera/a.jpg".to_string()]);
+        assert_eq!(
+            target.file(&format!("{R}/DCIM/Camera/a.jpg")),
+            Some((b"jpeg-a".to_vec(), 1_600_000_000))
+        );
+    }
+
+    #[test]
+    fn existing_files_are_skipped_or_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = phone();
+        src.put_file(&format!("{R}/DCIM/Camera/same.jpg"), b"same", 5);
+        src.put_file(&format!("{R}/DCIM/Camera/diff.jpg"), b"from-backup", 5);
+        let parts = backup_of(&src, tmp.path(), "DCIM");
+
+        let target = FakeDevice::android(34);
+        target.put_file(&format!("{R}/DCIM/Camera/same.jpg"), b"same", 5);
+        target.put_file(&format!("{R}/DCIM/Camera/diff.jpg"), b"phone-own", 9);
+        let existing = existing_files(&target, &["DCIM".into(), "Missing".into()]).unwrap();
+        assert_eq!(existing.get("DCIM/Camera/same.jpg"), Some(&(4, 5)));
+
+        let s = restore_series(
+            &target,
+            tmp.path(),
+            &parts,
+            None,
+            &existing,
+            Conflict::KeepPhone,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!((s.files, s.identical, s.conflicts), (1, 1, 1));
+        assert_eq!(
+            target.file(&format!("{R}/DCIM/Camera/diff.jpg")).unwrap().0,
+            b"phone-own"
+        );
+
+        let s = restore_series(
+            &target,
+            tmp.path(),
+            &parts,
+            None,
+            &existing,
+            Conflict::Overwrite,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!((s.files, s.identical, s.conflicts), (2, 1, 0));
+        assert_eq!(
+            target.file(&format!("{R}/DCIM/Camera/diff.jpg")).unwrap().0,
+            b"from-backup"
+        );
+    }
+
+    #[test]
+    fn damaged_part_is_refused_before_touching_the_phone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = backup_of(&phone(), tmp.path(), "DCIM");
+        let p = tmp.path().join(&parts[0].path);
+        let mut b = std::fs::read(&p).unwrap();
+        b[10] ^= 1;
+        std::fs::write(&p, b).unwrap();
+        let target = FakeDevice::android(34);
+        let r = restore_series(
+            &target,
+            tmp.path(),
+            &parts,
+            None,
+            &HashMap::new(),
+            Conflict::KeepPhone,
+            &mut |_| {},
+        );
+        assert!(matches!(r, Err(Error::Checksum(_))));
+        assert!(target.log().iter().all(|c| !c.starts_with("tar -x")));
+    }
+
+    #[test]
+    fn rescan_command_depends_on_android_version() {
+        let new = FakeDevice::android(34);
+        rescan(&new, &["DCIM/a.jpg".into()]).unwrap();
+        assert!(
+            new.log().contains(
+                &"content call --uri content://media --method scan_volume --arg external_primary"
+                    .to_string()
+            )
+        );
+        assert!(
+            new.log().iter().all(|c| !c.starts_with("sh -c")),
+            "no fallback when scan_volume works"
+        );
+
+        let mid = FakeDevice::android(30);
+        rescan(&mid, &["DCIM/a.jpg".into()]).unwrap();
+        assert!(
+            mid.log().iter().any(|c| c.starts_with("content call")),
+            "tries scan_volume first"
+        );
+        assert!(
+            mid.log().iter().any(|c| c.starts_with("sh -c")),
+            "falls back after an Exception"
+        );
+
+        let old = FakeDevice::android(28);
+        let files: Vec<String> = (0..150).map(|i| format!("DCIM/{i}.jpg")).collect();
+        rescan(&old, &files).unwrap();
+        assert!(
+            old.log().iter().all(|c| !c.starts_with("content call")),
+            "API 28 skips scan_volume"
+        );
+        let batches: Vec<String> = old
+            .log()
+            .into_iter()
+            .filter(|c| c.starts_with("sh -c"))
+            .collect();
+        assert_eq!(batches.len(), 2);
+        assert!(batches[0].contains("MEDIA_SCANNER_SCAN_FILE"));
+        assert!(batches[0].contains("file:///storage/emulated/0/DCIM/0.jpg"));
     }
 }
