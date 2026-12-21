@@ -65,6 +65,11 @@ pub fn summary(report: &Report) -> String {
     s
 }
 
+/// Share of `total` that is `done`, 0 to 100; 0 when `total` is 0.
+fn percent(done: u64, total: u64) -> u64 {
+    (done * 100).checked_div(total).unwrap_or(0).min(100)
+}
+
 pub struct TextProgress {
     tty: bool,
     last: Instant,
@@ -111,11 +116,7 @@ impl EventSink for TextProgress {
             } if self.tty => {
                 if self.last.elapsed() >= Duration::from_millis(100) {
                     self.last = Instant::now();
-                    let pct = if *bytes_total > 0 {
-                        (*bytes_done * 100 / *bytes_total).min(100)
-                    } else {
-                        0
-                    };
+                    let pct = percent(*bytes_done, *bytes_total);
                     let _ = write!(
                         err,
                         "\r    {pct:>3}%  {} of {}   ",
@@ -170,5 +171,19 @@ pub fn print_error(json: bool, e: &Error) {
         );
     } else {
         eprintln!("error: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_is_capped_and_safe_for_empty_items() {
+        assert_eq!(percent(0, 0), 0);
+        assert_eq!(percent(5, 0), 0);
+        assert_eq!(percent(1, 4), 25);
+        assert_eq!(percent(4, 4), 100);
+        assert_eq!(percent(9, 4), 100);
     }
 }
