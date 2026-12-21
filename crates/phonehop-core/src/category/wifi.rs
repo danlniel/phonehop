@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cmd::Cmd;
 use crate::device::Device;
+use crate::format::crypto::Hidden;
 use crate::format::part::{PartSeriesWriter, append_json_entry, read_json_entry};
 use crate::format::{PartInfo, Password};
 use crate::xml::{self, Element};
@@ -53,7 +54,8 @@ impl Security {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A saved network. Its Debug output hides the passphrase (spec §10).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Network {
     pub ssid: String,
     pub security: Security,
@@ -61,6 +63,17 @@ pub struct Network {
     pub passphrase: Option<String>,
     #[serde(default)]
     pub hidden: bool,
+}
+
+impl std::fmt::Debug for Network {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Network")
+            .field("ssid", &self.ssid)
+            .field("security", &self.security)
+            .field("passphrase", &self.passphrase.as_ref().map(|_| Hidden))
+            .field("hidden", &self.hidden)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,7 +248,11 @@ pub fn parse_restore_output(out: &str, networks: &[Network]) -> WifiRestoreStats
     for (n, answer) in networks.iter().zip(answers) {
         let why = match (answer, &listed) {
             (None, _) => "no answer from the phone".to_string(),
-            (Some(Err(m)), _) => m,
+            // Should the phone repeat the passphrase in its message, it is hidden.
+            (Some(Err(m)), _) => match n.passphrase.as_deref() {
+                Some(p) if !p.is_empty() => m.replace(p, "***"),
+                _ => m,
+            },
             (Some(Ok(())), None) => {
                 "could not check: the phone did not list its Wi-Fi networks".to_string()
             }
@@ -481,6 +498,42 @@ mod tests {
             &wpa3,
         );
         assert_eq!(st.failed, vec![("e2e-wpa2".into(), REFUSED.into())]);
+    }
+
+    /// Spec §10: a passphrase never reaches a report, event or log, so not Debug either.
+    #[test]
+    fn debug_output_never_shows_a_password() {
+        let n = net("Home", Security::Wpa2, Some("s3cret pass"), false);
+        let b = WifiBackup {
+            networks: vec![n.clone(), net("Cafe", Security::Open, None, false)],
+            skipped: vec![],
+        };
+        for text in [
+            format!("{n:?}"),
+            format!("{n:#?}"),
+            format!("{b:?}"),
+            format!("{b:#?}"),
+        ] {
+            assert!(!text.contains("s3cret"), "{text}");
+            assert!(text.contains("Home"), "{text}");
+        }
+        assert_eq!(
+            format!("{n:?}"),
+            "Network { ssid: \"Home\", security: Wpa2, passphrase: Some(***), hidden: false }"
+        );
+        assert!(format!("{b:?}").contains("passphrase: None"));
+    }
+
+    /// Should the phone ever repeat a passphrase in its error, the report gets `***`.
+    #[test]
+    fn a_password_in_the_phones_answer_is_hidden() {
+        let nets = [net("Home", Security::Wpa2, Some("s3cretpass1"), false)];
+        let out = "@net 0\nError: bad passphrase s3cretpass1 for Home\n@rc 255\n@list\n";
+        let st = parse_restore_output(out, &nets);
+        assert_eq!(
+            st.failed,
+            vec![("Home".into(), "Error: bad passphrase *** for Home".into())]
+        );
     }
 
     #[test]

@@ -254,7 +254,8 @@ fn unescape(s: &str) -> Result<String> {
         let after = &rest[i + 1..];
         let end = after
             .find(';')
-            .ok_or_else(|| Error::Parse(format!("XML: unfinished entity in {s:?}")))?;
+            // Never the value itself: these are Wi-Fi passwords and device IDs.
+            .ok_or_else(|| Error::Parse("XML: an entity (`&`) without its `;`".into()))?;
         let ent = &after[..end];
         let c = match ent {
             "lt" => '<',
@@ -272,7 +273,7 @@ fn unescape(s: &str) -> Result<String> {
                         None
                     };
                 code.and_then(char::from_u32)
-                    .ok_or_else(|| Error::Parse(format!("XML: unknown entity &{ent};")))?
+                    .ok_or_else(|| Error::Parse("XML: an unknown entity (`&…;`)".into()))?
             }
         };
         out.push(c);
@@ -363,6 +364,22 @@ mod tests {
     use crate::device::fake::FakeDevice;
 
     const WIFI: &str = "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<WifiConfigStoreData>\n<int name=\"Version\" value=\"3\" />\n<NetworkList>\n<Network>\n<WifiConfiguration>\n<string name=\"ConfigKey\">&quot;Caf&#233; &amp; Co&quot;WPA_PSK</string>\n<string name=\"PreSharedKey\">&quot;p&lt;ss&quot;</string>\n<boolean name=\"HiddenSSID\" value=\"false\" />\n</WifiConfiguration>\n</Network>\n</NetworkList>\n</WifiConfigStoreData>\n";
+
+    /// Values in these files are Wi-Fi passwords and device IDs: a parse error names the
+    /// problem, never the value.
+    #[test]
+    fn errors_never_quote_a_value() {
+        for (doc, secret) in [
+            ("<a k=\"s3cret&pass\" />", "s3cret"),
+            ("<a>s3cret&pass</a>", "s3cret"),
+            ("<a>x&s3cret;y</a>", "s3cret"),
+            ("<a k=\"x&s3cret;\" />", "s3cret"),
+        ] {
+            let err = parse(doc).unwrap_err().to_string();
+            assert!(!err.contains(secret), "{doc}: {err}");
+            assert!(err.contains("entity"), "{doc}: {err}");
+        }
+    }
 
     #[test]
     fn reads_android_typed_values() {

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::category::apps;
 use crate::cmd::Cmd;
 use crate::device::Device;
+use crate::format::crypto::Hidden;
 use crate::format::part::{PartSeriesWriter, append_json_entry, read_json_entry};
 use crate::format::{PartInfo, Password};
 use crate::journal::{Change, Journal};
@@ -22,10 +23,20 @@ pub const ENTRY: &str = "ssaid.json";
 /// Writes stdin to the file named by its argument (as root).
 pub const WRITE_FILE_SCRIPT: &str = "cat > \"$1\"";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One app's device ID. Its Debug output hides the value (spec §10).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ssaid {
     pub package: String,
     pub value: String,
+}
+
+impl std::fmt::Debug for Ssaid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ssaid")
+            .field("package", &self.package)
+            .field("value", &Hidden)
+            .finish()
+    }
 }
 
 /// The entries of `packages` (never the provider's own `userkey`).
@@ -264,6 +275,20 @@ mod tests {
         );
         let ids = parse_ssaids(&provider(), &[GMS.to_string(), E2E.to_string()]).unwrap();
         assert_eq!(ids, vec![id(GMS, "7aa48a26d221c1ea")]);
+    }
+
+    /// Spec §10: device IDs never reach a report, event or log, so not Debug either.
+    #[test]
+    fn debug_output_never_shows_an_id() {
+        let ids = vec![id(E2E, "0123456789abcdef")];
+        for text in [format!("{:?}", ids[0]), format!("{ids:#?}")] {
+            assert!(!text.contains("0123456789abcdef"), "{text}");
+            assert!(text.contains(E2E), "{text}");
+        }
+        assert_eq!(
+            format!("{:?}", ids[0]),
+            "Ssaid { package: \"org.phonehop.e2e\", value: *** }"
+        );
     }
 
     #[test]
