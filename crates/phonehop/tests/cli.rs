@@ -116,4 +116,132 @@ mod with_fake_phone {
         assert_eq!(out.status.code(), Some(1), "{}", text(&out));
         assert!(text(&out).contains("damaged"));
     }
+
+    fn only_entry(dir: &Path) -> std::path::PathBuf {
+        let mut it = std::fs::read_dir(dir).unwrap();
+        let p = it.next().unwrap().unwrap().path();
+        assert!(it.next().is_none());
+        p
+    }
+
+    fn mtime(p: &Path) -> u64 {
+        std::fs::metadata(p)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    #[test]
+    fn backup_then_restore_through_the_cli() {
+        let phone = phone_dir();
+        let dest = tempfile::tempdir().unwrap();
+        let out = fake(&mut bin(), phone.path())
+            .args(["backup", "--no-encrypt", "--to"])
+            .arg(dest.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let backup = only_entry(dest.path());
+
+        let empty = tempfile::tempdir().unwrap();
+        let dump = tempfile::tempdir().unwrap();
+        let out = fake(&mut bin(), empty.path())
+            .env("PHONEHOP_FAKE_DUMP", dump.path())
+            .args(["restore", "--yes"])
+            .arg(&backup)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let restored = dump.path().join("DCIM/Camera/a.jpg");
+        assert_eq!(std::fs::read(&restored).unwrap(), vec![1u8; 5000]);
+        assert_eq!(
+            mtime(&restored),
+            mtime(&phone.path().join("DCIM/Camera/a.jpg"))
+        );
+    }
+
+    #[test]
+    fn non_interactive_backup_needs_a_password_decision() {
+        let phone = phone_dir();
+        let dest = tempfile::tempdir().unwrap();
+        let out = fake(&mut bin(), phone.path())
+            .args(["backup", "--to"])
+            .arg(dest.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(64));
+        assert!(text(&out).contains("--no-encrypt"));
+        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn encrypted_backup_with_password_file_and_env() {
+        let phone = phone_dir();
+        let dest = tempfile::tempdir().unwrap();
+        let secrets = tempfile::tempdir().unwrap();
+        let pwf = secrets.path().join("pw");
+        std::fs::write(&pwf, "correct horse\n").unwrap();
+        let out = fake(&mut bin(), phone.path())
+            .env("PHONEHOP_TEST_WORK_FACTOR", "10")
+            .args(["backup", "--password-file"])
+            .arg(&pwf)
+            .arg("--to")
+            .arg(dest.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let backup = only_entry(dest.path());
+        let header: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(backup.join("header.json")).unwrap()).unwrap();
+        assert_eq!(header["encrypted"], true);
+
+        let empty = tempfile::tempdir().unwrap();
+        let out = fake(&mut bin(), empty.path())
+            .args(["restore", "--yes"])
+            .arg(&backup)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(64));
+        assert!(text(&out).contains("encrypted"));
+
+        let out = fake(&mut bin(), empty.path())
+            .env("PHONEHOP_PASSWORD", "correct horse")
+            .args(["restore", "--yes"])
+            .arg(&backup)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    }
+
+    #[test]
+    fn json_events_and_usage_errors() {
+        let phone = phone_dir();
+        let dest = tempfile::tempdir().unwrap();
+        let out = fake(&mut bin(), phone.path())
+            .args(["backup", "--no-encrypt", "--json", "--to"])
+            .arg(dest.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.first().unwrap()["event"], "started");
+        assert_eq!(lines.last().unwrap()["event"], "finished");
+
+        let out = fake(&mut bin(), phone.path())
+            .args(["backup", "--no-encrypt", "--only", "apps", "--to"])
+            .arg(dest.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(64));
+        assert!(text(&out).contains("Coming in a later version"));
+
+        let out = bin().args(["backup", "--level", "30"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(64));
+    }
 }

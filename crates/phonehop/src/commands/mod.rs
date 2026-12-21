@@ -1,6 +1,8 @@
+pub mod backup;
 pub mod check;
 pub mod devices;
 pub mod inspect;
+pub mod restore;
 pub mod verify;
 
 use phonehop_core::Result;
@@ -20,8 +22,7 @@ pub fn dispatch(cli: &Cli) -> Result<i32> {
             backup,
             password_file,
         } => verify::run(cli, backup, password_file.as_deref()),
-        Cmd::Backup(_) | Cmd::Restore(_) => {
-            Err(phonehop_core::Error::Usage("not implemented yet".into()))
-        }
+        Cmd::Backup(a) => backup::run(cli, a),
+        Cmd::Restore(a) => restore::run(cli, a),
     }
 }

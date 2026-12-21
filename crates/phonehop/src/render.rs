@@ -46,7 +46,6 @@ pub fn category_lines(states: &[(CategoryState, Option<u64>)]) -> String {
     s
 }
 
-#[allow(dead_code)] // used by backup and restore (Task 16)
 pub fn summary(report: &Report) -> String {
     let mut s = String::new();
     for i in &report.items {
@@ -66,13 +65,11 @@ pub fn summary(report: &Report) -> String {
     s
 }
 
-#[allow(dead_code)] // used by backup and restore (Task 16)
 pub struct TextProgress {
     tty: bool,
     last: Instant,
 }
 
-#[allow(dead_code)] // used by backup and restore (Task 16)
 impl TextProgress {
     pub fn new() -> Self {
         TextProgress {
@@ -155,7 +152,6 @@ impl EventSink for TextProgress {
     }
 }
 
-#[allow(dead_code)] // used by backup and restore (Task 16)
 pub struct JsonEvents;
 
 impl EventSink for JsonEvents {
