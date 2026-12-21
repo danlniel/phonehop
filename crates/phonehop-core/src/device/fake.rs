@@ -184,6 +184,8 @@ impl FakeDevice {
     }
 
     /// The next `tar -x` extracts everything, then exits with `code` (like a bad entry).
+    /// Together with `cut_next_restore_after`, tar stops at that byte (the file it was
+    /// writing stays cut short) and exits with `code`; the phone stays connected.
     pub fn fail_next_restore_exit(&self, code: i32) {
         self.state.lock().unwrap().restore_exit = Some(code);
     }
@@ -595,8 +597,13 @@ impl Write for FakeSink {
 impl SinkStream for FakeSink {
     fn finish(self: Box<Self>) -> Result<CmdOutput> {
         if self.cut {
+            let exit = self.exit;
             if let Some(root) = &self.root {
                 self.dev.untar(root, self.buf);
+            }
+            // With `fail_next_restore_exit` too, tar itself gave up mid-file: the phone stays.
+            if let Some(code) = exit {
+                return Ok(FakeDevice::out(code, "", "tar: write error"));
             }
             return Err(Error::DeviceGone(self.dev.info.serial.clone()));
         }
@@ -630,6 +637,29 @@ mod tests {
         assert!(d.run(&Cmd::new("id")).unwrap().text().contains("uid=2000"));
         let d = FakeDevice::android(34).with_root(RootMode::Adbd);
         assert!(d.run(&Cmd::new("id")).unwrap().text().contains("uid=0"));
+    }
+
+    #[test]
+    fn a_cut_restore_with_an_exit_code_fails_and_the_phone_stays() {
+        let d = FakeDevice::android(34);
+        d.put_dir(&format!("{R}/DCIM"), 1);
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(2_000);
+        h.set_mode(0o660);
+        h.set_mtime(5);
+        tar.append_data(&mut h, "DCIM/a.jpg", [3u8; 2_000].as_slice())
+            .unwrap();
+        let bytes = tar.into_inner().unwrap();
+        d.cut_next_restore_after(512 + 1_000);
+        d.fail_next_restore_exit(2);
+        let cmd = Cmd::new("tar").args(["-x", "-f", "-", "-C", R]);
+        let mut s = d.write_stream(&cmd).unwrap();
+        assert!(s.write_all(&bytes).is_err());
+        let out = s.finish().unwrap();
+        assert_eq!(out.code, 2);
+        assert_eq!(d.file(&format!("{R}/DCIM/a.jpg")).unwrap().0.len(), 1_000);
+        assert!(d.run(&Cmd::new("id")).is_ok());
     }
 
     #[test]

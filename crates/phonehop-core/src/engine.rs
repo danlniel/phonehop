@@ -576,6 +576,8 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     let mut restored_all: Vec<String> = Vec::new();
     let mut stopped: Option<String> = None;
     let mut phone_gone = false;
+    // A series failed after files went into its stream: one may be cut short on the phone.
+    let mut failed_mid_stream = false;
     for ((_, parts), item) in series.iter().zip(&names) {
         let category = parts[0].category;
         if stopped.is_some() {
@@ -588,6 +590,8 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
             bytes_total: total,
         });
         let mut retried = false;
+        // A file of this series went into a stream (and into the restore log).
+        let mut sent_any = false;
         // Across attempts: files a broken stream was writing and no later attempt finished,
         // and the most space any attempt took.
         let mut cut: BTreeSet<String> = BTreeSet::new();
@@ -619,7 +623,10 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
                         });
                     }
                 },
-                &mut |p| restore_log.append(p),
+                &mut |p| {
+                    sent_any = true;
+                    restore_log.append(p)
+                },
             );
             if done > shown {
                 sink.emit(&Event::Progress {
@@ -695,6 +702,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
                 }
             }
         };
+        failed_mid_stream |= sent_any && matches!(report.outcome, Outcome::Failed { .. });
         // Whatever an attempt wrote takes space, even when the series then failed.
         budget = budget.saturating_sub(charged);
         sink.emit(&Event::ItemFinished {
@@ -722,8 +730,9 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         items.push(r);
     }
 
-    // Every series ran to its end: nothing is left cut short, by this run or earlier ones.
-    if stopped.is_none() && !phone_gone {
+    // Every series finished, or failed before sending a file: nothing is left cut short, by
+    // this run or earlier ones. Otherwise the next restore of this backup replaces those files.
+    if stopped.is_none() && !phone_gone && !failed_mid_stream {
         for (id, log) in earlier.into_iter().chain([(log_id, log_name)]) {
             let _ = std::fs::remove_file(job.journal.log_path(&log));
             job.journal.clear(id)?;
@@ -1287,6 +1296,61 @@ mod tests {
                 .ends_with(".log")
         });
         assert_eq!(logs.count(), 0, "finished logs are deleted");
+    }
+
+    #[test]
+    fn a_series_that_failed_mid_stream_is_finished_by_the_next_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = camera_phone(&[("v.mp4", 20_000)]);
+        let backup = backup_of(&src, tmp.path(), None);
+        let target = FakeDevice::android(34);
+        // tar on the phone gives up inside v.mp4 and exits with an error; the phone stays.
+        target.cut_next_restore_after(3 * 512 + 8_000);
+        target.fail_next_restore_exit(2);
+        let first = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(first.exit_code(), 2, "{first:?}");
+        assert!(
+            target
+                .file(&format!("{R}/DCIM/Camera/v.mp4"))
+                .unwrap()
+                .0
+                .len()
+                < 20_000
+        );
+        let j = crate::journal::Journal::new(backup.parent().unwrap().join(".state"));
+        assert_eq!(
+            j.pending(&target.info().serial).unwrap().len(),
+            1,
+            "kept for the next run"
+        );
+
+        let second = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(second.exit_code(), 0, "{second:?}");
+        assert_eq!(
+            target
+                .file(&format!("{R}/DCIM/Camera/v.mp4"))
+                .unwrap()
+                .0
+                .len(),
+            20_000
+        );
+        assert!(j.pending(&target.info().serial).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_series_that_failed_before_sending_leaves_nothing_to_finish() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = backup_of(&source_phone(), tmp.path(), None);
+        let part = backup.join("media/Download.0001.tar.zst");
+        let mut b = std::fs::read(&part).unwrap();
+        b[0] ^= 1;
+        std::fs::write(&part, b).unwrap();
+        let target = FakeDevice::android(34);
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 2, "{report:?}");
+        assert!(target.exists(&format!("{R}/DCIM/Camera/a.jpg")));
+        let j = crate::journal::Journal::new(backup.parent().unwrap().join(".state"));
+        assert!(j.pending(&target.info().serial).unwrap().is_empty());
     }
 
     #[test]
