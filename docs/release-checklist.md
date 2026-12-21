@@ -10,5 +10,10 @@ Run on at least one non-rooted and one rooted phone, on macOS and Windows.
 - [ ] Restore to a second phone (or after deleting a test folder): photos show in the gallery right away with their original dates
 - [ ] Restore twice: second run reports files "already there", nothing duplicated
 - [ ] A path with spaces, quotes and non-Latin characters survives the round trip
-- [ ] Non-rooted phone: `adb shell ls /sdcard/Android/data` and `adb shell ls /sdcard/Android/obb` each list app folders or say "Permission denied"; note the result and the Android version (spec S3, decides slice 1b)
+- [ ] Non-rooted Android 11+ phone (spec S3): `adb shell ls /sdcard/Android/data` and `adb shell ls /sdcard/Android/obb` each list other apps' folders or say "Permission denied" (note the result and the Android version; it decides a non-root "app files" follow-up)
 - [ ] Rooted phone (Magisk/KernelSU): `adb shell su -c id` prints `uid=0(root)` after granting root to Shell once, and `phonehop check` then says "rooted" (spec S6)
+- [ ] Apps: back up a phone with a few Play Store apps (one with split APKs), restore to a second phone: each app is installed, App info says "App installed from Google Play", granted permissions (camera, location, notifications) are granted again; a second restore says "already has version"
+- [ ] Play Protect (spec S8): restore with the pause and without it on a Play-certified phone; note whether a prompt appears either way; Settings > Security > Play Protect > "Scan apps with Play Protect"/"Verify apps over USB" is back as it was afterwards
+- [ ] Pull the cable during a restore of apps, plug it back in, run the restore again: no half-installed app, and the next run reports nothing left open
+- [ ] Rooted phone (Magisk/KernelSU, spec S6): back up and restore one app's data (a chat app): the app opens logged in, or says why not (keystore-bound logins cannot move)
+- [ ] Rooted phone: Wi-Fi networks back up; on a second Android 11+ phone (rooted or not) they appear in saved networks

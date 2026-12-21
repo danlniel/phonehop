@@ -15,7 +15,7 @@ fn version_flag_prints_name_and_version() {
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        "phonehop 0.1.0"
+        "phonehop 0.2.0"
     );
 }
 
