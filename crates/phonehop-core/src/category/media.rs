@@ -437,6 +437,21 @@ pub fn restore_series(
     }
 }
 
+/// `file://` URI for the media scanner, which decodes the path: escape what a URI parser
+/// would read as an escape (`%`), a query (`?`) or a fragment (`#`).
+fn file_uri(path: &str) -> String {
+    let mut uri = String::from("file://");
+    for c in path.chars() {
+        match c {
+            '%' => uri.push_str("%25"),
+            '#' => uri.push_str("%23"),
+            '?' => uri.push_str("%3F"),
+            c => uri.push(c),
+        }
+    }
+    uri
+}
+
 pub fn rescan(dev: &dyn Device, restored: &[String]) -> Result<()> {
     if dev.info().sdk >= 29 {
         let cmd = Cmd::new("content").args([
@@ -467,7 +482,7 @@ pub fn rescan(dev: &dyn Device, restored: &[String]) -> Result<()> {
                         "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
                         "-d",
                     ])
-                    .arg(format!("file://{STORAGE_ROOT}/{rel}"))
+                    .arg(file_uri(&format!("{STORAGE_ROOT}/{rel}")))
                     .render()
             })
             .collect::<Vec<_>>()
@@ -931,5 +946,16 @@ mod tests {
         assert_eq!(batches.len(), 2);
         assert!(batches[0].contains("MEDIA_SCANNER_SCAN_FILE"));
         assert!(batches[0].contains("file:///storage/emulated/0/DCIM/0.jpg"));
+
+        // In a URI, `#` starts a fragment, `?` a query and `%` an escape: encode them.
+        let odd = FakeDevice::android(28);
+        rescan(&odd, &["DCIM/a#1 100%?.jpg".into()]).unwrap();
+        assert!(
+            odd.log()
+                .iter()
+                .any(|c| c.contains("file:///storage/emulated/0/DCIM/a%231 100%25%3F.jpg")),
+            "{:?}",
+            odd.log()
+        );
     }
 }
