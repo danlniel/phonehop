@@ -24,6 +24,7 @@ struct State {
     gone_for: u32,
     stream_gone_for: u32,
     cut_restore_after: Option<usize>,
+    fail_next_run: Option<(i32, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +73,7 @@ impl FakeDevice {
                 gone_for: 0,
                 stream_gone_for: 0,
                 cut_restore_after: None,
+                fail_next_run: None,
             })),
         };
         d.put_dir(STORAGE_ROOT, 0);
@@ -142,6 +144,11 @@ impl FakeDevice {
     /// Like `disconnect_next`, but only streams fail (short commands still work).
     pub fn disconnect_next_stream(&self, streams: u32) {
         self.state.lock().unwrap().stream_gone_for = streams;
+    }
+
+    /// The next short command fails with this exit code and stderr, and prints nothing.
+    pub fn fail_next_run(&self, code: i32, stderr: &str) {
+        self.state.lock().unwrap().fail_next_run = Some((code, stderr.into()));
     }
 
     /// The next `tar -x` stream takes `bytes` bytes, then the phone drops off: tar has
@@ -347,6 +354,9 @@ impl Device for FakeDevice {
 
     fn run(&self, cmd: &Cmd) -> Result<CmdOutput> {
         self.enter(cmd)?;
+        if let Some((code, stderr)) = self.state.lock().unwrap().fail_next_run.take() {
+            return Ok(Self::out(code, "", &stderr));
+        }
         if cmd.is_root() && self.info.root == RootMode::None {
             return Ok(Self::out(1, "", "su: not found"));
         }

@@ -244,7 +244,16 @@ pub fn existing_files(dev: &dyn Device, tops: &[String]) -> Result<HashMap<Strin
             .args(["-type", "f", "-exec", "stat", "-c", "%s %Y %n", "{}", "+"]);
         let o = dev.run(&cmd)?;
         if o.code != 0 && o.stdout.is_empty() {
-            continue; // folder does not exist on this phone
+            if o.stderr.contains("No such file or directory") {
+                continue; // folder does not exist on this phone
+            }
+            // Anything else (timeout, permission): an empty list would let the restore
+            // overwrite files the phone already has.
+            return Err(Error::Command {
+                cmd: cmd.render(),
+                code: o.code,
+                stderr: o.stderr,
+            });
         }
         for s in parse_stat_listing(&o.text()) {
             if let Some(rel) = s.path.strip_prefix(&prefix) {
@@ -598,6 +607,15 @@ mod tests {
             target.file(&format!("{R}/DCIM/Camera/a.jpg")),
             Some((b"jpeg-a".to_vec(), 1_600_000_000))
         );
+    }
+
+    #[test]
+    fn a_failed_listing_is_an_error_not_an_empty_folder() {
+        let target = FakeDevice::android(34);
+        target.put_file(&format!("{R}/DCIM/Camera/mine.jpg"), b"mine", 1);
+        // What AdbDevice::run returns when `find` outlives its timeout.
+        target.fail_next_run(-1, "timed out");
+        assert!(existing_files(&target, &["DCIM".into()]).is_err());
     }
 
     #[test]
