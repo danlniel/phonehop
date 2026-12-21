@@ -1,0 +1,93 @@
+{
+  "format_version": 1,
+  "created_at": "2025-12-21T06:53:20Z",
+  "tool_version": "0.1.0",
+  "source": {
+    "serial": "FAKE01",
+    "model": "Pixel 7",
+    "manufacturer": "Google",
+    "android_release": "14",
+    "sdk": 34,
+    "abi": "arm64-v8a",
+    "root": "None"
+  },
+  "categories": [
+    {
+      "category": "photos",
+      "included": true
+    },
+    {
+      "category": "files",
+      "included": true
+    },
+    {
+      "category": "apps",
+      "included": false,
+      "reason": "not_yet_supported"
+    },
+    {
+      "category": "permissions",
+      "included": false,
+      "reason": "not_yet_supported"
+    },
+    {
+      "category": "appdata",
+      "included": false,
+      "reason": "not_yet_supported"
+    },
+    {
+      "category": "contacts",
+      "included": false,
+      "reason": "not_yet_supported"
+    },
+    {
+      "category": "messages",
+      "included": false,
+      "reason": "not_yet_supported"
+    },
+    {
+      "category": "calls",
+      "included": false,
+      "reason": "not_yet_supported"
+    },
+    {
+      "category": "calendar",
+      "included": false,
+      "reason": "not_yet_supported"
+    },
+    {
+      "category": "wifi",
+      "included": false,
+      "reason": "not_yet_supported"
+    },
+    {
+      "category": "deviceid",
+      "included": false,
+      "reason": "not_yet_supported"
+    }
+  ],
+  "parts": [
+    {
+      "path": "media/DCIM.0001.tar.zst",
+      "series": "media/DCIM",
+      "category": "photos",
+      "sha256": "55e8f413d2587138cc9eab4aa2598ef236d7a89613a3725b92d0b7f2ee9fc284",
+      "bytes": 127,
+      "entries": 3,
+      "uncompressed_bytes": 2048
+    },
+    {
+      "path": "media/Download.0001.tar.zst",
+      "series": "media/Download",
+      "category": "files",
+      "sha256": "3c16e62aa0ed19acaefe1e412306d59cfdc3974181e14c89e21ea8c308ab6eb5",
+      "bytes": 113,
+      "entries": 2,
+      "uncompressed_bytes": 4096
+    }
+  ],
+  "options": {
+    "compression_level": 3,
+    "excludes": []
+  }
+}

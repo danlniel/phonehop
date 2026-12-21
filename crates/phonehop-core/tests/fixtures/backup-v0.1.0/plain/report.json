@@ -1,0 +1,20 @@
+{
+  "job": "backup",
+  "device": "Google Pixel 7 (FAKE01)",
+  "started_at": "2026-12-21T15:13:40Z",
+  "finished_at": "2026-12-21T15:13:40Z",
+  "items": [
+    {
+      "item": "photos:DCIM",
+      "category": "photos",
+      "outcome": "done",
+      "detail": "1 files, 0.0 MB"
+    },
+    {
+      "item": "files:Download",
+      "category": "files",
+      "outcome": "done",
+      "detail": "1 files, 0.0 MB"
+    }
+  ]
+}
