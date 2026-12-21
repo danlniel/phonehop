@@ -23,7 +23,8 @@ struct State {
     free_kb: u64,
     gone_for: u32,
     stream_gone_for: u32,
-    cut_restore_after: Option<usize>,
+    cut_restore_after: std::collections::VecDeque<usize>,
+    restore_exit: Option<i32>,
     fail_next_run: Option<(i32, String)>,
     stays_gone: bool,
 }
@@ -73,7 +74,8 @@ impl FakeDevice {
                 free_kb: 50_000_000,
                 gone_for: 0,
                 stream_gone_for: 0,
-                cut_restore_after: None,
+                cut_restore_after: Default::default(),
+                restore_exit: None,
                 fail_next_run: None,
                 stays_gone: false,
             })),
@@ -160,8 +162,18 @@ impl FakeDevice {
 
     /// The next `tar -x` stream takes `bytes` bytes, then the phone drops off: tar has
     /// extracted what arrived, and a file it was writing stays behind, cut short.
+    /// Calls queue up: the second one applies to the stream after.
     pub fn cut_next_restore_after(&self, bytes: usize) {
-        self.state.lock().unwrap().cut_restore_after = Some(bytes);
+        self.state
+            .lock()
+            .unwrap()
+            .cut_restore_after
+            .push_back(bytes);
+    }
+
+    /// The next `tar -x` extracts everything, then exits with `code` (like a bad entry).
+    pub fn fail_next_restore_exit(&self, code: i32) {
+        self.state.lock().unwrap().restore_exit = Some(code);
     }
 
     /// A fake phone whose shared storage holds the files of a host folder:
@@ -491,13 +503,17 @@ impl Device for FakeDevice {
             ["tar", "-x", "-f", "-", "-C", root] => Some(root.to_string()),
             _ => None,
         };
-        let cut_at = self.state.lock().unwrap().cut_restore_after.take();
+        let (cut_at, exit) = {
+            let mut st = self.state.lock().unwrap();
+            (st.cut_restore_after.pop_front(), st.restore_exit.take())
+        };
         Ok(Box::new(FakeSink {
             dev: self.clone(),
             root,
             buf: Vec::new(),
             cut_at,
             cut: false,
+            exit,
         }))
     }
 
@@ -538,6 +554,7 @@ struct FakeSink {
     buf: Vec<u8>,
     cut_at: Option<usize>,
     cut: bool,
+    exit: Option<i32>,
 }
 
 impl Write for FakeSink {
@@ -569,7 +586,14 @@ impl SinkStream for FakeSink {
             return Err(Error::DeviceGone(self.dev.info.serial.clone()));
         }
         match &self.root {
-            Some(root) => Ok(self.dev.untar(root, self.buf)),
+            Some(root) => {
+                let mut out = self.dev.untar(root, self.buf);
+                if let Some(code) = self.exit {
+                    out.code = code;
+                    out.stderr = "tar: had errors".into();
+                }
+                Ok(out)
+            }
             None => Ok(FakeDevice::out(127, "", "fake: unknown command")),
         }
     }

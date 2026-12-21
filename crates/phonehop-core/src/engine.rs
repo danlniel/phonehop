@@ -1,5 +1,6 @@
 //! Jobs: plan → run → events → report. Faces only build jobs and render events.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -152,19 +153,25 @@ fn count_files(n: u64) -> String {
     }
 }
 
-/// A failed restore item; names the file that was being written, which may be cut short.
-fn failed_in_flight(
+/// One warning per file a broken stream may have left cut short on the phone. Pipe and adb
+/// buffers mean the cut can also be in a file written just before.
+fn cut_short(files: &BTreeSet<String>) -> impl Iterator<Item = String> + '_ {
+    files.iter().map(|p| {
+        format!(
+            "{p} may be cut short on the phone (so may a file written just before it): delete it there and run the restore again"
+        )
+    })
+}
+
+/// A failed restore item, naming the files that may be cut short.
+fn failed_with_cut(
     item: &str,
     category: CategoryId,
     e: &Error,
-    in_flight: Option<&str>,
+    cut: &BTreeSet<String>,
 ) -> ItemReport {
     let mut r = failed(item, category, e);
-    if let Some(p) = in_flight {
-        r.warnings.push(format!(
-            "{p} may be incomplete on the phone; run the restore again with --overwrite to replace it"
-        ));
-    }
+    r.warnings.extend(cut_short(cut));
     r
 }
 
@@ -529,7 +536,10 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
             bytes_total: total,
         });
         let mut retried = false;
-        let mut in_flight: Option<String> = None;
+        // Across attempts: files a broken stream was writing and no later attempt finished,
+        // and the most space any attempt took.
+        let mut cut: BTreeSet<String> = BTreeSet::new();
+        let mut charged = 0u64;
         let report = loop {
             let (mut done, mut shown) = (0u64, 0u64);
             let rules = media::RestoreRules {
@@ -564,9 +574,15 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
                     bytes_total: total,
                 });
             }
-            if s.in_flight.is_some() {
-                in_flight = s.in_flight.take();
+            charged = charged.max(s.charged);
+            let writing = s.in_flight.take();
+            for p in &s.restored {
+                if Some(p) != writing.as_ref() {
+                    cut.remove(p);
+                }
             }
+            cut.extend(writing);
+            s.warnings.extend(cut_short(&cut));
             match result {
                 Ok(()) if s.full => {
                     restored_all.extend(s.restored.iter().cloned());
@@ -586,7 +602,6 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
                 }
                 Ok(()) => {
                     restored_all.extend(s.restored.iter().cloned());
-                    budget = budget.saturating_sub(s.charged);
                     let detail = format!(
                         "{} files restored ({}), {} already there, {} kept the phone's own version",
                         s.files,
@@ -614,7 +629,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
                     if let Err(e) = dev.wait_until_back(job.reconnect_timeout) {
                         stopped = Some(e.to_string());
                         phone_gone = true;
-                        break failed_in_flight(item, category, &e, in_flight.as_deref());
+                        break failed_with_cut(item, category, &e, &cut);
                     }
                 }
                 Err(e) => {
@@ -622,10 +637,12 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
                         stopped = Some(e.to_string());
                     }
                     phone_gone |= matches!(e, Error::DeviceGone(_));
-                    break failed_in_flight(item, category, &e, in_flight.as_deref());
+                    break failed_with_cut(item, category, &e, &cut);
                 }
             }
         };
+        // Whatever an attempt wrote takes space, even when the series then failed.
+        budget = budget.saturating_sub(charged);
         sink.emit(&Event::ItemFinished {
             report: report.clone(),
         });
@@ -1030,6 +1047,42 @@ mod tests {
     }
 
     #[test]
+    fn space_used_by_a_failed_series_still_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = camera_phone(&[("f.jpg", 6_000)]);
+        src.put_file(&format!("{R}/Download/d.pdf"), &[1u8; 6_000], 1);
+        let backup = backup_of(&src, tmp.path(), None);
+        let target = FakeDevice::android(34);
+        target.put_file(&format!("{R}/DCIM/other.jpg"), b"o", 1);
+        target.set_free_kb(12);
+        // DCIM's tar writes f.jpg (8 KiB), then reports an error: that space is used all the same.
+        target.fail_next_restore_exit(1);
+        let mut j = restore_job(&target, &backup, None);
+        j.space_reserve = 0;
+        let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+        assert!(target.exists(&format!("{R}/DCIM/Camera/f.jpg")));
+        assert!(!target.exists(&format!("{R}/Download/d.pdf")), "{report:?}");
+        assert_eq!(report.exit_code(), 1);
+    }
+
+    #[test]
+    fn every_file_a_broken_stream_may_have_cut_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = camera_phone(&[("a.mp4", 20_000), ("b.mp4", 20_000)]);
+        let backup = backup_of(&src, tmp.path(), None);
+        let target = FakeDevice::android(34);
+        // First try breaks inside b.mp4; the retry breaks earlier, inside a.mp4.
+        target.cut_next_restore_after(3 * 512 + 20_480 + 512 + 8_000);
+        target.cut_next_restore_after(3 * 512 + 8_000);
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 1);
+        let w = &report.items[0].warnings;
+        for f in ["DCIM/Camera/a.mp4", "DCIM/Camera/b.mp4"] {
+            assert!(w.iter().any(|x| x.contains(f)), "{f}: {w:?}");
+        }
+    }
+
+    #[test]
     fn a_kept_phone_file_is_named_with_both_sizes() {
         let tmp = tempfile::tempdir().unwrap();
         let backup = backup_of(&source_phone(), tmp.path(), None);
@@ -1064,7 +1117,7 @@ mod tests {
             photos
                 .warnings
                 .iter()
-                .any(|w| w.contains("DCIM/Camera/v.mp4") && w.contains("--overwrite")),
+                .any(|w| w.contains("DCIM/Camera/v.mp4") && w.contains("delete it")),
             "{photos:?}"
         );
     }

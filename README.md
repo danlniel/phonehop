@@ -41,7 +41,7 @@ Scripts: `--only photos,files`, `--exclude 'Download/*.iso'`, `--password-file F
 
 A backup is a folder of standard files: tar archives compressed with zstd, encrypted with [age](https://age-encryption.org) when you set a password. `README.txt` inside every backup shows the commands to unpack it by hand, and `sha256sum -c checksums.sha256` checks it without the password.
 
-Restores never overwrite files already on the phone unless you pass `--overwrite`, keep the original dates, and refresh the gallery when done. If a restore stops part-way (the phone was unplugged, or ran out of space), free up space if needed and run the same restore again: files already there are skipped. A file that was being written when it stopped can be left cut short, and the next run keeps it as "the phone's own version" (the report lists each kept file with both sizes); run that restore again with `--overwrite` to replace it, adding `--only photos` or `--only files` to limit what is replaced.
+Restores never overwrite files already on the phone unless you pass `--overwrite`, keep the original dates, and refresh the gallery when done. If a restore stops part-way (the phone was unplugged, or ran out of space), free up space if needed and run the same restore again: files already there are skipped. A file that was being written when it stopped can be left cut short, and the next run keeps it as "the phone's own version". The report of the stopped run names such files, and every run lists each kept file with both sizes: delete a cut-short file on the phone and run the restore again. Or run it again with `--overwrite`, which replaces every file that differs from the backup (add `--only photos` or `--only files` to limit it).
 
 ## Build from source
 
