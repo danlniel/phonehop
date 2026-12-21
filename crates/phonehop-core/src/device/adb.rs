@@ -42,8 +42,17 @@ impl Adb {
         &self.path
     }
 
+    /// Every adb process starts here. The first one may start the adb server, which
+    /// outlives phonehop: keep the backup password out of its environment.
+    fn command(&self) -> Command {
+        let mut c = Command::new(&self.path);
+        c.env_remove("PHONEHOP_PASSWORD");
+        c
+    }
+
     pub fn devices(&self) -> Result<Vec<ListedDevice>> {
-        let out = Command::new(&self.path)
+        let out = self
+            .command()
             .args(["devices", "-l"])
             .output()
             .map_err(|e| Error::AdbFailed(format!("cannot run {}: {e}", self.path.display())))?;
@@ -94,7 +103,7 @@ fn drain<R: Read + Send + 'static>(mut r: R) -> JoinHandle<Vec<u8>> {
 
 impl AdbDevice {
     fn command(&self, cmd: &Cmd) -> Command {
-        let mut c = Command::new(&self.adb.path);
+        let mut c = self.adb.command();
         c.args(shell_args(
             &self.info.serial,
             &cmd.render_for(self.info.root),
@@ -325,6 +334,30 @@ mod tests {
                 "tar -c -f - -C /storage/emulated/0 'My Photos'"
             ]
         );
+    }
+
+    #[test]
+    fn adb_processes_do_not_inherit_the_backup_password() {
+        let adb = Adb::new("adb".into());
+        let dev = AdbDevice {
+            adb: adb.clone(),
+            info: DeviceInfo {
+                serial: "S1".into(),
+                model: String::new(),
+                manufacturer: String::new(),
+                android_release: String::new(),
+                sdk: 34,
+                abi: String::new(),
+                root: RootMode::None,
+            },
+        };
+        for c in [adb.command(), dev.command(&Cmd::new("id"))] {
+            assert!(
+                c.get_envs()
+                    .any(|(k, v)| k == "PHONEHOP_PASSWORD" && v.is_none()),
+                "{c:?}"
+            );
+        }
     }
 
     #[test]
