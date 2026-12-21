@@ -113,6 +113,7 @@ mod with_fake_phone {
         let dev = phonehop_core::device::fake::FakeDevice::from_dir(p.path(), 34).unwrap();
         let mut job = phonehop_core::engine::BackupJob::new(&dev, dest.path().to_path_buf());
         job.free_space = |_| Ok(u64::MAX);
+        job.journal = phonehop_core::journal::Journal::new(dest.path().join(".state"));
         let (backup, _) =
             phonehop_core::engine::run_backup(job, &mut |_: &phonehop_core::engine::Event| {})
                 .unwrap();

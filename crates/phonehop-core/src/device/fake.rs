@@ -159,6 +159,14 @@ impl FakeDevice {
         self.state.lock().unwrap().stays_gone = true;
     }
 
+    /// The phone is back (after `stay_gone` / a disconnect).
+    pub fn come_back(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.stays_gone = false;
+        st.gone_for = 0;
+        st.stream_gone_for = 0;
+    }
+
     /// The next short command fails with this exit code and stderr, and prints nothing.
     pub fn fail_next_run(&self, code: i32, stderr: &str) {
         self.state.lock().unwrap().fail_next_run = Some((code, stderr.into()));

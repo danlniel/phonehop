@@ -88,9 +88,11 @@ fn v010_manifest_reads() {
 fn v010_backups_restore() {
     for (name, pw) in [("plain", None), ("encrypted", Some(PASSWORD))] {
         let target = FakeDevice::android(36).with_serial("COMPAT");
+        let state = tempfile::tempdir().unwrap();
         let mut j = RestoreJob::new(&target, fixtures().join(name));
         j.password = pw.map(Password::new);
         j.reconnect_timeout = Duration::from_millis(10);
+        j.journal = phonehop_core::journal::Journal::new(state.path());
         let report = run_restore(j, &mut |_: &Event| {}).unwrap();
         assert_eq!(report.exit_code(), 0, "{name}: {report:?}");
         assert_eq!(

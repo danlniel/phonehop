@@ -126,6 +126,9 @@ impl EventSink for TextProgress {
                 }
             }
             Event::Progress { .. } => {}
+            Event::Notice { message } => {
+                let _ = writeln!(err, "  note: {message}");
+            }
             Event::Waiting { reason } => {
                 let _ = writeln!(err, "\n  {reason}");
             }

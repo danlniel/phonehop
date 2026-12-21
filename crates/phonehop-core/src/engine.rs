@@ -1,6 +1,6 @@
 //! Jobs: plan → run → events → report. Faces only build jobs and render events.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,6 +17,7 @@ use crate::format::header::FORMAT_VERSION;
 use crate::format::manifest::{BackupOptions, CategoryRecord, Manifest};
 use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSeriesWriter};
 use crate::format::{BackupDir, PartInfo, Password};
+use crate::journal::{self, Change, Journal, RestoreLog};
 use crate::time::{now_secs, utc_iso};
 use crate::{Error, Result};
 
@@ -95,6 +96,10 @@ pub enum Event {
     },
     Waiting {
         reason: String,
+    },
+    /// Something the user should know that is not an item, e.g. an undone earlier change.
+    Notice {
+        message: String,
     },
     ItemFinished {
         report: ItemReport,
@@ -252,6 +257,7 @@ pub struct BackupJob<'a> {
     pub now: u64,
     pub reconnect_timeout: Duration,
     pub free_space: fn(&Path) -> Result<u64>,
+    pub journal: Journal,
 }
 
 impl<'a> BackupJob<'a> {
@@ -268,6 +274,7 @@ impl<'a> BackupJob<'a> {
             now: now_secs(),
             reconnect_timeout: RECONNECT_TIMEOUT,
             free_space: disk_free,
+            journal: Journal::in_state_dir(),
         }
     }
 }
@@ -280,6 +287,9 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
     let dev = job.device;
     let info = dev.info().clone();
     let started_at = utc_iso(now_secs());
+    for message in journal::recover(dev, &job.journal)? {
+        sink.emit(&Event::Notice { message });
+    }
     let states = backup_states(&info, job.password.is_some());
     let (selected, mut items) = select(&states, job.only.as_deref());
     if selected.is_empty() {
@@ -455,6 +465,7 @@ pub struct RestoreJob<'a> {
     pub conflict: Conflict,
     pub reconnect_timeout: Duration,
     pub space_reserve: u64,
+    pub journal: Journal,
 }
 
 impl<'a> RestoreJob<'a> {
@@ -467,6 +478,7 @@ impl<'a> RestoreJob<'a> {
             conflict: Conflict::KeepPhone,
             reconnect_timeout: RECONNECT_TIMEOUT,
             space_reserve: RESTORE_RESERVE_BYTES,
+            journal: Journal::in_state_dir(),
         }
     }
 }
@@ -475,6 +487,9 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     let dev = job.device;
     let info = dev.info().clone();
     let started_at = utc_iso(now_secs());
+    for message in journal::recover(dev, &job.journal)? {
+        sink.emit(&Event::Notice { message });
+    }
     let dir = BackupDir::open(&job.backup, job.password.clone())?;
     let manifest: Manifest = dir.read_json("manifest.json")?;
     let facts = manifest.facts(dir.header().encrypted);
@@ -499,6 +514,28 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         .collect();
     // What the phone already has in these folders: identical files are skipped, others kept.
     let existing = media::existing_files(dev, &tops)?;
+    // Files an interrupted earlier restore of this backup was writing are ours to replace.
+    let backup_id = format!("{}|{}", manifest.created_at, manifest.source.serial);
+    let mut replace: HashSet<String> = HashSet::new();
+    let mut earlier: Vec<(u64, String)> = Vec::new();
+    for e in job.journal.pending(&info.serial)? {
+        if let Change::RestoreFiles { backup, log } = &e.change {
+            if *backup == backup_id {
+                for p in journal::read_log(&job.journal.log_path(log))? {
+                    replace.insert(p.to_lowercase());
+                }
+                earlier.push((e.id, log.clone()));
+            }
+        }
+    }
+    if !replace.is_empty() {
+        sink.emit(&Event::Notice {
+            message: format!(
+                "An earlier restore of this backup was cut short; {} file(s) it was writing are replaced if they differ.",
+                replace.len()
+            ),
+        });
+    }
     let df = Cmd::new("df").args(["-k", STORAGE_ROOT]);
     let free = parse_df_available_kb(&dev.run(&df)?.check(&df)?.text())? * 1024;
     // The backup's total is what gets written only when the phone has none of these files;
@@ -516,6 +553,16 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         .zip(&tops)
         .map(|((_, p), t)| format!("{}:{t}", p[0].category.id()))
         .collect();
+    // Recorded only once the restore really starts: a refused one leaves nothing to finish.
+    let log_name = format!("restore-{}-{}.log", now_secs(), std::process::id());
+    let mut restore_log = RestoreLog::create(&job.journal.log_path(&log_name))?;
+    let log_id = job.journal.record(
+        &info.serial,
+        Change::RestoreFiles {
+            backup: backup_id,
+            log: log_name.clone(),
+        },
+    )?;
     sink.emit(&Event::Started {
         job: "restore".into(),
         device: device_label(&info),
@@ -551,6 +598,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
                 existing: &existing,
                 conflict: job.conflict,
                 budget,
+                replace: &replace,
             };
             let mut s = media::RestoreStats::default();
             let result = media::restore_series(
@@ -571,6 +619,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
                         });
                     }
                 },
+                &mut |p| restore_log.append(p),
             );
             if done > shown {
                 sink.emit(&Event::Progress {
@@ -673,6 +722,14 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         items.push(r);
     }
 
+    // Every series ran to its end: nothing is left cut short, by this run or earlier ones.
+    if stopped.is_none() && !phone_gone {
+        for (id, log) in earlier.into_iter().chain([(log_id, log_name)]) {
+            let _ = std::fs::remove_file(job.journal.log_path(&log));
+            job.journal.clear(id)?;
+        }
+    }
+
     let report = Report {
         job: "restore".into(),
         device: device_label(&info),
@@ -710,6 +767,7 @@ mod tests {
         j.free_space = |_| Ok(u64::MAX);
         j.reconnect_timeout = Duration::from_millis(10);
         j.now = 1_577_934_245;
+        j.journal = crate::journal::Journal::new(dest.join(".state"));
         j
     }
 
@@ -859,6 +917,7 @@ mod tests {
         let mut j = RestoreJob::new(dev, backup.to_path_buf());
         j.password = pw.map(Password::new);
         j.reconnect_timeout = Duration::from_millis(10);
+        j.journal = crate::journal::Journal::new(backup.parent().unwrap().join(".state"));
         j
     }
 
@@ -1179,5 +1238,98 @@ mod tests {
         assert!(!sel.contains(&CategoryId::DeviceId) && sel.contains(&CategoryId::Apps));
         let (sel, _) = select(&states, Some(&[CategoryId::DeviceId]));
         assert_eq!(sel, vec![CategoryId::DeviceId]);
+    }
+
+    #[test]
+    fn a_restore_cut_short_is_finished_by_the_next_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = camera_phone(&[("v.mp4", 20_000)]);
+        let backup = backup_of(&src, tmp.path(), None);
+        let target = FakeDevice::android(34);
+        target.cut_next_restore_after(3 * 512 + 8_000);
+        target.stay_gone();
+        let first = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(first.exit_code(), 1);
+        assert!(
+            target
+                .file(&format!("{R}/DCIM/Camera/v.mp4"))
+                .unwrap()
+                .0
+                .len()
+                < 20_000
+        );
+
+        target.come_back();
+        let mut notes = Vec::new();
+        let second = run_restore(restore_job(&target, &backup, None), &mut |e: &Event| {
+            if let Event::Notice { message } = e {
+                notes.push(message.clone());
+            }
+        })
+        .unwrap();
+        assert_eq!(second.exit_code(), 0, "{second:?}");
+        assert_eq!(
+            target
+                .file(&format!("{R}/DCIM/Camera/v.mp4"))
+                .unwrap()
+                .0
+                .len(),
+            20_000
+        );
+        assert!(notes.iter().any(|n| n.contains("cut short")), "{notes:?}");
+        let j = crate::journal::Journal::new(backup.parent().unwrap().join(".state"));
+        assert!(j.pending(&target.info().serial).unwrap().is_empty());
+        let logs = std::fs::read_dir(j.dir()).unwrap().filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".log")
+        });
+        assert_eq!(logs.count(), 0, "finished logs are deleted");
+    }
+
+    #[test]
+    fn a_restore_that_cannot_start_leaves_nothing_to_finish() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = backup_of(&source_phone(), tmp.path(), None);
+        let full = FakeDevice::android(34);
+        full.set_free_kb(1);
+        assert!(matches!(
+            run_restore(restore_job(&full, &backup, None), &mut |_: &Event| {}),
+            Err(Error::NoSpace { .. })
+        ));
+        let j = crate::journal::Journal::new(backup.parent().unwrap().join(".state"));
+        assert!(j.pending(&full.info().serial).unwrap().is_empty());
+    }
+
+    #[test]
+    fn jobs_undo_what_an_earlier_run_left_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = source_phone();
+        dev.set_setting("global", "verifier_verify_adb_installs", "0");
+        let j = crate::journal::Journal::new(tmp.path().join(".state"));
+        j.record(
+            &dev.info().serial,
+            crate::journal::Change::Setting {
+                namespace: "global".into(),
+                key: "verifier_verify_adb_installs".into(),
+                old: Some("1".into()),
+            },
+        )
+        .unwrap();
+        let mut notes = 0;
+        run_backup(job(&dev, tmp.path()), &mut |e: &Event| {
+            if matches!(e, Event::Notice { .. }) {
+                notes += 1;
+            }
+        })
+        .unwrap();
+        assert_eq!(notes, 1);
+        assert_eq!(
+            dev.setting("global", "verifier_verify_adb_installs")
+                .as_deref(),
+            Some("1")
+        );
     }
 }
