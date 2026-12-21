@@ -8,6 +8,7 @@ use crate::{Error, Result};
 
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
+pub mod parse;
 
 pub const STORAGE_ROOT: &str = "/storage/emulated/0";
 
