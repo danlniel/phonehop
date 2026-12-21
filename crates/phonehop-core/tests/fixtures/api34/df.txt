@@ -1,0 +1,2 @@
+Filesystem     1K-blocks   Used Available Use% Mounted on
+/dev/fuse        6082144 709744   5230188  12% /storage/emulated

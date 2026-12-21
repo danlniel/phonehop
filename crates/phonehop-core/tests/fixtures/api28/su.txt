@@ -1,0 +1,2 @@
+su: invalid uid/gid '-c'
+PH_EXIT=1

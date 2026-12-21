@@ -1,0 +1,2 @@
+Filesystem     1K-blocks   Used Available Use% Mounted on
+/data/media      6094400 110916   5841272   2% /storage/emulated

@@ -1,0 +1,410 @@
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use super::parse::{ListedDevice, info_from_props, is_root_id, parse_devices_l, parse_getprop};
+use super::{CmdOutput, Device, DeviceInfo, SinkStream, SourceStream};
+use crate::cmd::{Cmd, RootMode};
+use crate::{Error, Result};
+
+#[derive(Debug, Clone)]
+pub struct Adb {
+    path: PathBuf,
+}
+
+pub fn shell_args(serial: &str, remote: &str) -> Vec<String> {
+    vec![
+        "-s".into(),
+        serial.into(),
+        "shell".into(),
+        "-T".into(),
+        remote.into(),
+    ]
+}
+
+pub fn classify_failure(serial: &str, stderr: &str) -> Option<Error> {
+    let s = stderr.to_ascii_lowercase();
+    let gone = (s.contains("device '") && s.contains("not found"))
+        || s.contains("no devices/emulators found")
+        || s.contains("device offline")
+        || s.trim() == "error: closed";
+    gone.then(|| Error::DeviceGone(serial.to_string()))
+}
+
+impl Adb {
+    pub fn new(path: PathBuf) -> Self {
+        Adb { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Every adb process starts here. The first one may start the adb server, which
+    /// outlives phonehop: keep the backup password out of its environment.
+    fn command(&self) -> Command {
+        let mut c = Command::new(&self.path);
+        c.env_remove("PHONEHOP_PASSWORD");
+        c
+    }
+
+    pub fn devices(&self) -> Result<Vec<ListedDevice>> {
+        let out = self
+            .command()
+            .args(["devices", "-l"])
+            .output()
+            .map_err(|e| Error::AdbFailed(format!("cannot run {}: {e}", self.path.display())))?;
+        if !out.status.success() {
+            return Err(Error::AdbFailed(
+                String::from_utf8_lossy(&out.stderr).into(),
+            ));
+        }
+        Ok(parse_devices_l(
+            &String::from_utf8_lossy(&out.stdout).replace('\r', ""),
+        ))
+    }
+
+    pub fn open(&self, serial: &str) -> Result<AdbDevice> {
+        let mut dev = AdbDevice {
+            adb: self.clone(),
+            info: DeviceInfo {
+                serial: serial.into(),
+                model: String::new(),
+                manufacturer: String::new(),
+                android_release: String::new(),
+                sdk: 0,
+                abi: String::new(),
+                root: RootMode::None,
+            },
+        };
+        let cmd = Cmd::new("getprop");
+        let props = parse_getprop(&dev.run(&cmd)?.check(&cmd)?.text());
+        let root = dev.detect_root();
+        dev.info = info_from_props(serial, &props, root)?;
+        Ok(dev)
+    }
+}
+
+#[derive(Debug)]
+pub struct AdbDevice {
+    adb: Adb,
+    info: DeviceInfo,
+}
+
+fn drain<R: Read + Send + 'static>(mut r: R) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = r.read_to_end(&mut buf);
+        buf
+    })
+}
+
+impl AdbDevice {
+    fn command(&self, cmd: &Cmd) -> Command {
+        let mut c = self.adb.command();
+        c.args(shell_args(
+            &self.info.serial,
+            &cmd.render_for(self.info.root),
+        ));
+        c
+    }
+
+    fn spawn(&self, cmd: &Cmd, stdin: Stdio) -> Result<Child> {
+        self.command(cmd)
+            .stdin(stdin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| Error::AdbFailed(e.to_string()))
+    }
+
+    fn finish_child(
+        &self,
+        mut child: Child,
+        stdout: Vec<u8>,
+        stderr: JoinHandle<Vec<u8>>,
+    ) -> Result<CmdOutput> {
+        let status = child.wait()?;
+        let stderr = String::from_utf8_lossy(&stderr.join().unwrap_or_default()).to_string();
+        let code = status.code().unwrap_or(-1);
+        if code != 0 {
+            if let Some(e) = classify_failure(&self.info.serial, &stderr) {
+                return Err(e);
+            }
+        }
+        Ok(CmdOutput {
+            code,
+            stdout,
+            stderr,
+        })
+    }
+
+    fn run_with_timeout(&self, cmd: &Cmd, timeout: Duration) -> Result<CmdOutput> {
+        let mut child = self.spawn(cmd, Stdio::null())?;
+        let out = drain(child.stdout.take().unwrap());
+        let err = drain(child.stderr.take().unwrap());
+        let deadline = Instant::now() + timeout;
+        while child.try_wait()?.is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(CmdOutput {
+                    code: -1,
+                    stdout: Vec::new(),
+                    stderr: "timed out".into(),
+                });
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let stdout = out.join().unwrap_or_default();
+        self.finish_child(child, stdout, err)
+    }
+
+    fn detect_root(&self) -> RootMode {
+        if let Ok(o) = self.run(&Cmd::new("id")) {
+            if is_root_id(&o.text()) {
+                return RootMode::Adbd;
+            }
+        }
+        match self.run_with_timeout(&Cmd::new("su").args(["-c", "id"]), Duration::from_secs(15)) {
+            Ok(o) if is_root_id(&o.text()) => RootMode::Su,
+            _ => RootMode::None,
+        }
+    }
+}
+
+impl Device for AdbDevice {
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    fn run(&self, cmd: &Cmd) -> Result<CmdOutput> {
+        self.run_with_timeout(cmd, Duration::from_secs(600))
+    }
+
+    fn read_stream(&self, cmd: &Cmd) -> Result<Box<dyn SourceStream>> {
+        let mut child = self.spawn(cmd, Stdio::null())?;
+        let stdout = child.stdout.take().unwrap();
+        let stderr = drain(child.stderr.take().unwrap());
+        Ok(Box::new(AdbSource {
+            serial: self.info.serial.clone(),
+            child,
+            stdout,
+            stderr,
+        }))
+    }
+
+    fn write_stream(&self, cmd: &Cmd) -> Result<Box<dyn SinkStream>> {
+        let mut child = self.spawn(cmd, Stdio::piped())?;
+        let stdin = child.stdin.take().unwrap();
+        let stdout = drain(child.stdout.take().unwrap());
+        let stderr = drain(child.stderr.take().unwrap());
+        Ok(Box::new(AdbSink {
+            serial: self.info.serial.clone(),
+            child,
+            stdin: Some(stdin),
+            stdout,
+            stderr,
+        }))
+    }
+
+    fn wait_until_back(&self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Ok(list) = self.adb.devices() {
+                if list
+                    .iter()
+                    .any(|d| d.serial == self.info.serial && d.state == "device")
+                {
+                    return Ok(());
+                }
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        Err(Error::DeviceGone(self.info.serial.clone()))
+    }
+}
+
+struct AdbSource {
+    serial: String,
+    child: Child,
+    stdout: ChildStdout,
+    stderr: JoinHandle<Vec<u8>>,
+}
+
+impl Read for AdbSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stdout.read(buf)
+    }
+}
+
+impl SourceStream for AdbSource {
+    fn finish(self: Box<Self>) -> Result<CmdOutput> {
+        let AdbSource {
+            serial,
+            mut child,
+            stdout,
+            stderr,
+        } = *self;
+        drop(stdout);
+        let status = child.wait()?;
+        let stderr = String::from_utf8_lossy(&stderr.join().unwrap_or_default()).to_string();
+        let code = status.code().unwrap_or(-1);
+        if code != 0 {
+            if let Some(e) = classify_failure(&serial, &stderr) {
+                return Err(e);
+            }
+        }
+        Ok(CmdOutput {
+            code,
+            stdout: Vec::new(),
+            stderr,
+        })
+    }
+}
+
+struct AdbSink {
+    serial: String,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: JoinHandle<Vec<u8>>,
+    stderr: JoinHandle<Vec<u8>>,
+}
+
+impl Write for AdbSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stdin
+            .as_mut()
+            .expect("stdin open until finish")
+            .write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stdin
+            .as_mut()
+            .expect("stdin open until finish")
+            .flush()
+    }
+}
+
+impl SinkStream for AdbSink {
+    fn finish(self: Box<Self>) -> Result<CmdOutput> {
+        let AdbSink {
+            serial,
+            mut child,
+            stdin,
+            stdout,
+            stderr,
+        } = *self;
+        drop(stdin);
+        let status = child.wait()?;
+        let stdout = stdout.join().unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&stderr.join().unwrap_or_default()).to_string();
+        let code = status.code().unwrap_or(-1);
+        if code != 0 {
+            if let Some(e) = classify_failure(&serial, &stderr) {
+                return Err(e);
+            }
+        }
+        Ok(CmdOutput {
+            code,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_shell_args_with_serial_and_no_pty() {
+        assert_eq!(
+            shell_args(
+                "emulator-5554",
+                "tar -c -f - -C /storage/emulated/0 'My Photos'"
+            ),
+            vec![
+                "-s",
+                "emulator-5554",
+                "shell",
+                "-T",
+                "tar -c -f - -C /storage/emulated/0 'My Photos'"
+            ]
+        );
+    }
+
+    #[test]
+    fn adb_processes_do_not_inherit_the_backup_password() {
+        let adb = Adb::new("adb".into());
+        let dev = AdbDevice {
+            adb: adb.clone(),
+            info: DeviceInfo {
+                serial: "S1".into(),
+                model: String::new(),
+                manufacturer: String::new(),
+                android_release: String::new(),
+                sdk: 34,
+                abi: String::new(),
+                root: RootMode::None,
+            },
+        };
+        for c in [adb.command(), dev.command(&Cmd::new("id"))] {
+            assert!(
+                c.get_envs()
+                    .any(|(k, v)| k == "PHONEHOP_PASSWORD" && v.is_none()),
+                "{c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classifies_disconnects() {
+        for msg in [
+            "error: device 'ABC' not found",
+            "adb: no devices/emulators found",
+            "error: device offline",
+            "error: closed",
+        ] {
+            assert!(
+                matches!(classify_failure("ABC", msg), Some(Error::DeviceGone(s)) if s == "ABC"),
+                "{msg}"
+            );
+        }
+        assert!(classify_failure("ABC", "tar: DCIM: No such file or directory").is_none());
+    }
+
+    /// Runs only with a phone or emulator: PHONEHOP_TEST_SERIAL=emulator-5554 cargo test -p phonehop-core real_device
+    #[test]
+    fn real_device_probe_and_stream() {
+        let Ok(serial) = std::env::var("PHONEHOP_TEST_SERIAL") else {
+            return;
+        };
+        let adb = Adb::new(
+            std::env::var("PHONEHOP_ADB")
+                .unwrap_or_else(|_| "adb".into())
+                .into(),
+        );
+        let dev = adb.open(&serial).unwrap();
+        assert!(dev.info().sdk >= 28);
+        let mut s = dev
+            .read_stream(&Cmd::new("tar").args([
+                "-c",
+                "-f",
+                "-",
+                "-C",
+                "/storage/emulated/0",
+                "Download",
+            ]))
+            .unwrap();
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut s, &mut buf).unwrap();
+        assert_eq!(s.finish().unwrap().code, 0);
+        assert!(
+            buf.len() >= 1024,
+            "a tar stream is at least two 512-byte blocks"
+        );
+    }
+}

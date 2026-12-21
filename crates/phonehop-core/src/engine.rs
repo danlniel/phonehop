@@ -1,0 +1,1163 @@
+//! Jobs: plan → run → events → report. Faces only build jobs and render events.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::capability::{
+    Availability, CategoryId, CategoryState, Reason, backup_states, restore_states,
+};
+use crate::category::media::{self, Conflict, TopEntry};
+use crate::cmd::Cmd;
+use crate::device::parse::parse_df_available_kb;
+use crate::device::{Device, DeviceInfo, STORAGE_ROOT};
+use crate::format::header::FORMAT_VERSION;
+use crate::format::manifest::{BackupOptions, CategoryRecord, Manifest};
+use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSeriesWriter};
+use crate::format::{BackupDir, PartInfo, Password};
+use crate::time::{now_secs, utc_iso};
+use crate::{Error, Result};
+
+pub const RECONNECT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Progress events go out once per this many bytes: about 10 000 for a 10 GB job, not one
+/// per read (`--json` prints every event).
+pub const PROGRESS_STEP: u64 = 1024 * 1024;
+
+/// Space a restore leaves free on the phone: Android slows down and apps fail when storage
+/// is nearly full, and folders and file system overhead are not counted per file.
+pub const RESTORE_RESERVE_BYTES: u64 = 100 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum Outcome {
+    Done { detail: String },
+    Skipped { reason: String },
+    Failed { error: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemReport {
+    pub item: String,
+    pub category: CategoryId,
+    #[serde(flatten)]
+    pub outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    pub job: String,
+    pub device: String,
+    pub started_at: String,
+    pub finished_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
+    pub items: Vec<ItemReport>,
+}
+
+impl Report {
+    pub fn exit_code(&self) -> i32 {
+        if self.stopped.is_some() {
+            1
+        } else if self
+            .items
+            .iter()
+            .any(|i| matches!(i.outcome, Outcome::Failed { .. }))
+        {
+            2
+        } else {
+            0
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    Started {
+        job: String,
+        device: String,
+        items: Vec<String>,
+        total_bytes: u64,
+    },
+    ItemStarted {
+        item: String,
+        bytes_total: u64,
+    },
+    Progress {
+        item: String,
+        bytes_done: u64,
+        bytes_total: u64,
+    },
+    Waiting {
+        reason: String,
+    },
+    ItemFinished {
+        report: ItemReport,
+    },
+    Finished {
+        report: Report,
+        backup: Option<String>,
+    },
+}
+
+pub trait EventSink {
+    fn emit(&mut self, e: &Event);
+}
+
+impl<F: FnMut(&Event)> EventSink for F {
+    fn emit(&mut self, e: &Event) {
+        self(e)
+    }
+}
+
+pub fn disk_free(path: &Path) -> Result<u64> {
+    Ok(fs4::available_space(path)?)
+}
+
+pub(crate) fn is_fatal(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::WrongPassword | Error::NoSpace { .. } | Error::DeviceGone(_)
+    ) || matches!(e, Error::Io(io) if io.kind() == std::io::ErrorKind::StorageFull)
+}
+
+pub(crate) fn mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+}
+
+pub(crate) fn device_label(info: &DeviceInfo) -> String {
+    format!("{} ({})", info.display_name(), info.serial)
+}
+
+pub(crate) fn failed(item: &str, category: CategoryId, e: &Error) -> ItemReport {
+    ItemReport {
+        item: item.into(),
+        category,
+        outcome: Outcome::Failed {
+            error: e.to_string(),
+        },
+        warnings: vec![],
+    }
+}
+
+fn count_files(n: u64) -> String {
+    if n == 1 {
+        "1 file".into()
+    } else {
+        format!("{n} files")
+    }
+}
+
+/// One warning per file a broken stream may have left cut short on the phone. Pipe and adb
+/// buffers mean the cut can also be in a file written just before.
+fn cut_short(files: &BTreeSet<String>) -> impl Iterator<Item = String> + '_ {
+    files.iter().map(|p| {
+        format!(
+            "{p} may be cut short on the phone (so may a file written just before it): delete it there and run the restore again"
+        )
+    })
+}
+
+/// A failed restore item, naming the files that may be cut short.
+fn failed_with_cut(
+    item: &str,
+    category: CategoryId,
+    e: &Error,
+    cut: &BTreeSet<String>,
+) -> ItemReport {
+    let mut r = failed(item, category, e);
+    r.warnings.extend(cut_short(cut));
+    r
+}
+
+pub(crate) fn not_reached(item: &str, category: CategoryId) -> ItemReport {
+    ItemReport {
+        item: item.into(),
+        category,
+        outcome: Outcome::Skipped {
+            reason: "the job stopped before this item".into(),
+        },
+        warnings: vec![],
+    }
+}
+
+/// Requested categories split into runnable ones and skipped items (with reasons).
+/// `only = None` means every category that is not "coming later" and not missing from the backup.
+pub fn select(
+    states: &[CategoryState],
+    only: Option<&[CategoryId]>,
+) -> (Vec<CategoryId>, Vec<ItemReport>) {
+    let requested: Vec<CategoryId> = match only {
+        Some(v) => v.to_vec(),
+        None => states
+            .iter()
+            .filter(|s| {
+                !matches!(
+                    s.availability,
+                    Availability::Locked(Reason::NotYetSupported) | Availability::NotInBackup(_)
+                )
+            })
+            .map(|s| s.category)
+            .collect(),
+    };
+    let mut selected = Vec::new();
+    let mut skipped = Vec::new();
+    for c in requested {
+        let a = states
+            .iter()
+            .find(|s| s.category == c)
+            .map(|s| s.availability)
+            .unwrap_or(Availability::Available);
+        match a.reason() {
+            None => selected.push(c),
+            Some(r) => skipped.push(ItemReport {
+                item: c.id().into(),
+                category: c,
+                outcome: Outcome::Skipped {
+                    reason: r.message().into(),
+                },
+                warnings: vec![],
+            }),
+        }
+    }
+    (selected, skipped)
+}
+
+pub(crate) fn nothing_to_do(verb: &str, skipped: &[ItemReport]) -> Error {
+    let why: Vec<String> = skipped
+        .iter()
+        .map(|i| match &i.outcome {
+            Outcome::Skipped { reason } => format!("{}: {reason}", i.item),
+            _ => i.item.clone(),
+        })
+        .collect();
+    Error::Usage(format!("Nothing to {verb}. {}", why.join("; ")))
+}
+
+pub struct BackupJob<'a> {
+    pub device: &'a dyn Device,
+    pub dest_parent: PathBuf,
+    pub only: Option<Vec<CategoryId>>,
+    pub excludes: Vec<String>,
+    pub level: i32,
+    pub password: Option<Password>,
+    pub split_bytes: u64,
+    pub work_factor: Option<u8>,
+    pub now: u64,
+    pub reconnect_timeout: Duration,
+    pub free_space: fn(&Path) -> Result<u64>,
+}
+
+impl<'a> BackupJob<'a> {
+    pub fn new(device: &'a dyn Device, dest_parent: PathBuf) -> Self {
+        BackupJob {
+            device,
+            dest_parent,
+            only: None,
+            excludes: Vec::new(),
+            level: 3,
+            password: None,
+            split_bytes: DEFAULT_SPLIT_BYTES,
+            work_factor: None,
+            now: now_secs(),
+            reconnect_timeout: RECONNECT_TIMEOUT,
+            free_space: disk_free,
+        }
+    }
+}
+
+fn item_name(top: &TopEntry) -> String {
+    format!("{}:{}", top.category.id(), top.name)
+}
+
+pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathBuf, Report)> {
+    let dev = job.device;
+    let info = dev.info().clone();
+    let started_at = utc_iso(now_secs());
+    let states = backup_states(&info);
+    let (selected, mut items) = select(&states, job.only.as_deref());
+    if selected.is_empty() {
+        return Err(nothing_to_do("back up", &items));
+    }
+    let tops: Vec<TopEntry> = media::scan(dev)?
+        .into_iter()
+        .filter(|t| selected.contains(&t.category))
+        .collect();
+    let total: u64 = tops.iter().map(|t| t.bytes).sum();
+    std::fs::create_dir_all(&job.dest_parent)?;
+    let free = (job.free_space)(&job.dest_parent)?;
+    if free < total {
+        return Err(Error::NoSpace {
+            needed: total,
+            available: free,
+        });
+    }
+    let mut dir = BackupDir::create(&job.dest_parent, &info, job.now, job.password.clone())?;
+    if let Some(wf) = job.work_factor {
+        dir = dir.with_work_factor(wf);
+    }
+    sink.emit(&Event::Started {
+        job: "backup".into(),
+        device: device_label(&info),
+        items: tops.iter().map(item_name).collect(),
+        total_bytes: total,
+    });
+    for it in &items {
+        sink.emit(&Event::ItemFinished { report: it.clone() });
+    }
+
+    let mut parts: Vec<PartInfo> = Vec::new();
+    let mut stopped: Option<String> = None;
+    for top in &tops {
+        let item = item_name(top);
+        if stopped.is_some() {
+            items.push(not_reached(&item, top.category));
+            continue;
+        }
+        sink.emit(&Event::ItemStarted {
+            item: item.clone(),
+            bytes_total: top.bytes,
+        });
+        let series = format!("media/{}", top.name);
+        let mut retried = false;
+        let report = loop {
+            let mut writer = PartSeriesWriter::new(dir.part_spec(
+                &series,
+                top.category,
+                job.level,
+                job.split_bytes,
+            ));
+            let (mut done, mut shown) = (0u64, 0u64);
+            let result = media::backup_series(dev, top, &mut writer, &job.excludes, &mut |n| {
+                done += n;
+                if done - shown >= PROGRESS_STEP {
+                    shown = done;
+                    sink.emit(&Event::Progress {
+                        item: item.clone(),
+                        bytes_done: done,
+                        bytes_total: top.bytes,
+                    });
+                }
+            });
+            if done > shown {
+                sink.emit(&Event::Progress {
+                    item: item.clone(),
+                    bytes_done: done,
+                    bytes_total: top.bytes,
+                });
+            }
+            match result {
+                Ok(stats) => match writer.finish() {
+                    Ok(p) => {
+                        parts.extend(p);
+                        let mut detail = format!("{} files, {}", stats.files, mb(stats.bytes));
+                        if stats.excluded > 0 {
+                            detail.push_str(&format!(
+                                ", {} skipped by exclude rules",
+                                stats.excluded
+                            ));
+                        }
+                        break ItemReport {
+                            item: item.clone(),
+                            category: top.category,
+                            outcome: Outcome::Done { detail },
+                            warnings: stats.warnings,
+                        };
+                    }
+                    Err(e) => {
+                        if is_fatal(&e) {
+                            stopped = Some(e.to_string());
+                        }
+                        break failed(&item, top.category, &e);
+                    }
+                },
+                Err(Error::DeviceGone(serial)) if !retried => {
+                    writer.abort();
+                    retried = true;
+                    sink.emit(&Event::Waiting {
+                        reason: format!(
+                            "Phone {serial} disconnected. Plug it back in; waiting up to {} seconds.",
+                            job.reconnect_timeout.as_secs()
+                        ),
+                    });
+                    if let Err(e) = dev.wait_until_back(job.reconnect_timeout) {
+                        stopped = Some(e.to_string());
+                        break failed(&item, top.category, &e);
+                    }
+                }
+                Err(e) => {
+                    writer.abort();
+                    if is_fatal(&e) {
+                        stopped = Some(e.to_string());
+                    }
+                    break failed(&item, top.category, &e);
+                }
+            }
+        };
+        sink.emit(&Event::ItemFinished {
+            report: report.clone(),
+        });
+        items.push(report);
+    }
+
+    let categories = states
+        .iter()
+        .map(|s| CategoryRecord {
+            category: s.category,
+            included: selected.contains(&s.category),
+            reason: s.availability.reason(),
+        })
+        .collect();
+    let manifest = Manifest {
+        format_version: FORMAT_VERSION,
+        created_at: utc_iso(job.now),
+        tool_version: crate::VERSION.into(),
+        source: info.clone(),
+        categories,
+        parts: parts.clone(),
+        options: BackupOptions {
+            compression_level: job.level,
+            excludes: job.excludes.clone(),
+        },
+    };
+    dir.write_json("manifest.json", &manifest)?;
+    dir.write_checksums(&parts)?;
+    let report = Report {
+        job: "backup".into(),
+        device: device_label(&info),
+        started_at,
+        finished_at: utc_iso(now_secs()),
+        stopped,
+        items,
+    };
+    dir.write_json("report.json", &report)?;
+    sink.emit(&Event::Finished {
+        report: report.clone(),
+        backup: Some(dir.root().display().to_string()),
+    });
+    Ok((dir.root().to_path_buf(), report))
+}
+
+pub struct RestoreJob<'a> {
+    pub device: &'a dyn Device,
+    pub backup: PathBuf,
+    pub password: Option<Password>,
+    pub only: Option<Vec<CategoryId>>,
+    pub conflict: Conflict,
+    pub reconnect_timeout: Duration,
+    pub space_reserve: u64,
+}
+
+impl<'a> RestoreJob<'a> {
+    pub fn new(device: &'a dyn Device, backup: PathBuf) -> Self {
+        RestoreJob {
+            device,
+            backup,
+            password: None,
+            only: None,
+            conflict: Conflict::KeepPhone,
+            reconnect_timeout: RECONNECT_TIMEOUT,
+            space_reserve: RESTORE_RESERVE_BYTES,
+        }
+    }
+}
+
+pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Report> {
+    let dev = job.device;
+    let info = dev.info().clone();
+    let started_at = utc_iso(now_secs());
+    let dir = BackupDir::open(&job.backup, job.password.clone())?;
+    let manifest: Manifest = dir.read_json("manifest.json")?;
+    let states = restore_states(&manifest.contents(), manifest.made_with_root(), &info);
+    let (selected, mut items) = select(&states, job.only.as_deref());
+    let series: Vec<(String, Vec<PartInfo>)> = manifest
+        .series()
+        .into_iter()
+        .filter(|(_, parts)| selected.contains(&parts[0].category))
+        .collect();
+    if series.is_empty() {
+        return Err(nothing_to_do("restore", &items));
+    }
+    let needed: u64 = series
+        .iter()
+        .flat_map(|(_, p)| p)
+        .map(|p| p.uncompressed_bytes)
+        .sum();
+    let tops: Vec<String> = series
+        .iter()
+        .map(|(s, _)| s.strip_prefix("media/").unwrap_or(s).to_string())
+        .collect();
+    // What the phone already has in these folders: identical files are skipped, others kept.
+    let existing = media::existing_files(dev, &tops)?;
+    let df = Cmd::new("df").args(["-k", STORAGE_ROOT]);
+    let free = parse_df_available_kb(&dev.run(&df)?.check(&df)?.text())? * 1024;
+    // The backup's total is what gets written only when the phone has none of these files;
+    // otherwise the guard in the stream decides, file by file.
+    let up_front = needed.saturating_add(job.space_reserve);
+    if existing.is_empty() && up_front > free {
+        return Err(Error::NoSpace {
+            needed: up_front,
+            available: free,
+        });
+    }
+    let mut budget = free.saturating_sub(job.space_reserve);
+    let names: Vec<String> = series
+        .iter()
+        .zip(&tops)
+        .map(|((_, p), t)| format!("{}:{t}", p[0].category.id()))
+        .collect();
+    sink.emit(&Event::Started {
+        job: "restore".into(),
+        device: device_label(&info),
+        items: names.clone(),
+        total_bytes: needed,
+    });
+    for it in &items {
+        sink.emit(&Event::ItemFinished { report: it.clone() });
+    }
+
+    let mut restored_all: Vec<String> = Vec::new();
+    let mut stopped: Option<String> = None;
+    let mut phone_gone = false;
+    for ((_, parts), item) in series.iter().zip(&names) {
+        let category = parts[0].category;
+        if stopped.is_some() {
+            items.push(not_reached(item, category));
+            continue;
+        }
+        let total: u64 = parts.iter().map(|p| p.uncompressed_bytes).sum();
+        sink.emit(&Event::ItemStarted {
+            item: item.clone(),
+            bytes_total: total,
+        });
+        let mut retried = false;
+        // Across attempts: files a broken stream was writing and no later attempt finished,
+        // and the most space any attempt took.
+        let mut cut: BTreeSet<String> = BTreeSet::new();
+        let mut charged = 0u64;
+        let report = loop {
+            let (mut done, mut shown) = (0u64, 0u64);
+            let rules = media::RestoreRules {
+                existing: &existing,
+                conflict: job.conflict,
+                budget,
+            };
+            let mut s = media::RestoreStats::default();
+            let result = media::restore_series(
+                dev,
+                dir.root(),
+                parts,
+                dir.password(),
+                &rules,
+                &mut s,
+                &mut |n| {
+                    done += n;
+                    if done - shown >= PROGRESS_STEP {
+                        shown = done;
+                        sink.emit(&Event::Progress {
+                            item: item.clone(),
+                            bytes_done: done,
+                            bytes_total: total,
+                        });
+                    }
+                },
+            );
+            if done > shown {
+                sink.emit(&Event::Progress {
+                    item: item.clone(),
+                    bytes_done: done,
+                    bytes_total: total,
+                });
+            }
+            charged = charged.max(s.charged);
+            let writing = s.in_flight.take();
+            for p in &s.restored {
+                if Some(p) != writing.as_ref() {
+                    cut.remove(p);
+                }
+            }
+            cut.extend(writing);
+            s.warnings.extend(cut_short(&cut));
+            match result {
+                Ok(()) if s.full => {
+                    restored_all.extend(s.restored.iter().cloned());
+                    stopped = Some("the phone is full".into());
+                    break ItemReport {
+                        item: item.clone(),
+                        category,
+                        outcome: Outcome::Failed {
+                            error: format!(
+                                "the phone is full: {} restored, {} not restored. Free up space and run the restore again; files already there are skipped.",
+                                count_files(s.files),
+                                count_files(s.not_restored)
+                            ),
+                        },
+                        warnings: s.warnings,
+                    };
+                }
+                Ok(()) => {
+                    restored_all.extend(s.restored.iter().cloned());
+                    let detail = format!(
+                        "{} files restored ({}), {} already there, {} kept the phone's own version",
+                        s.files,
+                        mb(s.bytes),
+                        s.identical,
+                        s.conflicts
+                    );
+                    break ItemReport {
+                        item: item.clone(),
+                        category,
+                        outcome: Outcome::Done { detail },
+                        warnings: s.warnings,
+                    };
+                }
+                Err(Error::DeviceGone(serial)) if !retried => {
+                    retried = true;
+                    sink.emit(&Event::Waiting {
+                        reason: format!(
+                            "Phone {serial} disconnected. Plug it back in; waiting up to {} seconds.",
+                            job.reconnect_timeout.as_secs()
+                        ),
+                    });
+                    // Retry against what the phone had before this job: a file the broken
+                    // stream left half-written is ours to replace, not the phone's own version.
+                    if let Err(e) = dev.wait_until_back(job.reconnect_timeout) {
+                        stopped = Some(e.to_string());
+                        phone_gone = true;
+                        break failed_with_cut(item, category, &e, &cut);
+                    }
+                }
+                Err(e) => {
+                    if is_fatal(&e) {
+                        stopped = Some(e.to_string());
+                    }
+                    phone_gone |= matches!(e, Error::DeviceGone(_));
+                    break failed_with_cut(item, category, &e, &cut);
+                }
+            }
+        };
+        // Whatever an attempt wrote takes space, even when the series then failed.
+        budget = budget.saturating_sub(charged);
+        sink.emit(&Event::ItemFinished {
+            report: report.clone(),
+        });
+        items.push(report);
+    }
+
+    if !restored_all.is_empty() && !phone_gone {
+        let outcome = match media::rescan(dev, &restored_all) {
+            Ok(()) => Outcome::Done {
+                detail: "gallery and file apps will show the restored files".into(),
+            },
+            Err(e) => Outcome::Failed {
+                error: format!("{e}; restart the phone to make restored photos appear"),
+            },
+        };
+        let r = ItemReport {
+            item: "media-scan".into(),
+            category: CategoryId::Photos,
+            outcome,
+            warnings: vec![],
+        };
+        sink.emit(&Event::ItemFinished { report: r.clone() });
+        items.push(r);
+    }
+
+    let report = Report {
+        job: "restore".into(),
+        device: device_label(&info),
+        started_at,
+        finished_at: utc_iso(now_secs()),
+        stopped,
+        items,
+    };
+    sink.emit(&Event::Finished {
+        report: report.clone(),
+        backup: None,
+    });
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::STORAGE_ROOT as R;
+    use crate::device::fake::FakeDevice;
+
+    pub(crate) fn source_phone() -> FakeDevice {
+        let d = FakeDevice::android(34);
+        d.put_file(&format!("{R}/DCIM/Camera/a.jpg"), b"jpeg-a", 1_600_000_000);
+        d.put_file(
+            &format!("{R}/Download/doc.pdf"),
+            &[7u8; 3000],
+            1_600_000_001,
+        );
+        d
+    }
+
+    pub(crate) fn job<'a>(dev: &'a FakeDevice, dest: &Path) -> BackupJob<'a> {
+        let mut j = BackupJob::new(dev, dest.to_path_buf());
+        j.free_space = |_| Ok(u64::MAX);
+        j.reconnect_timeout = Duration::from_millis(10);
+        j.now = 1_577_934_245;
+        j
+    }
+
+    #[test]
+    fn backup_writes_everything_and_reports_done() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = source_phone();
+        let mut events = Vec::new();
+        let (dir, report) = run_backup(job(&dev, tmp.path()), &mut |e: &Event| {
+            events.push(e.clone())
+        })
+        .unwrap();
+        for f in [
+            "header.json",
+            "manifest.json",
+            "report.json",
+            "checksums.sha256",
+            "README.txt",
+        ] {
+            assert!(dir.join(f).is_file(), "{f}");
+        }
+        let names: Vec<&str> = report.items.iter().map(|i| i.item.as_str()).collect();
+        assert_eq!(names, vec!["photos:DCIM", "files:Download"]);
+        assert!(
+            report
+                .items
+                .iter()
+                .all(|i| matches!(i.outcome, Outcome::Done { .. }))
+        );
+        assert_eq!(report.exit_code(), 0);
+        assert!(matches!(events.first(), Some(Event::Started { .. })));
+        assert!(matches!(events.last(), Some(Event::Finished { .. })));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Progress {
+                bytes_done: 3000,
+                ..
+            }
+        )));
+        for cmd in dev.log() {
+            assert!(
+                cmd.starts_with("ls ") || cmd.starts_with("du ") || cmd.starts_with("tar -c"),
+                "backup must only read: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_selectable_is_a_usage_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = source_phone();
+        let mut j = job(&dev, tmp.path());
+        j.only = Some(vec![CategoryId::Apps]);
+        let err = run_backup(j, &mut |_: &Event| {}).unwrap_err().to_string();
+        assert!(err.contains("Coming in a later version"), "{err}");
+    }
+
+    #[test]
+    fn not_enough_space_stops_before_creating_anything() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = source_phone();
+        let mut j = job(&dev, tmp.path());
+        j.free_space = |_| Ok(10);
+        assert!(matches!(
+            run_backup(j, &mut |_: &Event| {}),
+            Err(Error::NoSpace { .. })
+        ));
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn one_disconnect_is_retried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = source_phone();
+        dev.disconnect_next_stream(1);
+        let mut waited = false;
+        let (dir, report) = run_backup(job(&dev, tmp.path()), &mut |e: &Event| {
+            if matches!(e, Event::Waiting { .. }) {
+                waited = true;
+            }
+        })
+        .unwrap();
+        assert!(waited);
+        assert_eq!(report.exit_code(), 0);
+        let m: Manifest = crate::format::BackupDir::open(&dir, None)
+            .unwrap()
+            .read_json("manifest.json")
+            .unwrap();
+        assert_eq!(
+            m.parts.len(),
+            2,
+            "the aborted first attempt left no extra parts"
+        );
+    }
+
+    #[test]
+    fn a_second_disconnect_stops_the_job_with_a_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = source_phone();
+        dev.disconnect_next_stream(2);
+        let (_dir, report) = run_backup(job(&dev, tmp.path()), &mut |_: &Event| {}).unwrap();
+        assert!(report.stopped.is_some());
+        assert_eq!(report.exit_code(), 1);
+        assert!(matches!(report.items[0].outcome, Outcome::Failed { .. }));
+        assert!(matches!(report.items[1].outcome, Outcome::Skipped { .. }));
+    }
+
+    #[test]
+    fn exit_codes() {
+        let item = |o: Outcome| ItemReport {
+            item: "x".into(),
+            category: CategoryId::Photos,
+            outcome: o,
+            warnings: vec![],
+        };
+        let mut r = Report {
+            job: "backup".into(),
+            device: "d".into(),
+            started_at: "a".into(),
+            finished_at: "b".into(),
+            stopped: None,
+            items: vec![item(Outcome::Done { detail: "".into() })],
+        };
+        assert_eq!(r.exit_code(), 0);
+        r.items.push(item(Outcome::Failed { error: "e".into() }));
+        assert_eq!(r.exit_code(), 2);
+        r.stopped = Some("gone".into());
+        assert_eq!(r.exit_code(), 1);
+        let json = serde_json::to_string(&r.items[1]).unwrap();
+        assert_eq!(
+            json,
+            r#"{"item":"x","category":"photos","outcome":"failed","error":"e"}"#
+        );
+    }
+
+    use crate::category::media::Conflict;
+    use crate::format::Password;
+
+    fn backup_of(dev: &FakeDevice, dest: &Path, pw: Option<&str>) -> PathBuf {
+        let mut j = job(dev, dest);
+        j.password = pw.map(Password::new);
+        j.work_factor = Some(10);
+        run_backup(j, &mut |_: &Event| {}).unwrap().0
+    }
+
+    fn restore_job<'a>(dev: &'a FakeDevice, backup: &Path, pw: Option<&str>) -> RestoreJob<'a> {
+        let mut j = RestoreJob::new(dev, backup.to_path_buf());
+        j.password = pw.map(Password::new);
+        j.reconnect_timeout = Duration::from_millis(10);
+        j
+    }
+
+    #[test]
+    fn restore_round_trip_to_a_new_phone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = backup_of(&source_phone(), tmp.path(), None);
+        let target = FakeDevice::android(35).with_serial("NEW01");
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 0);
+        let names: Vec<&str> = report.items.iter().map(|i| i.item.as_str()).collect();
+        assert_eq!(names, vec!["photos:DCIM", "files:Download", "media-scan"]);
+        assert_eq!(
+            target.file(&format!("{R}/DCIM/Camera/a.jpg")),
+            Some((b"jpeg-a".to_vec(), 1_600_000_000))
+        );
+        assert_eq!(
+            target.file(&format!("{R}/Download/doc.pdf")).unwrap().1,
+            1_600_000_001
+        );
+        assert!(target.log().iter().any(|c| c.starts_with("content call")));
+    }
+
+    #[test]
+    fn encrypted_restore_needs_the_right_password() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = backup_of(&source_phone(), tmp.path(), Some("pw"));
+        let target = FakeDevice::android(34);
+        assert!(matches!(
+            run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}),
+            Err(Error::Usage(_))
+        ));
+        assert!(matches!(
+            run_restore(
+                restore_job(&target, &backup, Some("bad")),
+                &mut |_: &Event| {}
+            ),
+            Err(Error::WrongPassword)
+        ));
+        let report = run_restore(
+            restore_job(&target, &backup, Some("pw")),
+            &mut |_: &Event| {},
+        )
+        .unwrap();
+        assert_eq!(report.exit_code(), 0);
+        assert!(target.exists(&format!("{R}/DCIM/Camera/a.jpg")));
+    }
+
+    #[test]
+    fn only_files_and_full_phone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = backup_of(&source_phone(), tmp.path(), None);
+        let target = FakeDevice::android(34);
+        let mut j = restore_job(&target, &backup, None);
+        j.only = Some(vec![CategoryId::Files]);
+        run_restore(j, &mut |_: &Event| {}).unwrap();
+        assert!(target.exists(&format!("{R}/Download/doc.pdf")));
+        assert!(!target.exists(&format!("{R}/DCIM/Camera/a.jpg")));
+
+        let full = FakeDevice::android(34);
+        full.set_free_kb(1);
+        assert!(matches!(
+            run_restore(restore_job(&full, &backup, None), &mut |_: &Event| {}),
+            Err(Error::NoSpace { .. })
+        ));
+    }
+
+    #[test]
+    fn restore_retries_once_after_disconnect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = backup_of(&source_phone(), tmp.path(), None);
+        let target = FakeDevice::android(34);
+        target.disconnect_next_stream(1);
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 0);
+        assert!(target.exists(&format!("{R}/DCIM/Camera/a.jpg")));
+    }
+
+    #[test]
+    fn a_file_cut_off_by_a_disconnect_is_restored_whole_on_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = FakeDevice::android(34);
+        let video = vec![5u8; 20_000];
+        src.put_file(&format!("{R}/DCIM/Camera/v.mp4"), &video, 1_600_000_000);
+        let backup = backup_of(&src, tmp.path(), None);
+        let target = FakeDevice::android(34);
+        // Headers of DCIM, DCIM/Camera and v.mp4, then 8000 of its 20000 bytes.
+        target.cut_next_restore_after(3 * 512 + 8_000);
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        let (data, mtime) = target.file(&format!("{R}/DCIM/Camera/v.mp4")).unwrap();
+        assert_eq!((data.len(), mtime), (video.len(), 1_600_000_000));
+        assert!(data == video);
+    }
+
+    #[test]
+    fn a_skipped_link_shows_in_the_restore_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = source_phone();
+        src.put_link(&format!("{R}/DCIM/Camera/latest.jpg"), "a.jpg");
+        let backup = backup_of(&src, tmp.path(), None);
+        let target = FakeDevice::android(34);
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.items[0].item, "photos:DCIM");
+        assert_eq!(report.items[0].warnings.len(), 1, "{report:?}");
+        assert!(!target.exists(&format!("{R}/DCIM/Camera/latest.jpg")));
+    }
+
+    fn camera_phone(files: &[(&str, usize)]) -> FakeDevice {
+        let d = FakeDevice::android(34);
+        for (i, (name, len)) in files.iter().enumerate() {
+            d.put_file(
+                &format!("{R}/DCIM/Camera/{name}"),
+                &vec![i as u8; *len],
+                1_600_000_000 + i as u64,
+            );
+        }
+        d
+    }
+
+    #[test]
+    fn progress_comes_in_steps_not_per_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = camera_phone(&[("v.mp4", 8 * 1024 * 1024)]);
+        let mut n = 0;
+        let mut count = |e: &Event| {
+            if matches!(e, Event::Progress { .. }) {
+                n += 1;
+            }
+        };
+        let (backup, _) = run_backup(job(&src, tmp.path()), &mut count).unwrap();
+        assert!((1..=10).contains(&n), "backup sent {n} progress events");
+        n = 0;
+        let target = FakeDevice::android(34);
+        let mut count = |e: &Event| {
+            if matches!(e, Event::Progress { .. }) {
+                n += 1;
+            }
+        };
+        run_restore(restore_job(&target, &backup, None), &mut count).unwrap();
+        assert!((1..=10).contains(&n), "restore sent {n} progress events");
+    }
+
+    #[test]
+    fn a_nearly_full_phone_still_gets_the_files_it_misses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = camera_phone(&[("big.mp4", 40_000), ("new.jpg", 3_000)]);
+        let backup = backup_of(&src, tmp.path(), None);
+        let target = camera_phone(&[("big.mp4", 40_000)]);
+        target.set_free_kb(8);
+        let mut j = restore_job(&target, &backup, None);
+        j.space_reserve = 0;
+        let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        let (data, _) = target.file(&format!("{R}/DCIM/Camera/new.jpg")).unwrap();
+        assert_eq!(data.len(), 3_000);
+    }
+
+    #[test]
+    fn running_out_of_space_stops_at_a_file_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = camera_phone(&[("f1.jpg", 6_000), ("f2.jpg", 6_000), ("f3.jpg", 6_000)]);
+        src.put_file(&format!("{R}/Download/d.pdf"), b"d", 1);
+        let backup = backup_of(&src, tmp.path(), None);
+        let target = FakeDevice::android(34);
+        target.put_file(&format!("{R}/DCIM/other.jpg"), b"o", 1);
+        // Each file takes 8 KiB (rounded up to 4 KiB blocks): two fit, the third doesn't.
+        target.set_free_kb(20);
+        let mut j = restore_job(&target, &backup, None);
+        j.space_reserve = 0;
+        let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 1, "{report:?}");
+        assert!(report.stopped.is_some());
+        for f in ["f1.jpg", "f2.jpg"] {
+            let (data, _) = target.file(&format!("{R}/DCIM/Camera/{f}")).unwrap();
+            assert_eq!(data.len(), 6_000, "{f}");
+        }
+        assert!(!target.exists(&format!("{R}/DCIM/Camera/f3.jpg")));
+        let photos = &report.items[0];
+        assert_eq!(photos.item, "photos:DCIM");
+        match &photos.outcome {
+            Outcome::Failed { error } => assert!(
+                error.contains("2 files restored") && error.contains("1 file not restored"),
+                "{error}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(report.items[1].item, "files:Download");
+        assert!(matches!(report.items[1].outcome, Outcome::Skipped { .. }));
+        assert!(report.items.iter().any(|i| i.item == "media-scan"));
+    }
+
+    #[test]
+    fn space_used_by_a_failed_series_still_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = camera_phone(&[("f.jpg", 6_000)]);
+        src.put_file(&format!("{R}/Download/d.pdf"), &[1u8; 6_000], 1);
+        let backup = backup_of(&src, tmp.path(), None);
+        let target = FakeDevice::android(34);
+        target.put_file(&format!("{R}/DCIM/other.jpg"), b"o", 1);
+        target.set_free_kb(12);
+        // DCIM's tar writes f.jpg (8 KiB), then reports an error: that space is used all the same.
+        target.fail_next_restore_exit(1);
+        let mut j = restore_job(&target, &backup, None);
+        j.space_reserve = 0;
+        let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+        assert!(target.exists(&format!("{R}/DCIM/Camera/f.jpg")));
+        assert!(!target.exists(&format!("{R}/Download/d.pdf")), "{report:?}");
+        assert_eq!(report.exit_code(), 1);
+    }
+
+    #[test]
+    fn every_file_a_broken_stream_may_have_cut_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = camera_phone(&[("a.mp4", 20_000), ("b.mp4", 20_000)]);
+        let backup = backup_of(&src, tmp.path(), None);
+        let target = FakeDevice::android(34);
+        // First try breaks inside b.mp4; the retry breaks earlier, inside a.mp4.
+        target.cut_next_restore_after(3 * 512 + 20_480 + 512 + 8_000);
+        target.cut_next_restore_after(3 * 512 + 8_000);
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 1);
+        let w = &report.items[0].warnings;
+        for f in ["DCIM/Camera/a.mp4", "DCIM/Camera/b.mp4"] {
+            assert!(w.iter().any(|x| x.contains(f)), "{f}: {w:?}");
+        }
+    }
+
+    #[test]
+    fn a_kept_phone_file_is_named_with_both_sizes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = backup_of(&source_phone(), tmp.path(), None);
+        let target = FakeDevice::android(34);
+        target.put_file(&format!("{R}/Download/doc.pdf"), b"mine", 1);
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        let files = report
+            .items
+            .iter()
+            .find(|i| i.item == "files:Download")
+            .unwrap();
+        assert!(
+            files.warnings.iter().any(|w| w.contains("Download/doc.pdf")
+                && w.contains("4 bytes")
+                && w.contains("3000 bytes")),
+            "{files:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_in_flight_when_the_phone_is_lost_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = camera_phone(&[("v.mp4", 20_000)]);
+        let backup = backup_of(&src, tmp.path(), None);
+        let target = FakeDevice::android(34);
+        target.cut_next_restore_after(3 * 512 + 8_000);
+        target.stay_gone();
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 1);
+        let photos = &report.items[0];
+        assert!(
+            photos
+                .warnings
+                .iter()
+                .any(|w| w.contains("DCIM/Camera/v.mp4") && w.contains("delete it")),
+            "{photos:?}"
+        );
+    }
+
+    #[test]
+    fn damaged_part_fails_its_item_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = backup_of(&source_phone(), tmp.path(), None);
+        let m: Manifest = crate::format::BackupDir::open(&backup, None)
+            .unwrap()
+            .read_json("manifest.json")
+            .unwrap();
+        let p = backup.join(&m.parts[0].path);
+        let mut b = std::fs::read(&p).unwrap();
+        b[10] ^= 1;
+        std::fs::write(&p, b).unwrap();
+        let target = FakeDevice::android(34);
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 2);
+        assert!(matches!(report.items[0].outcome, Outcome::Failed { .. }));
+        assert!(matches!(report.items[1].outcome, Outcome::Done { .. }));
+    }
+
+    #[test]
+    fn conflict_policy_is_passed_through() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = backup_of(&source_phone(), tmp.path(), None);
+        let target = FakeDevice::android(34);
+        target.put_file(&format!("{R}/Download/doc.pdf"), b"mine", 1);
+        run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(
+            target.file(&format!("{R}/Download/doc.pdf")).unwrap().0,
+            b"mine"
+        );
+        let mut j = restore_job(&target, &backup, None);
+        j.conflict = Conflict::Overwrite;
+        run_restore(j, &mut |_: &Event| {}).unwrap();
+        assert_eq!(
+            target.file(&format!("{R}/Download/doc.pdf")).unwrap().0,
+            vec![7u8; 3000]
+        );
+    }
+}

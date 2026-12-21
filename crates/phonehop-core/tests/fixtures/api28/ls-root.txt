@@ -1,0 +1,14 @@
+.
+..
+Alarms
+Android
+DCIM
+Download
+Movies
+Music
+Notifications
+Pictures
+Podcasts
+Ringtones
+Spike
+SpikeRestore

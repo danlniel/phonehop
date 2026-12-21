@@ -1,0 +1,85 @@
+use std::fmt;
+
+#[derive(Debug)]
+pub enum Error {
+    Io(std::io::Error),
+    Json(serde_json::Error),
+    AdbNotFound,
+    AdbFailed(String),
+    Command {
+        cmd: String,
+        code: i32,
+        stderr: String,
+    },
+    Parse(String),
+    DeviceGone(String),
+    WrongPassword,
+    Format(String),
+    UnsafePath(String),
+    Checksum(String),
+    NoSpace {
+        needed: u64,
+        available: u64,
+    },
+    Download(String),
+    Usage(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Io(e) => write!(f, "{e}"),
+            Error::Json(e) => write!(f, "invalid JSON: {e}"),
+            Error::AdbNotFound => write!(
+                f,
+                "adb was not found; rerun with --download-adb, or pass --adb PATH"
+            ),
+            Error::AdbFailed(m) => write!(f, "adb failed: {m}"),
+            Error::Command { cmd, code, stderr } => {
+                write!(
+                    f,
+                    "phone command `{cmd}` failed with code {code}: {}",
+                    stderr.trim()
+                )
+            }
+            Error::Parse(m) => write!(f, "could not understand phone output: {m}"),
+            Error::DeviceGone(s) => write!(f, "phone {s} was disconnected"),
+            Error::WrongPassword => write!(f, "wrong password"),
+            Error::Format(m) => write!(f, "backup format error: {m}"),
+            Error::UnsafePath(p) => write!(f, "refusing unsafe path in backup: {p}"),
+            Error::Checksum(p) => write!(f, "checksum mismatch: {p} is damaged"),
+            Error::NoSpace { needed, available } => write!(
+                f,
+                "not enough free space: need {} MB, have {} MB",
+                needed / 1_048_576,
+                available / 1_048_576
+            ),
+            Error::Download(m) => write!(f, "download failed: {m}"),
+            Error::Usage(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io(e) => Some(e),
+            Error::Json(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::Io(e)
+    }
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(e: serde_json::Error) -> Self {
+        Error::Json(e)
+    }
+}

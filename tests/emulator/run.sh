@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# End-to-end: seed → backup → verify → wipe → restore → compare. Usage: run.sh <serial> <phonehop>
+set -euo pipefail
+S="$1"
+PH="$2"
+ADB="${ADB:-adb}"
+R=/storage/emulated/0
+OUT="$(mktemp -d)"
+# A real 8x8 JPEG (369 bytes): Android 9's scanner keeps undecodable "images"
+# out of MediaStore's image list (media_type 0), so a placeholder would fail.
+PHOTO_B64='/9j/4AAQSkZJRgABAQAASABIAAD/wAALCAAIAAgBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9sAQwAGBgYGBgYKBgYKDgoKCg4SDg4ODhIXEhISEhIXHBcXFxcXFxwcHBwcHBwcIiIiIiIiJycnJycsLCwsLCwsLCws/90ABAAB/9oACAEBAAA/AKmmL/whfg+TVYRi7l229pxn9/IDhuVZfkUM+GGDt255r//Z'
+trap 'rm -rf "$OUT"' EXIT
+
+sh_phone() { "$ADB" -s "$S" shell "$1"; }
+
+# A freshly created emulator reports sys.boot_completed a few seconds before
+# shared storage accepts writes (mkdir there says "Permission denied").
+wait_for_storage() {
+  local i
+  for i in $(seq 0 60); do
+    if sh_phone "mkdir -p '$R/DCIM' && touch '$R/DCIM/.phonehop-probe' && rm '$R/DCIM/.phonehop-probe'" >/dev/null 2>&1; then
+      echo "shared storage writable after $((i * 2)) s"
+      return 0
+    fi
+    sleep 2
+  done
+  echo "FAIL: shared storage not writable after 120 s"
+  sh_phone "ls -la '$R'" || true
+  exit 1
+}
+
+# Android 9 rescans restored files in the background after the broadcast, so
+# MediaStore can lag behind the restore; Android 10+ scans before restore ends.
+wait_for_media() {
+  local name="$1" i out
+  for i in $(seq 0 30); do
+    out="$(sh_phone "content query --uri content://media/external/images/media --projection _display_name")"
+    if grep -qF "$name" <<<"$out"; then
+      echo "MediaStore lists '$name' after $((i * 2)) s"
+      return 0
+    fi
+    sleep 2
+  done
+  echo "FAIL: MediaStore does not list '$name' after 60 s. It lists:"
+  echo "$out"
+  echo "--- its row in the files table (media_type 1 = image, 0 = not media; no row = never scanned):"
+  sh_phone "content query --uri content://media/external/file --projection _data:media_type:mime_type --where \"_data LIKE '%/$name'\"" || true
+  echo "--- media scanner log:"
+  sh_phone "logcat -d -s MediaScannerReceiver:V MediaScannerService:V MediaScanner:V MediaProvider:V" | tail -20 || true
+  exit 1
+}
+
+seed() {
+  sh_phone "rm -rf '$R/DCIM/Camera' '$R/Download/ph e2e' '$R/Pictures/.thumbnails'"
+  sh_phone "mkdir -p '$R/DCIM/Camera' '$R/Download/ph e2e' '$R/Pictures/.thumbnails'"
+  printf '%s' "$PHOTO_B64" | base64 --decode > "$OUT/a.jpg"
+  head -c 3000000 /dev/urandom > "$OUT/big.bin"
+  "$ADB" -s "$S" push "$OUT/a.jpg" "$R/DCIM/Camera/e2e photo.jpg" >/dev/null
+  "$ADB" -s "$S" push "$OUT/big.bin" "$R/Download/ph e2e/big file.bin" >/dev/null
+  "$ADB" -s "$S" push "$OUT/a.jpg" "$R/Pictures/.thumbnails/t.jpg" >/dev/null
+  sh_phone "touch -d 2020-01-02T03:04:05 '$R/DCIM/Camera/e2e photo.jpg' '$R/Download/ph e2e/big file.bin'"
+}
+
+listing() {
+  sh_phone "find '$R/DCIM/Camera' '$R/Download/ph e2e' -type f -exec stat -c '%s %Y %n' {} + | sort"
+}
+
+wipe() {
+  sh_phone "rm -rf '$R/DCIM/Camera' '$R/Download/ph e2e' '$R/Pictures/.thumbnails'"
+}
+
+# Restoring again must keep what the phone has: identical files are skipped, and a file
+# of its own is kept, also when its name differs from the backup's only in case.
+restore_again() {
+  local B="$1" got
+  "$PH" restore -d "$S" --yes "$B"
+  listing > "$OUT/again.txt"
+  diff "$OUT/before.txt" "$OUT/again.txt"
+  sh_phone "rm '$R/Download/ph e2e/big file.bin' && echo mine > '$R/Download/ph e2e/BIG FILE.BIN'"
+  "$PH" restore -d "$S" --yes "$B"
+  got="$(sh_phone "cat '$R/Download/ph e2e/BIG FILE.BIN'" | tr -d '\r')"
+  if [ "$got" != "mine" ] || sh_phone "ls '$R/Download/ph e2e'" | tr -d '\r' | grep -qx 'big file.bin'; then
+    echo "FAIL: restore wrote over the phone's own BIG FILE.BIN"
+    sh_phone "ls -la '$R/Download/ph e2e'"
+    exit 1
+  fi
+  echo "restore again kept the phone's files"
+}
+
+round_trip() {
+  local label="$1"; shift
+  seed
+  listing > "$OUT/before.txt"
+  "$PH" backup -d "$S" --to "$OUT/$label" "$@"
+  local B
+  B="$(ls -d "$OUT/$label"/phonehop_*)"
+  "$PH" verify "$B"
+  wipe
+  "$PH" restore -d "$S" --yes "$B"
+  listing > "$OUT/after.txt"
+  diff "$OUT/before.txt" "$OUT/after.txt"
+  if sh_phone "ls '$R/Pictures/.thumbnails' 2>/dev/null" | grep -q t.jpg; then
+    echo "FAIL: .thumbnails was restored"; exit 1
+  fi
+  wait_for_media "e2e photo.jpg"
+  if [ "$label" = plain ]; then
+    restore_again "$B"
+  fi
+  echo "round trip '$label' OK"
+}
+
+wait_for_storage
+round_trip plain --no-encrypt
+export PHONEHOP_PASSWORD="e2e secret"
+round_trip encrypted
+unset PHONEHOP_PASSWORD
+wipe
+echo "E2E OK"
