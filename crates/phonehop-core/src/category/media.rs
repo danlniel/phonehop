@@ -291,6 +291,11 @@ fn send_parts<W: std::io::Write>(
     progress: &mut dyn FnMut(u64),
 ) -> Result<RestoreStats> {
     let mut stats = RestoreStats::default();
+    // Shared storage ignores case: Report.pdf on the phone is the same file as report.pdf.
+    let existing: HashMap<String, (u64, u64)> = existing
+        .iter()
+        .map(|(k, v)| (k.to_lowercase(), *v))
+        .collect();
     let mut b = tar::Builder::new(out);
     for part in parts {
         let mut ar = open_part(root, part, password)?;
@@ -312,7 +317,7 @@ fn send_parts<W: std::io::Write>(
                 _ => EntryKind::File { size: e.size() },
             };
             if let EntryKind::File { size } = kind {
-                if let Some(&(have_size, have_mtime)) = existing.get(&rel) {
+                if let Some(&(have_size, have_mtime)) = existing.get(&rel.to_lowercase()) {
                     if have_size == size && have_mtime == mtime {
                         stats.identical += 1;
                         continue;
@@ -633,6 +638,30 @@ mod tests {
         // What AdbDevice::run returns when `find` outlives its timeout.
         target.fail_next_run(-1, "timed out");
         assert!(existing_files(&target, &["DCIM".into()]).is_err());
+    }
+
+    #[test]
+    fn a_name_differing_only_in_case_counts_as_already_there() {
+        // Shared storage is case-insensitive: writing report.pdf would replace Report.pdf.
+        let tmp = tempfile::tempdir().unwrap();
+        let src = FakeDevice::android(34);
+        src.put_file(&format!("{R}/Download/report.pdf"), b"from-backup", 5);
+        let parts = backup_of(&src, tmp.path(), "Download");
+        let target = FakeDevice::android(34);
+        target.put_file(&format!("{R}/Download/Report.pdf"), b"phone-own", 9);
+        let existing = existing_files(&target, &["Download".into()]).unwrap();
+        let s = restore_series(
+            &target,
+            tmp.path(),
+            &parts,
+            None,
+            &existing,
+            Conflict::KeepPhone,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!((s.files, s.conflicts), (0, 1));
+        assert!(!target.exists(&format!("{R}/Download/report.pdf")));
     }
 
     #[test]
