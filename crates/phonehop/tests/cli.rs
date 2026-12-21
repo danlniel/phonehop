@@ -270,4 +270,128 @@ mod with_fake_phone {
         let out = bin().args(["backup", "--level", "30"]).output().unwrap();
         assert_eq!(out.status.code(), Some(64));
     }
+
+    const APPS_JSON: &str = r#"[{"package":"com.example.chat","version_code":7,"version_name":"1.7","min_sdk":28,"target_sdk":34,"installer":null,"signer":"dev","requested":["android.permission.CAMERA"],"granted":["android.permission.CAMERA"],"splits":["config.de"]}]"#;
+
+    fn apps_file(dir: &Path) -> std::path::PathBuf {
+        let f = dir.join("apps.json");
+        std::fs::write(&f, APPS_JSON).unwrap();
+        f
+    }
+
+    #[test]
+    fn check_counts_apps_and_lists_them_on_request() {
+        let p = phone_dir();
+        let extra = tempfile::tempdir().unwrap();
+        let out = fake(&mut bin(), p.path())
+            .env("PHONEHOP_FAKE_APPS", apps_file(extra.path()))
+            .args(["check", "--apps"])
+            .output()
+            .unwrap();
+        let t = text(&out);
+        assert!(out.status.success(), "{t}");
+        assert!(t.contains("1 app,"), "{t}");
+        assert!(t.contains("com.example.chat"), "{t}");
+        let out = fake(&mut bin(), p.path())
+            .env("PHONEHOP_FAKE_APPS", apps_file(extra.path()))
+            .args(["check", "--json"])
+            .output()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["apps"][0]["package"], "com.example.chat");
+        assert!(v["apps"][0]["apk_bytes"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn check_marks_categories_that_need_a_password() {
+        let p = phone_dir();
+        let out = fake(&mut bin(), p.path())
+            .env("PHONEHOP_FAKE_ROOT", "adbd")
+            .args(["check", "--json"])
+            .output()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let cat = |id: &str| {
+            v["categories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["category"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(cat("appdata")["availability"]["state"], "available");
+        assert_eq!(cat("appdata")["needs_password"], true);
+        assert_eq!(cat("apps")["needs_password"], false);
+        assert_eq!(cat("deviceid")["default_selected"], false);
+        let t = text(
+            &fake(&mut bin(), p.path())
+                .env("PHONEHOP_FAKE_ROOT", "adbd")
+                .arg("check")
+                .output()
+                .unwrap(),
+        );
+        assert!(t.contains("needs a backup password"), "{t}");
+    }
+
+    #[test]
+    fn apps_round_trip_through_the_cli() {
+        let p = phone_dir();
+        let extra = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let out = fake(&mut bin(), p.path())
+            .env("PHONEHOP_FAKE_APPS", apps_file(extra.path()))
+            .args([
+                "backup",
+                "--only",
+                "apps,permissions",
+                "--no-encrypt",
+                "--to",
+            ])
+            .arg(dest.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        let backup = std::fs::read_dir(dest.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let t = text(&bin().arg("inspect").arg(&backup).output().unwrap());
+        assert!(
+            t.contains("com.example.chat") && t.contains("1 permissions"),
+            "{t}"
+        );
+        let dump = extra.path().join("installed.json");
+        let out = fake(&mut bin(), p.path())
+            .env("PHONEHOP_FAKE_DUMP_APPS", &dump)
+            .args(["restore", "--yes"])
+            .arg(&backup)
+            .output()
+            .unwrap();
+        let t = text(&out);
+        assert!(out.status.success(), "{t}");
+        assert!(t.contains("Apps") && t.contains("1 done"), "{t}");
+        let installed = std::fs::read_to_string(&dump).unwrap();
+        assert!(installed.contains("\"com.example.chat\""), "{installed}");
+        assert!(
+            installed.contains("android.permission.CAMERA"),
+            "{installed}"
+        );
+    }
+
+    #[test]
+    fn app_names_that_are_not_there_are_usage_errors() {
+        let p = phone_dir();
+        let dest = tempfile::tempdir().unwrap();
+        for apps in ["com.not.there", "bad name"] {
+            let out = fake(&mut bin(), p.path())
+                .args(["backup", "--no-encrypt", "--apps", apps, "--to"])
+                .arg(dest.path())
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(64), "{apps}: {}", text(&out));
+        }
+    }
 }

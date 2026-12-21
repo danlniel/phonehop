@@ -2,8 +2,8 @@ use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant};
 
 use phonehop_core::Error;
-use phonehop_core::capability::{Availability, CategoryState};
-use phonehop_core::engine::{Event, EventSink, Outcome, Report};
+use phonehop_core::capability::{Availability, CategoryId, CategoryState};
+use phonehop_core::engine::{Event, EventSink, ItemReport, Outcome, Report};
 
 pub fn human_bytes(n: u64) -> String {
     const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -28,27 +28,58 @@ pub fn state_word(a: Availability) -> &'static str {
     }
 }
 
-pub fn category_lines(states: &[(CategoryState, Option<u64>)]) -> String {
+/// One line per category: label, state, then the reason or the note of a ready row.
+pub fn category_lines(states: &[(CategoryState, Option<String>)]) -> String {
     let mut s = String::new();
-    for (st, bytes) in states {
-        let extra = match (st.availability.reason(), bytes) {
-            (Some(r), _) => r.message().to_string(),
-            (None, Some(b)) => human_bytes(*b),
-            (None, None) => String::new(),
+    for (st, note) in states {
+        let extra = match st.availability.reason() {
+            Some(r) => r.message().to_string(),
+            None => note.clone().unwrap_or_default(),
         };
-        s.push_str(&format!(
-            "  {:<38} {:<14} {}\n",
+        let line = format!(
+            "  {:<38} {:<14} {}",
             st.category.label(),
             state_word(st.availability),
             extra
+        );
+        s.push_str(line.trim_end());
+        s.push('\n');
+    }
+    s
+}
+
+pub struct AppRow {
+    pub package: String,
+    pub version: String,
+    pub apk_bytes: u64,
+    pub data_bytes: Option<u64>,
+    pub note: String,
+}
+
+pub fn app_table(rows: &[AppRow]) -> String {
+    let line = |a: &str, b: &str, c: &str, d: &str, e: &str| {
+        format!("  {a:<40} {b:<12} {c:>10} {d:>10}  {e}")
+            .trim_end()
+            .to_string()
+            + "\n"
+    };
+    let mut s = line("App", "Version", "APKs", "Data", "");
+    for r in rows {
+        let data = r.data_bytes.map(human_bytes).unwrap_or_else(|| "-".into());
+        s.push_str(&line(
+            &r.package,
+            &r.version,
+            &human_bytes(r.apk_bytes),
+            &data,
+            &r.note,
         ));
     }
     s
 }
 
-pub fn summary(report: &Report) -> String {
+fn item_lines(items: &[ItemReport]) -> String {
     let mut s = String::new();
-    for i in &report.items {
+    for i in items {
         let (word, text) = match &i.outcome {
             Outcome::Done { detail } => ("done", detail.as_str()),
             Outcome::Skipped { reason } => ("skipped", reason.as_str()),
@@ -59,6 +90,53 @@ pub fn summary(report: &Report) -> String {
             s.push_str(&format!("           warning: {w}\n"));
         }
     }
+    s
+}
+
+pub fn summary(report: &Report) -> String {
+    let mut s = item_lines(&report.items);
+    if let Some(why) = &report.stopped {
+        s.push_str(&format!("\nStopped early: {why}\n"));
+    }
+    s
+}
+
+/// The end-of-job summary: per-app items are counted per category, and only the skipped,
+/// failed or warned ones are listed (a phone has hundreds of apps).
+pub fn final_summary(report: &Report) -> String {
+    let per_app = |i: &ItemReport| i.category.per_app() && i.item.contains(':');
+    let mut s = String::new();
+    for c in CategoryId::ALL.into_iter().filter(|c| c.per_app()) {
+        let its: Vec<ItemReport> = report
+            .items
+            .iter()
+            .filter(|i| per_app(i) && i.category == c)
+            .cloned()
+            .collect();
+        if its.is_empty() {
+            continue;
+        }
+        let n = |f: fn(&Outcome) -> bool| its.iter().filter(|i| f(&i.outcome)).count();
+        let done = n(|o| matches!(o, Outcome::Done { .. }));
+        let skipped = n(|o| matches!(o, Outcome::Skipped { .. }));
+        let failed = n(|o| matches!(o, Outcome::Failed { .. }));
+        s.push_str(&format!(
+            "  {:<37} {done} done, {skipped} skipped, {failed} failed\n",
+            c.label()
+        ));
+        let notable: Vec<ItemReport> = its
+            .into_iter()
+            .filter(|i| !matches!(i.outcome, Outcome::Done { .. }) || !i.warnings.is_empty())
+            .collect();
+        s.push_str(&item_lines(&notable));
+    }
+    let rest: Vec<ItemReport> = report
+        .items
+        .iter()
+        .filter(|i| !per_app(i))
+        .cloned()
+        .collect();
+    s.push_str(&item_lines(&rest));
     if let Some(why) = &report.stopped {
         s.push_str(&format!("\nStopped early: {why}\n"));
     }
@@ -147,7 +225,7 @@ impl EventSink for TextProgress {
                 let _ = write!(err, "{}", summary(&r));
             }
             Event::Finished { report, backup } => {
-                let _ = writeln!(err, "\nSummary:\n{}", summary(report));
+                let _ = writeln!(err, "\nSummary:\n{}", final_summary(report));
                 if let Some(b) = backup {
                     let _ = writeln!(err, "Backup saved in: {b}");
                 }
@@ -180,6 +258,50 @@ pub fn print_error(json: bool, e: &Error) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_items_are_grouped_in_the_final_summary() {
+        use phonehop_core::capability::CategoryId;
+        use phonehop_core::engine::ItemReport;
+        let it = |item: &str, category, outcome| ItemReport {
+            item: item.into(),
+            category,
+            outcome,
+            warnings: vec![],
+        };
+        let done = || Outcome::Done {
+            detail: "ok".into(),
+        };
+        let r = Report {
+            job: "restore".into(),
+            device: "d".into(),
+            started_at: "a".into(),
+            finished_at: "b".into(),
+            stopped: None,
+            items: vec![
+                it("apps:com.a.b", CategoryId::Apps, done()),
+                it(
+                    "apps:com.c.d",
+                    CategoryId::Apps,
+                    Outcome::Skipped {
+                        reason: "the phone already has version 2".into(),
+                    },
+                ),
+                it("permissions:com.a.b", CategoryId::Permissions, done()),
+                it("photos:DCIM", CategoryId::Photos, done()),
+            ],
+        };
+        let s = final_summary(&r);
+        assert!(
+            s.contains("Apps") && s.contains("1 done, 1 skipped, 0 failed"),
+            "{s}"
+        );
+        assert!(
+            s.contains("apps:com.c.d") && !s.contains("apps:com.a.b"),
+            "{s}"
+        );
+        assert!(s.contains("photos:DCIM"), "{s}");
+    }
 
     #[test]
     fn percent_is_capped_and_safe_for_empty_items() {

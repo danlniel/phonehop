@@ -5,7 +5,7 @@ use phonehop_core::format::{BackupDir, Manifest};
 
 use crate::cli::Cli;
 use crate::password;
-use crate::render::human_bytes;
+use crate::render::{AppRow, app_table, human_bytes};
 
 pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32> {
     let header = BackupDir::open(backup, None)?.header().clone();
@@ -35,6 +35,9 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
     );
     println!();
     for (series, parts) in m.series() {
+        if !series.starts_with("media/") {
+            continue;
+        }
         let bytes: u64 = parts.iter().map(|p| p.uncompressed_bytes).sum();
         let entries: u64 = parts.iter().map(|p| p.entries).sum();
         println!(
@@ -45,6 +48,33 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
             entries,
             parts.len()
         );
+    }
+    if !m.apps.is_empty() {
+        println!("\nApps ({}):", m.apps.len());
+        let rows: Vec<AppRow> = m
+            .apps
+            .iter()
+            .map(|a| AppRow {
+                package: a.package.clone(),
+                version: a.version_name.clone(),
+                apk_bytes: a.apk_bytes,
+                data_bytes: (a.data_bytes > 0).then_some(a.data_bytes),
+                note: if a.permissions.is_empty() {
+                    String::new()
+                } else {
+                    format!("{} permissions", a.permissions.len())
+                },
+            })
+            .collect();
+        print!("{}", app_table(&rows));
+    }
+    let also: Vec<&str> = [("wifi", "Wi-Fi networks"), ("deviceid", "Device IDs")]
+        .into_iter()
+        .filter(|(s, _)| m.parts.iter().any(|p| p.series == *s))
+        .map(|(_, label)| label)
+        .collect();
+    if !also.is_empty() {
+        println!("\nAlso: {}", also.join(", "));
     }
     let missing: Vec<_> = m.categories.iter().filter(|c| !c.included).collect();
     if !missing.is_empty() {
