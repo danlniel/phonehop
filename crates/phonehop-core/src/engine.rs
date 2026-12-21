@@ -21,6 +21,10 @@ use crate::{Error, Result};
 
 pub const RECONNECT_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Space a restore leaves free on the phone: Android slows down and apps fail when storage
+/// is nearly full, and folders and file system overhead are not counted per file.
+pub const RESTORE_RESERVE_BYTES: u64 = 100 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum Outcome {
@@ -134,6 +138,30 @@ pub(crate) fn failed(item: &str, category: CategoryId, e: &Error) -> ItemReport 
         },
         warnings: vec![],
     }
+}
+
+fn count_files(n: u64) -> String {
+    if n == 1 {
+        "1 file".into()
+    } else {
+        format!("{n} files")
+    }
+}
+
+/// A failed restore item; names the file that was being written, which may be cut short.
+fn failed_in_flight(
+    item: &str,
+    category: CategoryId,
+    e: &Error,
+    in_flight: Option<&str>,
+) -> ItemReport {
+    let mut r = failed(item, category, e);
+    if let Some(p) = in_flight {
+        r.warnings.push(format!(
+            "{p} may be incomplete on the phone; run the restore again with --overwrite to replace it"
+        ));
+    }
+    r
 }
 
 pub(crate) fn not_reached(item: &str, category: CategoryId) -> ItemReport {
@@ -401,6 +429,7 @@ pub struct RestoreJob<'a> {
     pub only: Option<Vec<CategoryId>>,
     pub conflict: Conflict,
     pub reconnect_timeout: Duration,
+    pub space_reserve: u64,
 }
 
 impl<'a> RestoreJob<'a> {
@@ -412,6 +441,7 @@ impl<'a> RestoreJob<'a> {
             only: None,
             conflict: Conflict::KeepPhone,
             reconnect_timeout: RECONNECT_TIMEOUT,
+            space_reserve: RESTORE_RESERVE_BYTES,
         }
     }
 }
@@ -437,18 +467,24 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         .flat_map(|(_, p)| p)
         .map(|p| p.uncompressed_bytes)
         .sum();
-    let df = Cmd::new("df").args(["-k", STORAGE_ROOT]);
-    let free = parse_df_available_kb(&dev.run(&df)?.check(&df)?.text())? * 1024;
-    if free < needed {
-        return Err(Error::NoSpace {
-            needed,
-            available: free,
-        });
-    }
     let tops: Vec<String> = series
         .iter()
         .map(|(s, _)| s.strip_prefix("media/").unwrap_or(s).to_string())
         .collect();
+    // What the phone already has in these folders: identical files are skipped, others kept.
+    let existing = media::existing_files(dev, &tops)?;
+    let df = Cmd::new("df").args(["-k", STORAGE_ROOT]);
+    let free = parse_df_available_kb(&dev.run(&df)?.check(&df)?.text())? * 1024;
+    // The backup's total is what gets written only when the phone has none of these files;
+    // otherwise the guard in the stream decides, file by file.
+    let up_front = needed.saturating_add(job.space_reserve);
+    if existing.is_empty() && up_front > free {
+        return Err(Error::NoSpace {
+            needed: up_front,
+            available: free,
+        });
+    }
+    let mut budget = free.saturating_sub(job.space_reserve);
     let names: Vec<String> = series
         .iter()
         .zip(&tops)
@@ -464,9 +500,9 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         sink.emit(&Event::ItemFinished { report: it.clone() });
     }
 
-    let existing = media::existing_files(dev, &tops)?;
     let mut restored_all: Vec<String> = Vec::new();
     let mut stopped: Option<String> = None;
+    let mut phone_gone = false;
     for ((_, parts), item) in series.iter().zip(&names) {
         let category = parts[0].category;
         if stopped.is_some() {
@@ -479,11 +515,13 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
             bytes_total: total,
         });
         let mut retried = false;
+        let mut in_flight: Option<String> = None;
         let report = loop {
             let mut done = 0u64;
             let rules = media::RestoreRules {
                 existing: &existing,
                 conflict: job.conflict,
+                budget,
             };
             let mut s = media::RestoreStats::default();
             let result = media::restore_series(
@@ -502,9 +540,29 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
                     });
                 },
             );
+            if s.in_flight.is_some() {
+                in_flight = s.in_flight.take();
+            }
             match result {
+                Ok(()) if s.full => {
+                    restored_all.extend(s.restored.iter().cloned());
+                    stopped = Some("the phone is full".into());
+                    break ItemReport {
+                        item: item.clone(),
+                        category,
+                        outcome: Outcome::Failed {
+                            error: format!(
+                                "the phone is full: {} restored, {} not restored. Free up space and run the restore again; files already there are skipped.",
+                                count_files(s.files),
+                                count_files(s.not_restored)
+                            ),
+                        },
+                        warnings: s.warnings,
+                    };
+                }
                 Ok(()) => {
                     restored_all.extend(s.restored.iter().cloned());
+                    budget = budget.saturating_sub(s.charged);
                     let detail = format!(
                         "{} files restored ({}), {} already there, {} kept the phone's own version",
                         s.files,
@@ -531,14 +589,16 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
                     // stream left half-written is ours to replace, not the phone's own version.
                     if let Err(e) = dev.wait_until_back(job.reconnect_timeout) {
                         stopped = Some(e.to_string());
-                        break failed(item, category, &e);
+                        phone_gone = true;
+                        break failed_in_flight(item, category, &e, in_flight.as_deref());
                     }
                 }
                 Err(e) => {
                     if is_fatal(&e) {
                         stopped = Some(e.to_string());
                     }
-                    break failed(item, category, &e);
+                    phone_gone |= matches!(e, Error::DeviceGone(_));
+                    break failed_in_flight(item, category, &e, in_flight.as_deref());
                 }
             }
         };
@@ -548,7 +608,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         items.push(report);
     }
 
-    if !restored_all.is_empty() && stopped.is_none() {
+    if !restored_all.is_empty() && !phone_gone {
         let outcome = match media::rescan(dev, &restored_all) {
             Ok(()) => Outcome::Done {
                 detail: "gallery and file apps will show the restored files".into(),
@@ -859,6 +919,107 @@ mod tests {
         assert_eq!(report.items[0].item, "photos:DCIM");
         assert_eq!(report.items[0].warnings.len(), 1, "{report:?}");
         assert!(!target.exists(&format!("{R}/DCIM/Camera/latest.jpg")));
+    }
+
+    fn camera_phone(files: &[(&str, usize)]) -> FakeDevice {
+        let d = FakeDevice::android(34);
+        for (i, (name, len)) in files.iter().enumerate() {
+            d.put_file(
+                &format!("{R}/DCIM/Camera/{name}"),
+                &vec![i as u8; *len],
+                1_600_000_000 + i as u64,
+            );
+        }
+        d
+    }
+
+    #[test]
+    fn a_nearly_full_phone_still_gets_the_files_it_misses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = camera_phone(&[("big.mp4", 40_000), ("new.jpg", 3_000)]);
+        let backup = backup_of(&src, tmp.path(), None);
+        let target = camera_phone(&[("big.mp4", 40_000)]);
+        target.set_free_kb(8);
+        let mut j = restore_job(&target, &backup, None);
+        j.space_reserve = 0;
+        let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        let (data, _) = target.file(&format!("{R}/DCIM/Camera/new.jpg")).unwrap();
+        assert_eq!(data.len(), 3_000);
+    }
+
+    #[test]
+    fn running_out_of_space_stops_at_a_file_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = camera_phone(&[("f1.jpg", 6_000), ("f2.jpg", 6_000), ("f3.jpg", 6_000)]);
+        src.put_file(&format!("{R}/Download/d.pdf"), b"d", 1);
+        let backup = backup_of(&src, tmp.path(), None);
+        let target = FakeDevice::android(34);
+        target.put_file(&format!("{R}/DCIM/other.jpg"), b"o", 1);
+        // Each file takes 8 KiB (rounded up to 4 KiB blocks): two fit, the third doesn't.
+        target.set_free_kb(20);
+        let mut j = restore_job(&target, &backup, None);
+        j.space_reserve = 0;
+        let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 1, "{report:?}");
+        assert!(report.stopped.is_some());
+        for f in ["f1.jpg", "f2.jpg"] {
+            let (data, _) = target.file(&format!("{R}/DCIM/Camera/{f}")).unwrap();
+            assert_eq!(data.len(), 6_000, "{f}");
+        }
+        assert!(!target.exists(&format!("{R}/DCIM/Camera/f3.jpg")));
+        let photos = &report.items[0];
+        assert_eq!(photos.item, "photos:DCIM");
+        match &photos.outcome {
+            Outcome::Failed { error } => assert!(
+                error.contains("2 files restored") && error.contains("1 file not restored"),
+                "{error}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(report.items[1].item, "files:Download");
+        assert!(matches!(report.items[1].outcome, Outcome::Skipped { .. }));
+        assert!(report.items.iter().any(|i| i.item == "media-scan"));
+    }
+
+    #[test]
+    fn a_kept_phone_file_is_named_with_both_sizes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = backup_of(&source_phone(), tmp.path(), None);
+        let target = FakeDevice::android(34);
+        target.put_file(&format!("{R}/Download/doc.pdf"), b"mine", 1);
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        let files = report
+            .items
+            .iter()
+            .find(|i| i.item == "files:Download")
+            .unwrap();
+        assert!(
+            files.warnings.iter().any(|w| w.contains("Download/doc.pdf")
+                && w.contains("4 bytes")
+                && w.contains("3000 bytes")),
+            "{files:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_in_flight_when_the_phone_is_lost_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = camera_phone(&[("v.mp4", 20_000)]);
+        let backup = backup_of(&src, tmp.path(), None);
+        let target = FakeDevice::android(34);
+        target.cut_next_restore_after(3 * 512 + 8_000);
+        target.stay_gone();
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 1);
+        let photos = &report.items[0];
+        assert!(
+            photos
+                .warnings
+                .iter()
+                .any(|w| w.contains("DCIM/Camera/v.mp4") && w.contains("--overwrite")),
+            "{photos:?}"
+        );
     }
 
     #[test]

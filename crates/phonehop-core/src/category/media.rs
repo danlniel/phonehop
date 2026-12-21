@@ -278,7 +278,12 @@ pub struct RestoreRules<'a> {
     /// Files on the phone before the job (rel path → size, mtime).
     pub existing: &'a HashMap<String, (u64, u64)>,
     pub conflict: Conflict,
+    /// Bytes the files may take on the phone, each rounded up to 4 KiB. Before a file would
+    /// go past it, the stream ends at that file's boundary and nothing more is sent.
+    pub budget: u64,
 }
+
+const BLOCK: u64 = 4096;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RestoreStats {
@@ -288,6 +293,13 @@ pub struct RestoreStats {
     pub conflicts: u64,
     pub restored: Vec<String>,
     pub warnings: Vec<String>,
+    /// Space the sent files take, counted against the budget.
+    pub charged: u64,
+    /// The budget ran out: `not_restored` files were not sent.
+    pub full: bool,
+    pub not_restored: u64,
+    /// The file being sent when the stream broke: it may be cut short on the phone.
+    pub in_flight: Option<String>,
 }
 
 /// The top-level folder a media series restores into: one plain name, never `Android`.
@@ -349,12 +361,30 @@ fn send_parts<W: std::io::Write>(
                     }
                     if rules.conflict == Conflict::KeepPhone {
                         stats.conflicts += 1;
+                        // A file an interrupted restore cut short looks like this, too.
+                        stats.warnings.push(format!(
+                            "kept the phone's own {rel} ({have_size} bytes; the backup's is {size} bytes)"
+                        ));
                         continue;
                     }
                 }
+                let cost = size.div_ceil(BLOCK) * BLOCK;
+                if stats.full || stats.charged + cost > rules.budget {
+                    stats.full = true;
+                    stats.not_restored += 1;
+                    continue;
+                }
+                stats.charged += cost;
                 stats.files += 1;
                 stats.bytes += size;
                 stats.restored.push(rel.clone());
+            }
+            if stats.full {
+                continue; // no folders either once the phone is full
+            }
+            let is_file = matches!(kind, EntryKind::File { .. });
+            if is_file {
+                stats.in_flight = Some(rel.clone());
             }
             let meta = EntryMeta {
                 path: rel,
@@ -367,6 +397,9 @@ fn send_parts<W: std::io::Write>(
                 progress: &mut *progress,
             };
             append_entry(&mut b, &meta, &mut counted)?;
+            if is_file {
+                stats.in_flight = None;
+            }
         }
     }
     b.finish()?;
@@ -639,7 +672,11 @@ mod tests {
         existing: &HashMap<String, (u64, u64)>,
         conflict: Conflict,
     ) -> Result<RestoreStats> {
-        let rules = RestoreRules { existing, conflict };
+        let rules = RestoreRules {
+            existing,
+            conflict,
+            budget: u64::MAX,
+        };
         let mut s = RestoreStats::default();
         restore_series(dev, root, parts, pw, &rules, &mut s, &mut |_| {}).map(|()| s)
     }

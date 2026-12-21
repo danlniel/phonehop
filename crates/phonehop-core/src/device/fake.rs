@@ -25,6 +25,7 @@ struct State {
     stream_gone_for: u32,
     cut_restore_after: Option<usize>,
     fail_next_run: Option<(i32, String)>,
+    stays_gone: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +75,7 @@ impl FakeDevice {
                 stream_gone_for: 0,
                 cut_restore_after: None,
                 fail_next_run: None,
+                stays_gone: false,
             })),
         };
         d.put_dir(STORAGE_ROOT, 0);
@@ -144,6 +146,11 @@ impl FakeDevice {
     /// Like `disconnect_next`, but only streams fail (short commands still work).
     pub fn disconnect_next_stream(&self, streams: u32) {
         self.state.lock().unwrap().stream_gone_for = streams;
+    }
+
+    /// After a disconnect the phone does not come back within the wait.
+    pub fn stay_gone(&self) {
+        self.state.lock().unwrap().stays_gone = true;
     }
 
     /// The next short command fails with this exit code and stderr, and prints nothing.
@@ -495,7 +502,11 @@ impl Device for FakeDevice {
     }
 
     fn wait_until_back(&self, _timeout: Duration) -> Result<()> {
-        self.state.lock().unwrap().gone_for = 0;
+        let mut st = self.state.lock().unwrap();
+        if st.stays_gone {
+            return Err(Error::DeviceGone(self.info.serial.clone()));
+        }
+        st.gone_for = 0;
         Ok(())
     }
 }
