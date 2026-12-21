@@ -40,6 +40,10 @@ wait_for_media() {
   done
   echo "FAIL: MediaStore does not list '$name' after 60 s. It lists:"
   echo "$out"
+  echo "--- its row in the files table (media_type 1 = image, 0 = not media; no row = never scanned):"
+  sh_phone "content query --uri content://media/external/file --projection _data:media_type:mime_type --where \"_data LIKE '%/$name'\"" || true
+  echo "--- media scanner log:"
+  sh_phone "logcat -d -s MediaScannerReceiver:V MediaScannerService:V MediaScanner:V MediaProvider:V" | tail -20 || true
   exit 1
 }
 
