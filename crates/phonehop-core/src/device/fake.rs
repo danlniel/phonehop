@@ -264,7 +264,12 @@ impl FakeDevice {
         )
     }
 
+    /// Like toybox `tar -c -C root name`: entry names keep a leading `./` if `name` has one.
     fn tar_subtree(&self, root: &str, name: &str) -> Option<Vec<u8>> {
+        let (dot, name) = match name.strip_prefix("./") {
+            Some(n) => ("./", n),
+            None => ("", name),
+        };
         let st = self.state.lock().unwrap();
         let base = format!("{root}/{name}");
         if !st.fs.contains_key(&base) {
@@ -272,7 +277,8 @@ impl FakeDevice {
         }
         let mut b = tar::Builder::new(Vec::new());
         for (path, node) in Self::under(&st.fs, &base) {
-            let rel = &path[root.len() + 1..];
+            let rel = format!("{dot}{}", &path[root.len() + 1..]);
+            let rel = rel.as_str();
             let mut h = tar::Header::new_gnu();
             match node {
                 Node::Dir { mtime } => {
@@ -457,6 +463,8 @@ impl Device for FakeDevice {
         self.enter_stream(cmd)?;
         let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
         let (bytes, code) = match a.as_slice() {
+            // Real tar reads an operand starting with `-` as options and fails.
+            ["tar", "-c", "-f", "-", "-C", _, name] if name.starts_with('-') => (Vec::new(), 1),
             ["tar", "-c", "-f", "-", "-C", root, name] => match self.tar_subtree(root, name) {
                 Some(b) => (b, 0),
                 None => (Vec::new(), 2),

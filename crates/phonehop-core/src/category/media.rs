@@ -213,7 +213,9 @@ pub fn backup_series(
     excludes: &[String],
     progress: &mut dyn FnMut(u64),
 ) -> Result<SeriesStats> {
-    let cmd = Cmd::new("tar").args(["-c", "-f", "-", "-C", STORAGE_ROOT, top.name.as_str()]);
+    // `./` keeps a folder named like `-x` from being read as a tar option.
+    let operand = format!("./{}", top.name);
+    let cmd = Cmd::new("tar").args(["-c", "-f", "-", "-C", STORAGE_ROOT, operand.as_str()]);
     let mut stream = dev.read_stream(&cmd)?;
     let copied = copy_entries(&mut *stream, writer, excludes, progress);
     let finished = stream.finish();
@@ -582,6 +584,21 @@ mod tests {
         };
         backup_series(dev, &top, &mut w, &[], &mut |_| {}).unwrap();
         w.finish().unwrap()
+    }
+
+    #[test]
+    fn a_top_folder_named_like_an_option_is_backed_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = FakeDevice::android(34);
+        dev.put_file(&format!("{R}/-notes/todo.txt"), b"todo", 7);
+        let parts = backup_of(&dev, tmp.path(), "-notes");
+        let mut ar = open_part(tmp.path(), &parts[0], None).unwrap();
+        let names: Vec<String> = ar
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["-notes", "-notes/todo.txt"]);
     }
 
     #[test]
