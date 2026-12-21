@@ -6,7 +6,7 @@ members = ["crates/phonehop-core", "crates/phonehop"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-license = "GPL-3.0-or-later" # replace with the license chosen at G2
+license = "GPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]

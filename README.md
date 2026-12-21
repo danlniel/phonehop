@@ -51,4 +51,4 @@ cargo install --path crates/phonehop
 
 ## License
 
-Not chosen yet; it is set when the repository is published.
+GPL-3.0-or-later, see [LICENSE](LICENSE).
