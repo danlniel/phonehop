@@ -139,6 +139,67 @@ impl FakeDevice {
         self.state.lock().unwrap().stream_gone_for = streams;
     }
 
+    /// A fake phone whose shared storage holds the files of a host folder:
+    /// `<dir>/<rel>` becomes `/storage/emulated/0/<rel>`, with its mtime.
+    pub fn from_dir(dir: &std::path::Path, sdk: u32) -> std::io::Result<FakeDevice> {
+        fn walk(
+            d: &FakeDevice,
+            base: &std::path::Path,
+            cur: &std::path::Path,
+        ) -> std::io::Result<()> {
+            for e in std::fs::read_dir(cur)? {
+                let p = e?.path();
+                let rel = p
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let target = format!("{STORAGE_ROOT}/{rel}");
+                let mtime = std::fs::metadata(&p)?
+                    .modified()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if p.is_dir() {
+                    d.put_dir(&target, mtime);
+                    walk(d, base, &p)?;
+                } else {
+                    d.put_file(&target, &std::fs::read(&p)?, mtime);
+                }
+            }
+            Ok(())
+        }
+        let d = FakeDevice::android(sdk);
+        walk(&d, dir, dir)?;
+        Ok(d)
+    }
+
+    /// Writes the fake phone's shared storage into a host folder (the reverse of `from_dir`).
+    pub fn dump_to_dir(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        let prefix = format!("{STORAGE_ROOT}/");
+        let st = self.state.lock().unwrap();
+        for (path, node) in &st.fs {
+            let Some(rel) = path.strip_prefix(&prefix) else {
+                continue;
+            };
+            let out = dir.join(rel);
+            match node {
+                Node::Dir { .. } => std::fs::create_dir_all(&out)?,
+                Node::File { data, mtime } => {
+                    std::fs::create_dir_all(out.parent().unwrap())?;
+                    std::fs::write(&out, data)?;
+                    let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(*mtime);
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&out)?
+                        .set_modified(t)?;
+                }
+                Node::Link { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
     fn enter_stream(&self, cmd: &Cmd) -> Result<()> {
         {
             let mut st = self.state.lock().unwrap();
@@ -547,5 +608,34 @@ mod tests {
         d.wait_until_back(std::time::Duration::from_secs(1))
             .unwrap();
         assert!(d.run(&Cmd::new("id")).is_ok());
+    }
+
+    #[test]
+    fn host_dir_round_trip() {
+        let src = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(src.path().join("DCIM/Camera")).unwrap();
+        let f = src.path().join("DCIM/Camera/a.jpg");
+        std::fs::write(&f, b"a").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&f)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+            .unwrap();
+        let d = FakeDevice::from_dir(src.path(), 34).unwrap();
+        assert_eq!(
+            d.file(&format!("{R}/DCIM/Camera/a.jpg")),
+            Some((b"a".to_vec(), 1_600_000_000))
+        );
+        let out = tempfile::tempdir().unwrap();
+        d.dump_to_dir(out.path()).unwrap();
+        let m = std::fs::metadata(out.path().join("DCIM/Camera/a.jpg"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(
+            m.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+            1_600_000_000
+        );
     }
 }
