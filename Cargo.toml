@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = ["crates/phonehop-core", "crates/phonehop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later" # replace with the license chosen at G2
+publish = false
+
+[workspace.dependencies]
+phonehop-core = { path = "crates/phonehop-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tar = "0.4"
+zstd = "0.13"
+age = "0.11"
+sha2 = "0.10"
+rpassword = "7"
+ureq = "3"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+fs4 = "0.13"
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

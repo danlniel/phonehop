@@ -1,0 +1,27 @@
+[package]
+name = "phonehop-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+fake = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tar.workspace = true
+zstd.workspace = true
+age.workspace = true
+sha2.workspace = true
+ureq.workspace = true
+zip.workspace = true
+fs4.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

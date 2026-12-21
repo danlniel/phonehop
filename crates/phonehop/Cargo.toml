@@ -1,0 +1,22 @@
+[package]
+name = "phonehop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+fake = ["phonehop-core/fake"]
+
+[dependencies]
+phonehop-core.workspace = true
+clap.workspace = true
+rpassword.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
