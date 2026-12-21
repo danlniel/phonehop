@@ -50,7 +50,7 @@ fn fake_phone() -> Option<Phone> {
 }
 
 fn adb(cli: &Cli) -> Result<Adb> {
-    if let Some(p) = adbfetch::locate_from_env(cli.adb.as_deref()) {
+    if let Some(p) = adbfetch::locate_from_env(cli.adb.as_deref())? {
         return Ok(Adb::new(p));
     }
     let pinned = adbfetch::pinned_for_host().ok_or(Error::AdbNotFound)?;

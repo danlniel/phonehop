@@ -73,29 +73,41 @@ pub fn locate(
     env_adb: Option<PathBuf>,
     path_var: Option<OsString>,
     state_dir: &Path,
-) -> Option<PathBuf> {
-    if let Some(p) = explicit.filter(|p| p.is_file()) {
-        return Some(p.to_path_buf());
+) -> Result<Option<PathBuf>> {
+    // An adb the user named must be used, or the run stops: never fall back silently.
+    if let Some(p) = explicit {
+        if !p.is_file() {
+            return Err(Error::Usage(format!("--adb {}: no such file", p.display())));
+        }
+        return Ok(Some(p.to_path_buf()));
     }
-    if let Some(p) = env_adb.filter(|p| p.is_file()) {
-        return Some(p);
+    if let Some(p) = env_adb {
+        if !p.is_file() {
+            return Err(Error::Usage(format!(
+                "PHONEHOP_ADB={}: no such file",
+                p.display()
+            )));
+        }
+        return Ok(Some(p));
     }
     if let Some(pv) = path_var {
         for dir in std::env::split_paths(&pv) {
             let c = dir.join(adb_file_name());
             if c.is_file() {
-                return Some(c);
+                return Ok(Some(c));
             }
         }
     }
     let c = state_dir.join("platform-tools").join(adb_file_name());
-    c.is_file().then_some(c)
+    Ok(c.is_file().then_some(c))
 }
 
-pub fn locate_from_env(explicit: Option<&Path>) -> Option<PathBuf> {
+pub fn locate_from_env(explicit: Option<&Path>) -> Result<Option<PathBuf>> {
     locate(
         explicit,
-        std::env::var_os("PHONEHOP_ADB").map(PathBuf::from),
+        std::env::var_os("PHONEHOP_ADB")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
         std::env::var_os("PATH"),
         &state_dir(),
     )
@@ -241,6 +253,25 @@ mod tests {
     }
 
     #[test]
+    fn an_adb_the_user_named_must_exist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_path = tmp.path().join("p").join(adb_file_name());
+        std::fs::create_dir_all(in_path.parent().unwrap()).unwrap();
+        std::fs::write(&in_path, b"x").unwrap();
+        let path_var = Some(std::env::join_paths([tmp.path().join("p")]).unwrap());
+        let missing = tmp.path().join("typo").join(adb_file_name());
+        // Never silently run a different adb than the one asked for.
+        assert!(matches!(
+            locate(Some(&missing), None, path_var.clone(), tmp.path()),
+            Err(Error::Usage(_))
+        ));
+        assert!(matches!(
+            locate(None, Some(missing.clone()), path_var, tmp.path()),
+            Err(Error::Usage(_))
+        ));
+    }
+
+    #[test]
     fn locate_prefers_explicit_then_env_then_path_then_state() {
         let tmp = tempfile::tempdir().unwrap();
         let mk = |p: &Path| {
@@ -261,15 +292,19 @@ mod tests {
                 Some(env_adb.clone()),
                 path_var.clone(),
                 &state
-            ),
+            )
+            .unwrap(),
             Some(explicit)
         );
         assert_eq!(
-            locate(None, Some(env_adb.clone()), path_var.clone(), &state),
+            locate(None, Some(env_adb.clone()), path_var.clone(), &state).unwrap(),
             Some(env_adb)
         );
-        assert_eq!(locate(None, None, path_var, &state), Some(in_path));
-        assert_eq!(locate(None, None, None, &state), Some(in_state));
-        assert_eq!(locate(None, None, None, &tmp.path().join("none")), None);
+        assert_eq!(locate(None, None, path_var, &state).unwrap(), Some(in_path));
+        assert_eq!(locate(None, None, None, &state).unwrap(), Some(in_state));
+        assert_eq!(
+            locate(None, None, None, &tmp.path().join("none")).unwrap(),
+            None
+        );
     }
 }
