@@ -93,6 +93,16 @@ pub(super) fn run(dev: &FakeDevice, cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> 
             let up = dev.framework_running();
             FakeDevice::out(0, if up { "1\n" } else { "\n" }, "")
         }
+        ["cat", path] => match dev.file(path) {
+            Some((data, _)) => FakeDevice::out(0, data, ""),
+            None => FakeDevice::out(1, "", &format!("cat: {path}: No such file or directory")),
+        },
+        ["abx2xml", path, "-"] => match dev.file(path) {
+            Some((data, _)) if data.starts_with(b"ABX\0") => {
+                FakeDevice::out(0, data[4..].to_vec(), "")
+            }
+            _ => FakeDevice::out(1, "", "abx2xml: not binary XML"),
+        },
         _ => return None,
     };
     Some(out)

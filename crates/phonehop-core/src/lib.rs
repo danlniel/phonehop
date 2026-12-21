@@ -11,6 +11,7 @@ pub mod format;
 pub mod journal;
 pub mod quote;
 pub mod time;
+pub mod xml;
 
 pub use error::{Error, Result};
 
