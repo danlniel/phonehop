@@ -5,6 +5,7 @@ pub mod capability;
 pub mod category;
 pub mod cmd;
 pub mod device;
+pub mod engine;
 pub mod error;
 pub mod format;
 pub mod quote;
