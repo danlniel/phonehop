@@ -294,6 +294,15 @@ impl FakeDevice {
             .collect()
     }
 
+    /// `path` and every path below it.
+    pub(super) fn paths_under(&self, path: &str) -> Vec<String> {
+        let st = self.state.lock().unwrap();
+        Self::under(&st.fs, path)
+            .into_iter()
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+
     fn getprop(&self) -> String {
         let i = &self.info;
         format!(
@@ -485,6 +494,7 @@ impl Device for FakeDevice {
             }
             ["mkdir", "-p", dir] => {
                 self.put_dir(dir, 0);
+                apps::after_mkdir(self, dir);
                 Self::out(0, "", "")
             }
             // Spike 2026-12-21: API 28 throws for scan_volume but still exits 0; 29/30 untested.

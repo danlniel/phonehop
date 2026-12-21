@@ -204,6 +204,7 @@ impl FakeDevice {
             format!("{CE}/{package}"),
             format!("{DE}/{package}"),
             format!("/data/media/0/Android/data/{package}"),
+            format!("/data/media/0/Android/obb/{package}"),
             format!("/data/media/obb/{package}"),
         ] {
             self.remove_tree(&d);
@@ -470,9 +471,139 @@ pub(super) fn run(dev: &FakeDevice, _cmd: &Cmd, a: &[&str]) -> Option<CmdOutput>
         ["sh", "-c", script, "sh", pkg, perms @ ..] if *script == GRANT_SCRIPT => {
             grant(dev, pkg, perms)
         }
+        ["am", "force-stop", _] => FakeDevice::out(0, "", ""),
+        ["stat", "-c", "%u %g", path] => {
+            if !dev.exists(path) {
+                FakeDevice::out(1, "", &format!("stat: '{path}': No such file or directory"))
+            } else {
+                let (u, g) = dev.owner(path).unwrap_or((0, 0));
+                FakeDevice::out(0, format!("{u} {g}\n"), "")
+            }
+        }
+        [
+            "find",
+            dir,
+            "-mindepth",
+            "1",
+            "-maxdepth",
+            "1",
+            "!",
+            "-name",
+            "cache",
+            "!",
+            "-name",
+            "code_cache",
+            "!",
+            "-name",
+            "lib",
+            "-exec",
+            action @ ..,
+            "{}",
+            "+",
+        ] => outside_keep(dev, dir, action),
+        ["chown", owner, path] => match (parse_owner(owner), dev.exists(path)) {
+            (Some(o), true) => {
+                dev.state
+                    .lock()
+                    .unwrap()
+                    .pkg
+                    .owners
+                    .insert(path.to_string(), o);
+                FakeDevice::out(0, "", "")
+            }
+            _ => FakeDevice::out(1, "", "chown: bad owner or no such file"),
+        },
+        ["restorecon", "-RFD", dir] => {
+            let paths = dev.paths_under(dir);
+            let mut st = dev.state.lock().unwrap();
+            for p in paths {
+                let label = match st.pkg.owners.get(&p) {
+                    _ if p.starts_with("/data/media/") => "u:object_r:media_rw_data_file:s0".into(),
+                    Some((u, _)) if *u >= 10_000 => format!("u:object_r:app_data_file:s0:c{u}"),
+                    _ => "u:object_r:system_data_file:s0".to_string(),
+                };
+                st.pkg.labels.insert(p, label);
+            }
+            // Like toybox: the file contexts it loaded, on stderr.
+            FakeDevice::out(0, "", "SELinux: Loaded file context from:\n")
+        }
         _ => return None,
     };
     Some(out)
+}
+
+fn parse_owner(owner: &str) -> Option<(u32, u32)> {
+    let (u, g) = owner.split_once(':')?;
+    Some((u.parse().ok()?, g.parse().ok()?))
+}
+
+/// `find <dir> -mindepth 1 -maxdepth 1 ! -name cache ! -name code_cache ! -name lib -exec
+/// <action> {} +`: the children of `dir` outside KEEP, each with everything below it.
+fn outside_keep(dev: &FakeDevice, dir: &str, action: &[&str]) -> CmdOutput {
+    if !dev.exists(dir) {
+        return FakeDevice::out(1, "", &format!("find: {dir}: No such file or directory"));
+    }
+    let prefix = format!("{dir}/");
+    let children: Vec<String> = dev
+        .paths_under(dir)
+        .into_iter()
+        .filter(|p| {
+            p.strip_prefix(&prefix).is_some_and(|rest| {
+                !rest.contains('/') && !["cache", "code_cache", "lib"].contains(&rest)
+            })
+        })
+        .collect();
+    match action {
+        ["rm", "-rf"] => {
+            for c in &children {
+                dev.remove_tree(c);
+                let below = format!("{c}/");
+                let mut st = dev.state.lock().unwrap();
+                st.pkg
+                    .owners
+                    .retain(|p, _| p != c && !p.starts_with(&below));
+                st.pkg
+                    .labels
+                    .retain(|p, _| p != c && !p.starts_with(&below));
+            }
+        }
+        ["chown", "-R", owner] => {
+            let Some(o) = parse_owner(owner) else {
+                return FakeDevice::out(1, "", "chown: bad owner");
+            };
+            for c in &children {
+                for p in dev.paths_under(c) {
+                    dev.state.lock().unwrap().pkg.owners.insert(p, o);
+                }
+            }
+        }
+        _ => return FakeDevice::out(127, "", "fake: unknown find action"),
+    }
+    FakeDevice::out(0, "", "")
+}
+
+/// After root's `mkdir -p` in the storage view of an app's data/obb folder, the real folder
+/// exists under /data/media. Android 11+ (spike 2026-12-21): owned by root with group
+/// ext_data_rw (1078) / ext_obb_rw (1079). Android ≤ 10 (sdcardfs): media_rw (1023).
+/// A folder that already existed keeps its owner.
+pub(super) fn after_mkdir(dev: &FakeDevice, dir: &str) {
+    let view = |kind: &str| {
+        dir.strip_prefix(&format!("{}/Android/{kind}/", crate::device::STORAGE_ROOT))
+            .filter(|p| !p.is_empty() && !p.contains('/'))
+    };
+    let sdcardfs = dev.info.sdk <= 29;
+    let (lower, gid) = match (view("data"), view("obb")) {
+        (Some(p), _) => (format!("/data/media/0/Android/data/{p}"), 1078),
+        (_, Some(p)) if sdcardfs => (format!("/data/media/obb/{p}"), 1079),
+        (_, Some(p)) => (format!("/data/media/0/Android/obb/{p}"), 1079),
+        _ => return,
+    };
+    if dev.exists(&lower) {
+        return;
+    }
+    dev.put_dir(&lower, 0);
+    let owner = if sdcardfs { (1023, 1023) } else { (0, gid) };
+    dev.state.lock().unwrap().pkg.owners.insert(lower, owner);
 }
 
 struct InstallWrite {
