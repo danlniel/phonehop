@@ -85,6 +85,16 @@ mod with_fake_phone {
     }
 
     #[test]
+    fn check_shows_no_root_hint_when_no_row_needs_root() {
+        let p = phone_dir();
+        let out = fake(&mut bin(), p.path()).arg("check").output().unwrap();
+        let t = text(&out);
+        assert!(out.status.success(), "{t}");
+        assert!(t.contains("not rooted") && t.contains("locked"), "{t}");
+        assert!(!t.contains("become available on a rooted phone"), "{t}");
+    }
+
+    #[test]
     fn inspect_and_verify_a_backup() {
         let p = phone_dir();
         let dest = tempfile::tempdir().unwrap();
