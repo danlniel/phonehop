@@ -133,11 +133,36 @@ exclude_round_trip() {
   echo "exclude round trip OK"
 }
 
+# A file of more than 2 GiB, where sizes no longer fit into 32 bits. It is nearly all zeros, so
+# it takes no space on the computer. Marks at its start, at 2 GiB and at its end show whether
+# every byte is in its place.
+big_file_round_trip() {
+  local D="$R/Download/ph e2e" B before after
+  if [ "$(sh_phone "getprop ro.build.version.sdk" | tr -d '\r')" -lt 30 ]; then
+    echo "big file: not on Android 9 and 10, whose tar cannot unpack files of 2 GiB and more"
+    return 0
+  fi
+  sh_phone "rm -rf '$D'; mkdir -p '$D'"
+  sh_phone "cd '$D' && echo start > big && echo '2 GiB' | dd of=big bs=1048576 seek=2048 conv=notrunc 2>/dev/null && echo end | dd of=big bs=1048576 seek=2100 conv=notrunc 2>/dev/null && echo small > small"
+  before="$(sh_phone "cd '$D' && stat -c '%s %n' big small && sha256sum big small")"
+  grep -q '^2202009604 big' <<<"$before" || { echo "FAIL: could not make the big file: $before"; exit 1; }
+  "$PH" backup -d "$S" --to "$OUT/big" --only files --no-encrypt
+  B="$(ls -d "$OUT/big"/phonehop_*)"
+  sh_phone "rm -rf '$D'"
+  "$PH" restore -d "$S" --yes "$B"
+  after="$(sh_phone "cd '$D' && stat -c '%s %n' big small && sha256sum big small")"
+  diff <(echo "$before") <(echo "$after")
+  sh_phone "rm -rf '$D'"
+  rm -rf "$OUT/big"
+  echo "round trip of a file of more than 2 GiB OK"
+}
+
 wait_for_storage
 round_trip plain --no-encrypt
 export PHONEHOP_PASSWORD="e2e secret"
 round_trip encrypted
 unset PHONEHOP_PASSWORD
 exclude_round_trip
+big_file_round_trip
 wipe
 echo "E2E OK"

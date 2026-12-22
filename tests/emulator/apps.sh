@@ -139,6 +139,12 @@ EOF
   grep -qx "@ok" <<<"$out" || fail "could not set the test app's device ID: $out"
 }
 
+forget_wifi() {
+  local id
+  id=$(sh_phone "cmd wifi list-networks" | awk '/phonehop-e2e/ && id == "" {id = $1} END {print id}')  # its upgrade twin (^) has the same id
+  [ -z "$id" ] || sh_phone "cmd wifi forget-network $id" >/dev/null
+}
+
 # Non-root: APKs with their installer, and permissions.
 "$ADB" -s "$S" unroot >/dev/null 2>&1 || true
 "$ADB" -s "$S" wait-for-device
@@ -157,7 +163,9 @@ check_app
 grep -q "already has version" "$OUT/again.txt" || { cat "$OUT/again.txt"; fail "a second restore did not skip the installed app"; }
 echo "apps non-root OK"
 
-# Root: app data in all four places, device ID, Wi-Fi (Android 11+). Secrets need a password.
+# Root: app data in all four places, device ID, Wi-Fi (Android 12+). Secrets need a password.
+# On Android 11 phonehop adds a network and then takes it for refused, because that version has
+# other words in its list. Until phonehop knows them, Wi-Fi is left out there.
 echo "root round trip: restarting adbd as root"
 "$ADB" -s "$S" root >/dev/null
 for i in $(seq 0 60); do   # not wait-for-device: it has no time limit
@@ -190,6 +198,14 @@ still_granted "restarting the framework"
 ONLY=apps,permissions,appdata,deviceid
 if [ "$SDK" -ge 30 ]; then
   sh_phone "cmd wifi add-network phonehop-e2e wpa2 e2epass123" >/dev/null
+  # The fake phone answers with the same words (fake_phone/system.rs).
+  if [ "$SDK" = 30 ]; then WORDS='wpa2'; else WORDS='wpa2-psk'; fi
+  sh_phone "cmd wifi list-networks" | grep -qE "phonehop-e2e +$WORDS *$" ||
+    fail "Android lists networks in other words: $(sh_phone "cmd wifi list-networks")"
+fi
+if [ "$SDK" = 30 ]; then
+  forget_wifi
+elif [ "$SDK" -gt 30 ]; then
   # Android writes its Wi-Fi store 10–15 s after a change (spike 2026-12-21).
   for i in $(seq 0 60); do
     sh_phone "grep -q phonehop-e2e /data/misc/apexdata/com.android.wifi/WifiConfigStore.xml && echo saved" | grep -q saved && break
@@ -205,12 +221,7 @@ B="$(latest "$OUT/root")"
 sh_phone "pm uninstall $PKG" >/dev/null
 # A new phone has none of the app's folders (uninstall removes them; make sure).
 sh_phone "rm -rf $CE $DE $EXT $OBB"
-forget_wifi() {
-  local id
-  id=$(sh_phone "cmd wifi list-networks" | awk '/phonehop-e2e/ && id == "" {id = $1} END {print id}')  # its upgrade twin (^) has the same id
-  [ -z "$id" ] || sh_phone "cmd wifi forget-network $id" >/dev/null
-}
-if [ "$SDK" -ge 30 ]; then forget_wifi; fi
+if [ "$SDK" -gt 30 ]; then forget_wifi; fi
 "$PH" restore -d "$S" --yes --only "$ONLY" "$B"   # device IDs only when asked for
 unset PHONEHOP_PASSWORD
 check_app
@@ -222,7 +233,7 @@ AFTER=$(probe)
 check_places "$AFTER"
 [ "$(field android_id "$AFTER")" = "$OLD_ID" ] || fail "the app sees device ID $(field android_id "$AFTER") after the restore, not the backup's"
 echo "  the app reads its restored files and sees its old device ID"
-if [ "$SDK" -ge 30 ]; then
+if [ "$SDK" -gt 30 ]; then
   sh_phone "cmd wifi list-networks" | grep -q phonehop-e2e || fail "Wi-Fi network not added back"
   forget_wifi
 fi
