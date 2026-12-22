@@ -30,13 +30,29 @@ install_test_app() {
   sh_phone "rm -f /data/local/tmp/base.apk /data/local/tmp/split_config.de.apk"
 }
 
+# The lines of `dumpsys package` that the checks look at, to show what the phone said.
+dump_lines() {
+  grep -E "Package \[|versionCode=|installerPackageName=|CAMERA|User 0:|runtime permissions:|Exception" <<<"$1" | head -20
+}
+
 check_app() {
   [ "$(sh_phone "pm path $PKG" | grep -c '^package:')" = 2 ] || fail "base and split are not both installed"
   local d
   d=$(sh_phone "dumpsys package $PKG")
-  grep -q "versionCode=1 " <<<"$d" || fail "wrong version"
-  grep -q "installerPackageName=$INSTALLER" <<<"$d" || fail "installer not kept: $(grep installerPackageName <<<"$d")"
-  grep -q "android.permission.CAMERA: granted=true" <<<"$d" || fail "CAMERA not granted again"
+  grep -q "versionCode=1 " <<<"$d" || fail "wrong version; dumpsys said:
+$(dump_lines "$d")"
+  grep -q "installerPackageName=$INSTALLER" <<<"$d" || fail "installer not kept; dumpsys said:
+$(dump_lines "$d")"
+  grep -q "android.permission.CAMERA: granted=true" <<<"$d" || fail "CAMERA not granted again; dumpsys said:
+$(dump_lines "$d")"
+}
+
+# The root round trip needs CAMERA granted when it backs up; $1 says after which step.
+still_granted() {
+  local d
+  d=$(sh_phone "dumpsys package $PKG")
+  grep -q "android.permission.CAMERA: granted=true" <<<"$d" || fail "CAMERA is no longer granted after $1; dumpsys said:
+$(dump_lines "$d")"
 }
 
 # Starts the test app's Probe activity and prints its report (see Probe.java). The nonce
@@ -83,14 +99,15 @@ same_owner_and_label() {
 SSAID_FILE=/data/system/users/0/settings_ssaid.xml
 
 # Waits until the framework answers again after `start` (sys.boot_completed stays 1 across
-# stop/start, so the package manager is what tells).
+# stop/start). The package manager answers a moment before the settings provider is
+# installed, and until then `dumpsys package` prints only an exception: wait for both.
 wait_for_framework() {
   local i
-  for i in $(seq 0 120); do
-    sh_phone "pm path android >/dev/null 2>&1 && echo up" | grep -q up && return 0
+  for i in $(seq 0 180); do
+    sh_phone "pm path android >/dev/null 2>&1 && settings get global device_provisioned >/dev/null 2>&1 && echo up" | grep -q up && return 0
     sleep 1
   done
-  fail "the framework did not come back within 120 s"
+  fail "the framework did not come back within 180 s"
 }
 
 # Gives the test app the device ID $1, as if it came from another phone: Android derives an
@@ -155,7 +172,9 @@ for i in $(seq 0 30); do
 done
 OLD_ID=0123456789abcdef
 [ "$OWN_ID" != "$OLD_ID" ] || OLD_ID=fedcba9876543210
+still_granted "adb root and starting the app"
 set_device_id "$OLD_ID"
+still_granted "restarting the framework"
 [ "$(field android_id "$(probe)")" = "$OLD_ID" ] || fail "the test app does not see the device ID written into $SSAID_FILE"
 ONLY=apps,permissions,appdata,deviceid
 if [ "$SDK" -ge 30 ]; then
