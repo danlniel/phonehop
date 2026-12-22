@@ -642,9 +642,8 @@ mod tests {
     use super::*;
     use crate::fake_phone::FakeDevice;
     use crate::format::PartInfo;
-    use crate::format::part::{
-        DEFAULT_SPLIT_BYTES, PartSeriesWriter as Writer, PartSpec, open_part,
-    };
+    use crate::format::part::{PartSeriesWriter as Writer, open_part};
+    use crate::test_support::part_spec;
     use std::collections::HashMap;
     use std::io::Read;
     use std::path::Path;
@@ -706,15 +705,7 @@ mod tests {
             category: CategoryId::Photos,
             bytes: 0,
         };
-        let spec = PartSpec {
-            root: tmp.path().into(),
-            series: "media/DCIM".into(),
-            category: CategoryId::Photos,
-            level: 3,
-            split_bytes: DEFAULT_SPLIT_BYTES,
-            password: None,
-            work_factor: None,
-        };
+        let spec = part_spec(tmp.path(), "media/DCIM", CategoryId::Photos);
         let mut w = PartSeriesWriter::new(spec);
         let mut seen = 0u64;
         let stats = backup_series(&dev, &top, &mut w, &[], &PhoneSkips::default(), &mut |n| {
@@ -759,15 +750,11 @@ mod tests {
             bytes: 999,
         };
         let (bytes, skips) = plan_excludes(dev, &top, &excludes).unwrap();
-        let mut w = PartSeriesWriter::new(PartSpec {
-            root: tmp.path().into(),
-            series: format!("media/{}", top.name),
-            category: CategoryId::Files,
-            level: 3,
-            split_bytes: DEFAULT_SPLIT_BYTES,
-            password: None,
-            work_factor: None,
-        });
+        let mut w = PartSeriesWriter::new(part_spec(
+            tmp.path(),
+            &format!("media/{}", top.name),
+            CategoryId::Files,
+        ));
         let stats = backup_series(dev, &top, &mut w, &excludes, &skips, &mut |_| {}).unwrap();
         let mut files = Vec::new();
         for p in w.finish().unwrap() {
@@ -937,15 +924,7 @@ mod tests {
     fn missing_folder_is_a_warning_and_disconnect_is_an_error() {
         let tmp = tempfile::tempdir().unwrap();
         let dev = phone();
-        let spec = |s: &str| PartSpec {
-            root: tmp.path().into(),
-            series: s.into(),
-            category: CategoryId::Files,
-            level: 3,
-            split_bytes: DEFAULT_SPLIT_BYTES,
-            password: None,
-            work_factor: None,
-        };
+        let spec = |s: &str| part_spec(tmp.path(), s, CategoryId::Files);
         let gone = TopEntry {
             name: "Nope".into(),
             category: CategoryId::Files,
@@ -980,15 +959,7 @@ mod tests {
     }
 
     fn backup_of(dev: &FakeDevice, root: &Path, name: &str) -> Vec<PartInfo> {
-        let spec = PartSpec {
-            root: root.into(),
-            series: format!("media/{name}"),
-            category: CategoryId::Photos,
-            level: 3,
-            split_bytes: DEFAULT_SPLIT_BYTES,
-            password: None,
-            work_factor: None,
-        };
+        let spec = part_spec(root, &format!("media/{name}"), CategoryId::Photos);
         let mut w = Writer::new(spec);
         let top = TopEntry {
             name: name.into(),
@@ -1138,15 +1109,7 @@ mod tests {
 
     /// A hand-made part for `series` holding one file entry at `path`.
     fn crafted_part(root: &Path, series: &str, path: &str) -> Vec<PartInfo> {
-        let spec = PartSpec {
-            root: root.into(),
-            series: series.into(),
-            category: CategoryId::Files,
-            level: 3,
-            split_bytes: DEFAULT_SPLIT_BYTES,
-            password: None,
-            work_factor: None,
-        };
+        let spec = part_spec(root, series, CategoryId::Files);
         let mut w = Writer::new(spec);
         let meta = EntryMeta {
             path: path.into(),
@@ -1161,15 +1124,7 @@ mod tests {
     #[test]
     fn restore_skips_links_and_keeps_the_phone_file() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut w = Writer::new(PartSpec {
-            root: tmp.path().into(),
-            series: "media/DCIM".into(),
-            category: CategoryId::Photos,
-            level: 3,
-            split_bytes: DEFAULT_SPLIT_BYTES,
-            password: None,
-            work_factor: None,
-        });
+        let mut w = Writer::new(part_spec(tmp.path(), "media/DCIM", CategoryId::Photos));
         let link = EntryMeta {
             path: "DCIM/a.jpg".into(),
             mtime: 1,

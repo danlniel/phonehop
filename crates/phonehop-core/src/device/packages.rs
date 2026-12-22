@@ -309,13 +309,7 @@ pub fn package_details(dev: &dyn Device, package: &str) -> Result<PackageDetails
 mod tests {
     use super::*;
     use crate::fake_phone::{FakeApp, FakeDevice, apk_dir};
-
-    fn fixture(name: &str) -> String {
-        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/api37")
-            .join(name);
-        std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
-    }
+    use crate::test_support::fixture;
 
     #[test]
     fn parses_pm_list_packages_from_the_emulator() {

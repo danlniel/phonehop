@@ -230,18 +230,10 @@ impl BackupDir {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::phone::RootMode;
+    use crate::test_support::device_info;
 
     pub(crate) fn info() -> DeviceInfo {
-        DeviceInfo {
-            serial: "S".into(),
-            model: "Pixel 7 Pro/X".into(),
-            manufacturer: "Google".into(),
-            android_release: "14".into(),
-            sdk: 34,
-            abi: "arm64-v8a".into(),
-            root: RootMode::None,
-        }
+        device_info("Pixel 7 Pro/X")
     }
 
     #[test]

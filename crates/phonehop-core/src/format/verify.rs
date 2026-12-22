@@ -208,7 +208,7 @@ mod tests {
     use crate::format::manifest::{BackupOptions, Manifest};
     use crate::format::part::{DEFAULT_SPLIT_BYTES, EntryKind, EntryMeta, PartSeriesWriter};
     use crate::model::category::CategoryId;
-    use crate::model::phone::{DeviceInfo, RootMode};
+    use crate::test_support::device_info;
 
     fn item(name: &str, outcome: Outcome) -> ItemReport {
         ItemReport {
@@ -242,15 +242,7 @@ mod tests {
 
     fn make(pw: Option<&str>) -> (tempfile::TempDir, BackupDir) {
         let tmp = tempfile::tempdir().unwrap();
-        let info = DeviceInfo {
-            serial: "S".into(),
-            model: "M".into(),
-            manufacturer: "X".into(),
-            android_release: "14".into(),
-            sdk: 34,
-            abi: "arm64-v8a".into(),
-            root: RootMode::None,
-        };
+        let info = device_info("M");
         let d = BackupDir::create(tmp.path(), &info, 1, pw.map(Password::new))
             .unwrap()
             .with_work_factor(10);

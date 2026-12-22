@@ -103,21 +103,14 @@ mod tests {
     use super::*;
     use crate::device::packages::package_details;
     use crate::fake_phone::{FakeApp, FakeDevice};
+    use crate::test_support::{CAMERA, fixture};
 
-    const CAMERA: &str = "android.permission.CAMERA";
     const FINE: &str = "android.permission.ACCESS_FINE_LOCATION";
     const BACKGROUND: &str = "android.permission.ACCESS_BACKGROUND_LOCATION";
     const SMS: &str = "android.permission.READ_SMS";
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
-    }
-
-    fn fixture(name: &str) -> String {
-        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/api37")
-            .join(name);
-        std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
     }
 
     #[test]

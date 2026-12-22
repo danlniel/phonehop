@@ -290,20 +290,9 @@ pub fn restore(dev: &dyn Device, networks: &[Network]) -> Result<WifiRestoreStat
 mod tests {
     use super::*;
     use crate::fake_phone::FakeDevice;
-    use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSpec};
     use crate::model::category::CategoryId;
     use crate::model::phone::RootMode;
-
-    fn api37(name: &str) -> String {
-        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/api37")
-            .join(name);
-        std::fs::read_to_string(p).unwrap()
-    }
-
-    fn fixture() -> String {
-        api37("wifi-config-store.xml")
-    }
+    use crate::test_support::{fixture, part_spec};
 
     fn net(ssid: &str, security: Security, pass: Option<&str>, hidden: bool) -> Network {
         Network {
@@ -314,23 +303,11 @@ mod tests {
         }
     }
 
-    fn spec(root: &Path) -> PartSpec {
-        PartSpec {
-            root: root.into(),
-            series: "wifi".into(),
-            category: CategoryId::Wifi,
-            level: 3,
-            split_bytes: DEFAULT_SPLIT_BYTES,
-            password: None,
-            work_factor: None,
-        }
-    }
-
     const REFUSED: &str = "the phone refused this network (check its password)";
 
     #[test]
     fn reads_the_emulators_store() {
-        let b = parse_store(&fixture()).unwrap();
+        let b = parse_store(&fixture("wifi-config-store.xml")).unwrap();
         let find = |s: &str| b.networks.iter().find(|n| n.ssid == s).cloned();
         assert_eq!(
             find("e2e-wpa2"),
@@ -391,13 +368,14 @@ mod tests {
     fn backup_and_read_back_through_a_part() {
         let tmp = tempfile::tempdir().unwrap();
         let dev = FakeDevice::android(34).with_root(RootMode::Adbd);
-        dev.put_file(STORE_NEW, fixture().as_bytes(), 1);
-        let mut w = PartSeriesWriter::new(spec(tmp.path()));
+        dev.put_file(STORE_NEW, fixture("wifi-config-store.xml").as_bytes(), 1);
+        let mut w = PartSeriesWriter::new(part_spec(tmp.path(), "wifi", CategoryId::Wifi));
         let b = backup(&dev, &mut w).unwrap();
         let parts = w.finish().unwrap();
         assert_eq!(parts[0].path, "wifi.0001.tar.zst");
         assert_eq!(read_backup(tmp.path(), &parts, None).unwrap(), b);
-        let mut w = PartSeriesWriter::new(spec(&tmp.path().join("x")));
+        let mut w =
+            PartSeriesWriter::new(part_spec(&tmp.path().join("x"), "wifi", CategoryId::Wifi));
         assert!(
             backup(&FakeDevice::android(34), &mut w).is_err(),
             "needs root"
@@ -464,8 +442,8 @@ mod tests {
     fn counts_only_networks_the_phone_lists() {
         let out = format!(
             "{}@list\n{}",
-            api37("wifi-restore-script-output.txt"),
-            api37("cmd-wifi-list-networks.txt")
+            fixture("wifi-restore-script-output.txt"),
+            fixture("cmd-wifi-list-networks.txt")
         );
         let nets = vec![
             net(
@@ -493,7 +471,7 @@ mod tests {
         let st = parse_restore_output(
             &format!(
                 "@net 0\n@rc 0\n@list\n{}",
-                api37("cmd-wifi-list-networks.txt")
+                fixture("cmd-wifi-list-networks.txt")
             ),
             &wpa3,
         );

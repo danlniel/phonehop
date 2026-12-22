@@ -242,22 +242,14 @@ impl Manifest {
 mod tests {
     use super::*;
     use crate::format::header::Header;
-    use crate::model::phone::RootMode;
+    use crate::test_support::device_info;
 
     pub(crate) fn sample() -> Manifest {
         Manifest {
             format_version: 1,
             created_at: "2026-12-21T14:30:00Z".into(),
             tool_version: "0.1.0".into(),
-            source: DeviceInfo {
-                serial: "S".into(),
-                model: "Pixel 7".into(),
-                manufacturer: "Google".into(),
-                android_release: "14".into(),
-                sdk: 34,
-                abi: "arm64-v8a".into(),
-                root: RootMode::None,
-            },
+            source: device_info("Pixel 7"),
             categories: vec![
                 CategoryRecord::new(CategoryId::Photos, true, None),
                 CategoryRecord::new(CategoryId::AppData, false, Some(Reason::NeedsRootHere)),

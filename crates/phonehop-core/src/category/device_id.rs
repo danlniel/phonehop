@@ -211,28 +211,21 @@ mod tests {
     use super::*;
     use crate::device::cmd::Cmd;
     use crate::fake_phone::{FakeApp, FakeDevice};
-    use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSpec};
     use crate::model::category::CategoryId;
     use crate::model::phone::RootMode;
+    use crate::test_support::{fixture, part_spec};
 
     const E2E: &str = "org.phonehop.e2e";
     const GMS: &str = "com.google.android.gms";
 
-    fn api37(name: &str) -> String {
-        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/api37")
-            .join(name);
-        std::fs::read_to_string(p).unwrap()
-    }
-
     /// Written by the spike (LF), with an entry for the e2e app.
-    fn fixture() -> String {
-        api37("settings-ssaid.xml")
+    fn e2e_file() -> String {
+        fixture("settings-ssaid.xml")
     }
 
     /// As the settings provider wrote it on API 37: CRLF, `<namespaceHashes />` after the root.
     fn provider() -> String {
-        api37("settings-ssaid-provider.xml")
+        fixture("settings-ssaid-provider.xml")
     }
 
     fn abx(text: &str) -> Vec<u8> {
@@ -250,10 +243,10 @@ mod tests {
 
     #[test]
     fn reads_the_emulators_ids() {
-        let ids = parse_ssaids(&fixture(), &[E2E.to_string()]).unwrap();
+        let ids = parse_ssaids(&e2e_file(), &[E2E.to_string()]).unwrap();
         assert_eq!(ids, vec![id(E2E, "0123456789abcdef")]);
         assert!(
-            parse_ssaids(&fixture(), &["android".to_string()])
+            parse_ssaids(&e2e_file(), &["android".to_string()])
                 .unwrap()
                 .is_empty(),
             "never the user key"
@@ -333,16 +326,8 @@ mod tests {
     fn backup_and_read_back() {
         let tmp = tempfile::tempdir().unwrap();
         let dev = FakeDevice::android(34).with_root(RootMode::Adbd);
-        dev.put_file(SSAID_PATH, &abx(&fixture()), 1);
-        let mut w = PartSeriesWriter::new(PartSpec {
-            root: tmp.path().into(),
-            series: "deviceid".into(),
-            category: CategoryId::DeviceId,
-            level: 3,
-            split_bytes: DEFAULT_SPLIT_BYTES,
-            password: None,
-            work_factor: None,
-        });
+        dev.put_file(SSAID_PATH, &abx(&e2e_file()), 1);
+        let mut w = PartSeriesWriter::new(part_spec(tmp.path(), "deviceid", CategoryId::DeviceId));
         let ids = backup(&dev, &[E2E.to_string()], &mut w).unwrap();
         let parts = w.finish().unwrap();
         assert_eq!(ids.len(), 1);

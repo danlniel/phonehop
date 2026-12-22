@@ -9,10 +9,46 @@ use crate::device::STORAGE_ROOT as R;
 use crate::engine::{BackupJob, RestoreJob, run_backup};
 use crate::fake_phone::{FakeApp, FakeDevice};
 use crate::format::Password;
+use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSpec};
 use crate::model::category::CategoryId;
 use crate::model::event::Event;
-use crate::model::phone::RootMode;
+use crate::model::phone::{DeviceInfo, RootMode};
 
+/// What an Android 17 emulator answered, from `tests/fixtures/api37`.
+pub fn fixture(name: &str) -> String {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/api37")
+        .join(name);
+    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+/// A phone without root, for tests that only need its data.
+pub fn device_info(model: &str) -> DeviceInfo {
+    DeviceInfo {
+        serial: "S".into(),
+        model: model.into(),
+        manufacturer: "Google".into(),
+        android_release: "14".into(),
+        sdk: 34,
+        abi: "arm64-v8a".into(),
+        root: RootMode::None,
+    }
+}
+
+/// How a test writes a part series: not encrypted, in one part.
+pub fn part_spec(root: &Path, series: &str, category: CategoryId) -> PartSpec {
+    PartSpec {
+        root: root.into(),
+        series: series.into(),
+        category,
+        level: 3,
+        split_bytes: DEFAULT_SPLIT_BYTES,
+        password: None,
+        work_factor: None,
+    }
+}
+
+/// A phone with one photo and one download.
 pub fn source_phone() -> FakeDevice {
     let d = FakeDevice::android(34);
     d.put_file(&format!("{R}/DCIM/Camera/a.jpg"), b"jpeg-a", 1_600_000_000);
@@ -59,10 +95,19 @@ pub fn camera_phone(files: &[(&str, usize)]) -> FakeDevice {
     }
     d
 }
+
 pub const CHAT: &str = "com.example.chat";
 pub const CAMERA: &str = "android.permission.CAMERA";
 pub const WIFI_XML: &str = "<WifiConfigStoreData><NetworkList><Network><WifiConfiguration><string name=\"ConfigKey\">&quot;Home&quot;WPA_PSK</string><string name=\"SSID\">&quot;Home&quot;</string><string name=\"PreSharedKey\">&quot;homepass1&quot;</string></WifiConfiguration></Network></NetworkList></WifiConfigStoreData>";
 pub const SSAID_XML: &str = "<settings version=\"-1\">\n<setting id=\"1\" name=\"10102\" value=\"abcdef0123456789\" package=\"com.example.chat\" defaultValue=\"abcdef0123456789\" defaultSysSet=\"false\" tag=\"null\" />\n</settings>\n";
+
+/// Installed from the store, with one split and one granted permission.
+pub fn chat() -> FakeApp {
+    FakeApp::new(CHAT, 7)
+        .with_split("config.de")
+        .granted_now(&[CAMERA])
+        .from_store("com.android.vending")
+}
 
 pub fn store() -> FakeApp {
     let mut s = FakeApp::new("com.android.vending", 1);
@@ -74,12 +119,7 @@ pub fn store() -> FakeApp {
 pub fn app_phone() -> FakeDevice {
     let d = source_phone().with_root(RootMode::Adbd);
     d.install_app(store());
-    d.install_app(
-        FakeApp::new(CHAT, 7)
-            .with_split("config.de")
-            .granted_now(&[CAMERA])
-            .from_store("com.android.vending"),
-    );
+    d.install_app(chat());
     d.put_file(
         &format!("/data/data/{CHAT}/files/hello.txt"),
         b"hello",

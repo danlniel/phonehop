@@ -620,10 +620,10 @@ pub fn restore_data(
 mod tests {
     use super::*;
     use crate::fake_phone::{FakeApp, FakeDevice};
-    use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSpec};
     use crate::journal::Journal;
     use crate::model::category::CategoryId;
     use crate::model::phone::RootMode;
+    use crate::test_support::part_spec;
 
     const P: &str = "com.example.chat";
 
@@ -664,15 +664,7 @@ mod tests {
     }
 
     fn writer(root: &Path, series: &str) -> PartSeriesWriter {
-        PartSeriesWriter::new(PartSpec {
-            root: root.into(),
-            series: series.into(),
-            category: CategoryId::AppData,
-            level: 3,
-            split_bytes: DEFAULT_SPLIT_BYTES,
-            password: None,
-            work_factor: None,
-        })
+        PartSeriesWriter::new(part_spec(root, series, CategoryId::AppData))
     }
 
     fn backup_of(dev: &FakeDevice, root: &Path) -> (DataStats, Vec<PartInfo>) {

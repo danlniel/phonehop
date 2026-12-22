@@ -406,25 +406,11 @@ mod tests {
     use super::*;
     use crate::device::packages::{list_apps, package_details};
     use crate::fake_phone::{FakeApp, FakeDevice};
-    use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSeriesWriter, PartSpec, open_part};
+    use crate::format::part::{PartSeriesWriter, open_part};
     use crate::format::{AppRecord, PartInfo};
     use crate::journal::Journal;
     use crate::model::category::CategoryId;
-
-    const CAMERA: &str = "android.permission.CAMERA";
-
-    fn chat() -> FakeApp {
-        FakeApp::new("com.example.chat", 7)
-            .with_split("config.de")
-            .granted_now(&[CAMERA])
-            .from_store("com.android.vending")
-    }
-
-    fn store() -> FakeApp {
-        let mut s = FakeApp::new("com.android.vending", 1);
-        s.system = true;
-        s
-    }
+    use crate::test_support::{chat, fixture, part_spec, store};
 
     /// Backs up chat's APKs from a source phone into `root`; returns its record and parts.
     fn backed_up(root: &std::path::Path) -> (AppRecord, Vec<PartInfo>) {
@@ -434,27 +420,12 @@ mod tests {
         let app = list_apps(&src).unwrap().remove(0);
         let details = package_details(&src, app.package()).unwrap();
         let rec = record_for(&app, &details, "com.example.chat".into());
-        let mut w = PartSeriesWriter::new(PartSpec {
-            root: root.into(),
-            series: rec.apk_series(),
-            category: CategoryId::Apps,
-            level: 3,
-            split_bytes: DEFAULT_SPLIT_BYTES,
-            password: None,
-            work_factor: None,
-        });
+        let mut w = PartSeriesWriter::new(part_spec(root, &rec.apk_series(), CategoryId::Apps));
         let mut seen = 0;
         let stats = backup_apks(&src, &app, &mut w, &mut |n| seen += n).unwrap();
         assert_eq!(stats.names, vec!["base.apk", "split_config.de.apk"]);
         assert_eq!(seen, stats.bytes);
         (rec, w.finish().unwrap())
-    }
-
-    fn fixture(name: &str) -> String {
-        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/api37")
-            .join(name);
-        std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
     }
 
     #[test]
