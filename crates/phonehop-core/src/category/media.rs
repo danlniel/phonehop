@@ -7,12 +7,13 @@ use std::path::Path;
 use crate::capability::CategoryId;
 use crate::cmd::Cmd;
 use crate::device::parse::{parse_du_k, parse_ls, parse_stat_listing};
-use crate::device::{Device, STORAGE_ROOT};
+use crate::device::{CmdOutput, Device, STORAGE_ROOT};
 use crate::format::part::{
     EntryKind, EntryMeta, PartSeriesWriter, append_entry, open_part, verify_checksum,
 };
 use crate::format::safety::{check_link_target, safe_rel_path};
 use crate::format::{PartInfo, Password};
+use crate::quote::sh_quote;
 use crate::{Error, Result};
 
 pub const PHOTO_DIRS: [&str; 3] = ["DCIM", "Pictures", "Movies"];
@@ -105,6 +106,98 @@ pub fn is_excluded(rel: &str, user: &[String]) -> bool {
             let g = g.trim_end_matches('/');
             glob_match(g, rel) || rel.starts_with(&format!("{g}/"))
         })
+}
+
+/// Excluded paths of one top folder that the phone's own tar leaves out.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PhoneSkips {
+    /// tar `--exclude` patterns, each matching exactly one path (and everything below it).
+    patterns: Vec<String>,
+    /// How many files that leaves out.
+    files: u64,
+}
+
+/// True when the rules leave out `rel` and everything that is or could be below it.
+/// `is_excluded` alone does not say that: `DCIM/?amera` matches a folder, not its files.
+pub fn excludes_all_below(rel: &str, user: &[String]) -> bool {
+    rel.split('/').any(|c| c == ".thumbnails")
+        || user.iter().any(|g| {
+            let g = g.trim_end_matches('/');
+            g == rel
+                || rel.starts_with(&format!("{g}/"))
+                || (g.ends_with('*') && glob_match(g, rel))
+        })
+}
+
+/// The tar pattern for exactly this path. None for names whose escaping no phone was
+/// checked with; Android's shared storage allows none of them, apart from the line break.
+fn tar_pattern(rel: &str) -> Option<String> {
+    if rel.contains(['*', '?', '\\', '\n']) {
+        return None;
+    }
+    Some(format!("./{}", rel.replace('[', "\\[").replace(']', "\\]")))
+}
+
+/// Room for `--exclude` patterns in one phone command (a shell takes 128 KiB).
+const MAX_PATTERN_BYTES: usize = 60_000;
+
+/// Works out what the exclude rules leave of `top`: its size without the excluded files,
+/// and the excluded paths the phone can skip itself. Our own rules decide, on the phone's
+/// file list; the phone only gets exact paths. What does not fit or cannot be written as an
+/// exact path is filtered on the computer, as everything is once more by `copy_entries`.
+pub fn plan_excludes(
+    dev: &dyn Device,
+    top: &TopEntry,
+    excludes: &[String],
+) -> Result<(u64, PhoneSkips)> {
+    if excludes.is_empty() {
+        return Ok((top.bytes, PhoneSkips::default()));
+    }
+    let find = Cmd::new("find")
+        .arg(format!("{STORAGE_ROOT}/{}", top.name))
+        .args(["-type", "f", "-exec", "stat", "-c", "%s %Y %n", "{}", "+"]);
+    let out = dev.run(&find)?;
+    if out.code != 0 && out.stdout.is_empty() {
+        return Ok((top.bytes, PhoneSkips::default()));
+    }
+    let prefix = format!("{STORAGE_ROOT}/");
+    let mut kept = 0u64;
+    // Excluded path -> (bytes, files) that skipping it saves.
+    let mut left_out: HashMap<String, (u64, u64)> = HashMap::new();
+    for f in parse_stat_listing(&out.text()) {
+        let Some(rel) = f.path.strip_prefix(&prefix) else {
+            continue;
+        };
+        if !is_excluded(rel, excludes) {
+            kept += f.size;
+            continue;
+        }
+        let path = rel
+            .match_indices('/')
+            .map(|(i, _)| &rel[..i])
+            .find(|dir| excludes_all_below(dir, excludes))
+            .unwrap_or(rel);
+        let saved = left_out.entry(path.to_string()).or_default();
+        saved.0 += f.size;
+        saved.1 += 1;
+    }
+    let mut left_out: Vec<(String, (u64, u64))> = left_out.into_iter().collect();
+    left_out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut skips = PhoneSkips::default();
+    let mut room = MAX_PATTERN_BYTES;
+    for (path, (_, files)) in left_out {
+        let Some(pattern) = tar_pattern(&path) else {
+            continue;
+        };
+        let len = " --exclude ".len() + sh_quote(&pattern).len();
+        if len > room {
+            break;
+        }
+        room -= len;
+        skips.patterns.push(pattern);
+        skips.files += files;
+    }
+    Ok((kept, skips))
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -211,11 +304,42 @@ pub fn backup_series(
     top: &TopEntry,
     writer: &mut PartSeriesWriter,
     excludes: &[String],
+    skips: &PhoneSkips,
     progress: &mut dyn FnMut(u64),
 ) -> Result<SeriesStats> {
+    let (mut stats, mut out) = stream_top(dev, top, writer, excludes, &skips.patterns, progress)?;
+    if out.code != 0 && stats == SeriesStats::default() && !skips.patterns.is_empty() {
+        // Nothing came at all: an old tar without `--exclude`. The computer filters then.
+        (stats, out) = stream_top(dev, top, writer, excludes, &[], progress)?;
+    } else {
+        stats.excluded += skips.files;
+    }
+    if out.code != 0 {
+        stats.warnings.push(format!(
+            "some files in {} could not be read (tar exit {}): {}",
+            top.name,
+            out.code,
+            out.stderr.trim()
+        ));
+    }
+    Ok(stats)
+}
+
+/// One `tar -c` of a top folder on the phone, written to `writer`.
+fn stream_top(
+    dev: &dyn Device,
+    top: &TopEntry,
+    writer: &mut PartSeriesWriter,
+    excludes: &[String],
+    patterns: &[String],
+    progress: &mut dyn FnMut(u64),
+) -> Result<(SeriesStats, CmdOutput)> {
     // `./` keeps a folder named like `-x` from being read as a tar option.
     let operand = format!("./{}", top.name);
-    let cmd = Cmd::new("tar").args(["-c", "-f", "-", "-C", STORAGE_ROOT, operand.as_str()]);
+    let cmd = Cmd::new("tar")
+        .args(["-c", "-f", "-", "-C", STORAGE_ROOT])
+        .args(patterns.iter().flat_map(|p| ["--exclude", p.as_str()]))
+        .arg(operand);
     let mut stream = dev.read_stream(&cmd)?;
     let copied = copy_entries(&mut *stream, writer, excludes, progress);
     let finished = stream.finish();
@@ -223,17 +347,7 @@ pub fn backup_series(
         (_, Err(e @ Error::DeviceGone(_))) => Err(e),
         (Err(e), _) => Err(e),
         (Ok(_), Err(e)) => Err(e),
-        (Ok(mut stats), Ok(out)) => {
-            if out.code != 0 {
-                stats.warnings.push(format!(
-                    "some files in {} could not be read (tar exit {}): {}",
-                    top.name,
-                    out.code,
-                    out.stderr.trim()
-                ));
-            }
-            Ok(stats)
-        }
+        (Ok(stats), Ok(out)) => Ok((stats, out)),
     }
 }
 
@@ -593,7 +707,10 @@ mod tests {
         };
         let mut w = PartSeriesWriter::new(spec);
         let mut seen = 0u64;
-        let stats = backup_series(&dev, &top, &mut w, &[], &mut |n| seen += n).unwrap();
+        let stats = backup_series(&dev, &top, &mut w, &[], &PhoneSkips::default(), &mut |n| {
+            seen += n
+        })
+        .unwrap();
         let parts = w.finish().unwrap();
         assert_eq!((stats.files, stats.bytes, stats.excluded), (1, 6, 3));
         assert_eq!(seen, 6);
@@ -617,6 +734,157 @@ mod tests {
         );
     }
 
+    /// Backs up one top folder the way a job does; returns its stats, the paths of the files
+    /// in the backup, the planned size and the tar commands sent to the phone.
+    fn back_up(
+        dev: &FakeDevice,
+        top: &str,
+        excludes: &[&str],
+    ) -> (SeriesStats, Vec<String>, u64, Vec<String>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let excludes: Vec<String> = excludes.iter().map(|s| s.to_string()).collect();
+        let top = TopEntry {
+            name: top.into(),
+            category: CategoryId::Files,
+            bytes: 999,
+        };
+        let (bytes, skips) = plan_excludes(dev, &top, &excludes).unwrap();
+        let mut w = PartSeriesWriter::new(PartSpec {
+            root: tmp.path().into(),
+            series: format!("media/{}", top.name),
+            category: CategoryId::Files,
+            level: 3,
+            split_bytes: DEFAULT_SPLIT_BYTES,
+            password: None,
+            work_factor: None,
+        });
+        let stats = backup_series(dev, &top, &mut w, &excludes, &skips, &mut |_| {}).unwrap();
+        let mut files = Vec::new();
+        for p in w.finish().unwrap() {
+            let mut ar = open_part(tmp.path(), &p, None).unwrap();
+            for e in ar.entries().unwrap() {
+                let e = e.unwrap();
+                if e.header().entry_type().is_file() {
+                    files.push(e.path().unwrap().to_string_lossy().to_string());
+                }
+            }
+        }
+        files.sort();
+        let tars = dev
+            .log()
+            .into_iter()
+            .filter(|c| c.starts_with("tar "))
+            .collect();
+        (stats, files, bytes, tars)
+    }
+
+    fn with_files(paths: &[&str]) -> FakeDevice {
+        let d = FakeDevice::android(34);
+        for p in paths {
+            d.put_file(&format!("{R}/{p}"), b"12345", 1);
+        }
+        d
+    }
+
+    #[test]
+    fn an_excluded_folder_is_skipped_on_the_phone() {
+        let d = with_files(&[
+            "DCIM/Camera/a.jpg",
+            "DCIM/Camera/sub/b.jpg",
+            "DCIM/Camera2/c.jpg",
+            "DCIM/x/Camera/d.jpg",
+        ]);
+        let (stats, files, bytes, tars) = back_up(&d, "DCIM", &["DCIM/Camera"]);
+        assert_eq!(files, ["DCIM/Camera2/c.jpg", "DCIM/x/Camera/d.jpg"]);
+        assert_eq!((stats.files, stats.excluded, bytes), (2, 2, 10));
+        assert_eq!(tars.len(), 1);
+        assert!(tars[0].contains("--exclude ./DCIM/Camera "), "{tars:?}");
+    }
+
+    #[test]
+    fn the_phone_never_skips_more_than_the_rules_say() {
+        // `?amera` matches the folder but none of its files: they stay in the backup.
+        let d = with_files(&["DCIM/Camera/a.jpg", "DCIM/Camera/b.txt"]);
+        let (_, files, bytes, _) = back_up(&d, "DCIM", &["DCIM/?amera"]);
+        assert_eq!((files.len(), bytes), (2, 10));
+
+        // The same for a folder that is only named like a trashed file.
+        let d = with_files(&["DCIM/.trashed-1-x/a.jpg", "DCIM/b/c.jpg"]);
+        let (_, files, _, _) = back_up(&d, "DCIM", &["DCIM/b"]);
+        assert_eq!(files, ["DCIM/.trashed-1-x/a.jpg"]);
+
+        // Brackets are a wildcard for the phone's tar unless escaped.
+        let d = with_files(&["Music/B [xy]/1", "Music/B x/1", "Music/B [xy] 2/1"]);
+        let (_, files, _, tars) = back_up(&d, "Music", &["Music/B [xy]"]);
+        assert_eq!(files, ["Music/B [xy] 2/1", "Music/B x/1"]);
+        assert!(tars[0].contains(r"./Music/B \[xy\]"), "{tars:?}");
+    }
+
+    #[test]
+    fn names_tar_could_misread_are_filtered_on_the_computer_only() {
+        let odd = ["a*b", "a?b", r"a\b", "a\nb"];
+        for name in odd {
+            let d = with_files(&[&format!("Music/{name}/1"), "Music/other/1"]);
+            let (stats, files, bytes, tars) = back_up(&d, "Music", &[&format!("Music/{name}/1")]);
+            assert_eq!(files, ["Music/other/1"], "{name}");
+            assert!((stats.files, stats.excluded, bytes) == (1, 1, 5), "{name}");
+            assert!(!tars[0].contains("--exclude"), "{tars:?}");
+        }
+        let d = with_files(&["Music/it's \"q\"/1", "Music/it/1"]);
+        let (_, files, _, tars) = back_up(&d, "Music", &["Music/it's \"q\""]);
+        assert_eq!(files, ["Music/it/1"]);
+        assert!(tars[0].contains("--exclude"), "{tars:?}");
+    }
+
+    #[test]
+    fn wildcard_rules_become_exact_paths() {
+        let d = with_files(&[
+            "Download/a.iso",
+            "Download/b/c.iso",
+            "Download/big/x",
+            "Download/k",
+        ]);
+        let (stats, files, bytes, tars) = back_up(&d, "Download", &["*.iso", "Download/bi*"]);
+        assert_eq!(files, ["Download/k"]);
+        assert_eq!((stats.excluded, bytes), (3, 5));
+        for p in ["./Download/a.iso", "./Download/b/c.iso", "./Download/big "] {
+            assert!(tars[0].contains(&format!("--exclude {p}")), "{p}: {tars:?}");
+        }
+    }
+
+    #[test]
+    fn a_phone_without_tar_exclude_still_gives_everything_else() {
+        let d = with_files(&["DCIM/Camera/a.jpg", "DCIM/k.jpg"]);
+        d.no_tar_exclude();
+        let (stats, files, bytes, tars) = back_up(&d, "DCIM", &["DCIM/Camera"]);
+        assert_eq!(files, ["DCIM/k.jpg"]);
+        assert_eq!((stats.files, bytes), (1, 5));
+        assert!(stats.excluded > 0 && stats.warnings.is_empty(), "{stats:?}");
+        assert_eq!(
+            tars.len(),
+            2,
+            "tried with, then without --exclude: {tars:?}"
+        );
+    }
+
+    #[test]
+    fn many_excluded_files_stay_within_one_command_line() {
+        let names: Vec<String> = (0..4000)
+            .map(|i| format!("Download/a rather long file name number {i:05}.iso"))
+            .collect();
+        let d = with_files(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        d.put_file(&format!("{R}/Download/huge.iso"), &[1; 5000], 1);
+        d.put_file(&format!("{R}/Download/keep"), b"k", 1);
+        let (stats, files, bytes, tars) = back_up(&d, "Download", &["*.iso"]);
+        assert_eq!(files, ["Download/keep"]);
+        assert_eq!((stats.excluded, bytes), (4001, 1));
+        assert!(tars[0].len() < 100_000, "{}", tars[0].len());
+        assert!(
+            tars[0].contains("./Download/huge.iso"),
+            "the biggest go first"
+        );
+    }
+
     #[test]
     fn missing_folder_is_a_warning_and_disconnect_is_an_error() {
         let tmp = tempfile::tempdir().unwrap();
@@ -636,7 +904,15 @@ mod tests {
             bytes: 0,
         };
         let mut w = PartSeriesWriter::new(spec("media/Nope"));
-        let stats = backup_series(&dev, &gone, &mut w, &[], &mut |_| {}).unwrap();
+        let stats = backup_series(
+            &dev,
+            &gone,
+            &mut w,
+            &[],
+            &PhoneSkips::default(),
+            &mut |_| {},
+        )
+        .unwrap();
         assert_eq!(stats.files, 0);
         assert_eq!(stats.warnings.len(), 1);
         w.abort();
@@ -649,7 +925,7 @@ mod tests {
         };
         let mut w = PartSeriesWriter::new(spec("media/Download"));
         assert!(matches!(
-            backup_series(&dev, &top, &mut w, &[], &mut |_| {}),
+            backup_series(&dev, &top, &mut w, &[], &PhoneSkips::default(), &mut |_| {}),
             Err(Error::DeviceGone(_))
         ));
         w.abort();
@@ -676,7 +952,7 @@ mod tests {
             category: CategoryId::Photos,
             bytes: 0,
         };
-        backup_series(dev, &top, &mut w, &[], &mut |_| {}).unwrap();
+        backup_series(dev, &top, &mut w, &[], &PhoneSkips::default(), &mut |_| {}).unwrap();
         w.finish().unwrap()
     }
 

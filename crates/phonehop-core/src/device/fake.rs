@@ -35,6 +35,8 @@ struct State {
     restore_exit: Option<i32>,
     fail_next_run: Option<(i32, String)>,
     stays_gone: bool,
+    /// An old toybox: its tar does not know `--exclude`.
+    no_tar_exclude: bool,
     sys: system::SysState,
     pkg: apps::PkgState,
 }
@@ -89,6 +91,7 @@ impl FakeDevice {
                 restore_exit: None,
                 fail_next_run: None,
                 stays_gone: false,
+                no_tar_exclude: false,
                 sys: Default::default(),
                 pkg: Default::default(),
             })),
@@ -151,6 +154,10 @@ impl FakeDevice {
     }
     pub fn log(&self) -> Vec<String> {
         self.state.lock().unwrap().log.clone()
+    }
+    /// Behaves like a phone whose tar has no `--exclude`.
+    pub fn no_tar_exclude(&self) {
+        self.state.lock().unwrap().no_tar_exclude = true;
     }
     pub fn set_free_kb(&self, kb: u64) {
         self.state.lock().unwrap().free_kb = kb;
@@ -329,7 +336,7 @@ impl FakeDevice {
 
     /// Like toybox `tar -c -C root names…`: entry names keep a leading `./` if the name has
     /// one. Missing names are left out; the bool says whether one was missing.
-    fn tar_names(&self, root: &str, names: &[&str]) -> (Vec<u8>, bool) {
+    fn tar_names(&self, root: &str, names: &[&str], skips: &[String]) -> (Vec<u8>, bool) {
         let st = self.state.lock().unwrap();
         let mut b = tar::Builder::new(Vec::new());
         let mut missing = false;
@@ -346,6 +353,12 @@ impl FakeDevice {
             for (path, node) in Self::under(&st.fs, &base) {
                 let rel = format!("{dot}{}", &path[root.len() + 1..]);
                 let rel = rel.as_str();
+                if skips
+                    .iter()
+                    .any(|s| rel == s || rel.starts_with(&format!("{s}/")))
+                {
+                    continue;
+                }
                 let mut h = tar::Header::new_gnu();
                 match node {
                     Node::Dir { mtime } => {
@@ -534,6 +547,13 @@ impl Device for FakeDevice {
     fn read_stream(&self, cmd: &Cmd) -> Result<Box<dyn SourceStream>> {
         self.enter_stream(cmd)?;
         let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
+        let (a, skips) = take_excludes(&a);
+        if !skips.is_empty() && self.state.lock().unwrap().no_tar_exclude {
+            return Ok(Box::new(FakeSource {
+                data: Cursor::new(Vec::new()),
+                code: 1,
+            }));
+        }
         let (bytes, code) = match a.as_slice() {
             // Real tar reads an operand starting with `-` as options and fails.
             ["tar", "-c", "-f", "-", "-C", _, names @ ..]
@@ -542,7 +562,7 @@ impl Device for FakeDevice {
                 (Vec::new(), 1)
             }
             ["tar", "-c", "-f", "-", "-C", root, names @ ..] if !names.is_empty() => {
-                let (bytes, missing) = self.tar_names(root, names);
+                let (bytes, missing) = self.tar_names(root, names, &skips);
                 (bytes, if missing { 2 } else { 0 })
             }
             _ => (Vec::new(), 127),
@@ -593,6 +613,31 @@ impl Device for FakeDevice {
         st.gone_for = 0;
         Ok(())
     }
+}
+
+/// Splits `--exclude PATTERN` pairs off a tar command. Phones match the pattern anchored,
+/// with everything below it (toybox 0.8.12 and 0.8.14, checked 2026-12-22). `[ab]` there
+/// also matches other names, so an unescaped wildcard in a test is a bug.
+fn take_excludes<'a>(argv: &[&'a str]) -> (Vec<&'a str>, Vec<String>) {
+    let (mut rest, mut skips) = (Vec::new(), Vec::new());
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        if argv[0] != "tar" || *a != "--exclude" {
+            rest.push(*a);
+            continue;
+        }
+        let mut literal = String::new();
+        let mut chars = it.next().expect("--exclude needs a pattern").chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => literal.extend(chars.next()),
+                '*' | '?' | '[' => panic!("a wildcard was sent to the phone's tar: {argv:?}"),
+                c => literal.push(c),
+            }
+        }
+        skips.push(literal);
+    }
+    (rest, skips)
 }
 
 struct FakeSource {

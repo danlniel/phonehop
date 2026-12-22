@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::capability::{
     Availability, CategoryId, CategoryState, Reason, backup_states, restore_states,
 };
-use crate::category::media::{self, Conflict, TopEntry};
+use crate::category::media::{self, Conflict, PhoneSkips, TopEntry};
 use crate::cmd::Cmd;
 use crate::device::parse::parse_df_available_kb;
 use crate::device::{Device, DeviceInfo, STORAGE_ROOT};
@@ -471,16 +471,30 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
     let wants_media = selected
         .iter()
         .any(|c| matches!(c, CategoryId::Photos | CategoryId::Files));
-    let tops: Vec<TopEntry> = if wants_media {
-        media::scan(dev)?
-            .into_iter()
-            .filter(|t| selected.contains(&t.category))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let mut tops: Vec<(TopEntry, PhoneSkips)> = Vec::new();
+    if wants_media {
+        for mut top in media::scan(dev)? {
+            if !selected.contains(&top.category) {
+                continue;
+            }
+            if media::excludes_all_below(&top.name, &job.excludes) {
+                items.push(ItemReport {
+                    item: item_name(&top),
+                    category: top.category,
+                    outcome: Outcome::Skipped {
+                        reason: "left out by the exclude rules".into(),
+                    },
+                    warnings: vec![],
+                });
+                continue;
+            }
+            let (bytes, skips) = media::plan_excludes(dev, &top, &job.excludes)?;
+            top.bytes = bytes;
+            tops.push((top, skips));
+        }
+    }
     let app_plan = apps::plan_backup(dev, &selected, job.apps.as_deref())?;
-    let total: u64 = tops.iter().map(|t| t.bytes).sum::<u64>() + app_plan.bytes();
+    let total: u64 = tops.iter().map(|(t, _)| t.bytes).sum::<u64>() + app_plan.bytes();
     std::fs::create_dir_all(&job.dest_parent)?;
     let free = (job.free_space)(&job.dest_parent)?;
     if free < total {
@@ -498,7 +512,7 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
         device: device_label(&info),
         items: tops
             .iter()
-            .map(item_name)
+            .map(|(t, _)| item_name(t))
             .chain(app_plan.item_names())
             .chain(system::item_names(&selected))
             .collect(),
@@ -510,7 +524,7 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
 
     let mut parts: Vec<PartInfo> = Vec::new();
     let mut stopped: Option<String> = None;
-    for top in &tops {
+    for (top, skips) in &tops {
         let item = item_name(top);
         if stopped.is_some() {
             items.push(not_reached(&item, top.category));
@@ -530,17 +544,18 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
                 job.split_bytes,
             ));
             let (mut done, mut shown) = (0u64, 0u64);
-            let result = media::backup_series(dev, top, &mut writer, &job.excludes, &mut |n| {
-                done += n;
-                if done - shown >= PROGRESS_STEP {
-                    shown = done;
-                    sink.emit(&Event::Progress {
-                        item: item.clone(),
-                        bytes_done: done,
-                        bytes_total: top.bytes,
-                    });
-                }
-            });
+            let result =
+                media::backup_series(dev, top, &mut writer, &job.excludes, skips, &mut |n| {
+                    done += n;
+                    if done - shown >= PROGRESS_STEP {
+                        shown = done;
+                        sink.emit(&Event::Progress {
+                            item: item.clone(),
+                            bytes_done: done,
+                            bytes_total: top.bytes,
+                        });
+                    }
+                });
             if done > shown {
                 sink.emit(&Event::Progress {
                     item: item.clone(),
@@ -1323,6 +1338,45 @@ mod tests {
             .filter(|n| n != ".state") // the test's state folder, not the backup's
             .collect();
         assert!(made.is_empty(), "{made:?}");
+    }
+
+    #[test]
+    fn excluded_folders_need_no_space_and_are_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = source_phone();
+        dev.put_file("/storage/emulated/0/Movies/big.mp4", &[1; 900_000], 1);
+        dev.put_file("/storage/emulated/0/DCIM/Old/big.jpg", &[1; 900_000], 1);
+        let mut j = job(&dev, tmp.path());
+        j.excludes = vec!["Movies".into(), "DCIM/Old".into()];
+        j.free_space = |_| Ok(500_000);
+        let mut total = 0;
+        let (_, report) = run_backup(j, &mut |e: &Event| {
+            if let Event::Started { total_bytes, .. } = e {
+                total = *total_bytes;
+            }
+        })
+        .unwrap();
+        assert_eq!(report.exit_code(), 0);
+        assert!(total < 500_000, "{total}");
+        let movies = report
+            .items
+            .iter()
+            .find(|i| i.item == "photos:Movies")
+            .unwrap();
+        assert!(
+            matches!(&movies.outcome, Outcome::Skipped { reason } if reason == "left out by the exclude rules"),
+            "{movies:?}"
+        );
+        let tars: Vec<String> = dev
+            .log()
+            .into_iter()
+            .filter(|c| c.starts_with("tar "))
+            .collect();
+        assert!(!tars.iter().any(|c| c.contains("Movies")), "{tars:?}");
+        assert!(
+            tars.iter().any(|c| c.contains("--exclude ./DCIM/Old ")),
+            "{tars:?}"
+        );
     }
 
     #[test]

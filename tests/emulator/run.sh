@@ -109,10 +109,26 @@ round_trip() {
   echo "round trip '$label' OK"
 }
 
+# Excluded folders are skipped by the phone's own tar (or, on an old one, by the computer);
+# their neighbours must all arrive.
+exclude_round_trip() {
+  local D="$R/Download/ph e2e" B
+  sh_phone "rm -rf '$D'; mkdir -p '$D/b [xy]' '$D/b x' '$D/b [xy] 2' '$D/it'\\''s'"
+  sh_phone "for d in 'b [xy]' 'b x' 'b [xy] 2' 'it'\\''s'; do echo 1 > \"$D/\$d/f.txt\"; done; echo 1 > '$D/no.iso'; echo 1 > '$D/yes.txt'"
+  "$PH" backup -d "$S" --to "$OUT/exclude" --only files --no-encrypt \
+    --exclude 'Download/ph e2e/b [xy]' --exclude "Download/ph e2e/it's" --exclude '*.iso'
+  B="$(ls -d "$OUT/exclude"/phonehop_*)"
+  zstd -dc "$B"/media/Download.0001.tar.zst | tar -tf - | grep -E 'ph e2e/.*[^/]$' | grep -E '\.(txt|iso)$' | sort > "$OUT/kept.txt"
+  printf '%s\n' 'Download/ph e2e/b [xy] 2/f.txt' 'Download/ph e2e/b x/f.txt' 'Download/ph e2e/yes.txt' | sort | diff - "$OUT/kept.txt"
+  sh_phone "rm -rf '$D'"
+  echo "exclude round trip OK"
+}
+
 wait_for_storage
 round_trip plain --no-encrypt
 export PHONEHOP_PASSWORD="e2e secret"
 round_trip encrypted
 unset PHONEHOP_PASSWORD
+exclude_round_trip
 wipe
 echo "E2E OK"
