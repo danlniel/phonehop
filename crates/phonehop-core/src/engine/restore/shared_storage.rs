@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use crate::category::shared_storage::{self, PhoneFiles, RestoreRules, RestoreStats};
+use crate::category::shared_storage::{self, PhoneFiles, RestoreRules, RestoreStats, SentFiles};
 use crate::device::Device;
 use crate::device::storage::{free_space, free_space_if_told, storage_key};
 use crate::engine::job_run::{JobRun, megabytes};
@@ -32,12 +32,26 @@ fn cut_short_warnings(files: &BTreeSet<String>) -> impl Iterator<Item = String> 
     })
 }
 
+/// `broken` files, at least one: how many they are, and the first of them.
+fn not_whole(broken: &[String]) -> String {
+    const NAMED: usize = 5;
+    let mut names = broken[..broken.len().min(NAMED)].join(", ");
+    if broken.len() > NAMED {
+        names.push_str(&format!(" and {} more", broken.len() - NAMED));
+    }
+    format!(
+        "{} not whole on the phone: {names}. Run the restore again to replace what is broken.",
+        count_files(broken.len() as u64)
+    )
+}
+
 /// The folders a restore writes to, and what the phone had before the job.
 pub(super) struct Folders {
     /// Item name and parts of each folder.
     items: Vec<(String, Vec<PartInfo>)>,
-    /// Identical files are skipped, others are kept or replaced. Also for a retry: a file a
-    /// broken stream left half-written is ours to replace, not the phone's own version.
+    /// Identical files are skipped, others are kept or replaced. Later tries compare with
+    /// this, too: a file that an earlier one left half-written is ours to replace, not the
+    /// phone's own version.
     on_phone: PhoneFiles,
     free: u64,
 }
@@ -103,7 +117,8 @@ impl Folders {
         let mut restored: Vec<String> = Vec::new();
         let mut phone_gone = false;
         // A folder failed after files went into its stream: one may be cut short on the phone.
-        let mut failed_mid_stream = false;
+        let mut unfinished = false;
+        let mut whole_folders: Vec<SentFiles> = Vec::new();
         for (item, parts) in &self.items {
             let category = parts[0].category;
             if run.stopped_before_folder(item, category) {
@@ -117,45 +132,37 @@ impl Folders {
                 space_left,
                 cut_short: &written.cut_short,
             };
-            // Over both attempts: whether a file went into a stream (and into the restore
-            // log), the files a broken stream was writing and no later attempt finished,
-            // and the most space an attempt took.
-            let mut sent_any = false;
-            let mut cut: BTreeSet<String> = BTreeSet::new();
+            // Over all tries: what was sent, and the most space that one took.
+            let mut sent = SentFiles::default();
             let mut space_used = 0u64;
             let mut stats = RestoreStats::default();
             let result = run.with_retry(item, total, |progress| {
                 stats = RestoreStats::default();
-                let sent = shared_storage::restore(
+                let result = shared_storage::restore(
                     dev,
                     dir.series(parts),
                     &rules,
+                    &mut sent,
                     &mut stats,
                     progress,
-                    &mut |path| {
-                        sent_any = true;
-                        written.log.append(path)
-                    },
+                    &mut |path| written.log.append(path),
                 );
                 space_used = space_used.max(stats.space_used);
-                let writing = stats.being_written.take();
-                for path in &stats.restored {
-                    if Some(path) != writing.as_ref() {
-                        cut.remove(path);
-                    }
-                }
-                cut.extend(writing);
-                sent
+                result
             });
-            failed_mid_stream |= sent_any && (result.is_err() || stats.full);
+            let all_whole = result.is_ok() && !stats.full && stats.broken.is_empty();
+            unfinished |= !sent.is_empty() && !all_whole;
             // Whatever an attempt wrote takes space, even when the folder then failed.
             space_left = space_left.saturating_sub(space_used);
             let mut warnings = stats.warnings;
             match result {
                 Ok(()) => {
-                    warnings.extend(cut_short_warnings(&cut));
+                    warnings.extend(cut_short_warnings(sent.cut_short()));
                     restored.extend(stats.restored);
                     if stats.full {
+                        if !stats.broken.is_empty() {
+                            warnings.push(not_whole(&stats.broken));
+                        }
                         run.stop("the phone is full".into());
                         run.finish(ItemReport {
                             item: item.clone(),
@@ -169,7 +176,17 @@ impl Folders {
                             },
                             warnings,
                         });
+                    } else if !stats.broken.is_empty() {
+                        run.finish(ItemReport {
+                            item: item.clone(),
+                            category,
+                            outcome: Outcome::Failed {
+                                error: not_whole(&stats.broken),
+                            },
+                            warnings,
+                        });
                     } else {
+                        whole_folders.push(sent);
                         let detail = format!(
                             "{} files restored ({}), {} already there, {} kept the phone's own version",
                             stats.files,
@@ -182,17 +199,19 @@ impl Folders {
                 }
                 Err(e) => {
                     phone_gone |= matches!(e, Error::DeviceGone(_));
-                    run.fail_with(item, category, &e, cut_short_warnings(&cut).collect());
+                    let cut_short = cut_short_warnings(sent.cut_short()).collect();
+                    run.fail_with(item, category, &e, cut_short);
                 }
             }
         }
-        if !restored.is_empty() && !phone_gone {
-            refresh_gallery(run, &restored);
-        }
         // Every folder finished, or failed before sending a file: nothing is left cut short,
         // by this run or earlier ones. Otherwise the next restore of this backup replaces
-        // those files.
-        if !run.has_stopped() && !phone_gone && !failed_mid_stream {
+        // those files. A phone lost from here on changes nothing about them.
+        let mut finished = !run.has_stopped() && !phone_gone && !unfinished;
+        if !restored.is_empty() && !phone_gone {
+            finished &= refresh_gallery(run, &restored, &whole_folders);
+        }
+        if finished {
             written.forget(&job.journal)?;
         }
         Ok(())
@@ -203,14 +222,33 @@ fn size_of(parts: &[PartInfo]) -> u64 {
     parts.iter().map(|p| p.uncompressed_bytes).sum()
 }
 
-fn refresh_gallery(run: &mut JobRun, restored: &[String]) {
-    let outcome = match shared_storage::gallery::refresh(run.dev, restored) {
-        Ok(()) => Outcome::Done {
-            detail: "gallery and file apps will show the restored files".into(),
-        },
-        Err(e) => Outcome::Failed {
-            error: format!("{e}; restart the phone to make restored photos appear"),
-        },
+/// Shows the restored files in the gallery, then looks once more whether the files of these
+/// folders are whole: an emulator had an empty file after this step once. False when one is
+/// not.
+fn refresh_gallery(run: &mut JobRun, restored: &[String], folders: &[SentFiles]) -> bool {
+    let (outcome, all_whole) = match shared_storage::gallery::refresh(run.dev, restored) {
+        Ok(()) => {
+            let broken: Result<Vec<Vec<String>>> =
+                folders.iter().map(|sent| sent.broken(run.dev)).collect();
+            match broken.map(|b| b.concat()) {
+                Ok(broken) if broken.is_empty() => {
+                    let detail = "gallery and file apps will show the restored files".into();
+                    (Outcome::Done { detail }, true)
+                }
+                Ok(broken) => {
+                    let error = not_whole(&broken);
+                    (Outcome::Failed { error }, false)
+                }
+                Err(e) => {
+                    let error = format!("{e}; the restored files could not be checked again");
+                    (Outcome::Failed { error }, true)
+                }
+            }
+        }
+        Err(e) => {
+            let error = format!("{e}; restart the phone to make restored photos appear");
+            (Outcome::Failed { error }, true)
+        }
     };
     run.finish(ItemReport {
         item: "media-scan".into(),
@@ -218,6 +256,7 @@ fn refresh_gallery(run: &mut JobRun, restored: &[String]) {
         outcome,
         warnings: vec![],
     });
+    all_whole
 }
 
 /// The files that restores of this backup were writing: earlier ones that were cut short,

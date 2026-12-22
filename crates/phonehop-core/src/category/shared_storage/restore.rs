@@ -3,9 +3,8 @@
 use std::collections::{BTreeMap, HashSet};
 
 use crate::category::phone_tar::{Sender, Target};
-use crate::category::shared_storage::PhoneFiles;
+use crate::category::shared_storage::{PhoneFiles, SentFiles};
 use crate::counting_reader::CountingReader;
-use crate::device::storage::storage_key;
 use crate::device::{Device, STORAGE_ROOT};
 use crate::format::part_reader::SeriesReader;
 use crate::format::safe_path::safe_rel_path;
@@ -50,8 +49,8 @@ pub struct RestoreStats {
     /// `space_left` ran out: `not_restored` files were not sent.
     pub full: bool,
     pub not_restored: u64,
-    /// The file being sent when the stream broke: it may be cut short on the phone.
-    pub being_written: Option<String>,
+    /// Files that are not whole on the phone after the end, each with what is there.
+    pub broken: Vec<String>,
 }
 
 /// The top-level folder a media series restores into: one plain name, never `Android`.
@@ -99,9 +98,9 @@ impl BlockedFolders {
 
 fn send_parts(
     sender: &mut Sender,
-    sdk: u32,
     series: SeriesReader,
     rules: &RestoreRules,
+    sent: &mut SentFiles,
     stats: &mut RestoreStats,
     progress: &mut dyn FnMut(u64),
     log: &mut dyn FnMut(&str) -> Result<()>,
@@ -135,7 +134,7 @@ fn send_parts(
                 }
             };
             let is_file = kind != EntryKind::Dir;
-            let key = storage_key(&rel, sdk);
+            let key = sender.key(&rel);
             if blocked.block(rules.on_phone, &key, &rel, is_file) {
                 stats.conflicts += u64::from(is_file);
                 continue;
@@ -152,7 +151,8 @@ fn send_parts(
                     ));
                     continue;
                 }
-                if let Some(&(have_size, have_mtime)) = rules.on_phone.files.get(&key) {
+                let have = rules.on_phone.files.get(&key).copied();
+                if let Some((have_size, have_mtime)) = have.or_else(|| sent.new_on_phone(&key)) {
                     if have_size == size && have_mtime == mtime {
                         stats.identical += 1;
                         continue;
@@ -167,7 +167,8 @@ fn send_parts(
                     }
                 }
                 let cost = size.div_ceil(BLOCK) * BLOCK;
-                if stats.full || stats.space_used + cost > rules.space_left {
+                let whole = sent.is_whole(&key, size, mtime);
+                if !whole && (stats.full || stats.space_used + cost > rules.space_left) {
                     stats.full = true;
                     stats.not_restored += 1;
                     continue;
@@ -176,13 +177,15 @@ fn send_parts(
                 stats.files += 1;
                 stats.bytes += size;
                 stats.restored.push(rel.clone());
+                if whole {
+                    progress(size);
+                    continue;
+                }
+                log(&rel)?;
+                sent.write(key, &rel, size, mtime);
             }
             if stats.full {
                 continue; // no folders either once the phone is full
-            }
-            if is_file {
-                log(&rel)?;
-                stats.being_written = Some(rel.clone());
             }
             let meta = EntryMeta {
                 path: rel,
@@ -195,30 +198,36 @@ fn send_parts(
                 progress: &mut *progress,
             };
             sender.send(&meta, &mut counted)?;
-            if is_file {
-                stats.being_written = None;
-            }
         }
     }
     stats.warnings.extend(blocked.warnings());
     Ok(())
 }
 
-/// Streams one series into the phone's `tar -x`. `stats` is filled as it goes, so it also
-/// says what was sent when the series fails.
+/// Streams one series into the phone's `tar -x`, then looks whether every file arrived. A
+/// later try passes the same `sent` and sends only what is missing. `stats` is filled as it
+/// goes, so it also says what was sent when the series fails.
 pub fn restore(
     dev: &dyn Device,
     series: SeriesReader,
     rules: &RestoreRules,
+    sent: &mut SentFiles,
     stats: &mut RestoreStats,
     progress: &mut dyn FnMut(u64),
     log: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<()> {
     series.verify()?;
+    sent.look_again(dev)?;
     let mut sender = Sender::new(dev, STORAGE_ROOT, Target::SharedStorage);
-    let sdk = dev.info().sdk;
-    send_parts(&mut sender, sdk, series, rules, stats, progress, log)?;
-    sender.finish()
+    send_parts(&mut sender, series, rules, sent, stats, progress, log)?;
+    let ended = sender.finish();
+    // Only a lost phone leaves it open whether the last file arrived.
+    if !matches!(ended, Err(Error::DeviceGone(_))) {
+        sent.written();
+    }
+    ended?;
+    stats.broken = sent.broken(dev)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -253,11 +262,54 @@ mod tests {
             dev,
             SeriesReader::new(root, parts, pw),
             &rules,
+            &mut SentFiles::default(),
             &mut s,
             &mut |_| {},
             &mut |_| Ok(()),
         )
         .map(|()| s)
+    }
+
+    /// A photo with this name was taken while phonehop waited for the phone.
+    #[test]
+    fn a_later_try_keeps_a_file_that_is_new_on_the_phone() {
+        let src = FakeDevice::android(34);
+        src.put_file(&format!("{R}/DCIM/a.jpg"), &[1; 3_000], 1);
+        src.put_file(&format!("{R}/DCIM/b.jpg"), &[2; 3_000], 1);
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = backup_of(&src, tmp.path(), "DCIM");
+        let dev = FakeDevice::android(34);
+        dev.cut_next_restore_after(2 * 512 + 1_000);
+        let rules = RestoreRules {
+            on_phone: &PhoneFiles::default(),
+            conflict: Conflict::KeepPhone,
+            space_left: u64::MAX,
+            cut_short: &HashSet::new(),
+        };
+        let mut sent = SentFiles::default();
+        let mut one_try = || {
+            let mut stats = RestoreStats::default();
+            let series = SeriesReader::new(tmp.path(), &parts, None);
+            super::restore(
+                &dev,
+                series,
+                &rules,
+                &mut sent,
+                &mut stats,
+                &mut |_| {},
+                &mut |_| Ok(()),
+            )
+            .map(|()| stats)
+        };
+        assert!(matches!(one_try(), Err(Error::DeviceGone(_))));
+        dev.wait_until_back(std::time::Duration::ZERO).unwrap();
+        dev.put_file(&format!("{R}/DCIM/b.jpg"), b"new", 9);
+        let stats = one_try().unwrap();
+        assert_eq!((stats.files, stats.conflicts), (1, 1), "{stats:?}");
+        let a = dev.file(&format!("{R}/DCIM/a.jpg")).unwrap();
+        assert!(a == (vec![1; 3_000], 1));
+        let b = dev.file(&format!("{R}/DCIM/b.jpg")).unwrap();
+        assert_eq!(b, (b"new".to_vec(), 9));
     }
 
     /// A hand-made part for `series` holding one file entry at `path`.
@@ -315,6 +367,7 @@ mod tests {
             &target,
             SeriesReader::new(tmp.path(), &parts, None),
             &rules,
+            &mut SentFiles::default(),
             &mut s,
             &mut |_| {},
             &mut |p| {

@@ -1,9 +1,9 @@
 //! Fake phone: what can go wrong, once or from now on. Tests switch it on.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
-use super::FakeDevice;
+use super::{FakeDevice, Node};
 use crate::device::CmdOutput;
 use crate::device::cmd::Cmd;
 use crate::{Error, Result};
@@ -52,6 +52,12 @@ pub(super) struct Faults {
     pub(super) tar_exit: i32,
     /// Files that `tar -c` finds but cannot open.
     pub(super) unopenable: BTreeSet<String>,
+    /// Files whose data is lost at the end of the next restore that writes them.
+    pub(super) emptied: BTreeSet<String>,
+    /// The same, at the next gallery refresh.
+    pub(super) emptied_by_refresh: BTreeSet<String>,
+    /// (file, size that listings show for it)
+    pub(super) old_sizes: BTreeMap<String, u64>,
     /// See `FakeDevice::grants_written_after`.
     pub(super) grant_write_delay: Option<Duration>,
     pub(super) write_stops: Option<String>,
@@ -194,6 +200,38 @@ impl FakeDevice {
     pub fn tar_cannot_open(&self, path: &str) {
         let faults = &mut self.state.lock().unwrap().faults;
         faults.unopenable.insert(path.into());
+    }
+
+    /// The next restore of this file seems to work, but leaves it empty, with the right date
+    /// (seen once: Android 17 emulator, 2026-12-22).
+    pub fn empty_after_restore(&self, path: &str) {
+        let faults = &mut self.state.lock().unwrap().faults;
+        faults.emptied.insert(path.into());
+    }
+
+    /// Empties the files that such a fault names, as far as they exist.
+    pub(super) fn empty_files(&self, which: impl Fn(&mut Faults) -> &mut BTreeSet<String>) {
+        let st = &mut *self.state.lock().unwrap();
+        let fs = &mut st.fs;
+        which(&mut st.faults).retain(|path| match fs.get(path) {
+            Some(Node::File { mtime, .. }) => {
+                let (data, mtime) = (Vec::new(), *mtime);
+                fs.put(path, Node::File { data, mtime }).is_err()
+            }
+            _ => true,
+        });
+    }
+
+    /// The next gallery refresh leaves this file empty, with the right date.
+    pub fn empty_at_gallery_refresh(&self, path: &str) {
+        let faults = &mut self.state.lock().unwrap().faults;
+        faults.emptied_by_refresh.insert(path.into());
+    }
+
+    /// Listings show this size for a file, whatever is in it.
+    pub fn list_old_size(&self, path: &str, size: u64) {
+        let faults = &mut self.state.lock().unwrap().faults;
+        faults.old_sizes.insert(path.into(), size);
     }
 
     /// The package manager writes a grant to disk `delay` after it is made, and `stop`

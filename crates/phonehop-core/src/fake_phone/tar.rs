@@ -754,6 +754,7 @@ impl SinkStream for FakeSink {
             out.code = code;
             out.stderr = "tar: had errors".into();
         }
+        self.dev.empty_files(|faults| &mut faults.emptied);
         if self.confirmed && out.code == 0 {
             out.stdout = format!("{CONFIRMATION}\n").into_bytes();
         }

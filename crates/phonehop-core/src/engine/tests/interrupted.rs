@@ -251,20 +251,168 @@ fn a_file_cut_off_by_a_disconnect_is_restored_whole_on_retry() {
 }
 
 #[test]
-fn every_file_a_broken_stream_may_have_cut_is_named() {
+fn only_files_that_may_be_cut_short_now_are_named() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = camera_phone(&[("a.mp4", 20_000), ("b.mp4", 20_000), ("c.mp4", 20_000)]);
+    let backup = backup_of(&src, tmp.path(), None);
+    let target = FakeDevice::android(34);
+    // Every try breaks inside b.mp4. a.mp4 was whole when the phone was looked at again.
+    target.cut_next_restore_after(3 * 512 + 20_480 + 512 + 8_000);
+    for _ in 0..10 {
+        target.cut_next_restore_after(3 * 512 + 8_000);
+    }
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 1);
+    let w = &report.items[0].warnings;
+    assert!(w.len() == 1 && w[0].contains("DCIM/Camera/b.mp4"), "{w:?}");
+}
+
+#[test]
+fn a_retry_sends_only_what_is_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = camera_phone(&[("a.mp4", 20_000), ("b.mp4", 20_000), ("c.mp4", 20_000)]);
+    let backup = backup_of(&src, tmp.path(), None);
+    for lost_silently in [false, true] {
+        let target = FakeDevice::android(34).with_serial(&format!("S{lost_silently}"));
+        let in_b = 3 * 512 + 20_480 + 512 + 8_000;
+        if lost_silently {
+            target.lose_next_restore_after(in_b);
+        } else {
+            target.cut_next_restore_after(in_b);
+        }
+        // Room for two folders, two files and the end of the archive: not for a.mp4 again.
+        for _ in 0..10 {
+            target.cut_next_restore_after(2 * 512 + 2 * (512 + 20_480) + 1_024);
+        }
+        let mut bytes = Vec::new();
+        let report = run_restore(restore_job(&target, &backup, None), &mut |e: &Event| {
+            if let Event::Progress { bytes_done, .. } = e {
+                bytes.push(*bytes_done);
+            }
+        })
+        .unwrap();
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        let photos = &report.items[0];
+        assert!(photos.warnings.is_empty(), "{photos:?}");
+        match &photos.outcome {
+            Outcome::Done { detail } => assert!(
+                detail.starts_with("3 files restored") && detail.contains("0 already there"),
+                "{detail}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(bytes.last(), Some(&60_000), "{bytes:?}");
+        for (i, name) in ["a.mp4", "b.mp4", "c.mp4"].iter().enumerate() {
+            let (data, mtime) = target.file(&format!("{R}/DCIM/Camera/{name}")).unwrap();
+            assert!(data == vec![i as u8; 20_000], "{name}");
+            assert_eq!(mtime, 1_600_000_000 + i as u64, "{name}");
+        }
+    }
+}
+
+/// The comparison is with the phone as it was before the job, whatever a try left there.
+#[test]
+fn a_file_the_user_had_before_is_kept_by_every_try() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = camera_phone(&[("a.mp4", 20_000), ("b.mp4", 20_000), ("c.mp4", 20_000)]);
+    let backup = backup_of(&src, tmp.path(), None);
+    let target = camera_phone(&[("a.mp4", 20_000)]);
+    let mine = format!("{R}/DCIM/Camera/c.mp4");
+    target.put_file(&mine, b"mine", 9);
+    target.cut_next_restore_after(3 * 512 + 8_000);
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert_eq!(target.file(&mine), Some((b"mine".to_vec(), 9)));
+    let b = target.file(&format!("{R}/DCIM/Camera/b.mp4")).unwrap();
+    assert!(b.0 == vec![1; 20_000]);
+    let photos = &report.items[0];
+    assert_eq!(photos.warnings.len(), 1, "{photos:?}");
+    assert!(photos.warnings[0].contains("kept the phone's own DCIM/Camera/c.mp4"));
+    match &photos.outcome {
+        Outcome::Done { detail } => assert!(
+            detail.starts_with("1 files restored") && detail.contains("1 already there"),
+            "{detail}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_file_that_is_not_whole_on_the_phone_is_never_done() {
     let tmp = tempfile::tempdir().unwrap();
     let src = camera_phone(&[("a.mp4", 20_000), ("b.mp4", 20_000)]);
     let backup = backup_of(&src, tmp.path(), None);
     let target = FakeDevice::android(34);
-    // First try breaks inside b.mp4; the retry breaks earlier, inside a.mp4.
-    target.cut_next_restore_after(3 * 512 + 20_480 + 512 + 8_000);
-    target.cut_next_restore_after(3 * 512 + 8_000);
+    target.empty_after_restore(&format!("{R}/DCIM/Camera/b.mp4"));
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 2, "{report:?}");
+    match &report.items[0].outcome {
+        Outcome::Failed { error } => assert!(
+            error.contains("DCIM/Camera/b.mp4") && !error.contains("a.mp4"),
+            "{error}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    // The next run knows that this file is phonehop's own, and replaces it.
+    assert_eq!(left_to_finish(&target, &backup), 1);
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    let b = target.file(&format!("{R}/DCIM/Camera/b.mp4")).unwrap();
+    assert_eq!(b.0.len(), 20_000);
+    assert_eq!(left_to_finish(&target, &backup), 0);
+}
+
+/// Seen after a gallery refresh, so a look before it is not enough.
+#[test]
+fn a_file_that_the_gallery_refresh_leaves_empty_is_never_done() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = camera_phone(&[("a.mp4", 20_000), ("b.mp4", 20_000)]);
+    let backup = backup_of(&src, tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.empty_at_gallery_refresh(&format!("{R}/DCIM/Camera/b.mp4"));
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 2, "{report:?}");
+    let scan = report.items.last().unwrap();
+    assert_eq!(scan.item, "media-scan");
+    match &scan.outcome {
+        Outcome::Failed { error } => assert!(
+            error.contains("DCIM/Camera/b.mp4") && !error.contains("a.mp4"),
+            "{error}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(left_to_finish(&target, &backup), 1);
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    let b = target.file(&format!("{R}/DCIM/Camera/b.mp4")).unwrap();
+    assert_eq!(b.0.len(), 20_000);
+}
+
+/// adb before 35.0.1 took everything and said that all was well.
+#[test]
+fn the_last_file_is_named_when_the_phone_is_lost_without_a_word() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = camera_phone(&[("a.mp4", 20_000), ("b.mp4", 20_000)]);
+    let backup = backup_of(&src, tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.lose_next_restore_after(3 * 512 + 20_480 + 512 + 8_000);
+    target.stay_gone();
     let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
     assert_eq!(report.exit_code(), 1);
     let w = &report.items[0].warnings;
-    for f in ["DCIM/Camera/a.mp4", "DCIM/Camera/b.mp4"] {
-        assert!(w.iter().any(|x| x.contains(f)), "{f}: {w:?}");
-    }
+    assert!(w.len() == 1 && w[0].contains("DCIM/Camera/b.mp4"), "{w:?}");
+}
+
+#[test]
+fn a_file_is_read_before_it_is_called_broken() {
+    let tmp = tempfile::tempdir().unwrap();
+    // A listing cannot show a line break in a name, and may show an old size.
+    let src = camera_phone(&[("a\nb.mp4", 20_000), ("it's $HOME.mp4", 20_000)]);
+    let backup = backup_of(&src, tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.list_old_size(&format!("{R}/DCIM/Camera/it's $HOME.mp4"), 0);
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
 }
 
 #[test]

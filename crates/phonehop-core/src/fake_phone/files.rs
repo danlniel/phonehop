@@ -2,6 +2,7 @@
 
 use super::tree::{Last, NOT_FOUND, Node};
 use super::{FakeDevice, packages};
+use crate::category::shared_storage::READ_SIZES_SCRIPT;
 use crate::device::{CmdOutput, STORAGE_ROOT};
 
 impl FakeDevice {
@@ -202,7 +203,9 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
                 if let Node::File { data, mtime } = n {
                     // `find` prints the folder as it was asked for.
                     let below = &p[real.len()..];
-                    s.push_str(&format!("{} {mtime} {dir}{below}\n", data.len()));
+                    let size = st.faults.old_sizes.get(p).copied();
+                    let size = size.unwrap_or(data.len() as u64);
+                    s.push_str(&format!("{size} {mtime} {dir}{below}\n"));
                 }
             }
             FakeDevice::out(0, s, "")
@@ -219,6 +222,14 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
                 .filter(|(_, n)| matches!(n, Node::Dir { .. }));
             let lines = folders.map(|(p, _)| format!("{dir}{}\n", &p[real.len()..]));
             FakeDevice::out(0, lines.collect::<String>(), "")
+        }
+        ["sh", "-c", script, "sh", files @ ..] if *script == READ_SIZES_SCRIPT => {
+            let st = dev.state.lock().unwrap();
+            let sizes = files.iter().map(|path| match st.fs.look(path) {
+                Ok((_, Node::File { data, .. })) => format!("{}\n", data.len()),
+                _ => "missing\n".into(),
+            });
+            FakeDevice::out(0, sizes.collect::<String>(), "")
         }
         ["mkdir", "-p", dir] => {
             let made = {

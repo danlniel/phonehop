@@ -13,10 +13,12 @@ mod backup;
 mod exclude;
 pub mod gallery;
 mod restore;
+mod sent;
 
 pub use backup::backup;
 pub use exclude::{PhoneSkips, excludes_all_below, plan_excludes, rule_covers_all_below};
 pub use restore::{Conflict, RestoreRules, RestoreStats, restore};
+pub use sent::{READ_SIZES_SCRIPT, SentFiles};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopFolder {
@@ -89,21 +91,31 @@ fn find(dev: &dyn Device, top: &str, what: &[&str]) -> Result<Option<String>> {
 
 const LIST_FILES: [&str; 8] = ["-type", "f", "-exec", "stat", "-c", "%s %Y %n", "{}", "+"];
 
+/// Path as the phone compares it → size and time, of each file in this top-level folder;
+/// None when the phone has no such folder.
+fn find_files(dev: &dyn Device, top: &str) -> Result<Option<HashMap<String, (u64, u64)>>> {
+    let sdk = dev.info().sdk;
+    let prefix = format!("{STORAGE_ROOT}/");
+    let Some(listing) = find(dev, top, &LIST_FILES)? else {
+        return Ok(None);
+    };
+    let files = parse_stat_listing(&listing).into_iter().filter_map(|s| {
+        let rel = s.path.strip_prefix(&prefix)?;
+        Some((storage_key(rel, sdk), (s.size, s.mtime)))
+    });
+    Ok(Some(files.collect()))
+}
+
 /// The files and folders in these top-level folders of the phone.
 pub fn list_files(dev: &dyn Device, folders: &[String]) -> Result<PhoneFiles> {
     let sdk = dev.info().sdk;
     let mut found = PhoneFiles::default();
     let prefix = format!("{STORAGE_ROOT}/");
     for top in folders {
-        let Some(files) = find(dev, top, &LIST_FILES)? else {
+        let Some(files) = find_files(dev, top)? else {
             continue;
         };
-        for s in parse_stat_listing(&files) {
-            if let Some(rel) = s.path.strip_prefix(&prefix) {
-                let key = storage_key(rel, sdk);
-                found.files.insert(key, (s.size, s.mtime));
-            }
-        }
+        found.files.extend(files);
         let folders = find(dev, top, &["-type", "d"])?.unwrap_or_default();
         found.folders.extend(
             folders

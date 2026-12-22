@@ -177,7 +177,8 @@ impl<'a> Sender<'a> {
         }
     }
 
-    fn key(&self, path: &str) -> String {
+    /// A path below the folder as the phone compares it.
+    pub fn key(&self, path: &str) -> String {
         if self.target.folds_names() {
             storage_key(path, self.dev.info().sdk)
         } else {
