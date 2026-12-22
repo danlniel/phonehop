@@ -75,7 +75,8 @@ pub fn backup(
 
 #[cfg(test)]
 mod tests {
-    use crate::category::app_data::tests::{backed_up, names};
+    use super::*;
+    use crate::category::app_data::tests::{P, backed_up, names, rooted, seed, writer};
 
     #[test]
     fn backs_up_four_locations_without_caches_or_lib() {
@@ -102,5 +103,20 @@ mod tests {
                 .iter()
                 .any(|p| n.starts_with(p))
         }));
+    }
+
+    #[test]
+    fn data_android_10_cannot_open_never_ends_up_as_other_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = rooted(29);
+        seed(&dev);
+        let big = format!("/data/data/{P}/files/a.db");
+        dev.put_file(&big, &[1; 1_024], 1);
+        dev.tar_cannot_open(&big);
+        let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
+        let error = backup(&dev, P, &mut w, &mut |_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("files/a.db"), "{error}");
     }
 }

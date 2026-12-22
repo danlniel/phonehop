@@ -3,6 +3,7 @@
 //! What it does with an entry that does not fit follows the source of toybox `tar` in Android
 //! 9, 10, 11, 12, 13, 14 and 16. `real_device_tar_does_what_the_fakes_does` compares both.
 
+use std::collections::BTreeSet;
 use std::io::{Cursor, Read, Write};
 
 use super::FakeDevice;
@@ -21,10 +22,17 @@ const BLOCK: usize = 512;
 pub(super) const INT_LIMIT: u64 = 1 << 31;
 
 /// Like toybox `tar -c -C root names…`: entry names keep a leading `./` if the name has one.
-/// Missing names are left out; the bool says whether one was missing.
-fn create(fs: &Tree, root: &str, names: &[&str], skips: &[String]) -> (Vec<u8>, bool) {
+/// Names that are missing and files in `unopenable` are left out; the errors name them.
+fn create(
+    fs: &Tree,
+    root: &str,
+    names: &[&str],
+    skips: &[String],
+    unopenable: &BTreeSet<String>,
+    old: bool,
+) -> (Vec<u8>, Vec<String>) {
     let mut b = tar::Builder::new(Vec::new());
-    let mut missing = false;
+    let mut errors = Vec::new();
     for name in names {
         let Some(base) = fs
             .walk(&format!("{root}/{name}"), Last::Keep)
@@ -32,7 +40,7 @@ fn create(fs: &Tree, root: &str, names: &[&str], skips: &[String]) -> (Vec<u8>, 
             .filter(|place| place.missing == 0)
             .map(|place| place.path)
         else {
-            missing = true;
+            errors.push(format!("tar: {name}: No such file or directory"));
             continue;
         };
         for (path, node) in fs.under(&base) {
@@ -58,6 +66,15 @@ fn create(fs: &Tree, root: &str, names: &[&str], skips: &[String]) -> (Vec<u8>, 
                     h.set_size(data.len() as u64);
                     h.set_mode(0o660);
                     h.set_mtime(*mtime);
+                    if unopenable.contains(path) {
+                        errors.push(format!("tar: can't open '{rel}': Permission denied"));
+                        if old {
+                            h.set_path(rel).unwrap();
+                            h.set_cksum();
+                            b.get_mut().extend_from_slice(h.as_bytes());
+                        }
+                        continue;
+                    }
                     b.append_data(&mut h, rel, data.as_slice()).unwrap();
                 }
                 Node::Link { target, mtime } => {
@@ -70,7 +87,7 @@ fn create(fs: &Tree, root: &str, names: &[&str], skips: &[String]) -> (Vec<u8>, 
             }
         }
     }
-    (b.into_inner().unwrap(), missing)
+    (b.into_inner().unwrap(), errors)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -456,6 +473,7 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream>
     let (a, skips) = take_excludes(a);
     let mut st = dev.state.lock().unwrap();
     let cut = st.faults.backup_cuts.pop_front();
+    let mut errors = Vec::new();
     let (mut bytes, mut code) = match a.as_slice() {
         _ if !skips.is_empty() && st.faults.no_tar_exclude => (Vec::new(), 1),
         // Real tar reads an operand starting with `-` as options and fails.
@@ -468,8 +486,16 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream>
         ["tar", "-c", "-f", "-", "-C", STORAGE_ROOT, ..] if st.fs.locked => (vec![0; 2 * BLOCK], 1),
         ["tar", "-c", "-f", "-", "-C", root, names @ ..] if !names.is_empty() => {
             if st.fs.look(root).is_ok() {
-                let (bytes, missing) = create(&st.fs, root, names, &skips);
-                (bytes, if missing { 1 } else { st.faults.tar_exit })
+                let old = dev.info.sdk < 30;
+                let bytes;
+                let unopenable = &st.faults.unopenable;
+                (bytes, errors) = create(&st.fs, root, names, &skips, unopenable, old);
+                let code = if errors.is_empty() {
+                    st.faults.tar_exit
+                } else {
+                    1
+                };
+                (bytes, code)
             } else {
                 (Vec::new(), 1)
             }
@@ -487,6 +513,7 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream>
     Box::new(FakeSource {
         data: Cursor::new(bytes),
         code,
+        errors,
         lost,
     })
 }
@@ -513,6 +540,7 @@ pub(super) fn no_source() -> Box<dyn SourceStream> {
     Box::new(FakeSource {
         data: Cursor::new(Vec::new()),
         code: 1,
+        errors: Vec::new(),
         lost: None,
     })
 }
@@ -559,6 +587,7 @@ fn take_excludes<'a>(argv: &[&'a str]) -> (Vec<&'a str>, Vec<String>) {
 struct FakeSource {
     data: Cursor<Vec<u8>>,
     code: i32,
+    errors: Vec<String>,
     /// The serial of the phone, if it went away.
     lost: Option<String>,
 }
@@ -574,11 +603,12 @@ impl SourceStream for FakeSource {
         if let Some(serial) = self.lost {
             return Err(Error::DeviceGone(serial));
         }
-        Ok(FakeDevice::out(
-            self.code,
-            "",
-            if self.code == 0 { "" } else { "tar: failed" },
-        ))
+        let stderr = match (self.code, self.errors.as_slice()) {
+            (0, _) => String::new(),
+            (_, []) => "tar: failed".into(),
+            (_, errors) => errors.join("\n"),
+        };
+        Ok(FakeDevice::out(self.code, "", &stderr))
     }
 }
 

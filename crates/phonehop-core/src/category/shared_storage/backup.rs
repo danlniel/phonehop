@@ -2,7 +2,9 @@
 
 use crate::category::phone_tar::{self, Copied};
 use crate::category::shared_storage::TopFolder;
-use crate::category::shared_storage::exclude::{PhoneSkips, is_excluded};
+use crate::category::shared_storage::exclude::{
+    MAX_PATTERN_BYTES, PhoneSkips, is_excluded, pattern_bytes, tar_pattern,
+};
 use crate::device::cmd::Cmd;
 use crate::device::{Device, STORAGE_ROOT};
 use crate::format::part_writer::PartSeriesWriter;
@@ -19,6 +21,9 @@ pub struct BackupStats {
     pub warnings: Vec<String>,
 }
 
+/// How often a folder is read again because Android 9 or 10 could not open a file in it.
+const MAX_READS: usize = 5;
+
 pub fn backup(
     dev: &dyn Device,
     top: &TopFolder,
@@ -27,24 +32,70 @@ pub fn backup(
     skips: &PhoneSkips,
     progress: &mut dyn FnMut(u64),
 ) -> Result<BackupStats> {
-    let (mut stats, mut copied) = stream_top(dev, top, writer, excludes, &skips.patterns, progress);
-    let refused = matches!(copied.end, Err(Error::Command { .. })) && copied.received == 0;
-    if refused && !skips.patterns.is_empty() {
-        // Nothing came at all: an old tar without `--exclude`. The computer filters then.
-        (stats, copied) = stream_top(dev, top, writer, excludes, &[], progress);
-    } else {
-        stats.excluded += skips.files;
+    let mut patterns = skips.patterns.clone();
+    let mut excluded = skips.files;
+    let mut unreadable: Vec<String> = Vec::new();
+    // A folder that is read again counts from zero, but `progress` only ever goes on.
+    let mut shown = 0;
+    for read in 1.. {
+        let mut done = 0;
+        let mut progress = |n: u64| {
+            done += n;
+            if done > shown {
+                progress(done - shown);
+                shown = done;
+            }
+        };
+        let (mut stats, copied) = stream_top(dev, top, writer, excludes, &patterns, &mut progress);
+        let refused = matches!(copied.end, Err(Error::Command { .. })) && copied.received == 0;
+        if refused && !patterns.is_empty() && unreadable.is_empty() {
+            // Nothing came at all: an old tar without `--exclude`. The computer filters then.
+            (patterns, excluded) = (Vec::new(), 0);
+            continue;
+        }
+        if !copied.unopened.is_empty() && read < MAX_READS {
+            if let Some(more) = leave_out(&copied.unopened, &mut patterns) {
+                unreadable.extend(more);
+                writer.start_over();
+                continue;
+            }
+        }
+        let out = copied.end?;
+        stats.excluded += excluded;
+        stats.warnings.extend(
+            unreadable
+                .iter()
+                .map(|rel| format!("the phone could not open {rel}, so it is not in the backup")),
+        );
+        if out.code != 0 {
+            stats.warnings.push(format!(
+                "some files in {} could not be read (tar exit {}): {}",
+                top.name,
+                out.code,
+                out.stderr.trim()
+            ));
+        }
+        return Ok(stats);
     }
-    let out = copied.end?;
-    if out.code != 0 {
-        stats.warnings.push(format!(
-            "some files in {} could not be read (tar exit {}): {}",
-            top.name,
-            out.code,
-            out.stderr.trim()
-        ));
+    unreachable!("the last read returns")
+}
+
+/// Adds patterns for `files`, which tar named, and returns their paths. None when one of them
+/// has no pattern or was left out already, or when they are too many for one command.
+fn leave_out(files: &[String], patterns: &mut Vec<String>) -> Option<Vec<String>> {
+    let mut all = patterns.clone();
+    let mut paths = Vec::new();
+    for file in files {
+        let rel = safe_rel_path(file).ok()?;
+        let pattern = tar_pattern(&rel).filter(|p| !all.contains(p))?;
+        all.push(pattern);
+        paths.push(rel);
     }
-    Ok(stats)
+    if all.iter().map(|p| pattern_bytes(p)).sum::<usize>() > MAX_PATTERN_BYTES {
+        return None;
+    }
+    *patterns = all;
+    Some(paths)
 }
 
 /// One `tar -c` of a top folder on the phone, written to `writer`.
@@ -251,6 +302,66 @@ mod tests {
         dev.set_tar_exit(1);
         let stats = try_backup(&dev, "Music").unwrap();
         assert_eq!((stats.files, stats.warnings.len()), (1, 1), "{stats:?}");
+    }
+
+    /// Three photos; tar finds the one in the middle but cannot open it. On Android 9 and 10
+    /// the photo after it is then read as the middle one's data.
+    fn phone_with_a_photo_it_cannot_open(sdk: u32, name: &str) -> FakeDevice {
+        let dev = FakeDevice::android(sdk);
+        dev.put_file(&format!("{R}/DCIM/a.jpg"), &[1; 700], 1);
+        dev.put_file(&format!("{R}/DCIM/{name}"), &[2; 1_024], 1);
+        dev.put_file(&format!("{R}/DCIM/c.jpg"), &[3; 300], 1);
+        dev.tar_cannot_open(&format!("{R}/DCIM/{name}"));
+        dev
+    }
+
+    #[test]
+    fn a_file_the_phone_cannot_open_is_left_out_and_named() {
+        for (sdk, tars) in [(28, 2), (29, 2), (30, 1), (34, 1)] {
+            let dev = phone_with_a_photo_it_cannot_open(sdk, "b [1].jpg");
+            let tmp = tempfile::tempdir().unwrap();
+            let top = TopFolder {
+                name: "DCIM".into(),
+                category: CategoryId::Photos,
+                bytes: 0,
+            };
+            let mut w = PartSeriesWriter::new(part_spec(tmp.path(), "media/DCIM", top.category));
+            let mut seen = 0;
+            let stats = backup(&dev, &top, &mut w, &[], &PhoneSkips::default(), &mut |n| {
+                seen += n;
+            })
+            .unwrap();
+            let parts = w.finish().unwrap();
+            assert_eq!(parts.len(), 1, "{sdk}");
+            let mut files = Vec::new();
+            for e in open_part(tmp.path(), &parts[0], None)
+                .unwrap()
+                .entries()
+                .unwrap()
+            {
+                let mut e = e.unwrap();
+                let mut data = Vec::new();
+                e.read_to_end(&mut data).unwrap();
+                if e.header().entry_type().is_file() {
+                    files.push((e.path().unwrap().to_string_lossy().to_string(), data));
+                }
+            }
+            let whole = [("DCIM/a.jpg", vec![1; 700]), ("DCIM/c.jpg", vec![3; 300])];
+            assert!(files == whole.map(|(p, d)| (p.to_string(), d)), "{sdk}");
+            assert_eq!((stats.files, stats.bytes), (2, 1_000), "{sdk}");
+            assert!((1_000..=2_024).contains(&seen), "not counted twice: {seen}");
+            assert_eq!(stats.warnings.len(), 1, "{sdk}: {stats:?}");
+            assert!(stats.warnings[0].contains("DCIM/b [1].jpg"), "{stats:?}");
+            assert_eq!(dev.log().len(), tars, "{sdk}");
+        }
+    }
+
+    #[test]
+    fn a_file_android_10_can_neither_open_nor_skip_fails_the_folder() {
+        // No exact tar pattern exists for this name.
+        let dev = phone_with_a_photo_it_cannot_open(29, "b*.jpg");
+        let error = try_backup(&dev, "DCIM").unwrap_err().to_string();
+        assert!(error.contains("DCIM/b*.jpg"), "{error}");
     }
 
     #[test]

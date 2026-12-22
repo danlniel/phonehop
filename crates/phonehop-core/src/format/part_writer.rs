@@ -229,14 +229,21 @@ impl PartSeriesWriter {
     /// Removes what was written. The same happens to a writer that is dropped, also when
     /// `finish` fails.
     pub fn abort(self) {}
+
+    /// Removes what was written, and begins again with the first part.
+    pub fn start_over(&mut self) {
+        self.open = None;
+        for part in self.done.drain(..) {
+            // A part that stays is not in the manifest, so nothing reads it.
+            let _ = fs::remove_file(self.spec.root.join(&part.path));
+        }
+        self.next_index = 1;
+    }
 }
 
 impl Drop for PartSeriesWriter {
     fn drop(&mut self) {
-        for part in &self.done {
-            // A part that stays is not in the manifest, so nothing reads it.
-            let _ = fs::remove_file(self.spec.root.join(&part.path));
-        }
+        self.start_over();
     }
 }
 
@@ -605,6 +612,25 @@ mod tests {
         assert!(err.ends_job(), "{err}");
         w.abort();
         assert_eq!(walk(tmp.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_series_that_starts_over_has_nothing_of_the_first_try() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut w = PartSeriesWriter::new(spec(tmp.path(), 1_000, None));
+        for i in 0..5 {
+            let (meta, data) = file(&format!("DCIM/old{i}.jpg"), &noise(2_000), 1);
+            w.append(&meta, &mut data.as_slice()).unwrap();
+        }
+        w.start_over();
+        assert!(walk(tmp.path()).is_empty(), "{:?}", walk(tmp.path()));
+        let (meta, data) = file("DCIM/new.jpg", b"new", 7);
+        w.append(&meta, &mut data.as_slice()).unwrap();
+        let parts = w.finish().unwrap();
+        assert_eq!((walk(tmp.path()).len(), parts.len()), (1, 1));
+        assert_eq!(parts[0].path, "media/DCIM.0001.tar.zst");
+        let read = read_all(tmp.path(), &parts, None);
+        assert_eq!(read, [("DCIM/new.jpg".to_string(), b"new".to_vec(), 7)]);
     }
 
     #[test]

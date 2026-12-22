@@ -1,6 +1,6 @@
 //! Fake phone: what can go wrong, once or from now on. Tests switch it on.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::time::Duration;
 
 use super::FakeDevice;
@@ -50,6 +50,8 @@ pub(super) struct Faults {
     pub(super) no_tar_exclude: bool,
     /// Exit code of every `tar -c` that finds its folder.
     pub(super) tar_exit: i32,
+    /// Files that `tar -c` finds but cannot open.
+    pub(super) unopenable: BTreeSet<String>,
     /// See `FakeDevice::grants_written_after`.
     pub(super) grant_write_delay: Option<Duration>,
     pub(super) write_stops: Option<String>,
@@ -185,6 +187,13 @@ impl FakeDevice {
 
     pub fn set_tar_exit(&self, code: i32) {
         self.state.lock().unwrap().faults.tar_exit = code;
+    }
+
+    /// `tar -c` finds this file but cannot open it: no permission, or it was just deleted. Tar
+    /// on Android 9 and 10 has then sent its header already, with a size but no data.
+    pub fn tar_cannot_open(&self, path: &str) {
+        let faults = &mut self.state.lock().unwrap().faults;
+        faults.unopenable.insert(path.into());
     }
 
     /// The package manager writes a grant to disk `delay` after it is made, and `stop`

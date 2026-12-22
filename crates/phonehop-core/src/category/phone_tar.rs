@@ -75,8 +75,28 @@ impl Incoming<'_> {
 pub struct Copied {
     /// Bytes the phone sent.
     pub received: u64,
+    /// Files, as tar names them, that must be left out for an archive that can be read: see
+    /// `sends_a_header_first`.
+    pub unopened: Vec<String>,
     /// How the command ended. Ok also when tar could not read some files, and names them.
     pub end: Result<CmdOutput>,
+}
+
+/// On Android 9 and 10 tar sends the header of a file, then opens it. When it cannot, no data
+/// follows, and whatever comes next would be taken for the data of this file.
+fn sends_a_header_first(dev: &dyn Device) -> bool {
+    dev.info().sdk < 30
+}
+
+/// The files that tar says it could not open.
+fn unopened(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .filter_map(|line| {
+            let (_, rest) = line.split_once("can't open '")?;
+            rest.rsplit_once("': ").map(|(name, _)| name.to_string())
+        })
+        .collect()
 }
 
 /// Runs `cmd`, a `tar -c`, on the phone and writes its entries into the backup. `accept`
@@ -97,6 +117,7 @@ pub fn copy(
         Err(e) => {
             return Copied {
                 received: 0,
+                unopened: Vec::new(),
                 end: Err(e),
             };
         }
@@ -107,6 +128,7 @@ pub fn copy(
         ended: false,
     };
     let mut entries = 0u64;
+    let mut not_written = false;
     let mut copy_all = || -> Result<bool> {
         for entry in tar::Archive::new(&mut incoming as &mut dyn Read).entries()? {
             let mut entry = entry?;
@@ -118,14 +140,29 @@ pub fn copy(
                 inner: &mut entry,
                 progress: &mut *progress,
             };
-            writer.append(&meta, &mut data)?;
+            writer
+                .append(&meta, &mut data)
+                .inspect_err(|_| not_written = true)?;
         }
         Ok(incoming.reads_end_mark()?)
     };
     let copied = copy_all();
     let (received, ended) = (incoming.received, incoming.ended);
-    let end = match (copied, stream.finish()) {
+    if copied.is_err() && !ended && !not_written && sends_a_header_first(dev) {
+        // To the end of the stream, for what tar says about it.
+        let _ = io::copy(&mut incoming, &mut io::sink());
+    }
+    let finished = stream.finish();
+    let unopened = match &finished {
+        Ok(out) if out.code != 0 && sends_a_header_first(dev) => unopened(&out.stderr),
+        _ => Vec::new(),
+    };
+    let end = match (copied, finished) {
         (_, Err(e @ Error::DeviceGone(_))) => Err(e),
+        (_, Ok(_)) if !unopened.is_empty() && !not_written => Err(Error::Phone(format!(
+            "tar on Android 9 and 10 sends a broken archive when it cannot open a file, and it could not open {}",
+            unopened.join(", ")
+        ))),
         // The stream went on: our own error, or something that is no archive.
         (Err(e), _) if !ended => Err(e),
         (_, Err(e)) => Err(e),
@@ -133,7 +170,11 @@ pub fn copy(
         (_, Ok(out)) if out.code == 0 => Err(Error::DeviceGone(dev.info().serial.clone())),
         (_, Ok(out)) => Err(failed(cmd, out)),
     };
-    Copied { received, end }
+    Copied {
+        received,
+        unopened,
+        end,
+    }
 }
 
 /// The exit code of a tar that sent a whole archive.
