@@ -1,71 +1,240 @@
+<div align="center">
+
+<img src="assets/logo.svg" alt="phonehop logo" width="120" height="120">
+
 # phonehop
 
-Back up an Android phone to your computer, restore it, and (soon) move everything straight to a new phone. One program for Windows, macOS and Linux. No root needed; a rooted phone unlocks more. phonehop tells you up front what can move and why.
+**Back up an Android phone to your computer, and restore it.**
 
-> Version 0.2: photos, videos, files, apps (with their store and permissions), and with root app data, Wi-Fi networks and device IDs. Coming next: phone-to-phone transfer with a terminal UI, contacts/messages/call history/calendar, a GUI, and iPhone → Android.
+[![CI](https://github.com/danlniel/phonehop/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/danlniel/phonehop/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/danlniel/phonehop?include_prereleases&label=release)](https://github.com/danlniel/phonehop/releases) [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE) [![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](#quick-start)
+
+</div>
+
+phonehop is one small command-line program for macOS, Linux and Windows. It copies your photos, files, apps and more from an Android phone to a folder on your computer, and puts them back on the same phone or another one. It is for anyone who is changing phones, resetting one, or wants a copy of their data that they control.
+
+- **No root needed.** Before it starts, phonehop shows what it can copy from your phone, and the reason for anything it cannot.
+- **Nothing to install on the phone.** It works over USB with Android's own debugging connection.
+- **Your backups stay yours.** They are encrypted with a password you choose, in standard formats you can open without phonehop.
+- **Copes with a pulled cable.** It waits for the phone to come back. A restore that was stopped carries on when you run it again.
+- **Careful with what is already there.** It never replaces files on the phone unless you ask.
+- **Complete apps.** The apps you installed come back with their split files and the permissions you had granted, still linked to their original store if the phone has it.
+- **More on a rooted phone.** App data, Wi-Fi networks and device IDs too.
+
+> [!NOTE]
+> phonehop is in pre-release. Backup and restore without root have been tested on a real Android 16 phone from macOS. Root features, Linux and Windows have had only automated tests, with Android 9 to 17 emulators and simulated phones. Please [report](https://github.com/danlniel/phonehop/issues/new/choose) how it works on your phone.
+
+## Quick start
+
+### 1. Get phonehop
+
+Download the file for your computer from [Releases](https://github.com/danlniel/phonehop/releases) and unpack it:
+
+| Computer | File ends in |
+|---|---|
+| Mac with Apple silicon | `aarch64-apple-darwin.tar.gz` |
+| Mac with an Intel processor | `x86_64-apple-darwin.tar.gz` |
+| Linux, Intel or AMD | `x86_64-unknown-linux-musl.tar.gz` |
+| Linux, ARM | `aarch64-unknown-linux-musl.tar.gz` |
+| Windows | `x86_64-pc-windows-msvc.zip` |
+
+The downloads are not signed, so your computer may warn you the first time. To check a download first, compare its SHA-256 checksum with the one in `SHA256SUMS` on the release page: `shasum -a 256 FILE` on macOS, `sha256sum FILE` on Linux, `Get-FileHash FILE` in Windows PowerShell.
+
+- **macOS** says it cannot check the program: run `xattr -d com.apple.quarantine phonehop` in the unpacked folder.
+- **Windows** SmartScreen says it protected your PC: choose **More info**, then **Run anyway**.
+
+Open a terminal in the unpacked folder and start the program with `./phonehop` (`.\phonehop.exe` on Windows), or move it to a folder on your `PATH`. The examples below just say `phonehop`.
+
+Or build it with [Rust](https://rustup.rs) 1.85 or newer and a C compiler:
+
+```bash
+cargo install --git https://github.com/danlniel/phonehop --tag v0.2.1 --locked phonehop
+```
+
+### 2. Set up the phone (once)
+
+1. Open Settings > About phone and tap **Build number** 7 times.
+2. Open Settings > System > Developer options and turn on **USB debugging**.
+3. Plug in the cable, unlock the phone and tap **Allow**.
+
+Samsung: turn off Auto Blocker first. Xiaomi: also turn on **Install via USB**.
+
+### 3. Back up and restore
+
+```bash
+phonehop check                         # what can be backed up, and how big it is
+phonehop backup --to ~/PhoneBackups    # back up everything available; asks for a password
+phonehop restore ~/PhoneBackups/phonehop_20261221-143000Z_Pixel-7
+```
+
+phonehop uses `adb`, Google's tool for talking to Android phones. If you don't have it, phonehop offers to download Google's official platform-tools, in a fixed version with a verified checksum. On ARM Linux, install `adb` from your distribution instead, because Google's Linux version is only for Intel and AMD.
+
+## Sample output
+
+From Android emulators, shortened where you see `…`:
+
+```console
+$ phonehop check
+Google sdk_gphone16k_arm64 · Android 17 · not rooted (emulator-5554)
+
+  Photos & videos                        ready          176.0 KB
+  Files & downloads                      ready          2.0 MB
+  Apps                                   ready          1 app, 286.1 MB
+  App permissions                        ready          for 1 app
+  App data (logins, chats, game saves)   locked         Needs a rooted phone
+  Contacts                               locked         Coming in a later version of phonehop
+  …
+```
+
+```console
+$ phonehop backup --no-encrypt --to backups
+Starting backup of Google sdk_gphone64_x86_64 (emulator-5554) (3.0 MB)
+  skipped  appdata                      Needs a rooted phone
+  skipped  wifi                         Needs a rooted phone
+  …
+  photos:DCIM (24.0 KB)
+  done     photos:DCIM                  1 files, 0.0 MB
+  …
+  files:Download (2.9 MB)
+  done     files:Download               1 files, 2.9 MB
+  …
+Backup saved in: backups/phonehop_20261222-105936Z_sdk-gphone64-x86-64
+```
 
 ## What it backs up
 
 | | Without root | With root |
 |---|---|---|
-| Photos & videos | yes | yes |
-| Files & downloads | yes | yes |
-| Apps (with their split files and original store) | yes | yes |
-| App permissions | yes | yes |
-| App data (logins, chats, game saves), incl. `Android/data` and `Android/obb` | no: Android blocks it | yes, encrypted backups only |
-| Wi-Fi networks | no: passwords need root | yes, encrypted backups only (restore works on any Android 11+ phone) |
-| Device ID (per-app Android ID) | no | yes, encrypted backups only, when asked for (`--only …,deviceid`) |
-| Contacts, messages, call history, calendar | coming next | coming next |
+| Photos and videos | Yes | Yes |
+| Files and downloads | Yes | Yes |
+| Apps you installed, with their split files and original store | Yes | Yes |
+| App permissions | Yes | Yes |
+| App data (logins, chats, game saves), including `Android/data` and `Android/obb` | No, Android blocks it | Yes [^secret] |
+| Wi-Fi networks | No, reading the passwords needs root | Yes [^secret] [^wifi] |
+| Device ID (the Android ID each app sees) | No | Yes, when you ask for it with `--only` [^secret] |
+| Contacts, messages, call history, calendar | [Planned](#roadmap) | [Planned](#roadmap) |
 
-`phonehop check` shows the exact list for your phone, with sizes, and the reason for anything locked.
+[^secret]: Only in backups that have a password, because it holds logins and passwords.
+[^wifi]: Restoring Wi-Fi networks needs Android 11 or newer, but not root.
 
-## Set up the phone (once)
+`phonehop check` shows the exact list for your phone.
 
-1. Settings > About phone > tap **Build number** 7 times.
-2. Settings > System > Developer options > turn on **USB debugging**.
-3. Plug in the cable, unlock the phone, tap **Allow**.
+## Commands
 
-Samsung: turn off Auto Blocker. Xiaomi: also turn on "Install via USB".
+| Command | What it does |
+|---|---|
+| `phonehop devices` | Lists the connected phones |
+| `phonehop check` | Shows what can be backed up, with sizes and reasons; `--apps` lists every app |
+| `phonehop backup --to FOLDER` | Makes a new backup inside the folder |
+| `phonehop restore BACKUP` | Restores a backup to the connected phone |
+| `phonehop verify BACKUP` | Checks that the files in a backup are undamaged |
+| `phonehop inspect BACKUP` | Shows what is inside a backup |
 
-## Use it
+**Before you wipe a phone,** make sure the backup finished: `phonehop backup` ended without "Stopped early", and its summary lists nothing as `FAILED` and nothing you need as `skipped`. `phonehop verify` finds damaged files, but it does not tell you that a backup was cut short.
 
-```bash
-phonehop devices                       # is the phone connected?
-phonehop check                         # what can be backed up, and how big
-phonehop check --apps                  # the same, with every app and its size
-phonehop backup --to ~/PhoneBackups    # back up everything available (asks for a password)
-phonehop restore ~/PhoneBackups/phonehop_20261221-143000Z_Pixel-7
-phonehop verify  ~/PhoneBackups/phonehop_20261221-143000Z_Pixel-7
-```
+With more than one phone connected, choose one with `-d SERIAL`. phonehop runs one backup or restore per phone at a time; the same phone over USB and over Wi-Fi counts as two phones. `phonehop COMMAND --help` lists every option.
 
-If adb is not installed, phonehop offers to download Google's official platform-tools (pinned version, checksum verified).
+### Choosing what to copy
 
-Scripts: `--only photos,files` (also `apps`, `permissions`, `appdata`, `wifi`, `deviceid`), `--apps com.example.chat`, `--exclude 'Download/*.iso'`, `--password-file FILE` or `PHONEHOP_PASSWORD`, `--no-encrypt`, `--pause-play-protect`, `--yes`, `--json` for machine-readable events. Exit codes: 0 done, 1 failed, 2 finished with some items failed, 64 usage error.
+| Option | Works with | What it does |
+|---|---|---|
+| `--only photos,files` | backup, restore | Only these kinds: `photos`, `files`, `apps`, `permissions`, `appdata`, `wifi`, `deviceid` |
+| `--apps com.example.chat` | backup, restore | Only these apps, separated by commas. Photos and files are still included unless you leave them out with `--only` |
+| `--exclude 'Download/*.iso'` | backup | Skips matching files; can be repeated |
+| `--overwrite` | restore | Replaces files the phone already has |
+
+### Scripts
+
+Without a terminal to ask in, a restore starts right away, even without `--yes`.
+
+| Option | Works with | What it does |
+|---|---|---|
+| `--json` | every command | Prints JSON instead of text. **A restore then starts without asking**, also with `--overwrite` |
+| `--password-file FILE` | backup, restore, verify, inspect | Reads the password from the first line of a file; or set `PHONEHOP_PASSWORD` |
+| `--no-encrypt` | backup | Makes a backup without a password |
+| `--yes` | restore | Answers yes to the restore questions, including replacing app data and restoring device IDs. Without it, scripts skip those two |
+| `--pause-play-protect` | restore | Pauses Play Protect's check while apps install; `--yes` does not include this |
+| `--download-adb` | every command | Downloads adb without asking if it is missing |
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Done |
+| 1 | Failed |
+| 2 | Finished, but some items failed |
+| 64 | The command was not used correctly |
 
 ## Apps
 
-`phonehop check --apps` lists every app with its size. A backup keeps each app's APK files, its version and the store it came from; a restore installs apps the phone does not have, or has in an older version (it never downgrades one), gives back the permissions you had granted, and on a rooted phone puts back the app data. Pick single apps with `--apps com.example.chat,org.example.notes`.
+A backup keeps each app's APK files, its version and the store it came from. A restore installs the apps that the phone does not have or has in an older version. It never downgrades an app.
 
-Before installing, phonehop can pause Play Protect's "Verify apps over USB" so it does not ask about every app; it asks you first (in scripts: `--pause-play-protect`), and always puts it back as it was, even after a crash (the next phonehop run does it). Replacing app data and restoring device IDs (which restarts the phone's screen) are asked for too; `--yes` answers yes to those in scripts.
-
-App data goes only into the same or a newer version of the app: an older app on the phone keeps its data.
-
-App data, Wi-Fi passwords and device IDs are only put into backups that have a password.
-
-phonehop runs one backup or restore per phone at a time (the same phone over USB and over Wi-Fi counts as two).
+- **Play Protect** may ask about each app that is installed. phonehop can pause its "Verify apps over USB" check during a restore. It asks you first, and always puts the setting back as it was. If phonehop is stopped before it can do that, its next run does it.
+- **App data** (root) replaces the data of the app on the phone, so phonehop asks first. It goes only into the same or a newer version of the app; an older app keeps its own data. Some apps tie their login to the phone's hardware, so you may have to log in again.
+- **Device IDs** (root) are restored only when you ask for them. This restarts the phone's screen, so phonehop asks first.
 
 ## Your data stays readable without phonehop
 
-A backup is a folder of standard files: tar archives compressed with zstd, encrypted with [age](https://age-encryption.org) when you set a password. `README.txt` inside every backup shows the commands to unpack it by hand, and `sha256sum -c checksums.sha256` checks it without the password.
+A backup is a folder of standard files: tar archives compressed with [zstd](https://facebook.github.io/zstd/), and encrypted with [age](https://age-encryption.org) when you set a password. `README.txt` inside every backup has the commands to unpack it by hand. To check the files without the password, run `phonehop verify`, or `sha256sum -c checksums.sha256` in the backup's folder.
 
-Restores never overwrite files already on the phone unless you pass `--overwrite`, keep the original dates, and refresh the gallery when done. If a restore stops part-way (the phone was unplugged, or ran out of space), free up space if needed and run the same restore again: files already there are skipped, and files the stopped run was writing are written again, because phonehop keeps a list of them on your computer.
+An encrypted backup cannot be opened without its password, and phonehop cannot recover a lost one. Keep the password somewhere safe.
 
-## Build from source
+A restore keeps the files' original dates and refreshes the gallery when it is done.
 
-```bash
-cargo install --path crates/phonehop
-```
+## How phonehop compares
+
+Two other good open-source tools, as of December 2026:
+
+| | phonehop 0.2 | [DataBackup](https://github.com/XayahSuSuSu/Android-DataBackup) 2.0.12 | [Open Android Backup](https://github.com/mrrfv/open-android-backup) 1.2.4 |
+|---|---|---|---|
+| Runs on | Computer | The phone itself | Computer |
+| Systems | macOS, Linux, Windows | Android | Linux, macOS, Windows (with WSL) |
+| Root | Optional, adds more | Required | Not needed |
+| Installs on the phone | Nothing | It is an app | A helper app, removed afterwards |
+| Photos and files | Yes | Yes | Yes |
+| Apps | Yes | Yes | Yes |
+| App data | With root | Yes | No |
+| App permissions | Yes | Yes | No |
+| Contacts | Planned | No | Yes |
+| Messages and call history | Planned | No | Saved to read, not restored |
+| Encrypted backups | Yes, with age | No | Yes, with 7-Zip |
+| Cloud or network storage | No | Yes: WebDAV, SMB, FTP, SFTP | Not documented |
+| After the cable is pulled | Waits; a stopped restore carries on when run again | No cable needed | Can also work over Wi-Fi; resuming is not documented |
+
+Choose DataBackup if your phone is rooted and you want backups without a computer, or to a cloud. Choose Open Android Backup if you need your contacts today. Something wrong or out of date here? Please [open an issue](https://github.com/danlniel/phonehop/issues/new/choose).
+
+## Troubleshooting
+
+**"No phone found", or the phone is "unauthorized".** Unlock the phone and tap **Allow** when it asks about USB debugging. If it doesn't ask, open Developer options, choose **Revoke USB debugging authorizations**, and plug the cable in again. Some cables only charge, so try another one.
+
+**Xiaomi, Redmi or POCO: apps don't install.** Turn on **Install via USB** in Developer options, and watch the phone during the restore, because it may ask about each app.
+
+**Samsung: USB debugging can't be turned on, or apps don't install.** Turn off **Auto Blocker** in Settings > Security and privacy. You can turn it on again afterwards.
+
+**A restore seems stuck while it installs apps.** Look at the phone: Play Protect may be waiting for an answer. To avoid that, let phonehop pause it when it asks, or use `--pause-play-protect`.
+
+**Not enough space.** Free up space on the phone and run the same restore again; files that are already there are skipped. For a backup, use another drive with `--to`, or copy less with `--only` or `--exclude`.
+
+**The cable was pulled.** Plug it back in within 2 minutes and phonehop carries on. If it stops anyway, run the same command again. A restore skips what is already on the phone and finishes the files it was writing. A backup starts again in a new folder, so you can delete the unfinished one.
+
+## Roadmap
+
+| Version | What it adds | Status |
+|---|---|---|
+| 0.1 | Photos, videos and files, encrypted backups | Done |
+| 0.2 | Apps and permissions; with root also app data, Wi-Fi networks and device IDs; ready-made downloads | Pre-release |
+| 0.3 | Moving straight from one phone to another, and a terminal interface with an easy and an advanced mode | Next |
+| 0.4 | Contacts, messages, call history and calendar | Planned |
+| 0.5 | A graphical interface in your browser | Planned |
+| 0.6 | iPhone to Android: photos, contacts, messages, call history and calendar | Planned |
+
+Plans can change. Ideas are welcome as [issues](https://github.com/danlniel/phonehop/issues/new/choose).
+
+## Contributing
+
+Bug reports, phone test results and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build and test phonehop, and what personal data to remove from a report.
+
+## Security
+
+Please report security problems privately, as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
-GPL-3.0-or-later, see [LICENSE](LICENSE).
+[GPL-3.0-or-later](LICENSE)

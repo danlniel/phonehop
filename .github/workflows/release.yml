@@ -1,0 +1,133 @@
+name: release
+# A pushed version tag builds every download and adds them to the tag's release.
+# If a build job finds no runner, use "Re-run failed jobs"; uploading again is safe.
+# A pull request that touches the build only proves that every target still builds.
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - Cargo.toml
+      - Cargo.lock
+      - 'crates/*/Cargo.toml'
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # one job for both Macs: macOS runners are scarce, and a release needs every build
+          - target: aarch64-apple-darwin
+            second_target: x86_64-apple-darwin
+            os: macos-latest
+          # musl: one static file that runs on any distribution, whatever its glibc
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            # no Visual C++ runtime to install
+            rustflags: -C target-feature=+crt-static
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      SECOND_TARGET: ${{ matrix.second_target }}
+      COPYFILE_DISABLE: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }},${{ matrix.second_target }}
+      - name: version
+        run: |
+          version="$(tr -d '\r' < Cargo.toml | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: install the musl C compiler
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: build
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: |
+          for target in $TARGET $SECOND_TARGET; do
+            cargo build --release --locked -p phonehop --target "$target"
+          done
+      - name: package
+        run: |
+          for target in $TARGET $SECOND_TARGET; do
+            name="phonehop-$VERSION-$target"
+            bin="target/$target/release/phonehop"
+            if [ "$RUNNER_OS" = Windows ]; then bin="$bin.exe"; fi
+            mkdir -p "dist/$name"
+            cp "$bin" README.md LICENSE "dist/$name/"
+            if [ "$RUNNER_OS" = Windows ]; then
+              (cd dist && 7z a "$name.zip" "$name")
+            else
+              tar -czf "dist/$name.tar.gz" -C dist "$name"
+            fi
+          done
+      - name: the packaged program runs
+        # not the Intel Mac one: it is built on an Apple silicon runner
+        run: |
+          out="$("dist/phonehop-$VERSION-$TARGET/phonehop" --version | tr -d '\r')"
+          echo "$out"
+          [ "$out" = "phonehop $VERSION" ]
+      - name: the Linux program is static
+        if: runner.os == 'Linux'
+        run: |
+          readelf -d "dist/phonehop-$VERSION-$TARGET/phonehop" > dynamic.txt
+          if grep NEEDED dynamic.txt; then exit 1; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phonehop-${{ env.VERSION }}-${{ matrix.target }}
+          path: |
+            dist/*-${{ matrix.target }}.tar.gz
+            dist/*-${{ matrix.target }}.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: matrix.second_target
+        with:
+          name: phonehop-${{ env.VERSION }}-${{ matrix.second_target }}
+          path: |
+            dist/*-${{ matrix.second_target }}.tar.gz
+            dist/*-${{ matrix.second_target }}.zip
+          if-no-files-found: error
+  upload:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: collect the downloads and their checksums
+        run: |
+          gh run download "$GITHUB_RUN_ID" --dir downloads
+          mkdir files
+          mv downloads/*/* files/
+          cd files
+          [ "$(ls | wc -l)" -eq 5 ]
+          sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          cat SHA256SUMS
+      - name: add them to the release
+        # Without a release for the tag yet, make a draft: publishing stays a person's step.
+        run: |
+          gh release view "$GITHUB_REF_NAME" > /dev/null ||
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --prerelease \
+              --title "phonehop $GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" files/* --clobber
