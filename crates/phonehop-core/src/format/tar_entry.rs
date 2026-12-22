@@ -9,6 +9,16 @@ pub enum EntryKind {
     Symlink { target: String },
 }
 
+impl EntryKind {
+    /// The size of a file; None for a folder or a link.
+    pub fn file_size(&self) -> Option<u64> {
+        match self {
+            EntryKind::File { size } => Some(*size),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryMeta {
     pub path: String,

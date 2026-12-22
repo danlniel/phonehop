@@ -1,14 +1,11 @@
 //! App data (spec §8.6), root on both phones: an app's four folders, without caches.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 
 use crate::device::cmd::Cmd;
 use crate::device::parse::parse_du_k;
 use crate::device::root_shell::{root_cmd, run_ok};
 use crate::device::{Device, STORAGE_ROOT};
-use crate::format::safe_path::check_link_target;
-use crate::format::tar_entry::EntryKind;
 use crate::{Error, Result};
 
 mod backup;
@@ -129,36 +126,6 @@ pub struct DataStats {
 
 fn force_stop(dev: &dyn Device, pkg: &str) -> Result<()> {
     run_ok(dev, &root_cmd("am", &["force-stop", pkg])).map(|_| ())
-}
-
-/// An entry's kind for app data: folders, files, links that stay inside; else None + warning.
-fn entry_kind<R: Read>(
-    e: &tar::Entry<'_, R>,
-    rel: &str,
-    warnings: &mut Vec<String>,
-) -> Result<Option<EntryKind>> {
-    Ok(match e.header().entry_type() {
-        tar::EntryType::Directory => Some(EntryKind::Dir),
-        tar::EntryType::Regular | tar::EntryType::Continuous => {
-            Some(EntryKind::File { size: e.size() })
-        }
-        tar::EntryType::Symlink => {
-            let target = e
-                .link_name()?
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if check_link_target(rel, &target).is_err() {
-                warnings.push(format!("skipped link pointing outside: {rel} -> {target}"));
-                None
-            } else {
-                Some(EntryKind::Symlink { target })
-            }
-        }
-        other => {
-            warnings.push(format!("skipped special file {rel} ({other:?})"));
-            None
-        }
-    })
 }
 
 #[cfg(test)]

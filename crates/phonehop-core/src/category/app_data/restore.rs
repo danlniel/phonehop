@@ -3,9 +3,8 @@
 use std::collections::BTreeSet;
 use std::io::Write;
 
-use crate::category::app_data::{
-    DataStats, KEEP, Location, entry_kind, force_stop, need_root, outside_keep,
-};
+use crate::category::app_data::{DataStats, KEEP, Location, force_stop, need_root, outside_keep};
+use crate::category::phone_tar;
 use crate::counting_reader::Counting;
 use crate::device::parse::parse_du_k;
 use crate::device::root_shell::{root_cmd, run_ok};
@@ -74,25 +73,11 @@ impl Target {
         }
     }
 
-    /// Ends the stream. The phone's own answer says more than our failed write: a lost
-    /// phone or a full disk both reach us as a broken pipe first.
+    /// Ends the stream, also after an entry could not be sent.
     fn close(&mut self, sent: Result<()>) -> Result<()> {
         let sent = sent.and_then(|()| Ok(self.tar.finish()?));
-        let out = std::mem::replace(self.tar.get_mut(), Box::new(Closed)).finish();
-        match (sent, out) {
-            (_, Err(e @ Error::DeviceGone(_))) => Err(e),
-            (sent, Ok(out))
-                if out.code != 0 && sent.as_ref().err().is_none_or(Error::is_broken_pipe) =>
-            {
-                Err(Error::Command {
-                    cmd: format!("tar -x -f - -C {}", self.folder),
-                    code: out.code,
-                    stderr: out.stderr,
-                })
-            }
-            (Err(e), _) | (Ok(()), Err(e)) => Err(e),
-            (Ok(()), Ok(_)) => Ok(()),
-        }
+        let sink = std::mem::replace(self.tar.get_mut(), Box::new(Closed));
+        phone_tar::end_extract(sent, sink, format!("tar -x -f - -C {}", self.folder))
     }
 }
 
@@ -213,7 +198,7 @@ fn send_entries(
                     .push(format!("skipped {full}: it would go through a link"));
                 continue;
             }
-            let Some(kind) = entry_kind(&e, rel, &mut stats.warnings)? else {
+            let Some(kind) = phone_tar::entry_kind(&e, rel, &mut stats.warnings)? else {
                 continue;
             };
             if matches!(kind, EntryKind::Symlink { .. }) {
@@ -227,10 +212,7 @@ fn send_entries(
                 }
                 t.links.insert(rel.to_string());
             }
-            let size = match kind {
-                EntryKind::File { size } => Some(size),
-                _ => None,
-            };
+            let size = kind.file_size();
             let meta = EntryMeta {
                 path: rel.to_string(),
                 mtime: e.header().mtime().unwrap_or(0),

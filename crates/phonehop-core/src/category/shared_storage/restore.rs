@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::category::phone_tar;
 use crate::counting_reader::Counting;
 use crate::device::cmd::Cmd;
 use crate::device::{Device, STORAGE_ROOT};
@@ -169,23 +170,7 @@ pub fn restore_series(
     let cmd = Cmd::new("tar").args(["-x", "-f", "-", "-C", STORAGE_ROOT]);
     let mut sink = dev.write_stream(&cmd)?;
     let sent = send_parts(&mut *sink, series, rules, stats, progress, log);
-    let finished = sink.finish();
-    match (sent, finished) {
-        (_, Err(e @ Error::DeviceGone(_))) => Err(e),
-        // tar's own words (like a full disk), not our broken pipe.
-        (sent, Ok(out))
-            if out.code != 0 && sent.as_ref().err().is_none_or(Error::is_broken_pipe) =>
-        {
-            Err(Error::Command {
-                cmd: cmd.render(),
-                code: out.code,
-                stderr: out.stderr,
-            })
-        }
-        (Err(e), _) => Err(e),
-        (Ok(_), Err(e)) => Err(e),
-        (Ok(()), Ok(_)) => Ok(()),
-    }
+    phone_tar::end_extract(sent, sink, cmd.render())
 }
 
 #[cfg(test)]

@@ -1,8 +1,6 @@
 //! Copies an app's APK files into the backup.
 
-use std::io::Read;
-
-use crate::counting_reader::Counting;
+use crate::category::phone_tar;
 use crate::device::Device;
 use crate::device::cmd::Cmd;
 use crate::device::packages::{PackageDetails, PhoneApp};
@@ -18,50 +16,6 @@ pub struct ApkStats {
     /// File names in the order they went into the backup (`base.apk` first).
     pub names: Vec<String>,
     pub warnings: Vec<String>,
-}
-
-fn copy_apks<R: Read>(
-    src: R,
-    names: &[String],
-    writer: &mut PartSeriesWriter,
-    progress: &mut dyn FnMut(u64),
-) -> Result<ApkStats> {
-    let mut stats = ApkStats::default();
-    let mut ar = tar::Archive::new(src);
-    for entry in ar.entries()? {
-        let mut e = entry?;
-        let name = e
-            .path()?
-            .to_string_lossy()
-            .trim_start_matches("./")
-            .to_string();
-        let regular = matches!(
-            e.header().entry_type(),
-            tar::EntryType::Regular | tar::EntryType::Continuous
-        );
-        if !regular || !names.contains(&name) {
-            stats
-                .warnings
-                .push(format!("skipped unexpected entry {name}"));
-            continue;
-        }
-        let size = e.size();
-        let meta = EntryMeta {
-            path: name.clone(),
-            mtime: e.header().mtime().unwrap_or(0),
-            mode: 0o644,
-            kind: EntryKind::File { size },
-        };
-        let mut counted = Counting {
-            inner: &mut e,
-            progress: &mut *progress,
-        };
-        writer.append(&meta, &mut counted)?;
-        stats.files += 1;
-        stats.bytes += size;
-        stats.names.push(name);
-    }
-    Ok(stats)
 }
 
 /// One `tar -c` of the app's APK folder, re-packed into the `apps/<key>/apk` series.
@@ -81,26 +35,50 @@ pub fn backup_apks(
     let cmd = Cmd::new("tar")
         .args(["-c", "-f", "-", "-C", dir.as_str()])
         .args(names.iter().cloned());
-    let mut stream = dev.read_stream(&cmd)?;
-    let copied = copy_apks(&mut *stream, &names, writer, progress);
-    let finished = stream.finish();
-    match (copied, finished) {
-        (_, Err(e @ Error::DeviceGone(_))) => Err(e),
-        (Err(e), _) => Err(e),
-        (Ok(_), Err(e)) => Err(e),
-        (Ok(_), Ok(out)) if out.code != 0 => Err(Error::Command {
+    let mut stats = ApkStats::default();
+    let (out, _) = phone_tar::copy(dev, &cmd, writer, progress, |entry| {
+        let name = entry
+            .path()?
+            .to_string_lossy()
+            .trim_start_matches("./")
+            .to_string();
+        let regular = matches!(
+            entry.header().entry_type(),
+            tar::EntryType::Regular | tar::EntryType::Continuous
+        );
+        if !regular || !names.contains(&name) {
+            stats
+                .warnings
+                .push(format!("skipped unexpected entry {name}"));
+            return Ok(None);
+        }
+        let size = entry.size();
+        stats.files += 1;
+        stats.bytes += size;
+        stats.names.push(name.clone());
+        Ok(Some(EntryMeta {
+            path: name,
+            mtime: entry.header().mtime().unwrap_or(0),
+            mode: 0o644,
+            kind: EntryKind::File { size },
+        }))
+    })?;
+    if out.code != 0 {
+        return Err(Error::Command {
             cmd: cmd.render(),
             code: out.code,
             stderr: out.stderr,
-        }),
-        (Ok(stats), Ok(_)) if stats.names.len() != names.len() => Err(Error::Format(format!(
+        });
+    }
+    if stats.names.len() != names.len() {
+        return Err(Error::Format(format!(
             "{}: only {} of {} APK files could be read",
             app.package(),
             stats.names.len(),
             names.len()
-        ))),
-        (Ok(stats), Ok(_)) => Ok(stats),
+        )));
     }
+    Ok(stats)
 }
 
 /// The manifest record of an app (APK names and sizes are updated from what was written).

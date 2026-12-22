@@ -1,16 +1,14 @@
 //! Copies the folders of shared storage into the backup.
 
-use std::io::Read;
-
+use crate::Result;
+use crate::category::phone_tar;
 use crate::category::shared_storage::TopEntry;
 use crate::category::shared_storage::exclude::{PhoneSkips, is_excluded};
-use crate::counting_reader::Counting;
 use crate::device::cmd::Cmd;
 use crate::device::{CmdOutput, Device, STORAGE_ROOT};
 use crate::format::part_writer::PartSeriesWriter;
-use crate::format::safe_path::{check_link_target, safe_rel_path};
-use crate::format::tar_entry::{EntryKind, EntryMeta};
-use crate::{Error, Result};
+use crate::format::safe_path::safe_rel_path;
+use crate::format::tar_entry::EntryMeta;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SeriesStats {
@@ -19,84 +17,6 @@ pub struct SeriesStats {
     /// Files left out by the exclude rules, on the phone or here.
     pub excluded: u64,
     pub warnings: Vec<String>,
-}
-
-fn copy_entries<R: Read>(
-    src: R,
-    writer: &mut PartSeriesWriter,
-    excludes: &[String],
-    progress: &mut dyn FnMut(u64),
-) -> Result<SeriesStats> {
-    let mut stats = SeriesStats::default();
-    let mut ar = tar::Archive::new(src);
-    for entry in ar.entries()? {
-        let mut e = entry?;
-        let raw = e.path()?.to_string_lossy().to_string();
-        let rel = match safe_rel_path(&raw) {
-            Ok(r) => r,
-            Err(_) => {
-                stats
-                    .warnings
-                    .push(format!("skipped unsafe path from phone: {raw}"));
-                continue;
-            }
-        };
-        if is_excluded(&rel, excludes) {
-            if !e.header().entry_type().is_dir() {
-                stats.excluded += 1;
-            }
-            continue;
-        }
-        let mtime = e.header().mtime().unwrap_or(0);
-        let mode = e.header().mode().unwrap_or(0o660);
-        let kind = match e.header().entry_type() {
-            tar::EntryType::Directory => EntryKind::Dir,
-            tar::EntryType::Regular | tar::EntryType::Continuous => {
-                EntryKind::File { size: e.size() }
-            }
-            tar::EntryType::Symlink => {
-                let target = e
-                    .link_name()?
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                if check_link_target(&rel, &target).is_err() {
-                    stats
-                        .warnings
-                        .push(format!("skipped link pointing outside: {rel} -> {target}"));
-                    continue;
-                }
-                EntryKind::Symlink { target }
-            }
-            other => {
-                stats
-                    .warnings
-                    .push(format!("skipped special file {rel} ({other:?})"));
-                continue;
-            }
-        };
-        let is_file = matches!(kind, EntryKind::File { .. });
-        let size = if let EntryKind::File { size } = kind {
-            size
-        } else {
-            0
-        };
-        let meta = EntryMeta {
-            path: rel,
-            mtime,
-            mode,
-            kind,
-        };
-        let mut counted = Counting {
-            inner: &mut e,
-            progress: &mut *progress,
-        };
-        writer.append(&meta, &mut counted)?;
-        if is_file {
-            stats.files += 1;
-            stats.bytes += size;
-        }
-    }
-    Ok(stats)
 }
 
 pub fn backup_series(
@@ -142,30 +62,48 @@ fn stream_top(
         .args(["-c", "-f", "-", "-C", STORAGE_ROOT])
         .args(patterns.iter().flat_map(|p| ["--exclude", p.as_str()]))
         .arg(operand);
-    let mut stream = dev.read_stream(&cmd)?;
-    let mut received = 0;
-    let counted = Counting {
-        inner: &mut *stream,
-        progress: &mut |n| received += n,
-    };
-    let copied = copy_entries(counted, writer, excludes, progress);
-    let finished = stream.finish();
-    match (copied, finished) {
-        (_, Err(e @ Error::DeviceGone(_))) => Err(e),
-        (Err(e), _) => Err(e),
-        (Ok(_), Err(e)) => Err(e),
-        (Ok(stats), Ok(out)) => Ok((stats, out, received)),
-    }
+    let mut stats = SeriesStats::default();
+    let (out, received) = phone_tar::copy(dev, &cmd, writer, progress, |entry| {
+        let raw = entry.path()?.to_string_lossy().to_string();
+        let Ok(rel) = safe_rel_path(&raw) else {
+            stats
+                .warnings
+                .push(format!("skipped unsafe path from phone: {raw}"));
+            return Ok(None);
+        };
+        if is_excluded(&rel, excludes) {
+            if !entry.header().entry_type().is_dir() {
+                stats.excluded += 1;
+            }
+            return Ok(None);
+        }
+        let Some(kind) = phone_tar::entry_kind(entry, &rel, &mut stats.warnings)? else {
+            return Ok(None);
+        };
+        if let Some(size) = kind.file_size() {
+            stats.files += 1;
+            stats.bytes += size;
+        }
+        Ok(Some(EntryMeta {
+            path: rel,
+            mtime: entry.header().mtime().unwrap_or(0),
+            mode: entry.header().mode().unwrap_or(0o660),
+            kind,
+        }))
+    })?;
+    Ok((stats, out, received))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Error;
     use crate::category::shared_storage::tests::{R, back_up, backup_of, phone, with_files};
     use crate::fake_phone::FakeDevice;
     use crate::format::part_reader::open_part;
     use crate::model::category::CategoryId;
     use crate::test_support::part_spec;
+    use std::io::Read;
 
     #[test]
     fn backs_up_a_folder_skipping_excluded_entries() {
