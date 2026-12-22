@@ -341,6 +341,8 @@ impl<'a, 's> JobRun<'a, 's> {
                 });
             }
             match result {
+                // Nobody waits for a phone that the job has given up.
+                Err(e @ Error::DeviceGone(_)) if self.has_stopped() => return Err(e),
                 Err(Error::DeviceGone(serial)) if tries < MAX_TRIES_PER_ITEM => {
                     tries += 1;
                     self.waiting(format!(

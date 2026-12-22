@@ -586,6 +586,12 @@ mod tests {
         let journal = Journal::new(tmp.path());
         restore(&dev, &journal, &ids).unwrap();
         assert!(has_ids(&dev, &ids).unwrap() && dev.framework_running());
+        // A newer one ends with 255, without a word, also when the phone is back at once. A
+        // phone that refuses root says so.
+        let (dev, ids) = phone_without_the_id();
+        dev.cut_next_answer_to("sh -c", 0, 255);
+        restore(&dev, &journal, &ids).unwrap();
+        assert!(has_ids(&dev, &ids).unwrap() && dev.framework_running());
     }
 
     #[test]

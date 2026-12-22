@@ -25,6 +25,9 @@ enum Blocker {
     /// While Android starts, adb can lose the phone once more.
     Gone,
     Starting,
+    /// It does not say whether it is locked. To take that for a yes would be wrong for a
+    /// locked phone, whose storage looks empty.
+    Unclear,
     /// Nobody has entered the PIN since the restart, so photos and app data are encrypted. To
     /// adb the shared storage looks like an empty folder then.
     Locked,
@@ -65,8 +68,9 @@ fn blocker(dev: &dyn Device, with_root: bool) -> Result<Option<Blocker>> {
         {
             return Ok(Some(Blocker::Starting));
         }
-        // A phone that answers something else is not kept waiting for ever.
-        _ => {}
+        "RUNNING_UNLOCKED" => {}
+        // Its service was busy, the answer was lost, or it never came: ask again.
+        _ => return Ok(Some(Blocker::Unclear)),
     }
     if with_root && !dev.root_answers(dev.info().root)? {
         return Ok(Some(Blocker::NoRoot));
@@ -75,9 +79,13 @@ fn blocker(dev: &dyn Device, with_root: bool) -> Result<Option<Blocker>> {
 }
 
 impl Blocker {
-    /// A phone without a PIN is locked for a moment, too: no reason to bother its user.
+    /// A phone without a PIN is locked for a moment, too, and one odd answer means nothing: no
+    /// reason to bother the user.
     fn may_pass_at_once(self) -> bool {
-        matches!(self, Blocker::Locked | Blocker::Unlocking)
+        matches!(
+            self,
+            Blocker::Unclear | Blocker::Locked | Blocker::Unlocking
+        )
     }
 
     /// What to tell the user while phonehop waits.
@@ -85,6 +93,9 @@ impl Blocker {
         let what = match self {
             Blocker::Gone => "The phone is not connected. Plug it in.",
             Blocker::Starting => "The phone is still starting.",
+            Blocker::Unclear => {
+                "The phone does not say whether it is unlocked. Look at its screen, and unlock it if it is locked."
+            }
             Blocker::Locked => {
                 "The phone was restarted and is locked. Unlock it with its PIN, pattern or password: until then nobody can read its files."
             }
@@ -105,6 +116,9 @@ impl Blocker {
             Blocker::Gone => return Some(Error::DeviceGone(serial.into())),
             Blocker::NoRoot => return None,
             Blocker::Starting => "the phone has not finished starting: wait until it has",
+            Blocker::Unclear => {
+                "the phone does not say whether it is unlocked: unlock it, or restart it and unlock it"
+            }
             Blocker::Locked => {
                 "the phone is locked since it was restarted, so its files cannot be read: unlock it"
             }
@@ -232,8 +246,9 @@ pub fn swap_while_stopped(dev: &dyn Device, from: &str, to: &str) -> Swap {
         return Swap::Unknown;
     };
     let text = out.text();
-    // Refused before it began, or finished. An older adb ends with 0 when it loses the phone.
-    let refused = out.code > 0 && !text.contains("@stopping");
+    // Refused before it began, or finished. A phone that refuses says why. adb can lose the
+    // phone without a word, and end with 255 or, if it is older, with 0.
+    let refused = out.code > 0 && !text.contains("@stopping") && !out.stderr.trim().is_empty();
     if refused || text.contains("@started") {
         // The command is long, and says nothing to the user.
         let why = out.stderr.lines().next().unwrap_or("no reason given");

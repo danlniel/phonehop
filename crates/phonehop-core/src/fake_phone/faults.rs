@@ -129,6 +129,11 @@ impl FakeDevice {
         st.sys.unlocks_itself_after = Some(looks);
     }
 
+    /// Asked for the state of its user, the phone gives this answer instead, so many times.
+    pub fn is_unclear_about_its_user(&self, times: u32, code: i32, stderr: &str) {
+        self.state.lock().unwrap().sys.unclear = (times, code, stderr.into());
+    }
+
     /// After the PIN, so many looks find the phone still getting its files ready.
     pub fn unlocks_slowly(&self, looks: u32) {
         self.state.lock().unwrap().sys.unlocking_for = looks;

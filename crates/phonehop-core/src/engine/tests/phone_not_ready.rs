@@ -626,3 +626,73 @@ fn what_was_undone_is_said_also_when_the_phone_is_lost_after_it() {
     assert_eq!(said.notices.len(), 1, "{:?}", said.notices);
     assert_eq!(journal.pending(serial).unwrap().len(), 1);
 }
+
+/// What `am` can say on a locked phone besides RUNNING_LOCKED: its service is busy, the answer
+/// got lost, or it never came.
+const UNCLEAR: [(i32, &str); 3] = [
+    (
+        224,
+        "cmd: Failure calling service activity: Failed transaction",
+    ),
+    (0, ""),
+    (-1, "timed out"),
+];
+
+#[test]
+fn an_unclear_answer_does_not_make_a_locked_phone_ready() {
+    for (code, stderr) in UNCLEAR {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = source_phone();
+        dev.lock();
+        dev.is_unclear_about_its_user(1, code, stderr);
+        let mut j = job(&dev, tmp.path());
+        j.only = Some(vec![CategoryId::Photos]);
+        j.reconnect_timeout = Duration::from_secs(5);
+        let (_, report) = run_backup(j, &mut |e: &Event| {
+            if matches!(e, Event::Waiting { .. }) {
+                dev.unlock();
+            }
+        })
+        .unwrap();
+        let i = item(&report, "photos:DCIM");
+        assert!(matches!(i.outcome, Outcome::Done { .. }), "{code}: {i:?}");
+    }
+}
+
+#[test]
+fn a_phone_that_never_says_that_it_is_unlocked_is_not_copied() {
+    for (code, stderr) in UNCLEAR {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = source_phone();
+        dev.is_unclear_about_its_user(u32::MAX, code, stderr);
+        let mut j = job(&dev, tmp.path());
+        j.reconnect_timeout = Duration::from_millis(50);
+        let err = run_backup(j, &mut |_: &Event| {}).unwrap_err();
+        assert!(matches!(err, Error::PhoneNotReady(_)), "{code}: {err:?}");
+        assert!(err.to_string().contains("Nothing was copied"), "{err}");
+        assert_eq!(backups_in(tmp.path()), Vec::<PathBuf>::new());
+    }
+}
+
+/// The phone is not coming back: one wait is enough, also with Play Protect still off.
+#[test]
+fn a_job_that_has_stopped_waits_for_nothing_more() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = full_backup(tmp.path());
+    let target = rooted_target();
+    target.set_setting("global", "verifier_verify_adb_installs", "1");
+    target.disconnect_next_stream(1); // the first install
+    target.disconnect_on("settings put global verifier_verify_adb_installs 1", 1);
+    target.stay_gone();
+    let mut j = confirmed(&target, &backup);
+    j.pause_play_protect = true;
+    let mut said = Said::default();
+    let report = run_restore(j, &mut |e: &Event| said.note(e)).unwrap();
+    assert!(report.stopped.is_some());
+    assert_eq!(said.waiting.len(), 1, "{:?}", said.waiting);
+    let open = said
+        .notices
+        .iter()
+        .filter(|n| n.contains("Play Protect could not"));
+    assert_eq!(open.count(), 1, "{:?}", said.notices);
+}

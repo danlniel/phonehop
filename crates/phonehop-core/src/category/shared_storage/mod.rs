@@ -28,6 +28,13 @@ pub fn list_top_folders(dev: &dyn Device) -> Result<Vec<TopFolder>> {
     let ls = Cmd::new("ls").args(["-1a", STORAGE_ROOT]);
     let names = parse_ls(&dev.run(&ls)?.check(&ls)?.text())
         .ok_or_else(|| Error::DeviceGone(dev.info().serial.clone()))?;
+    // Android makes some folders itself, on every phone.
+    if names.is_empty() {
+        return Err(Error::PhoneNotReady(
+            "the phone shows no folder at all, as if it was still locked: unlock it, then run this again"
+                .into(),
+        ));
+    }
     let folders: Vec<(String, CategoryId)> = names
         .into_iter()
         .filter_map(|n| classify(&n).map(|c| (n, c)))
@@ -123,6 +130,16 @@ mod tests {
         d.cut_next_answer_to("ls -1a", 0, 0);
         assert!(list_top_folders(&d).is_err());
         assert_eq!(list_top_folders(&d).unwrap().len(), 1);
+    }
+
+    /// Every phone has at least `Android` there, once it is unlocked.
+    #[test]
+    fn a_storage_without_any_folder_is_not_an_empty_phone() {
+        let d = FakeDevice::android(34);
+        assert_eq!(list_top_folders(&d).unwrap(), vec![]);
+        d.lock();
+        let err = list_top_folders(&d).unwrap_err();
+        assert!(matches!(err, Error::PhoneNotReady(_)), "{err:?}");
     }
 
     #[test]

@@ -21,6 +21,7 @@ pub(super) struct SysState {
     pub(super) starting_for: u32,
     pub(super) unlocks_itself_after: Option<u32>,
     pub(super) unlocking_for: u32,
+    pub(super) unclear: (u32, i32, String),
     /// A swap that goes on without adb: from, to, looks until it is done.
     late_swap: Option<(String, String, u32)>,
     wifi: Vec<FakeWifi>,
@@ -36,6 +37,7 @@ impl Default for SysState {
             starting_for: 0,
             unlocks_itself_after: None,
             unlocking_for: 0,
+            unclear: Default::default(),
             late_swap: None,
             wifi: Vec::new(),
         }
@@ -180,6 +182,10 @@ pub(super) fn run(dev: &FakeDevice, cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> 
         }
         ["am", "get-started-user-state", "0"] => {
             let mut st = dev.state.lock().unwrap();
+            if st.sys.unclear.0 > 0 {
+                st.sys.unclear.0 -= 1;
+                return Some(FakeDevice::out(st.sys.unclear.1, "", &st.sys.unclear.2));
+            }
             if let Some(looks) = st.sys.unlocks_itself_after.as_mut() {
                 *looks = looks.saturating_sub(1);
             }

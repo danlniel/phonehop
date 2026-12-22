@@ -52,11 +52,17 @@ pub fn undo(dev: &dyn Device, change: &Change) -> Result<Option<String>> {
         }
         Change::FrameworkStopped => {
             run_root(dev, &["start"])?;
+            // Not there when the phone finished the switch by itself, or never got the file.
+            let unused = match run_root(dev, &["ls", "-d", framework::SSAID_NEW]) {
+                Err(e @ Error::DeviceGone(_)) => return Err(e),
+                found => found.is_ok(),
+            };
             run_root(dev, &["rm", "-f", framework::SSAID_NEW])?;
-            Ok(Some(
-                "made sure that Android runs on the phone, and removed a file with device IDs that was not in use yet"
-                    .into(),
-            ))
+            let mut done = "made sure that Android runs on the phone".to_string();
+            if unused {
+                done.push_str(", and removed a file with device IDs that was not in use yet");
+            }
+            Ok(Some(done))
         }
         Change::RestoreFiles { .. } | Change::AppDataRestore { .. } => Ok(None),
     }
@@ -201,11 +207,9 @@ mod tests {
 
         let notices = recover(&dev, &j).unwrap();
         assert_eq!(notices.len(), 3, "{notices:?}");
-        // It may have run all the time, and a file with device IDs may be gone now.
-        assert!(
-            notices[0].contains("Android runs") && notices[0].contains("device IDs"),
-            "{notices:?}"
-        );
+        // It may have run all the time.
+        assert!(notices[0].contains("Android runs"), "{notices:?}");
+        assert!(!notices[0].contains("device IDs"), "{notices:?}");
         assert_eq!(dev.setting("global", KEY).as_deref(), Some("1"));
         assert!(!dev.exists(&format!("{PHONE_TEMP_ROOT}/job1/a.apk")));
         assert!(dev.framework_running());
@@ -215,6 +219,25 @@ mod tests {
             1,
             "other phones keep theirs"
         );
+    }
+
+    /// A phone that finished the switch by itself has used the file.
+    #[test]
+    fn a_file_with_device_ids_is_mentioned_only_when_one_was_removed() {
+        for left_there in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let j = Journal::new(tmp.path());
+            let dev = FakeDevice::android(34).with_root(RootMode::Adbd);
+            if left_there {
+                dev.put_file(framework::SSAID_NEW, b"x", 1);
+            }
+            j.record(&dev.info().serial, Change::FrameworkStopped)
+                .unwrap();
+            let notices = recover(&dev, &j).unwrap();
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].contains("device IDs"), left_there, "{notices:?}");
+            assert!(!dev.exists(framework::SSAID_NEW));
+        }
     }
 
     /// Settings come back a moment after the framework (see `framework::wait_for_framework`):
