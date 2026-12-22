@@ -1,7 +1,13 @@
+//! The command line of phonehop.
+
+// `output` writes, and nothing else does.
+#![warn(clippy::print_stdout, clippy::print_stderr)]
+
 mod adb_setup;
 mod cli;
 mod commands;
 mod fake_setup;
+mod output;
 mod password;
 mod phones;
 mod prompt;

@@ -5,14 +5,16 @@ use phonehop_core::engine::Outcome;
 use phonehop_core::format::verify::{VerifyReport, verify};
 
 use crate::cli::Cli;
+use crate::output::{Text, print_json};
 use crate::password::{Missing, open_backup};
 
 pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32> {
     let r = open_backup(cli, backup, password_file, Missing::Go, verify)?;
     if cli.json {
-        println!("{}", serde_json::to_string(&r)?);
+        print_json(&serde_json::to_string(&r)?)?;
     } else {
-        println!(
+        let mut out = Text::default();
+        out.line(format!(
             "{} parts checked, {} entries read{}",
             r.parts_checked,
             r.entries_checked,
@@ -21,27 +23,28 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
             } else {
                 " (encrypted: give --password-file to also check contents)"
             }
-        );
+        ));
         for p in &r.damaged {
-            println!("  damaged: {p}");
+            out.line(format!("  damaged: {p}"));
         }
         for p in &r.missing {
-            println!("  missing: {p}");
+            out.line(format!("  missing: {p}"));
         }
         for i in &r.not_done {
             if let Outcome::Failed { error } = &i.outcome {
-                println!("  not backed up: {}: {error}", i.item);
+                out.line(format!("  not backed up: {}: {error}", i.item));
             }
         }
         for i in &r.with_warnings {
             for w in &i.warnings {
-                println!("  warning: {}: {w}", i.item);
+                out.line(format!("  warning: {}: {w}", i.item));
             }
         }
         if let Some(why) = &r.stopped {
-            println!("  Stopped early: {why}");
+            out.line(format!("  Stopped early: {why}"));
         }
-        println!("{}", verdict(&r));
+        out.line(verdict(&r));
+        out.print()?;
     }
     Ok(r.exit_code())
 }

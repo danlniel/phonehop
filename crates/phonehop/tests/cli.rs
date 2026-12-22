@@ -522,14 +522,6 @@ mod with_fake_phone {
         assert_eq!(out.status.code(), Some(64));
     }
 
-    const APPS_JSON: &str = r#"[{"package":"com.example.chat","version_code":7,"version_name":"1.7","min_sdk":28,"target_sdk":34,"installer":null,"signer":"dev","requested":["android.permission.CAMERA"],"granted":["android.permission.CAMERA"],"splits":["config.de"]}]"#;
-
-    fn apps_file(dir: &Path) -> std::path::PathBuf {
-        let f = dir.join("apps.json");
-        std::fs::write(&f, APPS_JSON).unwrap();
-        f
-    }
-
     #[test]
     fn check_counts_apps_and_lists_them_on_request() {
         let p = phone_dir();

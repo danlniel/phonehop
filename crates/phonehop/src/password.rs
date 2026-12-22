@@ -6,6 +6,7 @@ use phonehop_core::format::{BackupDir, Password};
 use phonehop_core::{Error, Result};
 
 use crate::cli::Cli;
+use crate::output;
 use crate::prompt::{self, NewPassword};
 
 /// Notepad and Windows PowerShell put it in front of a UTF-8 file. No editor shows it.
@@ -40,10 +41,10 @@ fn warn_if_others_can_read(path: &Path) {
     let open_to_others =
         std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o044 != 0);
     if open_to_others {
-        eprintln!(
+        output::say(format!(
             "warning: other users of this computer can read the password file; to stop that: chmod 600 {}",
             path.display()
-        );
+        ));
     }
 }
 
@@ -140,8 +141,8 @@ pub fn open_backup<T>(
             )));
         }
         if from_env().is_some() {
-            eprintln!(
-                "warning: this backup is not encrypted, so PHONEHOP_PASSWORD was not used. If you made the backup with a password, somebody has replaced it: do not restore it."
+            output::say(
+                "warning: this backup is not encrypted, so PHONEHOP_PASSWORD was not used. If you made the backup with a password, somebody has replaced it: do not restore it.",
             );
         }
         return read(&plain);
@@ -155,7 +156,7 @@ pub fn open_backup<T>(
             Err(Error::WrongPassword) => continue,
             result => {
                 if let Some(why) = hidden_part(&password) {
-                    eprintln!("note: this backup's password {why}");
+                    output::say(format!("note: this backup's password {why}"));
                 }
                 return result;
             }
@@ -196,8 +197,8 @@ fn decide_backup(
     }
     if let Some(e) = env {
         if e != e.trim() {
-            eprintln!(
-                "warning: PHONEHOP_PASSWORD starts or ends with a space, and the space is part of this backup's password"
+            output::say(
+                "warning: PHONEHOP_PASSWORD starts or ends with a space, and the space is part of this backup's password",
             );
         }
         return Ok(BackupPassword::Use(Password::new(e)));

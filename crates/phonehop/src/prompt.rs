@@ -9,6 +9,7 @@ use phonehop_core::format::Password;
 
 use crate::cli::Cli;
 use crate::fake_setup::{fake_answer, has_fake_answers};
+use crate::output;
 
 /// Somebody can answer. Never with `--json`: a program reads the output then.
 pub fn can_ask(cli: &Cli) -> bool {
@@ -28,7 +29,7 @@ fn read_line() -> Result<Option<String>> {
 /// One typed password; `None` at the end of the input (Ctrl-D).
 fn read_password(question: &str) -> Result<Option<String>> {
     if let Some(typed) = fake_answer() {
-        eprint!("{question}");
+        output::say_question(question);
         return Ok(typed);
     }
     match rpassword::prompt_password(question) {
@@ -52,15 +53,15 @@ fn answer(line: &str, default_yes: bool) -> Option<bool> {
 pub fn ask(question: &str, default_yes: bool) -> Result<bool> {
     let choices = if default_yes { "[Y/n]" } else { "[y/N]" };
     loop {
-        eprint!("{question} {choices} ");
+        output::say_question(&format!("{question} {choices}"));
         let Some(line) = read_line()? else {
-            eprintln!();
+            output::say("");
             return Ok(false);
         };
         if let Some(yes) = answer(&line, default_yes) {
             return Ok(yes);
         }
-        eprintln!("Please answer y or n.");
+        output::say("Please answer y or n.");
     }
 }
 
@@ -113,7 +114,7 @@ pub fn new_password() -> Result<NewPassword> {
         if a == b {
             return Ok(NewPassword::Use(Password::new(a)));
         }
-        eprintln!("The passwords don't match. Try again.");
+        output::say("The passwords don't match. Try again.");
     }
 }
 

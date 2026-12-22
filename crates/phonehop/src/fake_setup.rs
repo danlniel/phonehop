@@ -35,6 +35,11 @@ pub fn fake_phone() -> Option<Phone> {
         let (path, content) = file.split_once('=').expect("path=text");
         d.put_file(&format!("/data/data/{path}"), content.as_bytes(), 1);
     }
+    // The cable is pulled at the first stream, for good.
+    if std::env::var_os("PHONEHOP_FAKE_STAYS_GONE").is_some() {
+        d.disconnect_next_stream(1);
+        d.stay_gone();
+    }
     Some(Phone::Fake(d))
 }
 

@@ -4,6 +4,7 @@ use phonehop_core::{Error, Result};
 
 use crate::cli::{Cli, RestoreArgs, parse_categories, parse_packages};
 use crate::fake_setup::save_fake_phone;
+use crate::output;
 use crate::password::{Missing, open_backup};
 use crate::phones::open_phone;
 use crate::prompt::{self, ask};
@@ -47,7 +48,7 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
         }
         // With --overwrite the safe answer is no.
         if !ask(&q, !a.overwrite)? {
-            eprintln!("Cancelled.");
+            output::say("Cancelled.");
             return Ok(1);
         }
     }
@@ -79,7 +80,7 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
     job.confirm_app_data = confirm_app_data;
     job.confirm_device_id = confirm_device_id;
     let result = if cli.json {
-        run_restore(job, &mut JsonEvents)
+        run_restore(job, &mut JsonEvents::default())
     } else {
         run_restore(job, &mut TextProgress::new())
     };

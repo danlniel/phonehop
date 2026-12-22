@@ -1,0 +1,238 @@
+//! What phonehop prints: nothing in it can harm a terminal, and nobody has to read it to the end.
+#![cfg(feature = "fake")]
+
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use support::*;
+
+/// Runs a command whose output nobody reads: `closed` gives up at once, like `| true`.
+fn unread(cmd: &mut Command, stdout: bool, stderr: bool) -> Output {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if stdout {
+        drop(child.stdout.take());
+    }
+    if stderr {
+        drop(child.stderr.take());
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// A backup of one app with `--json`, and the state folder's journal afterwards.
+fn app_backup(dest: &Path) -> PathBuf {
+    let phone = phone_dir();
+    let extra = tempfile::tempdir().unwrap();
+    let out = fake(&mut bin(), phone.path())
+        .env("PHONEHOP_FAKE_APPS", apps_file(extra.path()))
+        .args(["backup", "--no-encrypt", "--to"])
+        .arg(dest)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    only_entry(dest)
+}
+
+#[test]
+fn a_backup_goes_on_when_nobody_reads_its_events() {
+    let phone = phone_dir();
+    for args in [&["--json"][..], &[]] {
+        let dest = tempfile::tempdir().unwrap();
+        let out = unread(
+            fake(&mut bin(), phone.path())
+                .args(args)
+                .args(["backup", "--no-encrypt", "--to"])
+                .arg(dest.path()),
+            true,
+            true,
+        );
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        let backup = only_entry(dest.path());
+        assert!(backup.join("manifest.json").is_file(), "{args:?}");
+        assert!(backup.join("report.json").is_file(), "{args:?}");
+        let out = bin().arg("verify").arg(&backup).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    }
+}
+
+#[test]
+fn a_restore_nobody_watches_switches_play_protect_back_on() {
+    let dest = tempfile::tempdir().unwrap();
+    let backup = app_backup(dest.path());
+    let extra = tempfile::tempdir().unwrap();
+    let commands = extra.path().join("commands");
+    let apps = extra.path().join("apps");
+    let empty = tempfile::tempdir().unwrap();
+    let out = unread(
+        fake(&mut bin(), empty.path())
+            .env("PHONEHOP_FAKE_DUMP_COMMANDS", &commands)
+            .env("PHONEHOP_FAKE_DUMP_APPS", &apps)
+            .args(["restore", "--json", "--pause-play-protect", "--yes"])
+            .arg(&backup),
+        true,
+        false,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(text(&out), "");
+    let installed = std::fs::read_to_string(&apps).unwrap();
+    assert!(installed.contains("com.example.chat"), "{installed}");
+    let commands = std::fs::read_to_string(&commands).unwrap();
+    let settings: Vec<&str> = commands
+        .lines()
+        .filter(|c| c.contains("verifier_verify_adb_installs"))
+        .collect();
+    assert!(settings.iter().any(|c| c.contains("put")), "{settings:?}");
+    let last = settings.last().unwrap();
+    assert!(last.contains("delete"), "back as it was: {settings:?}");
+    let journal = std::fs::read_to_string(state_dir().join("journal.json")).unwrap_or_default();
+    assert!(!journal.contains("verifier"), "{journal}");
+}
+
+#[test]
+fn commands_that_only_print_end_quietly_when_nobody_reads() {
+    let phone = phone_dir();
+    let extra = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let backup = app_backup(dest.path());
+    let stopped = make_backup(&extra.path().join("stopped"), None, true);
+    let wrong = extra.path().join("no-backup");
+    let path = |p: &Path| p.to_str().unwrap().to_string();
+    for (args, code) in [
+        (vec!["devices".into()], 0),
+        (vec!["check".into(), "--apps".into()], 0),
+        (vec!["inspect".into(), path(&backup)], 0),
+        (vec!["verify".into(), path(&backup)], 0),
+        (vec!["verify".into(), path(&stopped)], 2),
+        (vec!["inspect".into(), path(&wrong)], 64),
+        (vec!["--help".into()], 0),
+        (vec!["frobnicate".into()], 64),
+    ] {
+        for json in [false, true] {
+            let mut c = bin();
+            fake(&mut c, phone.path())
+                .env("PHONEHOP_FAKE_APPS", apps_file(extra.path()))
+                .args(&args);
+            if json {
+                c.arg("--json");
+            }
+            let out = unread(&mut c, true, false);
+            assert_eq!(out.status.code(), Some(code), "{args:?}: {}", text(&out));
+            assert!(!text(&out).contains("panicked"), "{args:?}: {}", text(&out));
+            let out = unread(&mut c, true, true);
+            assert_eq!(out.status.code(), Some(code), "{args:?}, both closed");
+        }
+    }
+}
+
+/// A full disk is not a reader who left: the user has to know that the text is not complete.
+#[cfg(target_os = "linux")]
+#[test]
+fn output_that_cannot_be_written_is_an_error_but_stops_no_job() {
+    let full = || {
+        Stdio::from(
+            std::fs::File::options()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        )
+    };
+    let phone = phone_dir();
+    let out = fake(&mut bin(), phone.path())
+        .arg("check")
+        .stdout(full())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("error: "), "{}", text(&out));
+    let dest = tempfile::tempdir().unwrap();
+    let out = fake(&mut bin(), phone.path())
+        .args(["backup", "--json", "--no-encrypt", "--to"])
+        .arg(dest.path())
+        .stdout(full())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let warnings = text(&out).matches("warning: ").count();
+    assert_eq!(warnings, 1, "{}", text(&out));
+    assert!(only_entry(dest.path()).join("report.json").is_file());
+}
+
+/// Bytes that a terminal acts on; `\n` ends a line and `\r` goes back to its start.
+fn control_bytes(o: &[u8]) -> Vec<char> {
+    let shown = String::from_utf8_lossy(o);
+    shown
+        .chars()
+        .filter(|c| c.is_control() && *c != '\n')
+        .collect()
+}
+
+#[test]
+fn names_from_a_phone_or_a_backup_cannot_drive_the_terminal() {
+    let phone = phone_dir();
+    let extra = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let apps = apps_file(extra.path());
+    let odd = r"1.7\u001b]0;owned\u0007\u009b2J\u007f";
+    let json = std::fs::read_to_string(&apps).unwrap().replace("1.7", odd);
+    std::fs::write(&apps, json).unwrap();
+    let run = |cmd: &mut Command| {
+        let out = fake(cmd, phone.path())
+            .env("PHONEHOP_FAKE_APPS", &apps)
+            .output()
+            .unwrap();
+        let t = text(&out);
+        assert!(out.status.success(), "{t}");
+        assert_eq!(control_bytes(&out.stdout), [], "{t:?}");
+        assert_eq!(control_bytes(&out.stderr), [], "{t:?}");
+        t
+    };
+    // Per item, a backup names the version.
+    let t = run(bin()
+        .args(["backup", "--no-encrypt", "--to"])
+        .arg(dest.path()));
+    assert!(t.contains(r"1.7\u{1b}]0;owned"), "{t}");
+    let backup = only_entry(dest.path());
+    let t = run(bin().arg("inspect").arg(&backup));
+    assert!(t.contains(r"1.7\u{1b}]0;owned\u{7}\u{9b}2J\u{7f}"), "{t}");
+    // JSON says the same as JSON does it.
+    let t = run(bin().args(["inspect", "--json"]).arg(&backup));
+    let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+    assert_eq!(
+        v["manifest"]["apps"][0]["version_name"],
+        "1.7\u{1b}]0;owned\u{7}\u{9b}2J\u{7f}"
+    );
+    run(bin().arg("verify").arg(&backup));
+    run(bin().arg("restore").arg(&backup));
+}
+
+#[test]
+fn a_stopped_backup_is_not_called_saved() {
+    let phone = phone_dir();
+    let dest = tempfile::tempdir().unwrap();
+    let run = |stop: bool| {
+        let mut c = bin();
+        if stop {
+            c.env("PHONEHOP_FAKE_STAYS_GONE", "1");
+        }
+        fake(&mut c, phone.path())
+            .args(["backup", "--no-encrypt", "--to"])
+            .arg(dest.path())
+            .output()
+            .unwrap()
+    };
+    let done = run(false);
+    assert_eq!(done.status.code(), Some(0), "{}", text(&done));
+    assert!(text(&done).contains("Backup saved in: "), "{}", text(&done));
+    std::fs::remove_dir_all(only_entry(dest.path())).unwrap();
+    let stopped = run(true);
+    let t = text(&stopped);
+    assert_eq!(stopped.status.code(), Some(1), "{t}");
+    assert!(t.contains("Unfinished backup in: "), "{t}");
+    assert!(!t.contains("Backup saved in"), "{t}");
+}

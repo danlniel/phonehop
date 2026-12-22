@@ -84,6 +84,15 @@ pub fn make_backup(dest: &Path, password: Option<&str>, unplug: bool) -> PathBuf
     backup
 }
 
+const APPS_JSON: &str = r#"[{"package":"com.example.chat","version_code":7,"version_name":"1.7","min_sdk":28,"target_sdk":34,"installer":null,"signer":"dev","requested":["android.permission.CAMERA"],"granted":["android.permission.CAMERA"],"splits":["config.de"]}]"#;
+
+/// One app for `PHONEHOP_FAKE_APPS`.
+pub fn apps_file(dir: &Path) -> PathBuf {
+    let f = dir.join("apps.json");
+    std::fs::write(&f, APPS_JSON).unwrap();
+    f
+}
+
 /// The only backup in `dir`.
 pub fn only_entry(dir: &Path) -> PathBuf {
     let mut it = std::fs::read_dir(dir).unwrap();

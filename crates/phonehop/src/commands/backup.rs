@@ -23,7 +23,7 @@ pub fn run(cli: &Cli, a: &BackupArgs) -> Result<i32> {
         job.work_factor = wf.parse().ok();
     }
     let result = if cli.json {
-        run_backup(job, &mut JsonEvents)
+        run_backup(job, &mut JsonEvents::default())
     } else {
         run_backup(job, &mut TextProgress::new())
     };
