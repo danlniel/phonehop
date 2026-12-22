@@ -151,6 +151,12 @@ pub fn copy(
         (_, Err(e)) => Err(e),
         (Ok(true), Ok(out)) => judge(cmd, out, entries),
         (_, Ok(out)) if out.code == 0 => Err(Error::DeviceGone(dev.info().serial.clone())),
+        (_, Ok(out)) if sends_a_header_first(dev) && out.stderr.contains("' > 100 bytes") => {
+            Err(Error::Phone(format!(
+                "tar on Android 9 and 10 cannot store a link to a name of 100 bytes or more, and stops there: {}",
+                out.stderr.trim()
+            )))
+        }
         (_, Ok(out)) => Err(failed(cmd, out)),
     };
     Copied {

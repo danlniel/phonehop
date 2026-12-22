@@ -78,7 +78,7 @@ It compares whole commands, word by word. A command it does not know fails with 
 
 It is meant to be as strict as a real phone of its Android version, so `FakeDevice::android(29)` and `android(34)` can give different results for the same backup:
 
-- `tar` clashes, miscounts and gives up like the one of that version: a file where the phone has a folder, a path below a file, a file of 2 GiB on Android 9 and 10, an archive that ends early or has no entries. Where `tar` on Android 9 and 10 would wait for ever, the fake phone panics and says so.
+- `tar` clashes, miscounts and gives up like the one of that version: a file where the phone has a folder, a path below a file, a file of 2 GiB or a link to a name of 100 bytes on Android 9 and 10, an archive that ends early or has no entries. Where `tar` on Android 9 and 10 would wait for ever, the fake phone panics and says so.
 - Shared storage has one file per name, whatever its case.
 - `cmd wifi` answers in other words on Android 11.
 - From Android 13 on, `pm list packages` without `--user` is for every user.

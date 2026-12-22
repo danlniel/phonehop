@@ -133,6 +133,27 @@ mod tests {
         );
     }
 
+    /// The files after the link would be missing.
+    #[test]
+    fn a_link_too_long_for_android_10_is_an_error_that_says_so() {
+        for (sdk, length) in [(28, 100), (29, 100), (29, 99), (30, 100), (34, 300)] {
+            let dev = rooted(sdk);
+            seed(&dev);
+            let target = "t".repeat(length);
+            dev.put_link(&format!("/data/data/{P}/files/link"), &target);
+            let tmp = tempfile::tempdir().unwrap();
+            let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
+            let result = backup(&dev, P, &mut w, &mut |_| {});
+            if sdk >= 30 || length < 100 {
+                assert!(result.unwrap().warnings.is_empty(), "{sdk} {length}");
+                continue;
+            }
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("cannot store a link"), "{error}");
+            assert!(error.contains(&target), "{error}");
+        }
+    }
+
     #[test]
     fn data_android_10_cannot_open_never_ends_up_as_other_data() {
         let tmp = tempfile::tempdir().unwrap();

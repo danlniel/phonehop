@@ -95,6 +95,12 @@ fn create(
                     }
                     b.append_data(&mut h, rel, data.as_slice()).unwrap();
                 }
+                Node::Link { target, .. } if old && target.len() >= 100 => {
+                    // It ends right here, without the end of the archive.
+                    let archive = b.get_ref().clone();
+                    errors.push(format!("tar: '{target}' > 100 bytes"));
+                    return (archive, errors);
+                }
                 Node::Link { target, mtime } => {
                     h.set_entry_type(tar::EntryType::Symlink);
                     h.set_size(0);
