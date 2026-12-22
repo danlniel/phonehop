@@ -108,38 +108,48 @@ pub struct RestoreArgs {
     pub yes: bool,
 }
 
-/// `--only photos,files`.
-pub fn parse_categories(list: &str) -> Result<Vec<CategoryId>> {
-    list.split(',')
+/// The names in a list like `a,b`. An empty list is a mistake, such as a variable of a script
+/// that is not set: nothing would be copied, and nobody would notice.
+fn names<'a>(option: &str, list: &'a str) -> Result<Vec<&'a str>> {
+    let names: Vec<&str> = list
+        .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| {
-            CategoryId::from_id(s).ok_or_else(|| {
-                let valid: Vec<&str> = CategoryId::ALL.iter().map(|c| c.id()).collect();
-                Error::Usage(format!(
-                    "unknown category `{s}`; valid: {}",
-                    valid.join(", ")
-                ))
-            })
+        .collect();
+    if names.is_empty() {
+        return Err(Error::Usage(format!(
+            "{option} is empty; name at least one, or leave the option out"
+        )));
+    }
+    Ok(names)
+}
+
+/// `--only photos,files`.
+pub fn parse_categories(list: &str) -> Result<Vec<CategoryId>> {
+    let parse = |s: &str| {
+        CategoryId::from_id(s).ok_or_else(|| {
+            let valid: Vec<&str> = CategoryId::ALL.iter().map(|c| c.id()).collect();
+            Error::Usage(format!(
+                "unknown category `{s}`; valid: {}",
+                valid.join(", ")
+            ))
         })
-        .collect()
+    };
+    names("--only", list)?.into_iter().map(parse).collect()
 }
 
 /// `--apps com.a,com.b`.
 pub fn parse_packages(list: &str) -> Result<Vec<String>> {
-    list.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            if valid_package(s) {
-                Ok(s.to_string())
-            } else {
-                Err(Error::Usage(format!(
-                    "`{s}` is not an app package name (like com.example.chat)"
-                )))
-            }
-        })
-        .collect()
+    let parse = |s: &str| {
+        if valid_package(s) {
+            Ok(s.to_string())
+        } else {
+            Err(Error::Usage(format!(
+                "`{s}` is not an app package name (like com.example.chat)"
+            )))
+        }
+    };
+    names("--apps", list)?.into_iter().map(parse).collect()
 }
 
 #[cfg(test)]

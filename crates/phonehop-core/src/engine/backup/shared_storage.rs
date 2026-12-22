@@ -8,18 +8,19 @@ use crate::engine::job_run::megabytes;
 use crate::model::category::CategoryId;
 use crate::model::report::{ItemReport, Outcome};
 
-/// The folders to back up, with the size the exclude rules leave of them. A folder that is
-/// left out altogether goes to `left_out`.
+/// The folders to back up, with the size the exclude rules leave of them, and the exclude
+/// rules that leave nothing out. A folder that is left out altogether goes to `left_out`.
 pub(super) fn plan_folders(
     dev: &dyn Device,
     selected: &[CategoryId],
     excludes: &[String],
     left_out: &mut Vec<ItemReport>,
-) -> Result<Vec<(TopFolder, PhoneSkips)>> {
+) -> Result<(Vec<(TopFolder, PhoneSkips)>, Vec<String>)> {
     let wants_media = selected
         .iter()
         .any(|c| matches!(c, CategoryId::Photos | CategoryId::Files));
     let mut folders: Vec<(TopFolder, PhoneSkips)> = Vec::new();
+    let mut idle_rules = excludes.to_vec();
     if wants_media {
         for mut top in shared_storage::list_top_folders(dev)? {
             if !selected.contains(&top.category) {
@@ -34,14 +35,18 @@ pub(super) fn plan_folders(
                     },
                     warnings: vec![],
                 });
+                idle_rules.retain(|r| {
+                    !shared_storage::excludes_all_below(&top.name, std::slice::from_ref(r))
+                });
                 continue;
             }
             let (bytes, skips) = shared_storage::plan_excludes(dev, &top, excludes)?;
             top.bytes = bytes;
+            idle_rules.retain(|r| !skips.used.contains(r));
             folders.push((top, skips));
         }
     }
-    Ok(folders)
+    Ok((folders, idle_rules))
 }
 
 pub(super) fn backup_folders(backup: &mut BackupRun, folders: &[(TopFolder, PhoneSkips)]) {

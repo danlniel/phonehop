@@ -97,6 +97,44 @@ fn not_enough_space_stops_before_creating_anything() {
     assert!(made.is_empty(), "{made:?}");
 }
 
+/// A typo in a rule must not pass for a folder that was left out.
+#[test]
+fn an_exclude_rule_that_leaves_nothing_out_is_mentioned() {
+    let idle = |rules: &[&str], only: Option<Vec<CategoryId>>| {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = source_phone();
+        dev.put_file("/storage/emulated/0/Movies/big.mp4", &[1; 900], 1);
+        let mut j = job(&dev, tmp.path());
+        j.excludes = rules.iter().map(|r| r.to_string()).collect();
+        j.only = only;
+        let mut events = Vec::new();
+        run_backup(j, &mut |e: &Event| match e {
+            Event::Started { .. } => events.push("started".to_string()),
+            Event::Notice { message } => events.push(message.clone()),
+            _ => {}
+        })
+        .unwrap();
+        assert_eq!(events.remove(0), "started", "the job starts first");
+        events
+    };
+    let nothing = |rule: &str| format!("the exclude rule `{rule}` left nothing out");
+    assert_eq!(
+        idle(&["Movis", "Movies", "*.pdf", "DCIM/Camera/*"], None),
+        [nothing("Movis")]
+    );
+    assert_eq!(idle(&["[", ""], None), [nothing("["), nothing("")]);
+    assert!(idle(&["Movies/", "DCIM/?amera/a.jpg"], None).is_empty());
+    // A rule for something that is not backed up anyway.
+    assert_eq!(
+        idle(&["*.pdf"], Some(vec![CategoryId::Photos])),
+        [nothing("*.pdf")]
+    );
+    assert_eq!(
+        idle(&["*.pdf"], Some(vec![CategoryId::Apps])),
+        [nothing("*.pdf")]
+    );
+}
+
 #[test]
 fn excluded_folders_need_no_space_and_are_not_read() {
     let tmp = tempfile::tempdir().unwrap();

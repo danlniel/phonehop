@@ -43,12 +43,14 @@ pub fn default_excluded(rel: &str) -> bool {
         || name.starts_with(".pending-")
 }
 
+/// This rule of the user leaves out `rel`.
+fn rule_matches(rule: &str, rel: &str) -> bool {
+    let g = rule.trim_end_matches('/');
+    glob_match(g, rel) || rel.starts_with(&format!("{g}/"))
+}
+
 pub fn is_excluded(rel: &str, user: &[String]) -> bool {
-    default_excluded(rel)
-        || user.iter().any(|g| {
-            let g = g.trim_end_matches('/');
-            glob_match(g, rel) || rel.starts_with(&format!("{g}/"))
-        })
+    default_excluded(rel) || user.iter().any(|g| rule_matches(g, rel))
 }
 
 /// Excluded paths of one top folder that the phone's own tar leaves out.
@@ -58,6 +60,9 @@ pub struct PhoneSkips {
     pub(super) patterns: Vec<String>,
     /// How many files that leaves out.
     pub(super) files: u64,
+    /// The user's rules that match something in this folder; all of them when the phone
+    /// could not list it.
+    pub used: Vec<String>,
 }
 
 /// True when the rules leave out `rel` and everything that is or could be below it.
@@ -111,18 +116,24 @@ pub fn plan_excludes(
         .args(["-type", "f", "-exec", "stat", "-c", "%s %Y %n", "{}", "+"]);
     let out = dev.run(&find)?;
     if out.code != 0 && out.stdout.is_empty() {
-        return Ok((top.bytes, PhoneSkips::default()));
+        let skips = PhoneSkips {
+            used: excludes.to_vec(),
+            ..PhoneSkips::default()
+        };
+        return Ok((top.bytes, skips));
     }
     let prefix = format!("{STORAGE_ROOT}/");
     let mut kept = 0u64;
     // Excluded path, and whether only what is inside it goes -> (bytes, files) that saves.
     let mut left_out: HashMap<(String, bool), (u64, u64)> = HashMap::new();
     let mut folders: HashSet<String> = HashSet::new();
+    let mut idle: Vec<&String> = excludes.iter().collect();
     for f in parse_stat_listing(&out.text()) {
         let Some(rel) = f.path.strip_prefix(&prefix) else {
             continue;
         };
         folders.extend(rel.match_indices('/').map(|(i, _)| rel[..i].to_string()));
+        idle.retain(|rule| !rule_matches(rule, rel));
         if !is_excluded(rel, excludes) {
             kept += f.size;
             continue;
@@ -151,7 +162,11 @@ pub fn plan_excludes(
     });
     let mut left_out: Vec<_> = left_out.into_iter().collect();
     left_out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let mut skips = PhoneSkips::default();
+    let used = excludes.iter().filter(|r| !idle.contains(r)).cloned();
+    let mut skips = PhoneSkips {
+        used: used.collect(),
+        ..PhoneSkips::default()
+    };
     let mut room = MAX_PATTERN_BYTES;
     for ((path, inside), (_, files)) in left_out {
         let Some(mut pattern) = tar_pattern(&path) else {
@@ -269,5 +284,22 @@ mod tests {
         assert_eq!(files, ["DCIM/k.jpg"]);
         assert_eq!((stats.excluded, bytes), (2, 5));
         assert_eq!(tars[0].matches("--exclude").count(), 1, "{tars:?}");
+    }
+
+    /// Then nobody knows what a rule would have matched.
+    #[test]
+    fn every_rule_counts_as_used_when_the_phone_cannot_list_a_folder() {
+        let d = with_files(&["DCIM/a.jpg"]);
+        let top = TopFolder {
+            name: "DCIM".into(),
+            category: crate::model::category::CategoryId::Photos,
+            bytes: 5,
+        };
+        let rules = ["DCIM/a.*".to_string(), "typo".to_string()];
+        let used =
+            |d: &crate::fake_phone::FakeDevice| plan_excludes(d, &top, &rules).unwrap().1.used;
+        assert_eq!(used(&d), ["DCIM/a.*"]);
+        d.fail_next_run(1, "find: broken");
+        assert_eq!(used(&d), rules);
     }
 }
