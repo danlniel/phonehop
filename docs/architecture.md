@@ -110,7 +110,7 @@ crates/phonehop-core/src/
     device_id.rs
 
   engine/
-    job_run.rs        a running job: items, events, one retry, waiting for the phone
+    job_run.rs        a running job: items, events, retries, waiting for the phone
     selection.rs      which categories run
     backup/           run_backup, one file per category
     restore/          plan_restore and run_restore, one file per category
@@ -232,13 +232,13 @@ A job does not print. It sends **events** to an `EventSink` and returns a **repo
 |---|---|
 | `started` | The plan is ready: items and total size |
 | `item_started`, `progress`, `item_finished` | For one item |
-| `waiting` | The phone is gone, or the user must do something on it |
+| `waiting` | The phone is gone, starting or locked, or the user must do something on it |
 | `notice` | Something to know that is not an item |
 | `finished` | The report, and the backup's folder |
 
 With `--json`, each event is one line. Scripts read these lines, and `report.json` in a backup has the same report. So names and fields in `model/event.rs` and `model/report.rs` are a promise: add fields, do not rename or remove them.
 
-Every item ends as **done**, **skipped** (with a reason) or **failed** (with an error). Nothing is left out silently.
+Every item ends as **done**, **skipped** (with a reason) or **failed** (with an error), and gets one `item_finished` for it, also when the job stopped before it. Nothing is left out silently.
 
 | Exit code | Meaning |
 |---|---|
@@ -253,8 +253,9 @@ Every item ends as **done**, **skipped** (with a reason) or **failed** (with an 
 
 - There is one error type, `Error` in `error.rs`. Each message says what happened and, where possible, what to do.
 - **An error in one item does not stop the job.** The item is reported as failed, and the next one starts.
-- **Some errors end the job,** because every later item would fail too: the phone stayed away, a disk is full, the password is wrong. `Error::ends_job` lists them.
-- **A lost phone is not an error at first.** `engine/job_run.rs` waits for it, then tries the item once more from its start. No other module waits or tries again.
+- **Some errors end the job,** because every later item would fail too: the phone stayed away or locked, a disk is full, the password is wrong. `Error::ends_job` lists them.
+- **A lost phone is not an error at first.** `engine/job_run.rs` waits for it, then tries the step again from its start: `MAX_TRIES_PER_ITEM` tries in all, for a copy and for a short command (`retry`) alike. So a step must do no harm when it runs twice. No other module tries again. Only the switch to new device IDs waits by itself, because Android may be stopped then.
+- **A phone that answers is not yet a phone that can be used.** After a restart it is locked, and to adb its storage looks like an empty folder. `wait_until_usable` in `device/framework.rs` waits until Android has started, the user has unlocked the phone and, if the job needs it, root answers. Every job calls it before it begins and after each lost phone. If the phone stays locked, the job stops. If only root stays away, the items that need it fail and the rest goes on.
 - A problem that does not spoil the item is a warning in its report.
 - Never ignore an error without a comment that says why it is safe.
 

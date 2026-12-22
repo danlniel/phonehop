@@ -422,9 +422,13 @@ fn a_phone_that_stays_away_during_the_gallery_scan_stops_the_job() {
     let scan = "content call --uri content://media --method scan_volume --arg external_primary";
     target.disconnect_on(scan, 1);
     target.stay_gone();
-    let report = run_restore(confirmed(&target, &backup), &mut |_: &Event| {}).unwrap();
+    let j = confirmed(&target, &backup);
+    let journal = j.journal.clone();
+    let report = run_restore(j, &mut |_: &Event| {}).unwrap();
     assert_eq!(report.exit_code(), 1, "{report:?}");
     assert!(report.stopped.is_some());
+    // Every file is whole, so the next run has nothing to say about a cut-short restore.
+    assert_eq!(journal.pending("NEW01").unwrap(), vec![]);
     assert!(error_of(item(&report, "media-scan")).contains("restart the phone"));
     for name in ["wifi", "deviceid"] {
         assert!(matches!(
@@ -464,4 +468,22 @@ fn every_item_of_a_job_gets_one_event_at_its_end() {
             assert_eq!(said.finished.iter().collect::<Vec<_>>(), reported);
         }
     }
+}
+
+/// Nobody unlocks the phone again: there is no gallery to refresh.
+#[test]
+fn a_phone_that_stays_locked_gets_no_gallery_scan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&source_phone(), tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.cut_next_restore_after(usize::MAX); // DCIM goes through
+    target.cut_next_restore_after(600);
+    target.come_back_locked();
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 1, "{report:?}");
+    assert!(matches!(report.items[0].outcome, Outcome::Done { .. }));
+    assert!(error_of(item(&report, "files:Download")).contains("locked"));
+    assert!(report.items.iter().all(|i| i.item != "media-scan"));
+    let log = target.log();
+    assert!(log.iter().all(|c| !c.starts_with("content ")), "{log:?}");
 }

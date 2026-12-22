@@ -185,18 +185,19 @@ impl Folders {
                     }
                 }
                 Err(e) => {
-                    phone_gone |= matches!(e, Error::DeviceGone(_));
+                    phone_gone |= matches!(e, Error::DeviceGone(_) | Error::PhoneNotReady(_));
                     run.fail_with(item, category, &e, cut_short_warnings(&cut).collect());
                 }
             }
         }
+        let all_whole = !run.has_stopped() && !phone_gone && !failed_mid_stream;
         if !restored.is_empty() && !phone_gone {
             refresh_gallery(run, &restored);
         }
         // Every folder finished, or failed before sending a file: nothing is left cut short,
         // by this run or earlier ones. Otherwise the next restore of this backup replaces
         // those files.
-        if !run.has_stopped() && !phone_gone && !failed_mid_stream {
+        if all_whole {
             written.forget(&job.journal)?;
         }
         Ok(())

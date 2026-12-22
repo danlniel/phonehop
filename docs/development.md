@@ -82,6 +82,8 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 - Shared storage has one file per name, whatever its case.
 - `cmd wifi` answers in other words on Android 11.
 - From Android 13 on, `pm list packages` without `--user` is for every user.
+- A folder below `/data` answers only to root. On a phone rooted with `su`, that is a command built with `.root()`.
+- A locked phone shows an empty storage, and `ls` ends with 0.
 
 `faults.rs` is the way to test bad moments. Some examples:
 
@@ -90,7 +92,11 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 | `disconnect_next(1)` | The cable is out for the next command |
 | `disconnect_on("pm path com.a.b", 1)` | The cable is out at exactly this command |
 | `stay_gone()` | A lost phone does not come back |
+| `lose_the_answer_to("pm grant")` | The phone runs the next command that starts like this, and is lost before it can answer |
 | `come_back_locked()` | The next time it is lost, the phone restarts: files and app data are not there until `unlock()`, and adb has no root until `adb_root_again()` |
+| `starts_slowly(3)` | After that restart, Android is still starting for three looks |
+| `lock()` | The phone was restarted earlier, and nobody has unlocked it |
+| `root_ends_after(4)` | Four more commands run as root, then root is refused |
 | `cut_next_backup_after(5000)` | The next `tar -c` breaks after 5000 bytes, and the phone is lost |
 | `end_next_backup_after(5000, 0)` | The same, but nobody says so: old versions of adb end with exit code 0 |
 | `cut_next_restore_after(5000)` | The next `tar -x` breaks after 5000 bytes, in the middle of a file |
@@ -102,7 +108,7 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 | `lose_next_install_commit()` | The cable is out while an app installs |
 | `tar_miscounts_from(1024)` | 1 KiB stands for the 2 GiB that `tar` on Android 9 and 10 gets wrong, so the test needs no such file |
 
-The calls for streams queue up: call one twice to break the retry too.
+The calls for streams queue up: call one four times to break every try.
 
 `set_free_kb` in `files.rs` makes a phone nearly full. For the computer's disk, tests in the library have `SmallDisk` in `atomic_file.rs`. In `packages.rs`, `add_user(10)` adds a second user, `add_private_user(150)` one that adb may not ask about, and `FakeApp` has `for_users` and `sharing_user`.
 
