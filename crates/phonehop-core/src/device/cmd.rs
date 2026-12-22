@@ -1,14 +1,5 @@
 use crate::device::quote::sh_quote;
-
-/// How root commands are run on a phone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum RootMode {
-    None,
-    /// adbd itself runs as root (emulators, `adb root` on userdebug builds).
-    Adbd,
-    /// A root manager's `su -c` (Magisk, KernelSU, APatch).
-    Su,
-}
+use crate::model::phone::RootMode;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cmd {
@@ -76,7 +67,8 @@ impl Cmd {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cmd, RootMode};
+    use super::Cmd;
+    use crate::model::phone::RootMode;
 
     #[test]
     fn renders_quoted_argv() {

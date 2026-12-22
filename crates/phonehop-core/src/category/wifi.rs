@@ -289,10 +289,10 @@ pub fn restore(dev: &dyn Device, networks: &[Network]) -> Result<WifiRestoreStat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::cmd::RootMode;
     use crate::fake_phone::FakeDevice;
     use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSpec};
-    use crate::model::capability::CategoryId;
+    use crate::model::category::CategoryId;
+    use crate::model::phone::RootMode;
 
     fn api37(name: &str) -> String {
         let p = Path::new(env!("CARGO_MANIFEST_DIR"))

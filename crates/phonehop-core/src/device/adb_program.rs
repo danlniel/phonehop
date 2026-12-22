@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
+use crate::state_dir::state_dir;
 use crate::{Error, Result};
 
 pub const PLATFORM_TOOLS_VERSION: &str = "37.0.4";
@@ -39,34 +40,6 @@ pub fn pinned_for_host() -> Option<Pinned<'static>> {
 
 pub fn adb_file_name() -> &'static str {
     if cfg!(windows) { "adb.exe" } else { "adb" }
-}
-
-pub fn state_dir() -> PathBuf {
-    let env = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    if let Some(p) = env("PHONEHOP_STATE_DIR") {
-        return p;
-    }
-    if cfg!(windows) {
-        if let Some(p) = env("LOCALAPPDATA") {
-            return p.join("phonehop");
-        }
-    } else if cfg!(target_os = "macos") {
-        if let Some(h) = env("HOME") {
-            return h.join("Library/Application Support/phonehop");
-        }
-    } else {
-        if let Some(x) = env("XDG_STATE_HOME") {
-            return x.join("phonehop");
-        }
-        if let Some(h) = env("HOME") {
-            return h.join(".local/state/phonehop");
-        }
-    }
-    PathBuf::from(".phonehop")
 }
 
 pub fn locate(

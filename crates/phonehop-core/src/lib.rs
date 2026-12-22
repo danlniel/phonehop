@@ -1,6 +1,7 @@
 //! phonehop core: device access, capability model, backup format, engine.
 
 pub mod category;
+pub mod counting_reader;
 pub mod device;
 pub mod engine;
 pub mod error;
@@ -9,6 +10,7 @@ pub mod fake_phone;
 pub mod format;
 pub mod journal;
 pub mod model;
+pub mod state_dir;
 pub mod time;
 pub mod xml;
 

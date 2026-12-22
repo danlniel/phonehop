@@ -12,5 +12,4 @@ pub use crypto::Password;
 pub use header::Header;
 pub use manifest::{
     AppRecord, BackupOptions, CategoryRecord, Manifest, PartInfo, SeriesKind, app_key,
-    valid_package,
 };

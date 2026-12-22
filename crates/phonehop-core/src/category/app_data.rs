@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::Path;
 
-use crate::category::shared_storage::Counting;
+use crate::counting_reader::Counting;
 use crate::device::cmd::Cmd;
 use crate::device::parse::{parse_df_available_kb, parse_du_k, parse_ls};
 use crate::device::{CmdOutput, Device, STORAGE_ROOT, SinkStream};
@@ -627,11 +627,11 @@ pub fn restore_data(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::cmd::RootMode;
     use crate::fake_phone::{FakeApp, FakeDevice};
     use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSpec};
     use crate::journal::Journal;
-    use crate::model::capability::CategoryId;
+    use crate::model::category::CategoryId;
+    use crate::model::phone::RootMode;
 
     const P: &str = "com.example.chat";
 

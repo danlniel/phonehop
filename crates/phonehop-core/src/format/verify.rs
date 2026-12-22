@@ -4,8 +4,8 @@ use super::backup_dir::BackupDir;
 use super::manifest::{Manifest, PartInfo};
 use super::part::{open_part, part_file, sha256_file, verify_checksum};
 use super::safe_path::safe_rel_path;
-use crate::engine::{ItemReport, Outcome, Report};
-use crate::model::capability::CategoryId;
+use crate::model::category::CategoryId;
+use crate::model::report::{ItemReport, Outcome, Report};
 use crate::{Error, Result};
 
 /// A category with chosen items that are not in the backup.
@@ -204,12 +204,11 @@ pub fn verify(dir: &BackupDir) -> Result<VerifyReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::DeviceInfo;
-    use crate::device::cmd::RootMode;
     use crate::format::Password;
     use crate::format::manifest::{BackupOptions, Manifest};
     use crate::format::part::{DEFAULT_SPLIT_BYTES, EntryKind, EntryMeta, PartSeriesWriter};
-    use crate::model::capability::CategoryId;
+    use crate::model::category::CategoryId;
+    use crate::model::phone::{DeviceInfo, RootMode};
 
     fn item(name: &str, outcome: Outcome) -> ItemReport {
         ItemReport {

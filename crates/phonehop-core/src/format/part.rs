@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use super::crypto::{Password, decrypt_reader, encrypt_writer};
 use super::manifest::PartInfo;
-use crate::model::capability::CategoryId;
+use crate::model::category::CategoryId;
 use crate::{Error, Result};
 
 pub const DEFAULT_SPLIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -402,7 +402,7 @@ pub fn open_part(
 mod tests {
     use super::*;
     use crate::format::crypto::Password;
-    use crate::model::capability::CategoryId;
+    use crate::model::category::CategoryId;
 
     fn spec(root: &Path, split: u64, pw: Option<&str>) -> PartSpec {
         PartSpec {

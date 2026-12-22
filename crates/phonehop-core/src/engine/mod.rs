@@ -4,28 +4,31 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-
-use crate::category::apps::InstallStep;
 use crate::category::shared_storage::{self, Conflict, PhoneSkips, TopEntry};
 use crate::device::cmd::Cmd;
 use crate::device::parse::parse_df_available_kb;
-use crate::device::{Device, DeviceInfo, STORAGE_ROOT};
+use crate::device::{Device, STORAGE_ROOT};
 use crate::format::header::FORMAT_VERSION;
-use crate::format::manifest::{
-    AppRecord, BackupOptions, CategoryRecord, Manifest, SeriesKind, valid_package,
-};
+use crate::format::manifest::{AppRecord, BackupOptions, CategoryRecord, Manifest, SeriesKind};
 use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSeriesWriter};
 use crate::format::{BackupDir, PartInfo, Password};
 use crate::journal::{self, Change, Journal, RestoreLog};
 use crate::model::capability::{
-    Availability, CategoryId, CategoryState, Reason, backup_states, restore_states,
+    Availability, CategoryState, Reason, backup_states, restore_states,
 };
+use crate::model::category::CategoryId;
+use crate::model::event::InstallStep;
+use crate::model::package_name::valid_package;
+use crate::model::phone::DeviceInfo;
+use crate::model::report::{failed, not_reached};
 use crate::time::{now_secs, utc_iso};
 use crate::{Error, Result};
 
 mod apps;
 mod system;
+
+pub use crate::model::event::{Event, EventSink};
+pub use crate::model::report::{ItemReport, Outcome, Report};
 
 pub const RECONNECT_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -36,105 +39,6 @@ pub const PROGRESS_STEP: u64 = 1024 * 1024;
 /// Space a restore leaves free on the phone: Android slows down and apps fail when storage
 /// is nearly full, and folders and file system overhead are not counted per file.
 pub const RESTORE_RESERVE_BYTES: u64 = 100 * 1024 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum Outcome {
-    Done { detail: String },
-    Skipped { reason: String },
-    Failed { error: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ItemReport {
-    pub item: String,
-    pub category: CategoryId,
-    #[serde(flatten)]
-    pub outcome: Outcome,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Report {
-    pub job: String,
-    pub device: String,
-    pub started_at: String,
-    pub finished_at: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stopped: Option<String>,
-    pub items: Vec<ItemReport>,
-}
-
-impl Report {
-    /// Chosen items that were not done: failed, or not reached before the job stopped. Items
-    /// skipped on purpose (locked, left out by a rule) are not among them.
-    pub fn not_done(&self) -> impl Iterator<Item = &ItemReport> {
-        self.items.iter().filter(|i| match &i.outcome {
-            Outcome::Failed { .. } => true,
-            Outcome::Skipped { reason } => reason == NOT_REACHED,
-            Outcome::Done { .. } => false,
-        })
-    }
-
-    pub fn exit_code(&self) -> i32 {
-        if self.stopped.is_some() {
-            1
-        } else if self
-            .items
-            .iter()
-            .any(|i| matches!(i.outcome, Outcome::Failed { .. }))
-        {
-            2
-        } else {
-            0
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum Event {
-    Started {
-        job: String,
-        device: String,
-        items: Vec<String>,
-        total_bytes: u64,
-    },
-    ItemStarted {
-        item: String,
-        bytes_total: u64,
-    },
-    Progress {
-        item: String,
-        bytes_done: u64,
-        bytes_total: u64,
-    },
-    Waiting {
-        reason: String,
-    },
-    /// Something the user should know that is not an item, e.g. an undone earlier change.
-    Notice {
-        message: String,
-    },
-    ItemFinished {
-        report: ItemReport,
-    },
-    Finished {
-        report: Report,
-        backup: Option<String>,
-    },
-}
-
-pub trait EventSink {
-    fn emit(&mut self, e: &Event);
-}
-
-impl<F: FnMut(&Event)> EventSink for F {
-    fn emit(&mut self, e: &Event) {
-        self(e)
-    }
-}
 
 pub fn disk_free(path: &Path) -> Result<u64> {
     Ok(fs4::available_space(path)?)
@@ -153,17 +57,6 @@ pub(crate) fn mb(bytes: u64) -> String {
 
 pub(crate) fn device_label(info: &DeviceInfo) -> String {
     format!("{} ({})", info.display_name(), info.serial)
-}
-
-pub(crate) fn failed(item: &str, category: CategoryId, e: &Error) -> ItemReport {
-    ItemReport {
-        item: item.into(),
-        category,
-        outcome: Outcome::Failed {
-            error: e.to_string(),
-        },
-        warnings: vec![],
-    }
 }
 
 fn count_files(n: u64) -> String {
@@ -194,21 +87,6 @@ fn failed_with_cut(
     let mut r = failed(item, category, e);
     r.warnings.extend(cut_short(cut));
     r
-}
-
-/// Why an item a stopped job never got to was skipped. `verify` finds those items by this
-/// text (0.1.0 and 0.2.0 wrote the same), so it must not change.
-pub(crate) const NOT_REACHED: &str = "the job stopped before this item";
-
-pub(crate) fn not_reached(item: &str, category: CategoryId) -> ItemReport {
-    ItemReport {
-        item: item.into(),
-        category,
-        outcome: Outcome::Skipped {
-            reason: NOT_REACHED.into(),
-        },
-        warnings: vec![],
-    }
 }
 
 /// Requested categories split into runnable ones and skipped items (with reasons).
@@ -1279,8 +1157,14 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::category::apps::PLAY_PROTECT_KEY;
+    use crate::category::device_id::SSAID_PATH;
+    use crate::category::shared_storage::Conflict;
+    use crate::category::wifi::STORE_NEW;
     use crate::device::STORAGE_ROOT as R;
-    use crate::fake_phone::FakeDevice;
+    use crate::fake_phone::{FakeApp, FakeDevice};
+    use crate::format::{BackupDir, Password};
+    use crate::model::phone::RootMode;
 
     pub(crate) fn source_phone() -> FakeDevice {
         let d = FakeDevice::android(34);
@@ -1469,37 +1353,6 @@ mod tests {
             Outcome::Skipped { .. }
         ));
     }
-
-    #[test]
-    fn exit_codes() {
-        let item = |o: Outcome| ItemReport {
-            item: "x".into(),
-            category: CategoryId::Photos,
-            outcome: o,
-            warnings: vec![],
-        };
-        let mut r = Report {
-            job: "backup".into(),
-            device: "d".into(),
-            started_at: "a".into(),
-            finished_at: "b".into(),
-            stopped: None,
-            items: vec![item(Outcome::Done { detail: "".into() })],
-        };
-        assert_eq!(r.exit_code(), 0);
-        r.items.push(item(Outcome::Failed { error: "e".into() }));
-        assert_eq!(r.exit_code(), 2);
-        r.stopped = Some("gone".into());
-        assert_eq!(r.exit_code(), 1);
-        let json = serde_json::to_string(&r.items[1]).unwrap();
-        assert_eq!(
-            json,
-            r#"{"item":"x","category":"photos","outcome":"failed","error":"e"}"#
-        );
-    }
-
-    use crate::category::shared_storage::Conflict;
-    use crate::format::Password;
 
     fn backup_of(dev: &FakeDevice, dest: &Path, pw: Option<&str>) -> PathBuf {
         let mut j = job(dev, dest);
@@ -1983,11 +1836,6 @@ mod tests {
         );
     }
 
-    use crate::category::{device_id::SSAID_PATH, wifi::STORE_NEW};
-    use crate::device::cmd::RootMode;
-    use crate::fake_phone::FakeApp;
-    use crate::format::BackupDir;
-
     const CHAT: &str = "com.example.chat";
     const CAMERA: &str = "android.permission.CAMERA";
     const WIFI_XML: &str = "<WifiConfigStoreData><NetworkList><Network><WifiConfiguration><string name=\"ConfigKey\">&quot;Home&quot;WPA_PSK</string><string name=\"SSID\">&quot;Home&quot;</string><string name=\"PreSharedKey\">&quot;homepass1&quot;</string></WifiConfiguration></Network></NetworkList></WifiConfigStoreData>";
@@ -2159,8 +2007,6 @@ mod tests {
         .unwrap();
         assert_eq!((report.exit_code(), waited), (0, 1), "{report:?}");
     }
-
-    use crate::category::apps::PLAY_PROTECT_KEY;
 
     fn full_backup(dir: &Path) -> PathBuf {
         let dev = app_phone();

@@ -3,9 +3,8 @@ use std::collections::BTreeMap;
 use phonehop_core::Result;
 use phonehop_core::category::{app_data, apps, shared_storage};
 use phonehop_core::journal::{self, Journal};
-use phonehop_core::model::capability::{
-    Availability, CategoryId, CategoryState, Reason, backup_states,
-};
+use phonehop_core::model::capability::{Availability, CategoryState, Reason, backup_states};
+use phonehop_core::model::category::CategoryId;
 
 use crate::cli::Cli;
 use crate::connect::{finish_phone, open_phone};

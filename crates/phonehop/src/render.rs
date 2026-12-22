@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 
 use phonehop_core::Error;
 use phonehop_core::engine::{Event, EventSink, ItemReport, Outcome, Report};
-use phonehop_core::model::capability::{Availability, CategoryId, CategoryState};
+use phonehop_core::model::capability::{Availability, CategoryState};
+use phonehop_core::model::category::CategoryId;
 
 pub fn human_bytes(n: u64) -> String {
     const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -262,7 +263,7 @@ mod tests {
     #[test]
     fn app_items_are_grouped_in_the_final_summary() {
         use phonehop_core::engine::ItemReport;
-        use phonehop_core::model::capability::CategoryId;
+        use phonehop_core::model::category::CategoryId;
         let it = |item: &str, category, outcome| ItemReport {
             item: item.into(),
             category,

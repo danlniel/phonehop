@@ -1,9 +1,9 @@
 use std::io::IsTerminal;
 
-use phonehop_core::device::Device;
 use phonehop_core::device::adb::{Adb, AdbDevice};
-use phonehop_core::device::adb_program;
 use phonehop_core::device::parse::ListedDevice;
+use phonehop_core::device::{Device, adb_program};
+use phonehop_core::state_dir::state_dir;
 use phonehop_core::{Error, Result};
 
 use crate::cli::Cli;
@@ -33,8 +33,8 @@ impl Phone {
 
 #[cfg(feature = "fake")]
 fn fake_phone() -> Option<Phone> {
-    use phonehop_core::device::cmd::RootMode;
     use phonehop_core::fake_phone::{FakeApp, FakeDevice};
+    use phonehop_core::model::phone::RootMode;
     let dir = std::env::var_os("PHONEHOP_FAKE_DEVICE")?;
     let sdk = std::env::var("PHONEHOP_FAKE_SDK")
         .ok()
@@ -72,7 +72,7 @@ fn adb(cli: &Cli) -> Result<Adb> {
         eprint!(
             "adb was not found. Download Google's platform-tools {} (about 15 MB) into {}? [Y/n] ",
             adb_program::PLATFORM_TOOLS_VERSION,
-            adb_program::state_dir().display()
+            state_dir().display()
         );
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
@@ -80,7 +80,7 @@ fn adb(cli: &Cli) -> Result<Adb> {
             return Err(Error::AdbNotFound);
         }
     }
-    let path = adb_program::install(&adb_program::state_dir(), &pinned, &adb_program::http_fetch)?;
+    let path = adb_program::install(&state_dir(), &pinned, &adb_program::http_fetch)?;
     Ok(Adb::new(path))
 }
 

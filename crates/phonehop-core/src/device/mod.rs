@@ -1,9 +1,8 @@
 use std::io::{Read, Write};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-
-use crate::device::cmd::{Cmd, RootMode};
+use crate::device::cmd::Cmd;
+use crate::model::phone::DeviceInfo;
 use crate::{Error, Result};
 
 pub mod adb;
@@ -13,26 +12,6 @@ pub mod parse;
 pub mod quote;
 
 pub const STORAGE_ROOT: &str = "/storage/emulated/0";
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeviceInfo {
-    pub serial: String,
-    pub model: String,
-    pub manufacturer: String,
-    pub android_release: String,
-    pub sdk: u32,
-    pub abi: String,
-    pub root: RootMode,
-}
-
-impl DeviceInfo {
-    pub fn rooted(&self) -> bool {
-        self.root != RootMode::None
-    }
-    pub fn display_name(&self) -> String {
-        format!("{} {}", self.manufacturer, self.model)
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CmdOutput {

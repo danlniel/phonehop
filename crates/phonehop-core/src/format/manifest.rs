@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-use crate::device::DeviceInfo;
-use crate::model::capability::{BackupFacts, CategoryId, Reason};
+use crate::model::capability::{BackupFacts, Reason};
+use crate::model::category::CategoryId;
+use crate::model::package_name::valid_package;
+use crate::model::phone::DeviceInfo;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -138,7 +140,7 @@ impl SeriesKind {
     /// phonehop knows).
     pub fn allows(&self, c: CategoryId) -> bool {
         match self {
-            SeriesKind::Media { top } => crate::category::shared_storage::classify(top) == Some(c),
+            SeriesKind::Media { top } => crate::model::category::classify(top) == Some(c),
             SeriesKind::AppApk { .. } => c == CategoryId::Apps,
             SeriesKind::AppData { .. } => c == CategoryId::AppData,
             SeriesKind::Wifi => c == CategoryId::Wifi,
@@ -157,18 +159,6 @@ impl SeriesKind {
             SeriesKind::Unknown => String::new(),
         }
     }
-}
-
-/// An Android package name: dot-separated segments, each a letter then letters, digits or `_`.
-pub fn valid_package(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 255
-        && s.contains('.')
-        && s.split('.').all(|seg| {
-            let mut c = seg.chars();
-            matches!(c.next(), Some(ch) if ch.is_ascii_alphabetic())
-                && c.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-        })
 }
 
 fn valid_key(k: &str) -> bool {
@@ -251,8 +241,8 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::cmd::RootMode;
     use crate::format::header::Header;
+    use crate::model::phone::RootMode;
 
     pub(crate) fn sample() -> Manifest {
         Manifest {
@@ -403,9 +393,9 @@ mod tests {
     /// a 1b manifest, so 0.1.0 can restore the media of a 1b backup.
     #[allow(dead_code)]
     mod v010 {
-        use crate::device::DeviceInfo;
         use crate::format::manifest::{BackupOptions, PartInfo};
-        use crate::model::capability::CategoryId;
+        use crate::model::category::CategoryId;
+        use crate::model::phone::DeviceInfo;
         use serde::Deserialize;
 
         #[derive(Debug, Deserialize)]

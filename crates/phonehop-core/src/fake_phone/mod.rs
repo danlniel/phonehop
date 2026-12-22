@@ -5,8 +5,9 @@ use std::io::{Cursor, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::device::cmd::{Cmd, RootMode};
-use crate::device::{CmdOutput, Device, DeviceInfo, STORAGE_ROOT, SinkStream, SourceStream};
+use crate::device::cmd::Cmd;
+use crate::device::{CmdOutput, Device, STORAGE_ROOT, SinkStream, SourceStream};
+use crate::model::phone::{DeviceInfo, RootMode};
 use crate::{Error, Result};
 
 mod apps;
@@ -732,7 +733,8 @@ impl SinkStream for FakeSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::cmd::{Cmd, RootMode};
+    use crate::device::cmd::Cmd;
+    use crate::model::phone::RootMode;
     use std::io::{Read, Write};
 
     const R: &str = "/storage/emulated/0";

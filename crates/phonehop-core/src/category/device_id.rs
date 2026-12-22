@@ -13,8 +13,9 @@ use crate::device::Device;
 use crate::device::cmd::Cmd;
 use crate::format::crypto::Hidden;
 use crate::format::part::{PartSeriesWriter, append_json_entry, read_json_entry};
-use crate::format::{PartInfo, Password, valid_package};
+use crate::format::{PartInfo, Password};
 use crate::journal::{Change, Journal};
+use crate::model::package_name::valid_package;
 use crate::xml::{self, Element, Node};
 use crate::{Error, Result};
 
@@ -280,10 +281,10 @@ pub fn restore(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::cmd::RootMode;
     use crate::fake_phone::{FakeApp, FakeDevice};
     use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSpec};
-    use crate::model::capability::CategoryId;
+    use crate::model::category::CategoryId;
+    use crate::model::phone::RootMode;
 
     const E2E: &str = "org.phonehop.e2e";
     const GMS: &str = "com.google.android.gms";

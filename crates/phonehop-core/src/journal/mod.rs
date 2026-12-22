@@ -74,7 +74,7 @@ impl Journal {
 
     /// The journal in phonehop's per-user state folder.
     pub fn in_state_dir() -> Self {
-        Journal::new(crate::device::adb_program::state_dir())
+        Journal::new(crate::state_dir::state_dir())
     }
 
     pub fn dir(&self) -> &Path {
@@ -456,8 +456,8 @@ pub fn recover_unless_busy(dev: &dyn Device, journal: &Journal) -> Result<Vec<St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::cmd::RootMode;
     use crate::fake_phone::FakeDevice;
+    use crate::model::phone::RootMode;
 
     const KEY: &str = "verifier_verify_adb_installs";
 

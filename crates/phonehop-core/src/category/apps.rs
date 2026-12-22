@@ -1,22 +1,24 @@
 //! Apps (spec §8.6): listing, APK backup, install sessions, Play Protect pause.
 
-/// `pm path` for many packages in one adb call; packages are the positional arguments.
-pub const APK_PATHS_SCRIPT: &str = "for p in \"$@\"; do echo \"@pkg $p\"; pm path \"$p\"; done";
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use crate::category::shared_storage::Counting;
+use crate::counting_reader::Counting;
 use crate::device::cmd::Cmd;
 use crate::device::parse::{FileStat, parse_stat_listing};
 use crate::device::{CmdOutput, Device};
 use crate::format::part::{EntryKind, EntryMeta, PartSeriesWriter, open_part, verify_checksum};
-use crate::format::{AppRecord, PartInfo, Password, valid_package};
+use crate::format::{AppRecord, PartInfo, Password};
 use crate::journal::{Change, Journal, get_setting, put_setting, undo_now};
+use crate::model::event::InstallStep;
+use crate::model::package_name::valid_package;
 use crate::{Error, Result};
+
+/// `pm path` for many packages in one adb call; packages are the positional arguments.
+pub const APK_PATHS_SCRIPT: &str = "for p in \"$@\"; do echo \"@pkg $p\"; pm path \"$p\"; done";
 
 /// Packages per `pm path` script call.
 pub const PKG_BATCH: usize = 100;
@@ -507,15 +509,6 @@ fn parse_session(text: &str) -> Option<u32> {
     s.split_once(']')?.0.trim().parse().ok()
 }
 
-/// What an install tells its caller while it runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InstallStep {
-    /// So many more bytes were sent.
-    Bytes(u64),
-    /// The phone has everything and is taking its time; the text says what to do.
-    Waiting(String),
-}
-
 /// `dev.run`, calling `on_slow` once if there is no answer after `slow_after`. It waits on.
 fn run_noticing(
     dev: &dyn Device,
@@ -712,7 +705,7 @@ mod tests {
     use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSeriesWriter, PartSpec, open_part};
     use crate::format::{AppRecord, PartInfo};
     use crate::journal::Journal;
-    use crate::model::capability::CategoryId;
+    use crate::model::category::CategoryId;
 
     const CAMERA: &str = "android.permission.CAMERA";
 

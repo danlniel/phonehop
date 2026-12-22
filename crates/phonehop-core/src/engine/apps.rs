@@ -6,14 +6,14 @@ use super::{
     BackupJob, Ctx, RestoreJob, RestorePlan, SeriesSpec, mb, with_retry, with_retry_steps,
     write_series,
 };
-use crate::Error;
-use crate::Result;
 use crate::category::apps::InstallDecision;
 use crate::category::{app_data, apps, permissions};
 use crate::device::Device;
 use crate::format::{AppRecord, BackupDir, PartInfo, app_key};
 use crate::journal::{self, Change};
-use crate::model::capability::{CategoryId, Reason, app_restore_state};
+use crate::model::capability::{Reason, app_restore_state};
+use crate::model::category::CategoryId;
+use crate::{Error, Result};
 
 /// What a backup does for apps, decided before anything is written.
 #[derive(Debug, Default)]

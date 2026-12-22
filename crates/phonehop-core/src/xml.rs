@@ -360,8 +360,8 @@ pub fn read_phone_xml(dev: &dyn Device, path: &str) -> Result<(String, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::cmd::RootMode;
     use crate::fake_phone::FakeDevice;
+    use crate::model::phone::RootMode;
 
     const WIFI: &str = "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<WifiConfigStoreData>\n<int name=\"Version\" value=\"3\" />\n<NetworkList>\n<Network>\n<WifiConfiguration>\n<string name=\"ConfigKey\">&quot;Caf&#233; &amp; Co&quot;WPA_PSK</string>\n<string name=\"PreSharedKey\">&quot;p&lt;ss&quot;</string>\n<boolean name=\"HiddenSSID\" value=\"false\" />\n</WifiConfiguration>\n</Network>\n</NetworkList>\n</WifiConfigStoreData>\n";
 

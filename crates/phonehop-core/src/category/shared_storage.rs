@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 
+use crate::counting_reader::Counting;
 use crate::device::cmd::Cmd;
 use crate::device::parse::{parse_du_k, parse_ls, parse_stat_listing};
 use crate::device::quote::sh_quote;
@@ -13,18 +14,8 @@ use crate::format::part::{
 };
 use crate::format::safe_path::{check_link_target, safe_rel_path};
 use crate::format::{PartInfo, Password};
-use crate::model::capability::CategoryId;
+use crate::model::category::{CategoryId, classify};
 use crate::{Error, Result};
-
-pub const PHOTO_DIRS: [&str; 3] = ["DCIM", "Pictures", "Movies"];
-
-pub fn classify(name: &str) -> Option<CategoryId> {
-    match name {
-        "." | ".." | "Android" => None,
-        n if PHOTO_DIRS.contains(&n) => Some(CategoryId::Photos),
-        _ => Some(CategoryId::Files),
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopEntry {
@@ -235,21 +226,6 @@ pub struct SeriesStats {
     /// Files left out by the exclude rules, on the phone or here.
     pub excluded: u64,
     pub warnings: Vec<String>,
-}
-
-pub(crate) struct Counting<'a, R: Read> {
-    pub(crate) inner: R,
-    pub(crate) progress: &'a mut dyn FnMut(u64),
-}
-
-impl<R: Read> Read for Counting<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        if n > 0 {
-            (self.progress)(n as u64);
-        }
-        Ok(n)
-    }
 }
 
 fn copy_entries<R: Read>(
@@ -665,8 +641,13 @@ pub fn rescan(dev: &dyn Device, restored: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::fake_phone::FakeDevice;
-    use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSpec, open_part};
+    use crate::format::PartInfo;
+    use crate::format::part::{
+        DEFAULT_SPLIT_BYTES, PartSeriesWriter as Writer, PartSpec, open_part,
+    };
+    use std::collections::HashMap;
     use std::io::Read;
+    use std::path::Path;
 
     const R: &str = STORAGE_ROOT;
 
@@ -683,15 +664,6 @@ mod tests {
         d.put_file(&format!("{R}/notes.txt"), b"n", 1);
         d.put_file(&format!("{R}/Android/data/com.x/f"), b"f", 1);
         d
-    }
-
-    #[test]
-    fn classify_top_level() {
-        assert_eq!(classify("DCIM"), Some(CategoryId::Photos));
-        assert_eq!(classify("Movies"), Some(CategoryId::Photos));
-        assert_eq!(classify("Download"), Some(CategoryId::Files));
-        assert_eq!(classify("Android"), None);
-        assert_eq!(classify(".."), None);
     }
 
     #[test]
@@ -1006,11 +978,6 @@ mod tests {
         ));
         w.abort();
     }
-
-    use crate::format::PartInfo;
-    use crate::format::part::PartSeriesWriter as Writer;
-    use std::collections::HashMap;
-    use std::path::Path;
 
     fn backup_of(dev: &FakeDevice, root: &Path, name: &str) -> Vec<PartInfo> {
         let spec = PartSpec {

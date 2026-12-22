@@ -9,7 +9,7 @@ use super::{
 use crate::category::{device_id, wifi};
 use crate::format::{BackupDir, PartInfo};
 use crate::journal::Change;
-use crate::model::capability::CategoryId;
+use crate::model::category::CategoryId;
 
 pub(crate) fn item_names(selected: &[CategoryId]) -> Vec<String> {
     [CategoryId::Wifi, CategoryId::DeviceId]
