@@ -6,12 +6,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::capability::{
-    Availability, CategoryId, CategoryState, Reason, backup_states, restore_states,
-};
 use crate::category::apps::InstallStep;
-use crate::category::media::{self, Conflict, PhoneSkips, TopEntry};
-use crate::cmd::Cmd;
+use crate::category::shared_storage::{self, Conflict, PhoneSkips, TopEntry};
+use crate::device::cmd::Cmd;
 use crate::device::parse::parse_df_available_kb;
 use crate::device::{Device, DeviceInfo, STORAGE_ROOT};
 use crate::format::header::FORMAT_VERSION;
@@ -21,6 +18,9 @@ use crate::format::manifest::{
 use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSeriesWriter};
 use crate::format::{BackupDir, PartInfo, Password};
 use crate::journal::{self, Change, Journal, RestoreLog};
+use crate::model::capability::{
+    Availability, CategoryId, CategoryState, Reason, backup_states, restore_states,
+};
 use crate::time::{now_secs, utc_iso};
 use crate::{Error, Result};
 
@@ -510,11 +510,11 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
         .any(|c| matches!(c, CategoryId::Photos | CategoryId::Files));
     let mut tops: Vec<(TopEntry, PhoneSkips)> = Vec::new();
     if wants_media {
-        for mut top in media::scan(dev)? {
+        for mut top in shared_storage::scan(dev)? {
             if !selected.contains(&top.category) {
                 continue;
             }
-            if media::excludes_all_below(&top.name, &job.excludes) {
+            if shared_storage::excludes_all_below(&top.name, &job.excludes) {
                 items.push(ItemReport {
                     item: item_name(&top),
                     category: top.category,
@@ -525,7 +525,7 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
                 });
                 continue;
             }
-            let (bytes, skips) = media::plan_excludes(dev, &top, &job.excludes)?;
+            let (bytes, skips) = shared_storage::plan_excludes(dev, &top, &job.excludes)?;
             top.bytes = bytes;
             tops.push((top, skips));
         }
@@ -581,8 +581,13 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
                 job.split_bytes,
             ));
             let (mut done, mut shown) = (0u64, 0u64);
-            let result =
-                media::backup_series(dev, top, &mut writer, &job.excludes, skips, &mut |n| {
+            let result = shared_storage::backup_series(
+                dev,
+                top,
+                &mut writer,
+                &job.excludes,
+                skips,
+                &mut |n| {
                     done += n;
                     if done - shown >= PROGRESS_STEP {
                         shown = done;
@@ -592,7 +597,8 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
                             bytes_total: top.bytes,
                         });
                     }
-                });
+                },
+            );
             if done > shown {
                 sink.emit(&Event::Progress {
                     item: item.clone(),
@@ -727,7 +733,7 @@ pub struct RestoreJob<'a> {
     /// How long the framework may take to come back after a device ID restore.
     pub framework_timeout: Duration,
     /// How long the phone settles before a device ID restore stops its framework, so the
-    /// installs and grants just made are on disk (`deviceid::SETTLE_BEFORE_STOP`).
+    /// installs and grants just made are on disk (`device_id::SETTLE_BEFORE_STOP`).
     pub framework_settle: Duration,
     /// How long the phone may take to finish an install before the user is told to look at
     /// it (`apps::INSTALL_NOTICE_AFTER`).
@@ -749,8 +755,8 @@ impl<'a> RestoreJob<'a> {
             pause_play_protect: false,
             confirm_app_data: false,
             confirm_device_id: false,
-            framework_timeout: crate::category::deviceid::FRAMEWORK_TIMEOUT,
-            framework_settle: crate::category::deviceid::SETTLE_BEFORE_STOP,
+            framework_timeout: crate::category::device_id::FRAMEWORK_TIMEOUT,
+            framework_settle: crate::category::device_id::SETTLE_BEFORE_STOP,
             install_notice_after: crate::category::apps::INSTALL_NOTICE_AFTER,
         }
     }
@@ -979,7 +985,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     let existing = if series.is_empty() {
         HashMap::new()
     } else {
-        media::existing_files(dev, &tops)?
+        shared_storage::existing_files(dev, &tops)?
     };
     let df = Cmd::new("df").args(["-k", STORAGE_ROOT]);
     let free = parse_df_available_kb(&dev.run(&df)?.check(&df)?.text())? * 1024;
@@ -1098,14 +1104,14 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         let mut charged = 0u64;
         let report = loop {
             let (mut done, mut shown) = (0u64, 0u64);
-            let rules = media::RestoreRules {
+            let rules = shared_storage::RestoreRules {
                 existing: &existing,
                 conflict: job.conflict,
                 budget,
                 replace: &replace,
             };
-            let mut s = media::RestoreStats::default();
-            let result = media::restore_series(
+            let mut s = shared_storage::RestoreStats::default();
+            let result = shared_storage::restore_series(
                 dev,
                 dir.root(),
                 parts,
@@ -1215,7 +1221,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     }
 
     if !restored_all.is_empty() && !phone_gone {
-        let outcome = match media::rescan(dev, &restored_all) {
+        let outcome = match shared_storage::rescan(dev, &restored_all) {
             Ok(()) => Outcome::Done {
                 detail: "gallery and file apps will show the restored files".into(),
             },
@@ -1274,7 +1280,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
 mod tests {
     use super::*;
     use crate::device::STORAGE_ROOT as R;
-    use crate::device::fake::FakeDevice;
+    use crate::fake_phone::FakeDevice;
 
     pub(crate) fn source_phone() -> FakeDevice {
         let d = FakeDevice::android(34);
@@ -1492,7 +1498,7 @@ mod tests {
         );
     }
 
-    use crate::category::media::Conflict;
+    use crate::category::shared_storage::Conflict;
     use crate::format::Password;
 
     fn backup_of(dev: &FakeDevice, dest: &Path, pw: Option<&str>) -> PathBuf {
@@ -1977,9 +1983,9 @@ mod tests {
         );
     }
 
-    use crate::category::{deviceid::SSAID_PATH, wifi::STORE_NEW};
-    use crate::cmd::RootMode;
-    use crate::device::fake::FakeApp;
+    use crate::category::{device_id::SSAID_PATH, wifi::STORE_NEW};
+    use crate::device::cmd::RootMode;
+    use crate::fake_phone::FakeApp;
     use crate::format::BackupDir;
 
     const CHAT: &str = "com.example.chat";

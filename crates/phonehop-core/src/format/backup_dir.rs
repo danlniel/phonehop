@@ -9,8 +9,8 @@ use super::crypto::{Password, decrypt_reader, encrypt_writer};
 use super::header::Header;
 use super::manifest::PartInfo;
 use super::part::PartSpec;
-use crate::capability::CategoryId;
 use crate::device::DeviceInfo;
+use crate::model::capability::CategoryId;
 use crate::time::utc_stamp;
 use crate::{Error, Result};
 
@@ -230,7 +230,7 @@ impl BackupDir {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::RootMode;
+    use crate::device::cmd::RootMode;
 
     pub(crate) fn info() -> DeviceInfo {
         DeviceInfo {

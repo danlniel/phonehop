@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use super::crypto::{Password, decrypt_reader, encrypt_writer};
 use super::manifest::PartInfo;
-use crate::capability::CategoryId;
+use crate::model::capability::CategoryId;
 use crate::{Error, Result};
 
 pub const DEFAULT_SPLIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -392,7 +392,7 @@ pub fn open_part(
     } else {
         Box::new(f)
     };
-    let z: Box<dyn Read> = Box::new(super::targuard::TarGuard::new(
+    let z: Box<dyn Read> = Box::new(super::tar_guard::TarGuard::new(
         zstd::stream::read::Decoder::new(plain)?,
     ));
     Ok(tar::Archive::new(z))
@@ -401,8 +401,8 @@ pub fn open_part(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capability::CategoryId;
     use crate::format::crypto::Password;
+    use crate::model::capability::CategoryId;
 
     fn spec(root: &Path, split: u64, pw: Option<&str>) -> PartSpec {
         PartSpec {
@@ -630,7 +630,7 @@ mod tests {
     #[test]
     fn a_hand_made_part_with_a_huge_header_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
-        let raw = crate::format::targuard::tests::long_name_header(10 << 20);
+        let raw = crate::format::tar_guard::tests::long_name_header(10 << 20);
         let z = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
         std::fs::write(tmp.path().join("evil.tar.zst"), &z).unwrap();
         let part = PartInfo {

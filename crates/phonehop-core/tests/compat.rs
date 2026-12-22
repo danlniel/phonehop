@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use phonehop_core::device::STORAGE_ROOT as R;
-use phonehop_core::device::fake::FakeDevice;
 use phonehop_core::engine::{BackupJob, Event, RestoreJob, run_backup, run_restore};
+use phonehop_core::fake_phone::FakeDevice;
 use phonehop_core::format::verify::verify;
 use phonehop_core::format::{BackupDir, Manifest, Password};
 

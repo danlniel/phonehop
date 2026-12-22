@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-use crate::capability::{BackupFacts, CategoryId, Reason};
 use crate::device::DeviceInfo;
+use crate::model::capability::{BackupFacts, CategoryId, Reason};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -138,7 +138,7 @@ impl SeriesKind {
     /// phonehop knows).
     pub fn allows(&self, c: CategoryId) -> bool {
         match self {
-            SeriesKind::Media { top } => crate::category::media::classify(top) == Some(c),
+            SeriesKind::Media { top } => crate::category::shared_storage::classify(top) == Some(c),
             SeriesKind::AppApk { .. } => c == CategoryId::Apps,
             SeriesKind::AppData { .. } => c == CategoryId::AppData,
             SeriesKind::Wifi => c == CategoryId::Wifi,
@@ -251,7 +251,7 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::RootMode;
+    use crate::device::cmd::RootMode;
     use crate::format::header::Header;
 
     pub(crate) fn sample() -> Manifest {
@@ -403,9 +403,9 @@ mod tests {
     /// a 1b manifest, so 0.1.0 can restore the media of a 1b backup.
     #[allow(dead_code)]
     mod v010 {
-        use crate::capability::CategoryId;
         use crate::device::DeviceInfo;
         use crate::format::manifest::{BackupOptions, PartInfo};
+        use crate::model::capability::CategoryId;
         use serde::Deserialize;
 
         #[derive(Debug, Deserialize)]

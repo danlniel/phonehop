@@ -181,7 +181,7 @@ mod with_fake_phone {
     fn inspect_and_verify_a_backup() {
         let p = phone_dir();
         let dest = tempfile::tempdir().unwrap();
-        let dev = phonehop_core::device::fake::FakeDevice::from_dir(p.path(), 34).unwrap();
+        let dev = phonehop_core::fake_phone::FakeDevice::from_dir(p.path(), 34).unwrap();
         let mut job = phonehop_core::engine::BackupJob::new(&dev, dest.path().to_path_buf());
         job.free_space = |_| Ok(u64::MAX);
         job.journal = phonehop_core::journal::Journal::new(dest.path().join(".state"));
@@ -215,7 +215,7 @@ mod with_fake_phone {
     fn make_backup(dest: &Path, password: Option<&str>, unplug: bool) -> std::path::PathBuf {
         use phonehop_core::engine::{BackupJob, Event, run_backup};
         let p = phone_dir();
-        let dev = phonehop_core::device::fake::FakeDevice::from_dir(p.path(), 34).unwrap();
+        let dev = phonehop_core::fake_phone::FakeDevice::from_dir(p.path(), 34).unwrap();
         if unplug {
             dev.disconnect_next_stream(9);
             dev.stay_gone();
@@ -346,7 +346,7 @@ mod with_fake_phone {
         use phonehop_core::engine::{BackupJob, Event, run_backup};
         let dest = tempfile::tempdir().unwrap();
         let p = phone_dir();
-        let dev = phonehop_core::device::fake::FakeDevice::from_dir(p.path(), 34).unwrap();
+        let dev = phonehop_core::fake_phone::FakeDevice::from_dir(p.path(), 34).unwrap();
         dev.set_tar_exit(1);
         let mut job = BackupJob::new(&dev, dest.path().to_path_buf());
         job.free_space = |_| Ok(u64::MAX);

@@ -1,15 +1,14 @@
 //! phonehop core: device access, capability model, backup format, engine.
 
-pub mod adbfetch;
-pub mod capability;
 pub mod category;
-pub mod cmd;
 pub mod device;
 pub mod engine;
 pub mod error;
+#[cfg(any(test, feature = "fake"))]
+pub mod fake_phone;
 pub mod format;
 pub mod journal;
-pub mod quote;
+pub mod model;
 pub mod time;
 pub mod xml;
 

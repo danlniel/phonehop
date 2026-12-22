@@ -3,13 +3,14 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::cmd::{Cmd, RootMode};
+use crate::device::cmd::{Cmd, RootMode};
 use crate::{Error, Result};
 
 pub mod adb;
-#[cfg(any(test, feature = "fake"))]
-pub mod fake;
+pub mod adb_program;
+pub mod cmd;
 pub mod parse;
+pub mod quote;
 
 pub const STORAGE_ROOT: &str = "/storage/emulated/0";
 

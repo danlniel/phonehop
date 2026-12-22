@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use super::parse::{ListedDevice, info_from_props, is_root_id, parse_devices_l, parse_getprop};
 use super::{CmdOutput, Device, DeviceInfo, SinkStream, SourceStream};
-use crate::cmd::{Cmd, RootMode};
+use crate::device::cmd::{Cmd, RootMode};
 use crate::{Error, Result};
 
 #[derive(Debug, Clone)]

@@ -1,8 +1,8 @@
 use std::io::IsTerminal;
 
-use phonehop_core::adbfetch;
 use phonehop_core::device::Device;
 use phonehop_core::device::adb::{Adb, AdbDevice};
+use phonehop_core::device::adb_program;
 use phonehop_core::device::parse::ListedDevice;
 use phonehop_core::{Error, Result};
 
@@ -18,7 +18,7 @@ No phone found. On the phone:
 pub enum Phone {
     Adb(AdbDevice),
     #[cfg(feature = "fake")]
-    Fake(phonehop_core::device::fake::FakeDevice),
+    Fake(phonehop_core::fake_phone::FakeDevice),
 }
 
 impl Phone {
@@ -33,8 +33,8 @@ impl Phone {
 
 #[cfg(feature = "fake")]
 fn fake_phone() -> Option<Phone> {
-    use phonehop_core::cmd::RootMode;
-    use phonehop_core::device::fake::{FakeApp, FakeDevice};
+    use phonehop_core::device::cmd::RootMode;
+    use phonehop_core::fake_phone::{FakeApp, FakeDevice};
     let dir = std::env::var_os("PHONEHOP_FAKE_DEVICE")?;
     let sdk = std::env::var("PHONEHOP_FAKE_SDK")
         .ok()
@@ -60,10 +60,10 @@ fn fake_phone() -> Option<Phone> {
 }
 
 fn adb(cli: &Cli) -> Result<Adb> {
-    if let Some(p) = adbfetch::locate_from_env(cli.adb.as_deref())? {
+    if let Some(p) = adb_program::locate_from_env(cli.adb.as_deref())? {
         return Ok(Adb::new(p));
     }
-    let pinned = adbfetch::pinned_for_host().ok_or(Error::AdbNotFound)?;
+    let pinned = adb_program::pinned_for_host().ok_or(Error::AdbNotFound)?;
     let ask = !cli.download_adb && std::io::stdin().is_terminal();
     if !cli.download_adb && !ask {
         return Err(Error::AdbNotFound);
@@ -71,8 +71,8 @@ fn adb(cli: &Cli) -> Result<Adb> {
     if ask {
         eprint!(
             "adb was not found. Download Google's platform-tools {} (about 15 MB) into {}? [Y/n] ",
-            adbfetch::PLATFORM_TOOLS_VERSION,
-            adbfetch::state_dir().display()
+            adb_program::PLATFORM_TOOLS_VERSION,
+            adb_program::state_dir().display()
         );
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
@@ -80,7 +80,7 @@ fn adb(cli: &Cli) -> Result<Adb> {
             return Err(Error::AdbNotFound);
         }
     }
-    let path = adbfetch::install(&adbfetch::state_dir(), &pinned, &adbfetch::http_fetch)?;
+    let path = adb_program::install(&adb_program::state_dir(), &pinned, &adb_program::http_fetch)?;
     Ok(Adb::new(path))
 }
 

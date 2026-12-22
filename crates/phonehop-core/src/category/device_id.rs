@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::category::apps;
-use crate::cmd::Cmd;
 use crate::device::Device;
+use crate::device::cmd::Cmd;
 use crate::format::crypto::Hidden;
 use crate::format::part::{PartSeriesWriter, append_json_entry, read_json_entry};
 use crate::format::{PartInfo, Password, valid_package};
@@ -280,10 +280,10 @@ pub fn restore(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capability::CategoryId;
-    use crate::cmd::RootMode;
-    use crate::device::fake::{FakeApp, FakeDevice};
+    use crate::device::cmd::RootMode;
+    use crate::fake_phone::{FakeApp, FakeDevice};
     use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSpec};
+    use crate::model::capability::CategoryId;
 
     const E2E: &str = "org.phonehop.e2e";
     const GMS: &str = "com.google.android.gms";

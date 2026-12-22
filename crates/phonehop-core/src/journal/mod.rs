@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::category::deviceid;
-use crate::cmd::Cmd;
+use crate::category::device_id;
 use crate::device::Device;
+use crate::device::cmd::Cmd;
 use crate::time::{now_secs, utc_iso};
 use crate::{Error, Result};
 
@@ -74,7 +74,7 @@ impl Journal {
 
     /// The journal in phonehop's per-user state folder.
     pub fn in_state_dir() -> Self {
-        Journal::new(crate::adbfetch::state_dir())
+        Journal::new(crate::device::adb_program::state_dir())
     }
 
     pub fn dir(&self) -> &Path {
@@ -421,7 +421,7 @@ pub fn recover(dev: &dyn Device, journal: &Journal) -> Result<Vec<String>> {
         recover_entry(dev, journal, e, &mut notices)?;
     }
     if !stopped.is_empty() {
-        match deviceid::wait_for_framework(dev, deviceid::FRAMEWORK_TIMEOUT) {
+        match device_id::wait_for_framework(dev, device_id::FRAMEWORK_TIMEOUT) {
             Ok(()) => {}
             Err(Error::DeviceGone(s)) => return Err(Error::DeviceGone(s)),
             Err(err) => notices.push(err.to_string()),
@@ -456,8 +456,8 @@ pub fn recover_unless_busy(dev: &dyn Device, journal: &Journal) -> Result<Vec<St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::RootMode;
-    use crate::device::fake::FakeDevice;
+    use crate::device::cmd::RootMode;
+    use crate::fake_phone::FakeDevice;
 
     const KEY: &str = "verifier_verify_adb_installs";
 
@@ -560,7 +560,7 @@ mod tests {
         );
     }
 
-    /// Settings come back a moment after the framework (see `deviceid::wait_for_framework`):
+    /// Settings come back a moment after the framework (see `device_id::wait_for_framework`):
     /// the setting is put back only once they answer, not lost with a "could not undo".
     #[test]
     fn recover_waits_for_settings_after_starting_the_framework() {

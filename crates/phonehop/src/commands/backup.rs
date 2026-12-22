@@ -1,7 +1,7 @@
 use phonehop_core::Result;
-use phonehop_core::capability::parse_only;
 use phonehop_core::category::apps::parse_app_list;
 use phonehop_core::engine::{BackupJob, run_backup};
+use phonehop_core::model::capability::parse_only;
 
 use crate::cli::{BackupArgs, Cli};
 use crate::connect::{finish_phone, open_phone};

@@ -355,8 +355,8 @@ pub fn parse_only(list: &str) -> Result<Vec<CategoryId>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::RootMode;
     use crate::device::DeviceInfo;
+    use crate::device::cmd::RootMode;
 
     fn phone(root: RootMode, sdk: u32, release: &str) -> DeviceInfo {
         DeviceInfo {

@@ -1,10 +1,10 @@
 use std::io::IsTerminal;
 
-use phonehop_core::capability::parse_only;
 use phonehop_core::category::apps::parse_app_list;
-use phonehop_core::category::media::Conflict;
+use phonehop_core::category::shared_storage::Conflict;
 use phonehop_core::engine::{RestoreJob, plan_restore, run_restore};
 use phonehop_core::format::{BackupDir, Manifest};
+use phonehop_core::model::capability::parse_only;
 use phonehop_core::{Error, Result};
 
 use crate::cli::{Cli, RestoreArgs};

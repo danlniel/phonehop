@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use super::DeviceInfo;
-use crate::cmd::RootMode;
+use crate::device::cmd::RootMode;
 use crate::{Error, Result};
 
 pub fn parse_getprop(out: &str) -> BTreeMap<String, String> {
@@ -147,7 +147,7 @@ pub fn is_root_id(out: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::RootMode;
+    use crate::device::cmd::RootMode;
 
     #[test]
     fn getprop_inline() {

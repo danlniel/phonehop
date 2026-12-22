@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 
 use phonehop_core::Result;
-use phonehop_core::capability::{Availability, CategoryId, CategoryState, Reason, backup_states};
-use phonehop_core::category::{appdata, apps, media};
+use phonehop_core::category::{app_data, apps, shared_storage};
 use phonehop_core::journal::{self, Journal};
+use phonehop_core::model::capability::{
+    Availability, CategoryId, CategoryState, Reason, backup_states,
+};
 
 use crate::cli::Cli;
 use crate::connect::{finish_phone, open_phone};
@@ -36,7 +38,7 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
             .iter()
             .any(|s| s.category == c && s.availability.is_available())
     };
-    let tops = media::scan(dev)?;
+    let tops = shared_storage::scan(dev)?;
     let app_list = if ready(CategoryId::Apps)
         || ready(CategoryId::Permissions)
         || ready(CategoryId::AppData)
@@ -47,7 +49,7 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
     };
     let data: BTreeMap<String, u64> = if ready(CategoryId::AppData) {
         let names: Vec<String> = app_list.iter().map(|a| a.package().to_string()).collect();
-        appdata::data_sizes(dev, &names)?
+        app_data::data_sizes(dev, &names)?
     } else {
         BTreeMap::new()
     };
@@ -169,7 +171,7 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use phonehop_core::capability::Availability;
+    use phonehop_core::model::capability::Availability;
 
     fn row(category: CategoryId, availability: Availability) -> CategoryState {
         CategoryState {

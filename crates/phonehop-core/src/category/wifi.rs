@@ -7,8 +7,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::cmd::Cmd;
 use crate::device::Device;
+use crate::device::cmd::Cmd;
 use crate::format::crypto::Hidden;
 use crate::format::part::{PartSeriesWriter, append_json_entry, read_json_entry};
 use crate::format::{PartInfo, Password};
@@ -289,10 +289,10 @@ pub fn restore(dev: &dyn Device, networks: &[Network]) -> Result<WifiRestoreStat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capability::CategoryId;
-    use crate::cmd::RootMode;
-    use crate::device::fake::FakeDevice;
+    use crate::device::cmd::RootMode;
+    use crate::fake_phone::FakeDevice;
     use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSpec};
+    use crate::model::capability::CategoryId;
 
     fn api37(name: &str) -> String {
         let p = Path::new(env!("CARGO_MANIFEST_DIR"))

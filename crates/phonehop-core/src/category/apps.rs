@@ -9,8 +9,8 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use crate::category::media::Counting;
-use crate::cmd::Cmd;
+use crate::category::shared_storage::Counting;
+use crate::device::cmd::Cmd;
 use crate::device::parse::{FileStat, parse_stat_listing};
 use crate::device::{CmdOutput, Device};
 use crate::format::part::{EntryKind, EntryMeta, PartSeriesWriter, open_part, verify_checksum};
@@ -708,11 +708,11 @@ pub fn resume_play_protect(dev: &dyn Device, journal: &Journal, id: u64) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capability::CategoryId;
-    use crate::device::fake::{FakeApp, FakeDevice, apk_dir};
+    use crate::fake_phone::{FakeApp, FakeDevice, apk_dir};
     use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSeriesWriter, PartSpec, open_part};
     use crate::format::{AppRecord, PartInfo};
     use crate::journal::Journal;
+    use crate::model::capability::CategoryId;
 
     const CAMERA: &str = "android.permission.CAMERA";
 

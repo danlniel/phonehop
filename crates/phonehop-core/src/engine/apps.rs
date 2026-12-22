@@ -8,12 +8,12 @@ use super::{
 };
 use crate::Error;
 use crate::Result;
-use crate::capability::{CategoryId, Reason, app_restore_state};
 use crate::category::apps::InstallDecision;
-use crate::category::{appdata, apps, permissions};
+use crate::category::{app_data, apps, permissions};
 use crate::device::Device;
 use crate::format::{AppRecord, BackupDir, PartInfo, app_key};
 use crate::journal::{self, Change};
+use crate::model::capability::{CategoryId, Reason, app_restore_state};
 
 /// What a backup does for apps, decided before anything is written.
 #[derive(Debug, Default)]
@@ -90,7 +90,7 @@ pub(crate) fn plan_backup(
     }
     let data_bytes = if with_data {
         let names: Vec<String> = list.iter().map(|a| a.package().to_string()).collect();
-        appdata::data_sizes(dev, &names)?
+        app_data::data_sizes(dev, &names)?
     } else {
         BTreeMap::new()
     };
@@ -185,7 +185,9 @@ pub(crate) fn backup_apps(
                     item: &item,
                     bytes_total: est,
                 };
-                match write_series(ctx, dir, spec, |w, p| appdata::backup_data(dev, &pkg, w, p)) {
+                match write_series(ctx, dir, spec, |w, p| {
+                    app_data::backup_data(dev, &pkg, w, p)
+                }) {
                     Ok((stats, p)) => {
                         rec.data_bytes = stats.bytes;
                         parts.extend(p);
@@ -445,7 +447,7 @@ pub(crate) fn restore_apps(
             let parts = &plan.app_parts[&rec.data_series()];
             ctx.started(&item, rec.data_bytes);
             let result = with_retry(ctx, &item, rec.data_bytes, |p| {
-                appdata::restore_data(
+                app_data::restore_data(
                     dev,
                     &job.journal,
                     &rec.package,

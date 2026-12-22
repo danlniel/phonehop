@@ -6,10 +6,10 @@ use super::apps::AppBackupPlan;
 use super::{
     BackupJob, Ctx, Event, ItemReport, Outcome, RestoreJob, RestorePlan, SeriesSpec, write_series,
 };
-use crate::capability::CategoryId;
-use crate::category::{deviceid, wifi};
+use crate::category::{device_id, wifi};
 use crate::format::{BackupDir, PartInfo};
 use crate::journal::Change;
+use crate::model::capability::CategoryId;
 
 pub(crate) fn item_names(selected: &[CategoryId]) -> Vec<String> {
     [CategoryId::Wifi, CategoryId::DeviceId]
@@ -60,7 +60,7 @@ pub(crate) fn backup_system(
         let packages: Vec<String> = plan.apps.iter().map(|a| a.package().to_string()).collect();
         ctx.started("deviceid", 0);
         match write_series(ctx, dir, spec("deviceid", CategoryId::DeviceId), |w, _| {
-            deviceid::backup(dev, &packages, w)
+            device_id::backup(dev, &packages, w)
         }) {
             Ok((ids, p)) => {
                 parts.extend(p);
@@ -137,7 +137,7 @@ pub(crate) fn restore_system(
         ctx.started("deviceid", 0);
         let mut left_out = Vec::new();
         let sink = &mut *ctx.sink;
-        let result = deviceid::read_backup(dir.root(), &plan.deviceid, dir.password()).and_then(
+        let result = device_id::read_backup(dir.root(), &plan.deviceid, dir.password()).and_then(
             |mut ids| {
                 // --apps: only the picked apps get their ID, as in a backup.
                 if let Some(picked) = &job.apps {
@@ -154,7 +154,7 @@ pub(crate) fn restore_system(
                     }
                     keep
                 });
-                deviceid::restore(
+                device_id::restore(
                     dev,
                     &job.journal,
                     &ids,

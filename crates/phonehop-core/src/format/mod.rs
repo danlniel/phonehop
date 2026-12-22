@@ -3,8 +3,8 @@ pub mod crypto;
 pub mod header;
 pub mod manifest;
 pub mod part;
-pub mod safety;
-pub mod targuard;
+pub mod safe_path;
+pub mod tar_guard;
 pub mod verify;
 
 pub use backup_dir::BackupDir;

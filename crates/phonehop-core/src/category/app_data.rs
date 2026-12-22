@@ -4,14 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::Path;
 
-use crate::category::media::Counting;
-use crate::cmd::Cmd;
+use crate::category::shared_storage::Counting;
+use crate::device::cmd::Cmd;
 use crate::device::parse::{parse_df_available_kb, parse_du_k, parse_ls};
 use crate::device::{CmdOutput, Device, STORAGE_ROOT, SinkStream};
 use crate::format::part::{
     EntryKind, EntryMeta, PartSeriesWriter, append_entry, open_part, verify_checksum,
 };
-use crate::format::safety::{check_link_target, safe_rel_path};
+use crate::format::safe_path::{check_link_target, safe_rel_path};
 use crate::format::{PartInfo, Password};
 use crate::journal::{Change, Journal};
 use crate::{Error, Result};
@@ -627,11 +627,11 @@ pub fn restore_data(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capability::CategoryId;
-    use crate::cmd::RootMode;
-    use crate::device::fake::{FakeApp, FakeDevice};
+    use crate::device::cmd::RootMode;
+    use crate::fake_phone::{FakeApp, FakeDevice};
     use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSpec};
     use crate::journal::Journal;
+    use crate::model::capability::CategoryId;
 
     const P: &str = "com.example.chat";
 

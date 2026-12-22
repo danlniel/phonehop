@@ -1,4 +1,4 @@
-use crate::quote::sh_quote;
+use crate::device::quote::sh_quote;
 
 /// How root commands are run on a phone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

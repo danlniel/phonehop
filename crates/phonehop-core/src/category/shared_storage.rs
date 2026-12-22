@@ -4,16 +4,16 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 
-use crate::capability::CategoryId;
-use crate::cmd::Cmd;
+use crate::device::cmd::Cmd;
 use crate::device::parse::{parse_du_k, parse_ls, parse_stat_listing};
+use crate::device::quote::sh_quote;
 use crate::device::{CmdOutput, Device, STORAGE_ROOT};
 use crate::format::part::{
     EntryKind, EntryMeta, PartSeriesWriter, append_entry, open_part, verify_checksum,
 };
-use crate::format::safety::{check_link_target, safe_rel_path};
+use crate::format::safe_path::{check_link_target, safe_rel_path};
 use crate::format::{PartInfo, Password};
-use crate::quote::sh_quote;
+use crate::model::capability::CategoryId;
 use crate::{Error, Result};
 
 pub const PHOTO_DIRS: [&str; 3] = ["DCIM", "Pictures", "Movies"];
@@ -664,7 +664,7 @@ pub fn rescan(dev: &dyn Device, restored: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::fake::FakeDevice;
+    use crate::fake_phone::FakeDevice;
     use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSpec, open_part};
     use std::io::Read;
 
