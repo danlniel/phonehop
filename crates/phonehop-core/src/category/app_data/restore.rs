@@ -1,20 +1,18 @@
 //! Replaces an app's data with the backup's.
 
-use std::collections::BTreeSet;
-use std::io::Write;
+use std::collections::HashMap;
 
-use crate::category::app_data::{
-    DataFolder, DataStats, NEVER_TOUCHED, find_replaceable, force_stop, need_root,
-};
-use crate::category::phone_tar;
+use crate::category::app_data::{DataFolder, DataStats, find_replaceable, force_stop, need_root};
+use crate::category::phone_tar::{self, Sender, Target, check_sizes, name_broken};
 use crate::counting_reader::CountingReader;
-use crate::device::parse::parse_du_k;
+use crate::device::Device;
+use crate::device::cmd::Cmd;
+use crate::device::parse::{parse_du_k, parse_stat_listing};
 use crate::device::root_shell::{root_cmd, run_ok};
 use crate::device::storage::{RESTORE_RESERVE_BYTES, free_space_if_told};
-use crate::device::{CmdOutput, Device, SinkStream};
 use crate::format::part_reader::SeriesReader;
 use crate::format::safe_path::safe_rel_path;
-use crate::format::tar_entry::{EntryKind, EntryMeta, append_entry};
+use crate::format::tar_entry::{EntryKind, EntryMeta};
 use crate::journal::{Change, Journal};
 use crate::{Error, Result};
 
@@ -42,62 +40,21 @@ fn owner_of(dev: &dyn Device, path: &str) -> Result<Option<(u32, u32)>> {
     }
 }
 
-/// Takes a stream's place in a `tar::Builder` once the stream itself is finished.
-struct ClosedStream;
-
-impl Write for ClosedStream {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl SinkStream for ClosedStream {
-    fn finish(self: Box<Self>) -> Result<CmdOutput> {
-        Err(Error::Format("the stream is closed".into()))
-    }
-}
-
-struct OpenFolder {
+struct OpenFolder<'a> {
     loc: DataFolder,
     folder: String,
     owner: String,
-    tar: tar::Builder<Box<dyn SinkStream>>,
-    /// Links this restore sent: root's tar would follow them, so nothing goes below one.
-    links: BTreeSet<String>,
+    sender: Sender<'a>,
+    /// Path and size of every file sent.
+    files: Vec<(String, u64)>,
 }
 
-impl OpenFolder {
-    /// `rel` is one of the links sent before, or lies below one.
-    fn through_link(&self, rel: &str) -> bool {
-        let mut p = rel;
-        loop {
-            if self.links.contains(p) {
-                return true;
-            }
-            match p.rsplit_once('/') {
-                Some((up, _)) => p = up,
-                None => return false,
-            }
-        }
-    }
-
-    /// Ends the stream, also after an entry could not be sent.
-    fn close(&mut self, sent: Result<()>) -> Result<()> {
-        let sent = sent.and_then(|()| Ok(self.tar.finish()?));
-        let sink = std::mem::replace(self.tar.get_mut(), Box::new(ClosedStream));
-        phone_tar::end_extract(sent, sink, format!("tar -x -f - -C {}", self.folder))
-    }
-}
-
-fn start_location(
-    dev: &dyn Device,
+fn start_location<'a>(
+    dev: &'a dyn Device,
     pkg: &str,
     app_uid: u32,
     loc: DataFolder,
-) -> Result<OpenFolder> {
+) -> Result<OpenFolder<'a>> {
     if let Some(view) = loc.view(pkg) {
         run_ok(dev, &root_cmd("mkdir", &["-p", &view]))?;
     }
@@ -115,27 +72,64 @@ fn start_location(
     };
     run_ok(
         dev,
-        &find_replaceable(&folder)
+        &find_replaceable(loc, &folder)
             .args(["-exec", "rm", "-rf", "{}", "+"])
             .root(),
     )?;
-    let sink = dev.write_stream(&root_cmd("tar", &["-x", "-f", "-", "-C", &folder]))?;
+    let target = match loc {
+        DataFolder::Ce | DataFolder::De => Target::AppFolder,
+        DataFolder::Ext | DataFolder::Obb => Target::AppFolderInSharedStorage,
+    };
     Ok(OpenFolder {
         loc,
+        sender: Sender::new(dev, &folder, target),
         folder,
         owner,
-        tar: tar::Builder::new(sink),
-        links: BTreeSet::new(),
+        files: Vec::new(),
     })
 }
 
-fn finish_location(dev: &dyn Device, mut t: OpenFolder) -> Result<()> {
-    t.close(Ok(()))?;
-    let OpenFolder { folder, owner, .. } = t;
+/// Before Android 11 tar does not notice when a write fails, as with a full disk: the file is
+/// cut short, its date is right, and tar ends with 0.
+fn check_files(dev: &dyn Device, folder: &str, files: &[(String, u64)]) -> Result<()> {
+    if dev.info().sdk >= 30 || files.is_empty() {
+        return Ok(());
+    }
+    let list = ["-type", "f", "-exec", "stat", "-c", "%s %Y %n", "{}", "+"];
+    let listing = run_ok(dev, &Cmd::new("find").arg(folder).args(list).root())?;
+    let on_phone: HashMap<String, u64> = parse_stat_listing(&listing)
+        .into_iter()
+        .map(|f| (f.path, f.size))
+        .collect();
+    let doubtful: Vec<(&str, u64)> = files
+        .iter()
+        .filter(|(path, size)| on_phone.get(&format!("{folder}/{path}")) != Some(size))
+        .map(|(path, size)| (path.as_str(), *size))
+        .collect();
+    let broken = check_sizes(dev, folder, true, &doubtful)?.broken;
+    if broken.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Phone(format!(
+        "not all files in {folder} are whole: {}. Is the phone full? Restore this app again.",
+        name_broken(&broken)
+    )))
+}
+
+fn finish_location(dev: &dyn Device, t: OpenFolder) -> Result<()> {
+    let OpenFolder {
+        loc,
+        folder,
+        owner,
+        sender,
+        files,
+    } = t;
+    sender.finish()?;
+    check_files(dev, &folder, &files)?;
     run_ok(dev, &root_cmd("chown", &[&owner, &folder]))?;
     run_ok(
         dev,
-        &find_replaceable(&folder)
+        &find_replaceable(loc, &folder)
             .args(["-exec", "chown", "-R", owner.as_str(), "{}", "+"])
             .root(),
     )?;
@@ -155,24 +149,22 @@ fn restore_locations(
     force_stop(dev, pkg)?;
     let mut stats = DataStats::default();
     let mut open: Option<OpenFolder> = None;
-    let sent = send_entries(dev, pkg, app_uid, series, &mut open, &mut stats, progress);
-    match (sent, open.take()) {
-        (Ok(()), Some(t)) => finish_location(dev, t)?,
-        (Err(e), Some(mut t)) => t.close(Err(e))?,
-        (sent, None) => sent?,
+    send_entries(dev, pkg, app_uid, series, &mut open, &mut stats, progress)?;
+    if let Some(last) = open {
+        finish_location(dev, last)?;
     }
     force_stop(dev, pkg)?;
     Ok(stats)
 }
 
 /// Streams the entries into the phone, one location after the other; the last one stays
-/// in `open`, also when an entry fails.
-fn send_entries(
-    dev: &dyn Device,
+/// in `open`.
+fn send_entries<'a>(
+    dev: &'a dyn Device,
     pkg: &str,
     app_uid: u32,
     series: SeriesReader,
-    open: &mut Option<OpenFolder>,
+    open: &mut Option<OpenFolder<'a>>,
     stats: &mut DataStats,
     progress: &mut dyn FnMut(u64),
 ) -> Result<()> {
@@ -187,12 +179,12 @@ fn send_entries(
                 .ok_or_else(|| Error::UnsafePath(full.clone()))?;
             let loc =
                 DataFolder::from_prefix(prefix).ok_or_else(|| Error::UnsafePath(full.clone()))?;
-            // Kept on the phone, and `lib` is a link out of the app's folder. No backup of
-            // ours holds them.
-            if NEVER_TOUCHED.contains(&rel.split('/').next().unwrap_or(rel)) {
+            let in_shared_storage = matches!(loc, DataFolder::Ext | DataFolder::Obb);
+            // Kept on the phone, and `lib` is a link out of the app's folder.
+            if loc.never_touches(rel.split('/').next().unwrap_or(rel)) {
                 stats
                     .warnings
-                    .push(format!("skipped {full}: not part of a backup"));
+                    .push(format!("skipped {full}: caches and `lib` are not restored"));
                 continue;
             }
             if open.as_ref().map(|t| t.loc) != Some(loc) {
@@ -208,25 +200,19 @@ fn send_entries(
                 *open = Some(start_location(dev, pkg, app_uid, loc)?);
             }
             let t = open.as_mut().expect("opened above");
-            if t.through_link(rel) {
-                stats
-                    .warnings
-                    .push(format!("skipped {full}: it would go through a link"));
-                continue;
-            }
-            let Some(kind) = phone_tar::entry_kind(&e, rel, &mut stats.warnings)? else {
+            let own = loc.targets_of_links(pkg);
+            let Some(kind) = phone_tar::entry_kind(&e, rel, &own, &mut stats.warnings)? else {
                 continue;
             };
-            if matches!(kind, EntryKind::Symlink { .. }) {
-                // Shared storage holds none, and it folds names (case, accents) in ways
-                // `through_link` could not follow.
-                if matches!(loc, DataFolder::Ext | DataFolder::Obb) {
-                    stats
-                        .warnings
-                        .push(format!("skipped {full}: shared storage holds no links"));
-                    continue;
-                }
-                t.links.insert(rel.to_string());
+            if in_shared_storage && matches!(kind, EntryKind::Symlink { .. }) {
+                stats
+                    .warnings
+                    .push(format!("skipped {full}: shared storage holds no links"));
+                continue;
+            }
+            if let Some(why) = t.sender.accept(rel, &kind) {
+                stats.warnings.push(format!("skipped {full}: {why}"));
+                continue;
             }
             let size = kind.file_size();
             let meta = EntryMeta {
@@ -235,8 +221,7 @@ fn send_entries(
                 mode: e.header().mode().unwrap_or(0o600),
                 kind,
             };
-            append_entry(
-                &mut t.tar,
+            t.sender.send(
                 &meta,
                 &mut CountingReader {
                     inner: &mut e,
@@ -246,6 +231,7 @@ fn send_entries(
             if let Some(size) = size {
                 stats.files += 1;
                 stats.bytes += size;
+                t.files.push((rel.to_string(), size));
             }
         }
     }
@@ -292,7 +278,7 @@ fn check_space(dev: &dyn Device, pkg: &str, series: SeriesReader) -> Result<()> 
     let (needed, locations) = wanted_space(series)?;
     let mut freed = 0u64;
     for loc in locations {
-        let du = find_replaceable(&loc.find(dev, pkg)?)
+        let du = find_replaceable(loc, &loc.find(dev, pkg)?)
             .args(["-exec", "du", "-s", "-k", "{}", "+"])
             .root();
         for (_, kb) in parse_du_k(&dev.run(&du)?.text()) {
@@ -590,7 +576,7 @@ mod tests {
         assert_eq!((st.files, st.warnings.len()), (1, 3), "{:?}", st.warnings);
     }
 
-    /// Each link alone stays inside, but `up/l/..` is the folder above the app's on a phone.
+    /// `up/l/..` looks like `up`, but on a phone it is the folder above the app's.
     #[test]
     fn a_hand_made_backup_never_writes_through_its_own_links() {
         let tmp = tempfile::tempdir().unwrap();
@@ -602,19 +588,23 @@ mod tests {
                 ("ce/up", EntryKind::Dir, b""),
                 ("ce/up/l", link(".."), b""),
                 ("ce/x", link("up/l/.."), b""),
-                ("ce/x/org.other.app/evil", file.clone(), b"x"),
-                ("ce/x", file.clone(), b"x"),
+                ("ce/up/l/evil", file.clone(), b"x"),
+                ("ce/up/l", file.clone(), b"x"),
                 ("ce/xy", file, b"x"),
             ],
         );
-        let target = rooted(34);
-        target.install_app(FakeApp::new(P, 7));
-        let journal = Journal::new(tmp.path().join(".state"));
-        let st = restored(&target, &journal, tmp.path(), &parts).unwrap();
-        assert!(!target.exists(&format!("/data/data/{P}/x/org.other.app/evil")));
-        assert_eq!(target.file(&format!("/data/data/{P}/x")), None);
-        assert!(target.exists(&format!("/data/data/{P}/xy")));
-        assert_eq!((st.files, st.warnings.len()), (1, 2), "{:?}", st.warnings);
+        for sdk in [28, 34] {
+            let target = rooted(sdk);
+            target.install_app(FakeApp::new(P, 7));
+            let journal = Journal::new(tmp.path().join(".state"));
+            let st = restored(&target, &journal, tmp.path(), &parts).unwrap();
+            let app = format!("/data/data/{P}");
+            assert_eq!(target.link(&format!("{app}/up/l")).as_deref(), Some(".."));
+            assert!(!target.exists(&format!("{app}/x")));
+            assert!(!target.exists(&format!("{app}/evil")));
+            assert!(target.exists(&format!("{app}/xy")));
+            assert_eq!((st.files, st.warnings.len()), (1, 3), "{:?}", st.warnings);
+        }
     }
 
     /// The write fails with a broken pipe first; what adb says afterwards tells that the
@@ -713,6 +703,192 @@ mod tests {
         restored(&target, &journal, tmp.path(), &parts).unwrap();
     }
 
+    /// The app has a `cache` folder, and in shared storage `Cache` is the same name. From
+    /// Android 11 on tar cannot replace the folder, and leaves the file's data unread. In it
+    /// is a hard link to another app's file, which tar does not refuse.
+    #[test]
+    fn a_hand_made_backup_cannot_reach_another_app_through_the_cache_folder() {
+        const BANK: &str = "/data/data/com.bank/files/secret";
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Link);
+        h.set_size(0);
+        b.append_link(&mut h, "stolen", format!("../../../../../..{BANK}"))
+            .unwrap();
+        let hidden = b.into_inner().unwrap();
+        for sdk in [28, 30, 31, 34] {
+            for pad in [0, 12] {
+                let mut data = [vec![b'x'; pad], hidden.clone()].concat();
+                data.resize(4 * 512 - pad, 0);
+                let size = data.len() as u64;
+                let tmp = tempfile::tempdir().unwrap();
+                let parts = hand_made(
+                    tmp.path(),
+                    &[
+                        ("ext/a", EntryKind::File { size: 1 }, b"a"),
+                        ("ext/Cache", EntryKind::File { size }, &data),
+                    ],
+                );
+                let target = rooted(sdk);
+                target.install_app(FakeApp::new(P, 7));
+                target.put_file(BANK, b"secret", 1);
+                let ext = format!("/data/media/0/Android/data/{P}");
+                target.put_file(&format!("{ext}/cache/t.tmp"), b"t", 1);
+                let journal = Journal::new(tmp.path().join(".state"));
+                let stats = restored(&target, &journal, tmp.path(), &parts).unwrap();
+                assert_eq!((stats.files, stats.warnings.len()), (1, 1), "{stats:?}");
+                assert!(!target.exists(&format!("{ext}/stolen")), "{sdk} {pad}");
+                assert!(target.exists(&format!("{ext}/cache/t.tmp")), "{sdk} {pad}");
+            }
+        }
+    }
+
+    /// Two names that are no valid text become one in the backup. By the time the second one
+    /// comes, the app's old data is gone: this must not end the restore.
+    #[test]
+    fn a_name_that_comes_twice_does_not_end_the_restore() {
+        let (one, dir) = (EntryKind::File { size: 1 }, EntryKind::Dir);
+        for sdk in [28, 30, 34] {
+            let tmp = tempfile::tempdir().unwrap();
+            let parts = hand_made(
+                tmp.path(),
+                &[
+                    ("ce/files/\u{fffd}", one.clone(), b"1"),
+                    ("ce/files/\u{fffd}", one.clone(), b"2"),
+                    ("ce/files/\u{fffd}", dir.clone(), b""),
+                    ("ce/files/\u{fffd}/x", one.clone(), b"3"),
+                    ("ce/files/d/x", one.clone(), b"4"),
+                    ("ce/files/d", one.clone(), b"5"),
+                    ("ce/files/z", one.clone(), b"6"),
+                ],
+            );
+            let target = rooted(sdk);
+            target.install_app(FakeApp::new(P, 7));
+            let journal = Journal::new(tmp.path().join(".state"));
+            let stats = restored(&target, &journal, tmp.path(), &parts).unwrap();
+            assert_eq!((stats.files, stats.warnings.len()), (3, 4), "{stats:#?}");
+            for w in &stats.warnings[..3] {
+                assert!(w.starts_with("skipped ce/files/\u{fffd}"), "{w}");
+            }
+            let folder = DataFolder::Ce.folder(P, sdk);
+            for (name, data) in [("\u{fffd}", b"1"), ("d/x", b"4"), ("z", b"6")] {
+                let there = target.file(&format!("{folder}/files/{name}"));
+                assert_eq!(there.unwrap().0, data, "{sdk} {name}");
+            }
+            assert!(journal.pending("FAKE01").unwrap().is_empty());
+        }
+    }
+
+    /// `Cache` is `cache` in shared storage: no backup holds it, and no restore touches it.
+    /// `Lib` has nothing to do with the link `lib` next to the app's data.
+    #[test]
+    fn only_caches_stay_out_of_an_apps_shared_storage() {
+        for sdk in [28, 30, 34] {
+            let phone = rooted(sdk);
+            phone.install_app(FakeApp::new(P, 7));
+            let ext = DataFolder::Ext.folder(P, sdk);
+            for name in ["Cache/a", "CODE_CACHE/a", "Lib/a", "files/a"] {
+                phone.put_file(&format!("{ext}/{name}"), b"old", 1);
+            }
+            let ce = DataFolder::Ce.folder(P, sdk);
+            phone.put_file(&format!("{ce}/Cache/a"), b"old", 1);
+            let tmp = tempfile::tempdir().unwrap();
+            let (_, parts) = backup_of(&phone, tmp.path());
+            let in_backup = names(tmp.path(), &parts);
+            assert!(
+                !in_backup.iter().any(|n| n.starts_with("ext/C")),
+                "{in_backup:?}"
+            );
+            for name in ["Cache/a", "Lib/a", "files/a"] {
+                phone.put_file(&format!("{ext}/{name}"), b"new", 2);
+            }
+            let journal = Journal::new(tmp.path().join(".state"));
+            let stats = restored(&phone, &journal, tmp.path(), &parts).unwrap();
+            assert!(stats.warnings.is_empty(), "{stats:?}");
+            let now = |path: String| phone.file(&path).map(|(data, _)| data);
+            assert_eq!(now(format!("{ext}/Cache/a")).unwrap(), b"new", "{sdk}");
+            assert_eq!(now(format!("{ext}/Lib/a")).unwrap(), b"old", "{sdk}");
+            assert_eq!(now(format!("{ext}/files/a")).unwrap(), b"old", "{sdk}");
+            assert_eq!(now(format!("{ce}/Cache/a")).unwrap(), b"old", "{sdk}");
+        }
+    }
+
+    /// Before Android 11 tar does not notice a full disk: the file is cut short, its date is
+    /// right, and all seems well.
+    #[test]
+    fn app_data_that_is_not_whole_is_an_error_on_android_9_and_10() {
+        for (sdk, name) in [
+            (28, "ce/files/a"),
+            (29, "ce/files/a\nb"),
+            (29, "ext/files/a"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let kind = EntryKind::File { size: 3 };
+            let parts = hand_made(
+                tmp.path(),
+                &[(name, kind.clone(), b"abc"), ("ext/z", kind, b"abc")],
+            );
+            let journal = Journal::new(tmp.path().join(".state"));
+            let (loc, rel) = name.split_once('/').unwrap();
+            let folder = DataFolder::from_prefix(loc).unwrap().folder(P, sdk);
+            let target = rooted(sdk);
+            target.install_app(FakeApp::new(P, 7));
+            target.empty_after_restore(&format!("{folder}/{rel}"));
+            let error = restored(&target, &journal, tmp.path(), &parts)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(rel) && error.contains("0 of 3 bytes"),
+                "{error}"
+            );
+            let stats = restored(&target, &journal, tmp.path(), &parts).unwrap();
+            assert_eq!((stats.files, stats.warnings.len()), (2, 0), "{stats:?}");
+        }
+    }
+
+    /// Termux, for example, is full of them.
+    #[test]
+    fn links_to_the_apps_own_folders_come_back() {
+        let links = [
+            (
+                "/data/data/{P}/files/usr/bin/sh",
+                "/data/data/{P}/files/usr/bin/dash",
+            ),
+            ("/data/data/{P}/files/user", "/data/user/0/{P}/files/usr"),
+            ("/data/user_de/0/{P}/files/ce", "/data/data/{P}/files"),
+            ("/data/data/{P}/files/usr/rel", "../usr/bin"),
+        ]
+        .map(|(l, t)| (l.replace("{P}", P), t.replace("{P}", P)));
+        let refused = [
+            ("/data/data/{P}/files/other", "/data/data/com.other/files"),
+            ("/data/data/{P}/files/up", "usr/../../../com.other"),
+        ]
+        .map(|(l, t)| (l.replace("{P}", P), t.to_string()));
+        for sdk in [28, 34] {
+            let src = rooted(sdk);
+            seed(&src);
+            src.put_file(&format!("/data/data/{P}/files/usr/bin/dash"), b"#", 1);
+            for (link, target) in links.iter().chain(&refused) {
+                src.put_link(link, target);
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let (stats, parts) = backup_of(&src, tmp.path());
+            assert_eq!(stats.warnings.len(), 2, "{stats:?}");
+            for (i, (link, _)) in refused.iter().enumerate() {
+                let rel = link.rsplit_once(P).unwrap().1.trim_start_matches('/');
+                assert!(stats.warnings[i].contains(rel), "{stats:?}");
+            }
+            let dst = rooted(sdk);
+            seed(&dst);
+            let journal = Journal::new(tmp.path().join(".state"));
+            let stats = restored(&dst, &journal, tmp.path(), &parts).unwrap();
+            assert_eq!(stats.warnings, Vec::<String>::new());
+            for (link, target) in &links {
+                assert_eq!(dst.link(link).as_ref(), Some(target), "{sdk} {link}");
+            }
+        }
+    }
+
     /// Shared storage holds no links, and it folds names in ways we cannot copy exactly.
     #[test]
     fn links_never_go_into_shared_storage() {
@@ -756,5 +932,52 @@ mod tests {
         assert!(err.contains("part of Android"), "{err}");
         assert!(target.exists(&old));
         assert!(journal.pending(&target.info().serial).unwrap().is_empty());
+    }
+    #[test]
+    fn a_restore_the_phone_does_not_confirm_is_a_lost_phone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = backed_up(tmp.path());
+        let target = rooted(34);
+        target.install_app(FakeApp::new(P, 7));
+        target.lose_next_restore_after(0);
+        let journal = Journal::new(tmp.path().join(".state"));
+        let r = restored(&target, &journal, tmp.path(), &parts);
+        assert!(matches!(r, Err(Error::DeviceGone(_))), "{r:?}");
+        assert_eq!(journal.pending(&target.info().serial).unwrap().len(), 1);
+    }
+
+    /// Android 9 and 10 write such an entry wherever root may write.
+    #[test]
+    fn a_hand_made_backup_cannot_pass_a_files_data_off_as_entries() {
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        let name = b"../../local/tmp/x/evil";
+        h.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name);
+        h.set_size(4);
+        h.set_mode(0o600);
+        h.set_cksum();
+        b.append(&h, &b"evil"[..]).unwrap();
+        let inside = b.into_inner().unwrap();
+        let file = |d: &[u8]| EntryKind::File {
+            size: d.len() as u64,
+        };
+        for sdk in [28, 29, 30, 34] {
+            for (first, second) in [("ce/f", "ce/f/x/y"), ("ext/F", "ext/f/x/y")] {
+                let tmp = tempfile::tempdir().unwrap();
+                let parts = hand_made(
+                    tmp.path(),
+                    &[(first, file(b"1"), b"1"), (second, file(&inside), &inside)],
+                );
+                let target = rooted(sdk);
+                target.install_app(FakeApp::new(P, 7));
+                let journal = Journal::new(tmp.path().join(".state"));
+                let r = restored(&target, &journal, tmp.path(), &parts);
+                let refused = matches!(&r, Err(Error::Format(_)));
+                let left_out = matches!(&r, Ok(st) if st.files == 1 && st.warnings.len() == 1);
+                assert!(refused || left_out, "{sdk} {second}: {r:?}");
+                let evil: Vec<String> = target.log();
+                assert!(!target.exists("/data/local/tmp/x/evil"), "{sdk} {evil:?}");
+            }
+        }
     }
 }

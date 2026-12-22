@@ -1,9 +1,9 @@
 //! Fake phone: what can go wrong, once or from now on. Tests switch it on.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
-use super::FakeDevice;
+use super::{FakeDevice, Node, PARTIAL_MTIME};
 use crate::device::CmdOutput;
 use crate::device::cmd::Cmd;
 use crate::{Error, Result};
@@ -70,6 +70,20 @@ pub(super) struct Faults {
     pub(super) shared_obb: bool,
     /// Exit code of every `tar -c` that finds its folder.
     pub(super) tar_exit: i32,
+    /// Files that `tar -c` finds but cannot open.
+    pub(super) unopenable: BTreeSet<String>,
+    /// `tar -x` on Android 9 and 10 gets only the first piece of a long name.
+    pub(super) names_in_pieces: bool,
+    /// (path, what its last name really is)
+    pub(super) raw_names: BTreeMap<String, Vec<u8>>,
+    /// Files whose data is lost at the end of the next restore that writes them.
+    pub(super) emptied: BTreeSet<String>,
+    /// Files that an app adds a byte to when the next restore wrote them.
+    pub(super) grown: BTreeSet<String>,
+    /// The same as `emptied`, at the next gallery refresh.
+    pub(super) emptied_by_refresh: BTreeSet<String>,
+    /// (file, size that listings show for it)
+    pub(super) old_sizes: BTreeMap<String, u64>,
     /// See `FakeDevice::grants_written_after`.
     pub(super) grant_write_delay: Option<Duration>,
     pub(super) write_stops: Option<String>,
@@ -285,6 +299,76 @@ impl FakeDevice {
 
     pub fn set_tar_exit(&self, code: i32) {
         self.state.lock().unwrap().faults.tar_exit = code;
+    }
+
+    /// `tar -c` finds this file but cannot open it: no permission, or it was just deleted. Tar
+    /// on Android 9 and 10 has then sent its header already, with a size but no data.
+    pub fn tar_cannot_open(&self, path: &str) {
+        let faults = &mut self.state.lock().unwrap().faults;
+        faults.unopenable.insert(path.into());
+    }
+
+    /// The next restore of this file seems to work, but leaves it empty, with the right date
+    /// (seen once: Android 17 emulator, 2026-12-22).
+    pub fn empty_after_restore(&self, path: &str) {
+        let faults = &mut self.state.lock().unwrap().faults;
+        faults.emptied.insert(path.into());
+    }
+
+    /// From now on names in a record of their own (over 100 bytes) reach the phone without
+    /// their last byte at first. `tar -x` on Android 9 and 10 does not wait for the rest.
+    pub fn long_names_arrive_in_pieces(&self) {
+        self.state.lock().unwrap().faults.names_in_pieces = true;
+    }
+
+    /// The last name of this path is no valid text: `tar -c` sends these bytes for it.
+    pub fn name_is_no_text(&self, path: &str, name: &[u8]) {
+        let faults = &mut self.state.lock().unwrap().faults;
+        faults.raw_names.insert(path.into(), name.into());
+    }
+
+    /// An app adds something to this file right after the next restore wrote it.
+    pub fn grow_after_restore(&self, path: &str) {
+        let faults = &mut self.state.lock().unwrap().faults;
+        faults.grown.insert(path.into());
+    }
+
+    pub(super) fn grow_files(&self) {
+        let st = &mut *self.state.lock().unwrap();
+        let fs = &mut st.fs;
+        st.faults.grown.retain(|path| match fs.get(path) {
+            Some(Node::File { data, .. }) => {
+                let (mut data, mtime) = (data.clone(), PARTIAL_MTIME);
+                data.push(b'+');
+                fs.put(path, Node::File { data, mtime }).is_err()
+            }
+            _ => true,
+        });
+    }
+
+    /// Empties the files that such a fault names, as far as they exist.
+    pub(super) fn empty_files(&self, which: impl Fn(&mut Faults) -> &mut BTreeSet<String>) {
+        let st = &mut *self.state.lock().unwrap();
+        let fs = &mut st.fs;
+        which(&mut st.faults).retain(|path| match fs.get(path) {
+            Some(Node::File { mtime, .. }) => {
+                let (data, mtime) = (Vec::new(), *mtime);
+                fs.put(path, Node::File { data, mtime }).is_err()
+            }
+            _ => true,
+        });
+    }
+
+    /// The next gallery refresh leaves this file empty, with the right date.
+    pub fn empty_at_gallery_refresh(&self, path: &str) {
+        let faults = &mut self.state.lock().unwrap().faults;
+        faults.emptied_by_refresh.insert(path.into());
+    }
+
+    /// Listings show this size for a file, whatever is in it.
+    pub fn list_old_size(&self, path: &str, size: u64) {
+        let faults = &mut self.state.lock().unwrap().faults;
+        faults.old_sizes.insert(path.into(), size);
     }
 
     /// The package manager writes a grant to disk `delay` after it is made, and `stop`
@@ -526,8 +610,9 @@ mod tests {
             assert!(d.run(&mkdir).unwrap().stderr.contains("Permission denied"));
             assert_eq!(user_state(&d), "RUNNING_LOCKED");
             assert_ne!(ls("/data/data/com.x").code, 0);
+            // An archive that is whole, with nothing in it (Android 17, 2026-12-22).
             let (bytes, end) = read_photos(&d);
-            assert_eq!((bytes.len(), end.unwrap().code), (0, 1));
+            assert_eq!((bytes.len(), end.unwrap().code), (1_024, 1));
             assert_eq!(send_photos(&d).1.unwrap().code, 1);
             let du = Cmd::new("du").args(["-s", "-k", R]);
             assert_eq!(d.run(&du).unwrap().text(), format!("0\t{R}\n"));

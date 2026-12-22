@@ -1,9 +1,10 @@
 //! Photos & videos and Files & downloads: everything under /storage/emulated/0 except Android/.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::device::cmd::Cmd;
 use crate::device::parse::{parse_du_k, parse_ls, parse_stat_listing};
+use crate::device::storage::storage_key;
 use crate::device::{Device, STORAGE_ROOT};
 use crate::model::category::{CategoryId, classify};
 use crate::{Error, Result};
@@ -12,10 +13,12 @@ mod backup;
 mod exclude;
 pub mod gallery;
 mod restore;
+mod sent;
 
 pub use backup::backup;
 pub use exclude::{PhoneSkips, excludes_all_below, plan_excludes, rule_covers_all_below};
 pub use restore::{Conflict, RestoreRules, RestoreStats, restore};
+pub use sent::SentFiles;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopFolder {
@@ -65,33 +68,71 @@ pub fn list_top_folders(dev: &dyn Device) -> Result<Vec<TopFolder>> {
         .collect())
 }
 
-pub fn list_files(dev: &dyn Device, folders: &[String]) -> Result<HashMap<String, (u64, u64)>> {
-    let mut out = HashMap::new();
+/// What shared storage holds, by `storage_key`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PhoneFiles {
+    /// Size and time of each file.
+    pub files: HashMap<String, (u64, u64)>,
+    pub folders: HashSet<String>,
+}
+
+/// `find <top folder> <what>`; None when the phone has no such folder.
+fn find(dev: &dyn Device, top: &str, what: &[&str]) -> Result<Option<String>> {
+    let cmd = Cmd::new("find")
+        .arg(format!("{STORAGE_ROOT}/{top}"))
+        .args(what.iter().copied());
+    let o = dev.run(&cmd)?;
+    if o.code == 0 || !o.stdout.is_empty() {
+        return Ok(Some(o.text()));
+    }
+    if o.stderr.contains("No such file or directory") {
+        return Ok(None);
+    }
+    // Anything else (timeout, permission): an empty list would let the restore overwrite
+    // files the phone already has.
+    Err(Error::Command {
+        cmd: cmd.render(),
+        code: o.code,
+        stderr: o.stderr,
+    })
+}
+
+const LIST_FILES: [&str; 8] = ["-type", "f", "-exec", "stat", "-c", "%s %Y %n", "{}", "+"];
+
+/// Path as the phone compares it → size and time, of each file in this top-level folder;
+/// None when the phone has no such folder.
+fn find_files(dev: &dyn Device, top: &str) -> Result<Option<HashMap<String, (u64, u64)>>> {
+    let sdk = dev.info().sdk;
+    let prefix = format!("{STORAGE_ROOT}/");
+    let Some(listing) = find(dev, top, &LIST_FILES)? else {
+        return Ok(None);
+    };
+    let files = parse_stat_listing(&listing).into_iter().filter_map(|s| {
+        let rel = s.path.strip_prefix(&prefix)?;
+        Some((storage_key(rel, sdk), (s.size, s.mtime)))
+    });
+    Ok(Some(files.collect()))
+}
+
+/// The files and folders in these top-level folders of the phone.
+pub fn list_files(dev: &dyn Device, folders: &[String]) -> Result<PhoneFiles> {
+    let sdk = dev.info().sdk;
+    let mut found = PhoneFiles::default();
     let prefix = format!("{STORAGE_ROOT}/");
     for top in folders {
-        let cmd = Cmd::new("find")
-            .arg(format!("{STORAGE_ROOT}/{top}"))
-            .args(["-type", "f", "-exec", "stat", "-c", "%s %Y %n", "{}", "+"]);
-        let o = dev.run(&cmd)?;
-        if o.code != 0 && o.stdout.is_empty() {
-            if o.stderr.contains("No such file or directory") {
-                continue; // folder does not exist on this phone
-            }
-            // Anything else (timeout, permission): an empty list would let the restore
-            // overwrite files the phone already has.
-            return Err(Error::Command {
-                cmd: cmd.render(),
-                code: o.code,
-                stderr: o.stderr,
-            });
-        }
-        for s in parse_stat_listing(&o.text()) {
-            if let Some(rel) = s.path.strip_prefix(&prefix) {
-                out.insert(rel.to_string(), (s.size, s.mtime));
-            }
-        }
+        let Some(files) = find_files(dev, top)? else {
+            continue;
+        };
+        found.files.extend(files);
+        let folders = find(dev, top, &["-type", "d"])?.unwrap_or_default();
+        found.folders.extend(
+            folders
+                .lines()
+                .filter_map(|path| path.strip_prefix(&prefix))
+                .map(|rel| storage_key(rel, sdk)),
+        );
     }
-    Ok(out)
+    Ok(found)
 }
 
 #[cfg(test)]

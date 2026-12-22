@@ -3,12 +3,15 @@
 //! What it does with an entry that does not fit follows the source of toybox `tar` in Android
 //! 9, 10, 11, 12, 13, 14 and 16. `real_device_tar_does_what_the_fakes_does` compares both.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
 
 use super::FakeDevice;
 use super::faults::{Cut, End};
 use super::tree::{Last, Node, Tree};
-use crate::device::{CmdOutput, SinkStream, SourceStream};
+use crate::category::phone_tar::{MAKE_FOLDER_SCRIPT, MAKE_LINK_SCRIPT, WRITE_ONE_SCRIPT};
+use crate::device::cmd::CONFIRMATION;
+use crate::device::{CmdOutput, STORAGE_ROOT, SinkStream, SourceStream};
 use crate::{Error, Result};
 
 /// mtime of a file tar was still writing when the stream broke (tar sets the real one last).
@@ -21,10 +24,18 @@ const BLOCK: usize = 512;
 pub(super) const INT_LIMIT: u64 = 1 << 31;
 
 /// Like toybox `tar -c -C root names…`: entry names keep a leading `./` if the name has one.
-/// Missing names are left out; the bool says whether one was missing.
-fn create(fs: &Tree, root: &str, names: &[&str], skips: &[String]) -> (Vec<u8>, bool) {
+/// Names that are missing and files in `unopenable` are left out; the errors name them.
+fn create(
+    fs: &Tree,
+    root: &str,
+    names: &[&str],
+    skips: &[String],
+    unopenable: &BTreeSet<String>,
+    raw_names: &BTreeMap<String, Vec<u8>>,
+    old: bool,
+) -> (Vec<u8>, Vec<String>) {
     let mut b = tar::Builder::new(Vec::new());
-    let mut missing = false;
+    let mut errors = Vec::new();
     for name in names {
         let Some(base) = fs
             .walk(&format!("{root}/{name}"), Last::Keep)
@@ -32,7 +43,7 @@ fn create(fs: &Tree, root: &str, names: &[&str], skips: &[String]) -> (Vec<u8>, 
             .filter(|place| place.missing == 0)
             .map(|place| place.path)
         else {
-            missing = true;
+            errors.push(format!("tar: {name}: No such file or directory"));
             continue;
         };
         for (path, node) in fs.under(&base) {
@@ -45,6 +56,21 @@ fn create(fs: &Tree, root: &str, names: &[&str], skips: &[String]) -> (Vec<u8>, 
                 continue;
             }
             let mut h = tar::Header::new_gnu();
+            if let Some(raw) = raw_path(path, rel, raw_names) {
+                let (kind, data, mtime) = match node {
+                    Node::Dir { mtime } => (tar::EntryType::Directory, &[][..], mtime),
+                    Node::File { data, mtime } => (tar::EntryType::Regular, &data[..], mtime),
+                    Node::Link { .. } => panic!("not needed so far"),
+                };
+                h.as_old_mut().name[..raw.len()].copy_from_slice(&raw);
+                h.set_entry_type(kind);
+                h.set_size(data.len() as u64);
+                h.set_mode(0o660);
+                h.set_mtime(*mtime);
+                h.set_cksum();
+                b.append(&h, data).unwrap();
+                continue;
+            }
             match node {
                 Node::Dir { mtime } => {
                     h.set_entry_type(tar::EntryType::Directory);
@@ -58,7 +84,22 @@ fn create(fs: &Tree, root: &str, names: &[&str], skips: &[String]) -> (Vec<u8>, 
                     h.set_size(data.len() as u64);
                     h.set_mode(0o660);
                     h.set_mtime(*mtime);
+                    if unopenable.contains(path) {
+                        errors.push(format!("tar: can't open '{rel}': Permission denied"));
+                        if old {
+                            h.set_path(rel).unwrap();
+                            h.set_cksum();
+                            b.get_mut().extend_from_slice(h.as_bytes());
+                        }
+                        continue;
+                    }
                     b.append_data(&mut h, rel, data.as_slice()).unwrap();
+                }
+                Node::Link { target, .. } if old && target.len() >= 100 => {
+                    // It ends right here, without the end of the archive.
+                    let archive = b.get_ref().clone();
+                    errors.push(format!("tar: '{target}' > 100 bytes"));
+                    return (archive, errors);
                 }
                 Node::Link { target, mtime } => {
                     h.set_entry_type(tar::EntryType::Symlink);
@@ -70,7 +111,26 @@ fn create(fs: &Tree, root: &str, names: &[&str], skips: &[String]) -> (Vec<u8>, 
             }
         }
     }
-    (b.into_inner().unwrap(), missing)
+    (b.into_inner().unwrap(), errors)
+}
+
+/// `rel`, which is the end of `path`, with the real bytes of its names; None when all of them
+/// are text.
+fn raw_path(path: &str, rel: &str, raw_names: &BTreeMap<String, Vec<u8>>) -> Option<Vec<u8>> {
+    let mut found = false;
+    let mut at = path.len() - rel.trim_start_matches("./").len();
+    let mut raw = b"./".to_vec();
+    for name in path[at..].split('/') {
+        if raw.len() > 2 {
+            raw.push(b'/');
+            at += 1;
+        }
+        at += name.len();
+        let real = raw_names.get(&path[..at]);
+        found |= real.is_some();
+        raw.extend_from_slice(real.map_or(name.as_bytes(), Vec::as_slice));
+    }
+    found.then_some(raw)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,6 +171,8 @@ struct Extract<'a> {
     sdk: u32,
     /// See `FakeDevice::tar_miscounts_from`.
     int_limit: u64,
+    /// See `FakeDevice::long_names_arrive_in_pieces`.
+    names_in_pieces: bool,
     /// The folder of `-C`.
     root: String,
     input: &'a [u8],
@@ -131,14 +193,24 @@ fn misread(understood: i64) -> bool {
     (1 - BLOCK as i64..-1).contains(&understood)
 }
 
-fn is_header(block: &[u8]) -> bool {
-    let sum: u32 = block
-        .iter()
-        .enumerate()
-        .map(|(i, b)| u32::from(if (148..156).contains(&i) { b' ' } else { *b }))
-        .sum();
-    block[257..].starts_with(b"ustar")
-        && u32::from_str_radix(name_in(&block[148..156]).trim(), 8) == Ok(sum)
+/// Would this phone's tar take the block for a header? The sum leaves out the last 12 bytes.
+/// Android 9 and 10 want "ustar" and a number in the 8 bytes for the sum. Later versions also
+/// take a header without a magic, and read the number with `sscanf("%8o")`: it does not count
+/// the blanks before the number, so that can go on into the next field.
+fn is_header(block: &[u8], old: bool) -> bool {
+    let summed = block[..148].iter().chain(&block[156..500]);
+    let sum = 8 * i64::from(b' ') + summed.map(|b| i64::from(*b)).sum::<i64>();
+    let magic = block[257..].starts_with(b"ustar");
+    if !(magic || !old && block[257] == 0) || !old && !b"0 ".contains(&block[148]) {
+        return false;
+    }
+    let field = if old { &block[148..156] } else { &block[148..] };
+    let blanks = field.iter().take_while(|b| b.is_ascii_whitespace()).count();
+    let plus = usize::from(field.get(blanks) == Some(&b'+'));
+    let number = field[blanks..].iter().take(8).skip(plus);
+    let number = number.take_while(|b| (b'0'..b'8').contains(*b));
+    let said = number.fold(0, |n, b| n * 8 + i64::from(b - b'0'));
+    said == sum && (old || said != 0)
 }
 
 /// The `path=` of a pax header: records of `LEN NAME=VALUE\n`.
@@ -210,7 +282,7 @@ impl Extract<'_> {
             self.skip(pad as u64)?;
             let first = self.at == 0;
             let block = self.take(BLOCK as u64).to_vec();
-            if first && !self.old() && (block.len() < BLOCK || !is_header(&block)) {
+            if first && !self.old() && (block.len() < BLOCK || !is_header(&block, false)) {
                 return Err("Not tar".into()); // an archive without entries, too
             }
             match block.len() {
@@ -227,7 +299,7 @@ impl Extract<'_> {
                 (blank, size) = (true, 0);
                 continue;
             }
-            if !is_header(&block) {
+            if !is_header(&block, self.old()) {
                 return Err(Stop::Error(if self.old() {
                     "invalid tar format"
                 } else {
@@ -249,6 +321,9 @@ impl Extract<'_> {
                     let data = self.take(size).to_vec();
                     if (data.len() as u64) < size {
                         return Err("short read".into());
+                    }
+                    if self.old() && self.names_in_pieces && block[156] != b'x' && size > 0 {
+                        self.at -= 1; // it counts the byte that it did not get
                     }
                     match block[156] {
                         b'L' => long_name = Some(name_in(&data)),
@@ -284,6 +359,9 @@ impl Extract<'_> {
                 .take()
                 .unwrap_or_else(|| name_in(&block[157..257]));
             let mtime = header.mtime().unwrap_or(0);
+            if self.old() && block[345] != 0 && name.len() > 255 {
+                return Err("filename too long".into());
+            }
             let name = name.trim_end_matches('/');
             if self.extract(kind, name, &link, understood, mtime)? == Data::Read {
                 let whole = self.take(size).len() as u64 == size;
@@ -424,6 +502,7 @@ impl Extract<'_> {
 fn extract(dev: &FakeDevice, root: &str, input: &[u8]) -> Option<CmdOutput> {
     let mut st = dev.state.lock().unwrap();
     let int_limit = st.faults.tar_int_limit.unwrap_or(INT_LIMIT);
+    let names_in_pieces = st.faults.names_in_pieces;
     let root = match st.fs.look(root) {
         Ok((real, Node::Dir { .. })) => real,
         other => {
@@ -436,6 +515,7 @@ fn extract(dev: &FakeDevice, root: &str, input: &[u8]) -> Option<CmdOutput> {
         fs: &mut st.fs,
         sdk: dev.info.sdk,
         int_limit,
+        names_in_pieces,
         root,
         input,
         at: 0,
@@ -456,6 +536,7 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream>
     let (a, skips) = take_excludes(a);
     let mut st = dev.state.lock().unwrap();
     let cut = st.faults.backup_cuts.pop_front();
+    let mut errors = Vec::new();
     let (mut bytes, mut code) = match a.as_slice() {
         _ if !skips.is_empty() && st.faults.no_tar_exclude => (Vec::new(), 1),
         // Real tar reads an operand starting with `-` as options and fails.
@@ -464,10 +545,20 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream>
         {
             (Vec::new(), 1)
         }
+        // The folder itself is there before the first unlock, but what is in it is not.
+        ["tar", "-c", "-f", "-", "-C", STORAGE_ROOT, ..] if st.fs.locked => (vec![0; 2 * BLOCK], 1),
         ["tar", "-c", "-f", "-", "-C", root, names @ ..] if !names.is_empty() => {
             if st.fs.look(root).is_ok() {
-                let (bytes, missing) = create(&st.fs, root, names, &skips);
-                (bytes, if missing { 1 } else { st.faults.tar_exit })
+                let old = dev.info.sdk < 30;
+                let bytes;
+                let (unopenable, raw) = (&st.faults.unopenable, &st.faults.raw_names);
+                (bytes, errors) = create(&st.fs, root, names, &skips, unopenable, raw, old);
+                let code = if errors.is_empty() {
+                    st.faults.tar_exit
+                } else {
+                    1
+                };
+                (bytes, code)
             } else {
                 (Vec::new(), 1)
             }
@@ -485,20 +576,39 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream>
     Box::new(FakeSource {
         data: Cursor::new(bytes),
         code,
+        errors,
         lost,
     })
 }
 
-/// `tar -x`, and a command nobody knows.
-pub(super) fn write_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SinkStream> {
-    let root = match a {
-        ["tar", "-x", "-f", "-", "-C", root] => Ok(root.to_string()),
+/// `tar -x`, one file written by its own command, and a command nobody knows.
+pub(super) fn write_stream(dev: &FakeDevice, a: &[&str], confirmed: bool) -> Box<dyn SinkStream> {
+    let job = match a {
+        ["tar", "-x", "-f", "-", "-C", root] => Ok(Job::Extract(root.to_string())),
+        ["sh", "-c", script, "sh", path, folder, time, _mode] if *script == WRITE_ONE_SCRIPT => {
+            Ok(Job::WriteOne {
+                path: path.to_string(),
+                folder: folder.to_string(),
+                mtime: seconds(time),
+            })
+        }
+        ["sh", "-c", script, "sh", path, _mode] if *script == MAKE_FOLDER_SCRIPT => {
+            Ok(Job::MakeFolder(path.to_string()))
+        }
+        ["sh", "-c", script, "sh", path, folder, target] if *script == MAKE_LINK_SCRIPT => {
+            Ok(Job::MakeLink {
+                path: path.to_string(),
+                folder: folder.to_string(),
+                target: target.to_string(),
+            })
+        }
         _ => Err((127, "fake: unknown command")),
     };
     let faults = &mut dev.state.lock().unwrap().faults;
     Box::new(FakeSink {
         dev: dev.clone(),
-        root,
+        job,
+        confirmed,
         buf: Vec::new(),
         cut: faults.restore_cuts.pop_front(),
         broken: false,
@@ -506,11 +616,89 @@ pub(super) fn write_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SinkStream> 
     })
 }
 
+/// `2026-12-21T14:30:00Z` as seconds. Every Android's `touch -d` reads this form.
+fn seconds(time: &str) -> u64 {
+    let mut n = time
+        .strip_suffix('Z')
+        .expect("in UTC")
+        .split(['-', 'T', ':'])
+        .map(|n| n.parse::<u64>().expect("a number"));
+    let mut next = || n.next().expect("six numbers");
+    let (y, m, d) = (next(), next(), next());
+    let leap = |y: u64| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let months = [
+        31,
+        28 + u64::from(leap(y)),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let years: u64 = (1970..y).map(|y| 365 + u64::from(leap(y))).sum();
+    let days = years + months[..m as usize - 1].iter().sum::<u64>() + d - 1;
+    ((days * 24 + next()) * 60 + next()) * 60 + next()
+}
+
+/// `mkdir -p`.
+fn make_folder(fs: &mut Tree, folder: &str) -> std::result::Result<(), &'static str> {
+    match fs.look(folder) {
+        Ok((_, Node::Dir { .. })) => Ok(()),
+        Ok(_) => Err("File exists"),
+        Err(super::tree::NOT_FOUND) => fs.put(folder, Node::Dir { mtime: 0 }),
+        Err(why) => Err(why),
+    }
+}
+
+fn done(path: &str, result: std::result::Result<(), &'static str>) -> CmdOutput {
+    match result {
+        Ok(()) => FakeDevice::out(0, "", ""),
+        Err(why) => FakeDevice::out(1, "", &format!("sh: {path}: {why}")),
+    }
+}
+
+/// `mkdir -p`, `rm -f` and `ln -s`.
+fn make_link(dev: &FakeDevice, path: &str, folder: &str, target: &str) -> CmdOutput {
+    let fs = &mut dev.state.lock().unwrap().fs;
+    let made = make_folder(fs, folder).and_then(|()| {
+        if let Some(Node::Dir { .. }) = fs.get(path) {
+            return Err("Is a directory");
+        }
+        fs.remove(path);
+        let target = target.to_string();
+        fs.put(path, Node::Link { target, mtime: 0 })
+    });
+    done(path, made)
+}
+
+/// `cat` into one file. A file that did not arrive whole keeps the time of the last write.
+fn write_one(dev: &FakeDevice, path: &str, folder: &str, data: &[u8], mtime: u64) -> CmdOutput {
+    let fs = &mut dev.state.lock().unwrap().fs;
+    let made = make_folder(fs, folder);
+    let there = fs.look(path).ok().map(|(real, node)| (real, node.clone()));
+    let written = made.and_then(|()| match there {
+        Some((_, Node::Dir { .. })) => Err("Is a directory"),
+        // An existing file keeps its name; only its content changes.
+        there => {
+            let path = there.map_or(path.to_string(), |(real, _)| real);
+            let data = data.to_vec();
+            fs.put(&path, Node::File { data, mtime })
+        }
+    });
+    done(path, written)
+}
+
 /// A `tar -c` that the phone refuses to run.
 pub(super) fn no_source() -> Box<dyn SourceStream> {
     Box::new(FakeSource {
         data: Cursor::new(Vec::new()),
         code: 1,
+        errors: Vec::new(),
         lost: None,
     })
 }
@@ -519,7 +707,8 @@ pub(super) fn no_source() -> Box<dyn SourceStream> {
 pub(super) fn no_sink(dev: &FakeDevice, why: &'static str) -> Box<dyn SinkStream> {
     Box::new(FakeSink {
         dev: dev.clone(),
-        root: Err((1, why)),
+        job: Err((1, why)),
+        confirmed: false,
         buf: Vec::new(),
         cut: None,
         broken: false,
@@ -557,6 +746,7 @@ fn take_excludes<'a>(argv: &[&'a str]) -> (Vec<&'a str>, Vec<String>) {
 struct FakeSource {
     data: Cursor<Vec<u8>>,
     code: i32,
+    errors: Vec<String>,
     /// The serial of the phone, if it went away.
     lost: Option<String>,
 }
@@ -572,18 +762,38 @@ impl SourceStream for FakeSource {
         if let Some(serial) = self.lost {
             return Err(Error::DeviceGone(serial));
         }
-        Ok(FakeDevice::out(
-            self.code,
-            "",
-            if self.code == 0 { "" } else { "tar: failed" },
-        ))
+        let stderr = match (self.code, self.errors.as_slice()) {
+            (0, _) => String::new(),
+            (129.., []) => String::new(), // killed
+            (_, []) => "tar: failed".into(),
+            (_, errors) => errors.join("\n"),
+        };
+        Ok(FakeDevice::out(self.code, "", &stderr))
     }
+}
+
+enum Job {
+    /// `tar -x` in this folder.
+    Extract(String),
+    WriteOne {
+        path: String,
+        folder: String,
+        mtime: u64,
+    },
+    MakeFolder(String),
+    MakeLink {
+        path: String,
+        folder: String,
+        target: String,
+    },
 }
 
 struct FakeSink {
     dev: FakeDevice,
-    /// The folder to extract to, or why nothing runs: exit code and stderr.
-    root: std::result::Result<String, (i32, &'static str)>,
+    /// What to do with the input, or why nothing runs: exit code and stderr.
+    job: std::result::Result<Job, (i32, &'static str)>,
+    /// See `Cmd::confirmed`.
+    confirmed: bool,
     /// What reached the phone.
     buf: Vec<u8>,
     cut: Option<Cut>,
@@ -615,11 +825,28 @@ impl Write for FakeSink {
 
 impl SinkStream for FakeSink {
     fn finish(self: Box<Self>) -> Result<CmdOutput> {
-        let root = match &self.root {
-            Ok(root) => root,
+        let lost = matches!(self.cut, Some(cut) if self.broken || cut.end == End::Unnoticed);
+        let out = match &self.job {
+            Ok(Job::Extract(root)) => extract(&self.dev, root, &self.buf),
+            Ok(Job::WriteOne {
+                path,
+                folder,
+                mtime,
+            }) => {
+                let mtime = if lost { PARTIAL_MTIME } else { *mtime };
+                Some(write_one(&self.dev, path, folder, &self.buf, mtime))
+            }
+            Ok(Job::MakeFolder(path)) => {
+                let made = make_folder(&mut self.dev.state.lock().unwrap().fs, path);
+                Some(done(path, made))
+            }
+            Ok(Job::MakeLink {
+                path,
+                folder,
+                target,
+            }) => Some(make_link(&self.dev, path, folder, target)),
             Err((code, why)) => return Ok(FakeDevice::out(*code, "", why)),
         };
-        let out = extract(&self.dev, root, &self.buf);
         match self.cut.map(|cut| cut.end) {
             Some(End::Gone) if self.broken => {
                 return Err(Error::DeviceGone(self.dev.info.serial.clone()));
@@ -636,6 +863,11 @@ impl SinkStream for FakeSink {
         if let Some(code) = self.exit {
             out.code = code;
             out.stderr = "tar: had errors".into();
+        }
+        self.dev.empty_files(|faults| &mut faults.emptied);
+        self.dev.grow_files();
+        if self.confirmed && out.code == 0 {
+            out.stdout = format!("{CONFIRMATION}\n").into_bytes();
         }
         Ok(out)
     }

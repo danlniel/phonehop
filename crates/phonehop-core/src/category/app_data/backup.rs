@@ -2,7 +2,7 @@
 
 use crate::Result;
 use crate::category::app_data::{
-    DataFolder, DataStats, NEVER_TOUCHED, cannot_list, force_stop, list_folder, need_root,
+    DataFolder, DataStats, cannot_list, force_stop, list_folder, need_root,
 };
 use crate::category::phone_tar;
 use crate::device::cmd::Cmd;
@@ -42,7 +42,7 @@ pub fn backup(
         }
         let names: Vec<String> = names
             .into_iter()
-            .filter(|n| !NEVER_TOUCHED.contains(&n.as_str()))
+            .filter(|n| !loc.never_touches(n))
             .map(|n| format!("./{n}"))
             .collect();
         if names.is_empty() {
@@ -52,15 +52,21 @@ pub fn backup(
             .args(["-c", "-f", "-", "-C", folder.as_str()])
             .args(names)
             .root();
-        let (out, _) = phone_tar::copy(dev, &cmd, writer, progress, |entry| {
-            let raw = entry.path()?.to_string_lossy().to_string();
+        let own = loc.targets_of_links(pkg);
+        let copied = phone_tar::copy(dev, &cmd, writer, progress, |entry| {
+            let path = entry.path_bytes();
+            let raw = String::from_utf8_lossy(&path);
             let Ok(rel) = safe_rel_path(&raw) else {
                 stats.warnings.push(format!("skipped unsafe path {raw}"));
                 return Ok(None);
             };
-            let Some(kind) = phone_tar::entry_kind(entry, &rel, &mut stats.warnings)? else {
+            let Some(kind) = phone_tar::entry_kind(entry, &rel, &own, &mut stats.warnings)? else {
                 return Ok(None);
             };
+            let folder = format!("{}/", loc.prefix());
+            stats
+                .warnings
+                .extend(phone_tar::changed_name(&path, &folder, &rel));
             if let Some(size) = kind.file_size() {
                 stats.files += 1;
                 stats.bytes += size;
@@ -71,7 +77,8 @@ pub fn backup(
                 mode: entry.header().mode().unwrap_or(0o600),
                 kind,
             }))
-        })?;
+        });
+        let out = copied.end?;
         if out.code != 0 {
             stats.warnings.push(format!(
                 "some {} files could not be read (tar exit {}): {}",
@@ -86,8 +93,10 @@ pub fn backup(
 
 #[cfg(test)]
 mod tests {
-    use crate::category::app_data::backup;
-    use crate::category::app_data::tests::{P, backed_up, backup_of, names, rooted, seed, writer};
+    use super::*;
+    use crate::category::app_data::tests::{
+        P, backed_up, backup_of, names, rooted, seed, seeded, writer,
+    };
 
     #[test]
     fn backs_up_four_locations_without_caches_or_lib() {
@@ -195,5 +204,61 @@ mod tests {
             let err = backup(&d, P, &mut w, &mut |_| {}).unwrap_err().to_string();
             assert!(err.contains("Permission denied"), "{folder}: {err}");
         }
+    }
+
+    #[test]
+    fn a_name_that_is_no_text_is_stored_changed_and_named() {
+        let phone = seeded();
+        phone.put_file(&format!("/data/data/{P}/files/bad"), b"1", 1);
+        phone.name_is_no_text(&format!("/data/data/{P}/files/bad"), b"b\xe4d");
+        let tmp = tempfile::tempdir().unwrap();
+        let (stats, parts) = backup_of(&phone, tmp.path());
+        assert_eq!(
+            stats.warnings,
+            [
+                "ce/files/b\\xe4d: its name is not valid text, so a restore will write it as ce/files/b\u{fffd}d"
+            ]
+        );
+        let names = names(tmp.path(), &parts);
+        assert!(
+            names.contains(&"ce/files/b\u{fffd}d".to_string()),
+            "{names:?}"
+        );
+    }
+
+    /// The files after the link would be missing.
+    #[test]
+    fn a_link_too_long_for_android_10_is_an_error_that_says_so() {
+        for (sdk, length) in [(28, 100), (29, 100), (29, 99), (30, 100), (34, 300)] {
+            let dev = rooted(sdk);
+            seed(&dev);
+            let target = "t".repeat(length);
+            dev.put_link(&format!("/data/data/{P}/files/link"), &target);
+            let tmp = tempfile::tempdir().unwrap();
+            let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
+            let result = backup(&dev, P, &mut w, &mut |_| {});
+            if sdk >= 30 || length < 100 {
+                assert!(result.unwrap().warnings.is_empty(), "{sdk} {length}");
+                continue;
+            }
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("cannot store a link"), "{error}");
+            assert!(error.contains(&target), "{error}");
+        }
+    }
+
+    #[test]
+    fn data_android_10_cannot_open_never_ends_up_as_other_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = rooted(29);
+        seed(&dev);
+        let big = format!("/data/data/{P}/files/a.db");
+        dev.put_file(&big, &[1; 1_024], 1);
+        dev.tar_cannot_open(&big);
+        let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
+        let error = backup(&dev, P, &mut w, &mut |_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("files/a.db"), "{error}");
     }
 }

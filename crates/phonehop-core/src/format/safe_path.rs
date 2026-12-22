@@ -22,22 +22,32 @@ pub fn safe_rel_path(p: &str) -> Result<String> {
     Ok(parts.join("/"))
 }
 
-pub fn check_link_target(entry: &str, target: &str) -> Result<()> {
+/// Refuses a link that could lead out of its folder. An absolute target must be in one of
+/// `own_folders`. `..` may only come first: after a name, which can be a link itself, nobody
+/// but the phone knows what is above.
+pub fn check_link_target(entry: &str, target: &str, own_folders: &[String]) -> Result<()> {
     let bad = || Error::UnsafePath(format!("{entry} -> {target}"));
-    if target.starts_with('/') || target.contains('\0') {
+    if target.is_empty() || target.contains('\0') {
         return Err(bad());
     }
-    let mut depth = entry.split('/').filter(|c| !c.is_empty()).count() as i64 - 1;
-    for c in target.split('/') {
-        match c {
+    let (mut may_go_up, rest) = if target.starts_with('/') {
+        let below = own_folders
+            .iter()
+            .find_map(|own| target.strip_prefix(own.as_str()));
+        match below {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => (0, rest),
+            _ => return Err(bad()),
+        }
+    } else {
+        let folders = entry.split('/').filter(|c| !c.is_empty()).count();
+        (folders.saturating_sub(1), target)
+    };
+    for name in rest.split('/') {
+        match name {
             "" | "." => {}
-            ".." => {
-                depth -= 1;
-                if depth < 0 {
-                    return Err(bad());
-                }
-            }
-            _ => depth += 1,
+            ".." if may_go_up > 0 => may_go_up -= 1,
+            ".." => return Err(bad()),
+            _ => may_go_up = 0,
         }
     }
     Ok(())
@@ -84,8 +94,32 @@ mod tests {
 
     #[test]
     fn link_targets_must_stay_inside() {
-        assert!(check_link_target("DCIM/a/link", "../b.jpg").is_ok());
-        assert!(check_link_target("DCIM/link", "../../etc").is_err());
-        assert!(check_link_target("DCIM/link", "/system").is_err());
+        let own = ["/data/data/com.x".to_string()];
+        for (entry, target) in [
+            ("DCIM/a/link", "../b.jpg"),
+            ("DCIM/a/link", "../../b.jpg"),
+            ("DCIM/link", "b/./c.jpg"),
+            ("link", "a..b/..c"),
+            ("link", "/data/data/com.x"),
+            ("a/link", "/data/data/com.x/files//usr/./bin"),
+        ] {
+            assert!(check_link_target(entry, target, &own).is_ok(), "{target}");
+        }
+        for (entry, target) in [
+            ("DCIM/link", "../../etc"),
+            ("link", ".."),
+            ("link", ""),
+            ("DCIM/link", "a\0b"),
+            ("link", "/system"),
+            ("link", "/data/data/com.xy/files"),
+            ("link", "/data/data/com.x/../com.y"),
+            // On the phone `a` can be a link, too: then `..` is not the folder it is in here.
+            ("link", "a/.."),
+            ("link", "d/e/l1/../../x"),
+            ("a/b/link", "../c/../../x"),
+        ] {
+            assert!(check_link_target(entry, target, &own).is_err(), "{target}");
+        }
+        assert!(check_link_target("link", "/data/data/com.x/a", &[]).is_err());
     }
 }

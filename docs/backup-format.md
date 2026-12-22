@@ -72,7 +72,8 @@ A **series** is all the parts that belong together. Its name is usually the path
 
 - GNU headers. Names longer than a header holds are in `L` and `K` headers.
 - Date and mode are kept (APK files always get mode 644). User and group are always 0, and SELinux labels are not stored: a restore takes both from the target phone.
-- Folders, files and links only. Anything else on the phone is skipped with a warning, and so is a link that points outside its folder.
+- Folders, files and links only. Anything else on the phone is skipped with a warning, and so is a link that may point outside its folder (see [Reading a backup safely](#reading-a-backup-safely)).
+- Paths and link targets are UTF-8. On a phone a name can be any bytes: what is not valid UTF-8 is stored as U+FFFD (`�`), and the report has a warning with the real bytes.
 
 ### App data
 
@@ -83,7 +84,7 @@ A **series** is all the parts that belong together. Its name is usually the path
 | `ext/` | `Android/data/<package>` in the shared storage |
 | `obb/` | `Android/obb/<package>` in the shared storage |
 
-The folders `cache`, `code_cache` and `lib` are left out. A `lib` folder in `Android/data` or `Android/obb` can hold the user's own files, so the report of the backup names it.
+The folders `cache`, `code_cache` and `lib` are left out; in `ext` and `obb` also `Cache` or any other spelling of the first two, because shared storage takes it for the same folder. A `lib` folder in `ext` or `obb` can hold the user's own files, so the report of the backup names it.
 
 ### `wifi.json` and `ssaid.json`
 
@@ -189,7 +190,10 @@ A restore does not use this file. It checks each part against the `sha256` in th
 A backup may come from anyone, or be damaged. phonehop's reader follows these rules, and another reader should too:
 
 - A part's `path` must stay inside the backup folder. An absolute path or one with `..` is refused.
-- The same goes for every path inside a tar. Links must not point outside.
+- The same goes for every path inside a tar.
+- A link must not lead outside its folder. In its target, `..` may only come first, before any name, and may not go above the folder. An absolute target must be in the app's own folders, `/data/data/<package>`, `/data/user/0/<package>` or `/data/user_de/0/<package>`, without any `..`. phonehop skips other links with a warning. (Versions up to 0.2.0 skip every absolute link.)
+- Nothing goes through a link: an entry below or in the place of a link of the same backup is skipped.
+- When a path comes twice, or below or above a file of the same backup, the first entry counts. The later one is skipped with a warning.
 - Extended (`x`, `g`) and sparse (`S`) tar headers are refused: phonehop never writes them. `L` and `K` headers may hold at most 64 KiB.
 - Package names go into commands on the phone, so an app whose `package` or `installer` is not a valid package name is not restored.
 - The parts of a series must name the category that belongs to the series.

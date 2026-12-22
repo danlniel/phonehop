@@ -693,10 +693,10 @@ pub(super) fn run(dev: &FakeDevice, _cmd: &Cmd, a: &[&str]) -> Option<CmdOutput>
             "-maxdepth",
             "1",
             "!",
-            "-name",
+            how_cache,
             "cache",
             "!",
-            "-name",
+            how_code_cache,
             "code_cache",
             "!",
             "-name",
@@ -705,7 +705,9 @@ pub(super) fn run(dev: &FakeDevice, _cmd: &Cmd, a: &[&str]) -> Option<CmdOutput>
             action @ ..,
             "{}",
             "+",
-        ] => find_replaceable(dev, dir, action),
+        ] if how_cache == how_code_cache && ["-name", "-iname"].contains(how_cache) => {
+            find_replaceable(dev, dir, *how_cache == "-iname", action)
+        }
         ["chown", owner, path] => match (parse_owner(owner), dev.exists(path)) {
             (Some(o), true) => {
                 dev.state
@@ -749,19 +751,27 @@ fn parse_owner(owner: &str) -> Option<(u32, u32)> {
 }
 
 /// `find <dir> -mindepth 1 -maxdepth 1 ! -name cache ! -name code_cache ! -name lib -exec
-/// <action> {} +`: the children of `dir` outside NEVER_TOUCHED, each with everything below it.
-fn find_replaceable(dev: &FakeDevice, dir: &str, action: &[&str]) -> CmdOutput {
+/// <action> {} +`: the other children of `dir`, each with everything below it. `any_case`: the
+/// caches are named with `-iname`.
+fn find_replaceable(dev: &FakeDevice, dir: &str, any_case: bool, action: &[&str]) -> CmdOutput {
     if !dev.exists(dir) {
         return FakeDevice::out(1, "", &format!("find: {dir}: No such file or directory"));
     }
     let prefix = format!("{dir}/");
+    let is_cache = |name: &str| {
+        let name = if any_case {
+            name.to_ascii_lowercase()
+        } else {
+            name.into()
+        };
+        ["cache", "code_cache"].contains(&name.as_str())
+    };
     let children: Vec<String> = dev
         .paths_under(dir)
         .into_iter()
         .filter(|p| {
-            p.strip_prefix(&prefix).is_some_and(|rest| {
-                !rest.contains('/') && !["cache", "code_cache", "lib"].contains(&rest)
-            })
+            p.strip_prefix(&prefix)
+                .is_some_and(|rest| !rest.contains('/') && !is_cache(rest) && rest != "lib")
         })
         .collect();
     match action {
