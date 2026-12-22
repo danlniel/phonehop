@@ -48,7 +48,11 @@ Scripts: `--only photos,files` (also `apps`, `permissions`, `appdata`, `wifi`, `
 
 Before installing, phonehop can pause Play Protect's "Verify apps over USB" so it does not ask about every app; it asks you first (in scripts: `--pause-play-protect`), and always puts it back as it was, even after a crash (the next phonehop run does it). Replacing app data and restoring device IDs (which restarts the phone's screen) are asked for too; `--yes` answers yes to those in scripts.
 
+App data goes only into the same or a newer version of the app: an older app on the phone keeps its data.
+
 App data, Wi-Fi passwords and device IDs are only put into backups that have a password.
+
+phonehop runs one backup or restore per phone at a time (the same phone over USB and over Wi-Fi counts as two).
 
 ## Your data stays readable without phonehop
 
