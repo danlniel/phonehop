@@ -48,7 +48,11 @@ pub fn select(
     (selected, skipped)
 }
 
+/// The job has no work; says why.
 pub(crate) fn nothing_to_do(verb: &str, skipped: &[ItemReport]) -> Error {
+    if skipped.is_empty() {
+        return Error::Usage(format!("Nothing to {verb}: what was chosen is empty."));
+    }
     let why: Vec<String> = skipped
         .iter()
         .map(|i| match &i.outcome {
@@ -58,4 +62,25 @@ pub(crate) fn nothing_to_do(verb: &str, skipped: &[ItemReport]) -> Error {
         })
         .collect();
     Error::Usage(format!("Nothing to {verb}. {}", why.join("; ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_to_do_always_has_a_reason() {
+        let bare = nothing_to_do("restore", &[]).to_string();
+        assert_eq!(bare, "Nothing to restore: what was chosen is empty.");
+        let locked = ItemReport {
+            item: "appdata".into(),
+            category: CategoryId::AppData,
+            outcome: Outcome::Skipped {
+                reason: "Needs a rooted phone".into(),
+            },
+            warnings: vec![],
+        };
+        let why = nothing_to_do("back up", &[locked]).to_string();
+        assert_eq!(why, "Nothing to back up. appdata: Needs a rooted phone");
+    }
 }

@@ -1,21 +1,6 @@
-use std::process::Command;
+mod support;
 
-thread_local! {
-    /// Each test runs in its own thread and has its own state folder, removed at its end:
-    /// they all use the same fake phone, and phonehop runs one job per phone at a time.
-    static STATE: tempfile::TempDir = tempfile::tempdir().unwrap();
-}
-
-fn state_dir() -> std::path::PathBuf {
-    STATE.with(|d| d.path().to_path_buf())
-}
-
-fn bin() -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_phonehop"));
-    c.env_remove("PHONEHOP_PASSWORD")
-        .env("PHONEHOP_STATE_DIR", state_dir());
-    c
-}
+use support::bin;
 
 #[test]
 fn version_flag_prints_name_and_version() {
@@ -47,30 +32,9 @@ fn a_path_that_is_not_a_backup_is_named() {
 
 #[cfg(feature = "fake")]
 mod with_fake_phone {
-    use super::*;
+    use super::support::*;
     use std::path::Path;
     use std::process::Output;
-
-    fn text(o: &Output) -> String {
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&o.stdout),
-            String::from_utf8_lossy(&o.stderr)
-        )
-    }
-
-    pub fn phone_dir() -> tempfile::TempDir {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(d.path().join("DCIM/Camera")).unwrap();
-        std::fs::write(d.path().join("DCIM/Camera/a.jpg"), vec![1u8; 5000]).unwrap();
-        std::fs::create_dir_all(d.path().join("Download")).unwrap();
-        std::fs::write(d.path().join("Download/doc.pdf"), b"pdf").unwrap();
-        d
-    }
-
-    pub fn fake<'a>(cmd: &'a mut Command, dir: &Path) -> &'a mut Command {
-        cmd.env("PHONEHOP_FAKE_DEVICE", dir)
-    }
 
     #[test]
     fn devices_lists_the_phone() {
@@ -211,36 +175,12 @@ mod with_fake_phone {
         assert!(text(&out).contains("damaged"));
     }
 
-    /// A backup of the fake phone made in-process, so a test can unplug the phone part-way.
-    fn make_backup(dest: &Path, password: Option<&str>, unplug: bool) -> std::path::PathBuf {
-        use phonehop_core::engine::{BackupJob, Event, run_backup};
-        let p = phone_dir();
-        let dev = phonehop_core::fake_phone::FakeDevice::from_dir(p.path(), 34).unwrap();
-        if unplug {
-            dev.disconnect_next_stream(9);
-            dev.stay_gone();
-        }
-        let mut job = BackupJob::new(&dev, dest.to_path_buf());
-        job.free_space = |_| Ok(u64::MAX);
-        job.reconnect_timeout = std::time::Duration::from_millis(10);
-        job.password = password.map(phonehop_core::format::Password::new);
-        job.work_factor = Some(10);
-        job.journal = phonehop_core::journal::Journal::new(dest.join(".state"));
-        let (backup, report) = run_backup(job, &mut |_: &Event| {}).unwrap();
-        assert_eq!(report.stopped.is_some(), unplug, "{report:?}");
-        backup
-    }
-
     fn verify(backup: &Path, args: &[&str], password: Option<&str>) -> Output {
         let mut c = bin();
         if let Some(pw) = password {
             c.env("PHONEHOP_PASSWORD", pw);
         }
         c.arg("verify").arg(backup).args(args).output().unwrap()
-    }
-
-    fn json(o: &Output) -> serde_json::Value {
-        serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", text(o)))
     }
 
     #[test]
@@ -461,13 +401,6 @@ mod with_fake_phone {
         }
     }
 
-    fn only_entry(dir: &Path) -> std::path::PathBuf {
-        let mut it = std::fs::read_dir(dir).unwrap();
-        let p = it.next().unwrap().unwrap().path();
-        assert!(it.next().is_none());
-        p
-    }
-
     fn mtime(p: &Path) -> u64 {
         std::fs::metadata(p)
             .unwrap()
@@ -529,7 +462,7 @@ mod with_fake_phone {
         let pwf = secrets.path().join("pw");
         std::fs::write(&pwf, "correct horse\n").unwrap();
         let out = fake(&mut bin(), phone.path())
-            .env("PHONEHOP_TEST_WORK_FACTOR", "10")
+            .env("PHONEHOP_TEST_WORK_FACTOR", "1")
             .args(["backup", "--password-file"])
             .arg(&pwf)
             .arg("--to")
@@ -587,14 +520,6 @@ mod with_fake_phone {
 
         let out = bin().args(["backup", "--level", "30"]).output().unwrap();
         assert_eq!(out.status.code(), Some(64));
-    }
-
-    const APPS_JSON: &str = r#"[{"package":"com.example.chat","version_code":7,"version_name":"1.7","min_sdk":28,"target_sdk":34,"installer":null,"signer":"dev","requested":["android.permission.CAMERA"],"granted":["android.permission.CAMERA"],"splits":["config.de"]}]"#;
-
-    fn apps_file(dir: &Path) -> std::path::PathBuf {
-        let f = dir.join("apps.json");
-        std::fs::write(&f, APPS_JSON).unwrap();
-        f
     }
 
     #[test]
