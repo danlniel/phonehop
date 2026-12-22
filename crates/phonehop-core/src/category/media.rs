@@ -862,6 +862,9 @@ mod tests {
     fn names_tar_could_misread_are_filtered_on_the_computer_only() {
         let odd = ["a*b", "a?b", r"a\b", "a\nb"];
         for name in odd {
+            if cfg!(windows) && name.contains('\\') {
+                continue; // there the fake phone's tar writer turns `\` into `/`
+            }
             let d = with_files(&[&format!("Music/{name}/1"), "Music/other/1"]);
             let (stats, files, bytes, tars) = back_up(&d, "Music", &[&format!("Music/{name}/1")]);
             assert_eq!(files, ["Music/other/1"], "{name}");
