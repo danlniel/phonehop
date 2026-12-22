@@ -58,7 +58,7 @@ fn sends_a_header_first(dev: &dyn Device) -> bool {
 
 /// The files that tar says it could not open. None when it names one that cannot be told from
 /// the rest of the message, like a name with a line break.
-fn unopened(stderr: &str) -> Option<Vec<String>> {
+pub fn unopened(stderr: &str) -> Option<Vec<String>> {
     const SAYS: &str = "can't open '";
     let names = stderr.lines().filter_map(|line| {
         let (_, rest) = line.split_once(SAYS)?;

@@ -764,6 +764,7 @@ impl SourceStream for FakeSource {
         }
         let stderr = match (self.code, self.errors.as_slice()) {
             (0, _) => String::new(),
+            (129.., []) => String::new(), // killed
             (_, []) => "tar: failed".into(),
             (_, errors) => errors.join("\n"),
         };

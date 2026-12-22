@@ -6,7 +6,7 @@ use crate::category::shared_storage::exclude::{
     MAX_PATTERN_BYTES, PhoneSkips, is_excluded, pattern_bytes, tar_pattern,
 };
 use crate::device::cmd::Cmd;
-use crate::device::{Device, STORAGE_ROOT};
+use crate::device::{CmdOutput, Device, STORAGE_ROOT};
 use crate::format::part_writer::PartSeriesWriter;
 use crate::format::safe_path::safe_rel_path;
 use crate::format::tar_entry::EntryMeta;
@@ -62,6 +62,14 @@ pub fn backup(
         }
         let out = copied.end?;
         stats.excluded += excluded;
+        if stats.files == 0 {
+            if let Some(why) = why_nothing_came(&out, &unreadable, excludes, stats.excluded) {
+                return Err(Error::Phone(format!(
+                    "the phone could not read any file in {}: {why}",
+                    top.name
+                )));
+            }
+        }
         stats.warnings.extend(
             unreadable
                 .iter()
@@ -78,6 +86,23 @@ pub fn backup(
         return Ok(stats);
     }
     unreachable!("the last read returns")
+}
+
+/// Why a folder of which no file came is not backed up. None when nothing is missing: it has
+/// no files, or the rules leave them all out.
+fn why_nothing_came(
+    out: &CmdOutput,
+    unreadable: &[String],
+    excludes: &[String],
+    excluded: u64,
+) -> Option<String> {
+    let mut named = unreadable.to_vec();
+    named.extend(phone_tar::unopened(&out.stderr).unwrap_or_default());
+    if named.is_empty() {
+        return (out.code != 0 && excluded == 0).then(|| out.stderr.trim().to_string());
+    }
+    named.retain(|file| safe_rel_path(file).is_ok_and(|rel| !is_excluded(&rel, excludes)));
+    (!named.is_empty()).then(|| named.join(", "))
 }
 
 /// Adds patterns for `files`, which tar named, and returns their paths. None when one of them
@@ -310,6 +335,80 @@ mod tests {
 
     /// Three photos; tar finds the one in the middle but cannot open it. On Android 9 and 10
     /// the photo after it is then read as the middle one's data.
+    #[test]
+    fn a_folder_without_one_readable_file_is_an_error() {
+        for sdk in [28, 29, 30, 34] {
+            let dev = FakeDevice::android(sdk);
+            for name in ["a.jpg", "b.jpg"] {
+                dev.put_file(&format!("{R}/DCIM/{name}"), &[1; 700], 1);
+                dev.tar_cannot_open(&format!("{R}/DCIM/{name}"));
+            }
+            let error = try_backup(&dev, "DCIM").unwrap_err().to_string();
+            assert!(error.contains("DCIM/a.jpg"), "{sdk}: {error}");
+        }
+        // A folder without files is no error.
+        let dev = FakeDevice::android(34);
+        dev.put_dir(&format!("{R}/DCIM/empty"), 1);
+        let stats = try_backup(&dev, "DCIM").unwrap();
+        assert_eq!((stats.files, stats.warnings.len()), (0, 0), "{stats:?}");
+        // Unless tar failed and does not say at which file.
+        dev.set_tar_exit(1);
+        let error = try_backup(&dev, "DCIM").unwrap_err().to_string();
+        assert!(error.contains("tar: failed"), "{error}");
+    }
+
+    /// What the rules leave out does not count, neither as saved nor as lost.
+    #[test]
+    fn only_files_that_the_rules_keep_can_make_a_folder_an_error() {
+        for sdk in [28, 29, 30, 34] {
+            let result = |unreadable: &str| {
+                let dev = FakeDevice::android(sdk);
+                for rel in ["DCIM/a.jpg", "DCIM/.thumbnails/1", "DCIM/big.mp4"] {
+                    if rel != "DCIM/a.jpg" || rel == unreadable {
+                        dev.put_file(&format!("{R}/{rel}"), &[1; 700], 1);
+                    }
+                }
+                dev.tar_cannot_open(&format!("{R}/{unreadable}"));
+                let top = TopFolder {
+                    name: "DCIM".into(),
+                    category: CategoryId::Photos,
+                    bytes: 0,
+                };
+                let rules = ["*.mp4".to_string()];
+                let tmp = tempfile::tempdir().unwrap();
+                let mut w =
+                    PartSeriesWriter::new(part_spec(tmp.path(), "media/DCIM", top.category));
+                backup(
+                    &dev,
+                    &top,
+                    &mut w,
+                    &rules,
+                    &PhoneSkips::default(),
+                    &mut |_| {},
+                )
+            };
+            let error = result("DCIM/a.jpg").unwrap_err().to_string();
+            assert!(error.contains("DCIM/a.jpg"), "{sdk}: {error}");
+            for left_out in ["DCIM/.thumbnails/1", "DCIM/big.mp4"] {
+                let stats = result(left_out).unwrap();
+                assert_eq!(
+                    (stats.files, stats.warnings.len()),
+                    (0, 1),
+                    "{sdk}: {stats:?}"
+                );
+            }
+        }
+    }
+
+    /// Killed right after its last byte. Files that it could not read would not be named.
+    #[test]
+    fn a_whole_archive_from_a_tar_that_says_nothing_about_its_error_is_no_success() {
+        let dev = with_files(&["Music/a.mp3"]);
+        dev.end_next_backup_after(usize::MAX, 137);
+        let error = try_backup(&dev, "Music").unwrap_err().to_string();
+        assert!(error.contains("137"), "{error}");
+    }
+
     #[test]
     fn a_name_that_is_no_text_is_stored_changed_and_named() {
         for sdk in [28, 34] {

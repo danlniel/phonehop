@@ -13,7 +13,7 @@ mod copy;
 mod send;
 
 pub use check::{BrokenFile, READ_SIZES_SCRIPT, SizeCheck, check_sizes, name_broken};
-pub use copy::{Copied, copy};
+pub use copy::{Copied, copy, unopened};
 pub use send::{MAKE_FOLDER_SCRIPT, MAKE_LINK_SCRIPT, Sender, Target, WRITE_ONE_SCRIPT};
 
 /// Bytes that are no text are shown as `\xe4`.
