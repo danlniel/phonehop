@@ -4,8 +4,8 @@ use phonehop_core::engine::{BackupJob, run_backup};
 use phonehop_core::model::capability::parse_only;
 
 use crate::cli::{BackupArgs, Cli};
-use crate::connect::{open_phone, save_fake_phone};
 use crate::password;
+use crate::phones::{open_phone, save_fake_phone};
 use crate::render::{JsonEvents, TextProgress};
 
 pub fn run(cli: &Cli, a: &BackupArgs) -> Result<i32> {

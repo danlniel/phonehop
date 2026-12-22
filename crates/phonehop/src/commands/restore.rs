@@ -8,8 +8,8 @@ use phonehop_core::model::capability::parse_only;
 use phonehop_core::{Error, Result};
 
 use crate::cli::{Cli, RestoreArgs};
-use crate::connect::{open_phone, save_fake_phone};
 use crate::password;
+use crate::phones::{open_phone, save_fake_phone};
 use crate::render::{JsonEvents, TextProgress};
 
 /// A `[Y/n]` / `[y/N]` answer; anything unclear takes the default.

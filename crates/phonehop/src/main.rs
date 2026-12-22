@@ -1,7 +1,7 @@
 mod cli;
 mod commands;
-mod connect;
 mod password;
+mod phones;
 mod render;
 
 use clap::Parser;

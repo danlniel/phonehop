@@ -1,7 +1,7 @@
 use phonehop_core::Result;
 
 use crate::cli::Cli;
-use crate::connect::list_phones;
+use crate::phones::list_phones;
 
 pub fn run(cli: &Cli) -> Result<i32> {
     let list = list_phones(cli)?;
@@ -12,7 +12,7 @@ pub fn run(cli: &Cli) -> Result<i32> {
             .collect();
         println!("{}", serde_json::Value::Array(v));
     } else if list.is_empty() {
-        println!("{}", crate::connect::SETUP_HELP);
+        println!("{}", crate::phones::SETUP_HELP);
     } else {
         for d in &list {
             println!(
