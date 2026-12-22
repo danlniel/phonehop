@@ -1,25 +1,8 @@
-//! Fake phone: its files, and the commands that list, measure, pack and unpack them.
+//! Fake phone: its files, and the commands that list and measure them. `tar` is in tar.rs.
 
-use std::collections::BTreeMap;
-use std::io::{Cursor, Read, Write};
-
+use super::tree::{Last, NOT_FOUND, Node};
 use super::{FakeDevice, packages};
-use crate::device::{CmdOutput, STORAGE_ROOT, SinkStream, SourceStream};
-use crate::{Error, Result};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Node {
-    Dir { mtime: u64 },
-    File { data: Vec<u8>, mtime: u64 },
-    Link { target: String, mtime: u64 },
-}
-
-/// mtime of a file tar was still writing when the stream broke (tar sets the real one last).
-pub const PARTIAL_MTIME: u64 = 1_900_000_000;
-
-fn parent(p: &str) -> Option<&str> {
-    p.rfind('/').filter(|&i| i > 0).map(|i| &p[..i])
-}
+use crate::device::{CmdOutput, STORAGE_ROOT};
 
 impl FakeDevice {
     pub fn put_dir(&self, path: &str, mtime: u64) {
@@ -43,14 +26,16 @@ impl FakeDevice {
             },
         );
     }
+    /// The file with exactly this name (the phone itself may find it by another case).
     pub fn file(&self, path: &str) -> Option<(Vec<u8>, u64)> {
         match self.state.lock().unwrap().fs.get(path) {
             Some(Node::File { data, mtime }) => Some((data.clone(), *mtime)),
             _ => None,
         }
     }
+    /// Is there something with exactly this name?
     pub fn exists(&self, path: &str) -> bool {
-        self.state.lock().unwrap().fs.contains_key(path)
+        self.state.lock().unwrap().fs.get(path).is_some()
     }
     pub fn set_free_kb(&self, kb: u64) {
         self.state.lock().unwrap().free_kb = kb;
@@ -95,7 +80,7 @@ impl FakeDevice {
     pub fn dump_to_dir(&self, dir: &std::path::Path) -> std::io::Result<()> {
         let prefix = format!("{STORAGE_ROOT}/");
         let st = self.state.lock().unwrap();
-        for (path, node) in &st.fs {
+        for (path, node) in st.fs.iter() {
             let Some(rel) = path.strip_prefix(&prefix) else {
                 continue;
             };
@@ -118,168 +103,63 @@ impl FakeDevice {
     }
 
     fn insert(&self, path: &str, node: Node) {
-        let mut st = self.state.lock().unwrap();
-        let mut p = path;
-        while let Some(par) = parent(p) {
-            st.fs
-                .entry(par.to_string())
-                .or_insert(Node::Dir { mtime: 0 });
-            p = par;
+        if let Err(why) = self.state.lock().unwrap().fs.put(path, node) {
+            panic!("a phone cannot have {path}: {why}");
         }
-        st.fs.insert(path.to_string(), node);
-    }
-
-    fn under<'a>(fs: &'a BTreeMap<String, Node>, base: &str) -> Vec<(&'a String, &'a Node)> {
-        let prefix = format!("{base}/");
-        fs.iter()
-            .filter(|(p, _)| p.as_str() == base || p.starts_with(&prefix))
-            .collect()
     }
 
     /// `path` and every path below it.
     pub(super) fn paths_under(&self, path: &str) -> Vec<String> {
         let st = self.state.lock().unwrap();
-        Self::under(&st.fs, path)
-            .into_iter()
-            .map(|(p, _)| p.clone())
-            .collect()
+        st.fs.under(path).map(|(p, _)| p.clone()).collect()
     }
 
     /// Removes `path` and everything under it.
     pub(super) fn remove_tree(&self, path: &str) {
-        let prefix = format!("{path}/");
-        self.state
-            .lock()
-            .unwrap()
-            .fs
-            .retain(|p, _| p != path && !p.starts_with(&prefix));
-    }
-
-    /// Like toybox `tar -c -C root names…`: entry names keep a leading `./` if the name has
-    /// one. Missing names are left out; the bool says whether one was missing.
-    fn tar_names(&self, root: &str, names: &[&str], skips: &[String]) -> (Vec<u8>, bool) {
-        let st = self.state.lock().unwrap();
-        let mut b = tar::Builder::new(Vec::new());
-        let mut missing = false;
-        for name in names {
-            let (dot, name) = match name.strip_prefix("./") {
-                Some(n) => ("./", n),
-                None => ("", *name),
-            };
-            let base = format!("{root}/{name}");
-            if !st.fs.contains_key(&base) {
-                missing = true;
-                continue;
-            }
-            for (path, node) in Self::under(&st.fs, &base) {
-                let rel = format!("{dot}{}", &path[root.len() + 1..]);
-                let rel = rel.as_str();
-                if skips.iter().any(|s| match s.strip_suffix("/*") {
-                    Some(dir) => rel.starts_with(&format!("{dir}/")),
-                    None => rel == s || rel.starts_with(&format!("{s}/")),
-                }) {
-                    continue;
-                }
-                let mut h = tar::Header::new_gnu();
-                match node {
-                    Node::Dir { mtime } => {
-                        h.set_entry_type(tar::EntryType::Directory);
-                        h.set_size(0);
-                        h.set_mode(0o771);
-                        h.set_mtime(*mtime);
-                        b.append_data(&mut h, rel, std::io::empty()).unwrap();
-                    }
-                    Node::File { data, mtime } => {
-                        h.set_entry_type(tar::EntryType::Regular);
-                        h.set_size(data.len() as u64);
-                        h.set_mode(0o660);
-                        h.set_mtime(*mtime);
-                        b.append_data(&mut h, rel, data.as_slice()).unwrap();
-                    }
-                    Node::Link { target, mtime } => {
-                        h.set_entry_type(tar::EntryType::Symlink);
-                        h.set_size(0);
-                        h.set_mode(0o777);
-                        h.set_mtime(*mtime);
-                        b.append_link(&mut h, rel, target).unwrap();
-                    }
-                }
-            }
+        let mut st = self.state.lock().unwrap();
+        if let Ok(place) = st.fs.walk(path, Last::Keep) {
+            st.fs.remove(&place.path);
         }
-        (b.into_inner().unwrap(), missing)
     }
+}
 
-    fn untar(&self, root: &str, bytes: Vec<u8>) -> CmdOutput {
-        let mut ar = tar::Archive::new(Cursor::new(bytes));
-        let entries = match ar.entries() {
-            Ok(e) => e,
-            Err(e) => return Self::out(1, "", &e.to_string()),
-        };
-        for entry in entries {
-            let mut e = match entry {
-                Ok(e) => e,
-                Err(e) => return Self::out(1, "", &e.to_string()),
-            };
-            let rel = e
-                .path()
-                .unwrap()
-                .to_string_lossy()
-                .trim_end_matches('/')
-                .to_string();
-            let full = format!("{root}/{rel}");
-            let mtime = e.header().mtime().unwrap_or(0);
-            match e.header().entry_type() {
-                tar::EntryType::Directory => self.put_dir(&full, mtime),
-                tar::EntryType::Symlink => {
-                    let t = e
-                        .link_name()
-                        .unwrap()
-                        .unwrap()
-                        .to_string_lossy()
-                        .to_string();
-                    self.insert(&full, Node::Link { target: t, mtime });
-                }
-                _ => {
-                    let mut data = Vec::new();
-                    e.read_to_end(&mut data).unwrap();
-                    if (data.len() as u64) < e.size() {
-                        // Input ended inside this file: tar leaves it cut short, stamped "now".
-                        self.put_file(&full, &data, PARTIAL_MTIME);
-                        return Self::out(1, "", "tar: short read");
-                    }
-                    self.put_file(&full, &data, mtime);
-                }
-            }
-        }
-        Self::out(0, "", "")
-    }
+fn missing(program: &str, path: &str, why: &str) -> CmdOutput {
+    FakeDevice::out(1, "", &format!("{program}: {path}: {why}\n"))
 }
 
 pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
     let out = match a {
         ["ls", "-1a", dir] => {
             let st = dev.state.lock().unwrap();
-            if !st.fs.contains_key(*dir) {
-                return Some(FakeDevice::out(1, "", "No such file or directory"));
-            }
-            let prefix = format!("{dir}/");
+            let real = match st.fs.look(dir) {
+                Ok((real, _)) => real,
+                Err(why) => return Some(missing("ls", dir, why)),
+            };
+            let below = format!("{real}/");
             let mut s = String::from(".\n..\n");
-            for p in st.fs.keys() {
-                if let Some(rest) = p.strip_prefix(&prefix) {
-                    if !rest.contains('/') {
-                        s.push_str(rest);
-                        s.push('\n');
-                    }
+            for (p, _) in st.fs.under(&real) {
+                if let Some(name) = p.strip_prefix(&below).filter(|n| !n.contains('/')) {
+                    s.push_str(name);
+                    s.push('\n');
                 }
             }
             FakeDevice::out(0, s, "")
         }
+        // A path that is not there is an error; the others are still measured.
         ["du", "-s", "-k", paths @ ..] => {
             let st = dev.state.lock().unwrap();
-            let mut s = String::new();
+            let (mut s, mut errors) = (String::new(), String::new());
             for p in paths {
-                let bytes: u64 = FakeDevice::under(&st.fs, p)
-                    .iter()
+                let real = match st.fs.look(p) {
+                    Ok((real, _)) => real,
+                    Err(why) => {
+                        errors.push_str(&format!("du: {p}: {why}\n"));
+                        continue;
+                    }
+                };
+                let bytes: u64 = st
+                    .fs
+                    .under(&real)
                     .map(|(_, n)| match n {
                         Node::File { data, .. } => data.len() as u64,
                         _ => 0,
@@ -287,7 +167,7 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
                     .sum();
                 s.push_str(&format!("{}\t{p}\n", bytes.div_ceil(1024)));
             }
-            FakeDevice::out(0, s, "")
+            FakeDevice::out(i32::from(!errors.is_empty()), s, &errors)
         }
         ["df", "-k", path] => {
             let st = dev.state.lock().unwrap();
@@ -313,181 +193,39 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
             "+",
         ] => {
             let st = dev.state.lock().unwrap();
-            if !st.fs.contains_key(*dir) {
-                return Some(FakeDevice::out(1, "", "No such file or directory"));
-            }
+            let real = match st.fs.look(dir) {
+                Ok((real, _)) => real,
+                Err(why) => return Some(missing("find", dir, why)),
+            };
             let mut s = String::new();
-            for (p, n) in FakeDevice::under(&st.fs, dir) {
+            for (p, n) in st.fs.under(&real) {
                 if let Node::File { data, mtime } = n {
-                    s.push_str(&format!("{} {mtime} {p}\n", data.len()));
+                    // `find` prints the folder as it was asked for.
+                    let below = &p[real.len()..];
+                    s.push_str(&format!("{} {mtime} {dir}{below}\n", data.len()));
                 }
             }
             FakeDevice::out(0, s, "")
         }
         ["mkdir", "-p", dir] => {
-            dev.put_dir(dir, 0);
+            let made = {
+                let mut st = dev.state.lock().unwrap();
+                match st.fs.look(dir) {
+                    Ok((_, Node::Dir { .. })) => Ok(()),
+                    Ok(_) => Err("File exists"),
+                    Err(NOT_FOUND) => st.fs.put(dir, Node::Dir { mtime: 0 }),
+                    Err(why) => Err(why),
+                }
+            };
+            if let Err(why) = made {
+                return Some(missing("mkdir", dir, why));
+            }
             packages::after_mkdir(dev, dir);
             FakeDevice::out(0, "", "")
         }
         _ => return None,
     };
     Some(out)
-}
-
-/// `tar -c`.
-pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream> {
-    let (a, skips) = take_excludes(a);
-    if !skips.is_empty() && dev.state.lock().unwrap().faults.no_tar_exclude {
-        return Box::new(FakeSource {
-            data: Cursor::new(Vec::new()),
-            code: 1,
-        });
-    }
-    let tar_exit = dev.state.lock().unwrap().faults.tar_exit;
-    let (bytes, code) = match a.as_slice() {
-        // Real tar reads an operand starting with `-` as options and fails.
-        ["tar", "-c", "-f", "-", "-C", _, names @ ..]
-            if names.iter().any(|n| n.starts_with('-')) =>
-        {
-            (Vec::new(), 1)
-        }
-        ["tar", "-c", "-f", "-", "-C", root, names @ ..] if !names.is_empty() => {
-            let (bytes, missing) = dev.tar_names(root, names, &skips);
-            (bytes, if missing { 2 } else { tar_exit })
-        }
-        _ => (Vec::new(), 127),
-    };
-    Box::new(FakeSource {
-        data: Cursor::new(bytes),
-        code,
-    })
-}
-
-/// `tar -x`, and a command nobody knows.
-pub(super) fn write_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SinkStream> {
-    let root = match a {
-        ["tar", "-x", "-f", "-", "-C", root] => Some(root.to_string()),
-        _ => None,
-    };
-    let (cut_at, exit) = {
-        let mut st = dev.state.lock().unwrap();
-        (
-            st.faults.cut_restore_after.pop_front(),
-            st.faults.restore_exit.take(),
-        )
-    };
-    Box::new(FakeSink {
-        dev: dev.clone(),
-        root,
-        buf: Vec::new(),
-        cut_at,
-        cut: false,
-        exit,
-    })
-}
-
-/// Splits `--exclude PATTERN` pairs off a tar command. Phones match the pattern anchored,
-/// with everything below it (toybox 0.8.12 and 0.8.14, checked 2026-12-22). `[ab]` there
-/// also matches other names, so an unescaped wildcard in a test is a bug.
-fn take_excludes<'a>(argv: &[&'a str]) -> (Vec<&'a str>, Vec<String>) {
-    let (mut rest, mut skips) = (Vec::new(), Vec::new());
-    let mut it = argv.iter();
-    while let Some(a) = it.next() {
-        if argv[0] != "tar" || *a != "--exclude" {
-            rest.push(*a);
-            continue;
-        }
-        let mut literal = String::new();
-        let mut chars = it.next().expect("--exclude needs a pattern").chars();
-        while let Some(c) = chars.next() {
-            match c {
-                // A closing `/*` is everything below the folder, dot files too, not the folder.
-                '*' if literal.ends_with('/') && chars.as_str().is_empty() => literal.push(c),
-                '\\' => literal.extend(chars.next()),
-                '*' | '?' | '[' => panic!("a wildcard was sent to the phone's tar: {argv:?}"),
-                c => literal.push(c),
-            }
-        }
-        skips.push(literal);
-    }
-    (rest, skips)
-}
-
-struct FakeSource {
-    data: Cursor<Vec<u8>>,
-    code: i32,
-}
-
-impl Read for FakeSource {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.data.read(buf)
-    }
-}
-
-impl SourceStream for FakeSource {
-    fn finish(self: Box<Self>) -> Result<CmdOutput> {
-        Ok(FakeDevice::out(
-            self.code,
-            "",
-            if self.code == 0 { "" } else { "tar: failed" },
-        ))
-    }
-}
-
-struct FakeSink {
-    dev: FakeDevice,
-    root: Option<String>,
-    buf: Vec<u8>,
-    cut_at: Option<usize>,
-    cut: bool,
-    exit: Option<i32>,
-}
-
-impl Write for FakeSink {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        if let Some(limit) = self.cut_at {
-            let room = limit.saturating_sub(self.buf.len());
-            if room == 0 {
-                self.cut = true;
-                return Err(std::io::ErrorKind::BrokenPipe.into());
-            }
-            let n = room.min(b.len());
-            self.buf.extend_from_slice(&b[..n]);
-            return Ok(n);
-        }
-        self.buf.extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl SinkStream for FakeSink {
-    fn finish(self: Box<Self>) -> Result<CmdOutput> {
-        if self.cut {
-            let exit = self.exit;
-            if let Some(root) = &self.root {
-                self.dev.untar(root, self.buf);
-            }
-            // With `fail_next_restore_exit` too, tar itself gave up mid-file: the phone stays.
-            if let Some(code) = exit {
-                return Ok(FakeDevice::out(code, "", "tar: write error"));
-            }
-            return Err(Error::DeviceGone(self.dev.info.serial.clone()));
-        }
-        match &self.root {
-            Some(root) => {
-                let mut out = self.dev.untar(root, self.buf);
-                if let Some(code) = self.exit {
-                    out.code = code;
-                    out.stderr = "tar: had errors".into();
-                }
-                Ok(out)
-            }
-            None => Ok(FakeDevice::out(127, "", "fake: unknown command")),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -535,26 +273,24 @@ mod tests {
     }
 
     #[test]
-    fn tar_create_then_extract_keeps_content_and_mtime() {
-        let src = FakeDevice::android(34);
-        src.put_file(&format!("{R}/DCIM/x/y.jpg"), b"jpeg", 1_577_934_245);
-        let mut s = src
-            .read_stream(&Cmd::new("tar").args(["-c", "-f", "-", "-C", R, "DCIM"]))
-            .unwrap();
-        let mut bytes = Vec::new();
-        s.read_to_end(&mut bytes).unwrap();
-        assert_eq!(s.finish().unwrap().code, 0);
-
-        let dst = FakeDevice::android(34);
-        let mut w = dst
-            .write_stream(&Cmd::new("tar").args(["-x", "-f", "-", "-C", R]))
-            .unwrap();
-        w.write_all(&bytes).unwrap();
-        assert_eq!(w.finish().unwrap().code, 0);
-        assert_eq!(
-            dst.file(&format!("{R}/DCIM/x/y.jpg")),
-            Some((b"jpeg".to_vec(), 1_577_934_245))
-        );
+    fn a_missing_path_is_an_error_and_the_others_are_still_measured() {
+        let d = FakeDevice::android(34);
+        d.put_file(&format!("{R}/DCIM/a.jpg"), &[0u8; 2048], 1);
+        let run = |program: &str, args: &[&str]| {
+            d.run(&Cmd::new(program).args(args.iter().copied()))
+                .unwrap()
+        };
+        let (dcim, none) = (format!("{R}/DCIM"), format!("{R}/None"));
+        let out = run("du", &["-s", "-k", &none, &dcim]);
+        assert_eq!((out.code, out.text()), (1, format!("2\t{dcim}\n")));
+        assert!(out.stderr.contains(&format!("{none}: No such file")));
+        assert_eq!(run("ls", &["-1a", &none]).code, 1);
+        // The folder is found whatever its case; `ls` shows the names as they were written.
+        let out = run("ls", &["-1a", &format!("{R}/dcim")]);
+        assert_eq!((out.code, out.text().as_str()), (0, ".\n..\na.jpg\n"));
+        assert_eq!(run("mkdir", &["-p", &format!("{dcim}/A.jpg")]).code, 1);
+        assert_eq!(run("mkdir", &["-p", &format!("{dcim}/b/c")]).code, 0);
+        assert!(d.exists(&format!("{dcim}/b/c")));
     }
 
     #[test]

@@ -1,6 +1,5 @@
 //! In-memory phone for tests. Interprets the exact commands phonehop sends.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,14 +12,17 @@ mod faults;
 mod files;
 mod packages;
 mod system;
+mod tar;
+mod tree;
 
-pub use files::{Node, PARTIAL_MTIME};
 pub use packages::{FakeApp, apk_dir};
 pub use system::FakeWifi;
+pub use tar::PARTIAL_MTIME;
+pub use tree::Node;
 
 #[derive(Debug)]
 struct State {
-    fs: BTreeMap<String, Node>,
+    fs: tree::Tree,
     log: Vec<String>,
     free_kb: u64,
     faults: faults::Faults,
@@ -61,7 +63,7 @@ impl FakeDevice {
         let d = FakeDevice {
             info,
             state: Arc::new(Mutex::new(State {
-                fs: BTreeMap::new(),
+                fs: tree::Tree::new(sdk),
                 log: Vec::new(),
                 free_kb: 50_000_000,
                 faults: Default::default(),
@@ -150,7 +152,7 @@ impl Device for FakeDevice {
     fn read_stream(&self, cmd: &Cmd) -> Result<Box<dyn SourceStream>> {
         self.enter_stream(cmd)?;
         let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
-        Ok(files::read_stream(self, &a))
+        Ok(tar::read_stream(self, &a))
     }
 
     fn write_stream(&self, cmd: &Cmd) -> Result<Box<dyn SinkStream>> {
@@ -168,7 +170,7 @@ impl Device for FakeDevice {
         {
             return Ok(sink);
         }
-        Ok(files::write_stream(self, &a))
+        Ok(tar::write_stream(self, &a))
     }
 
     fn wait_until_back(&self, _timeout: Duration) -> Result<()> {

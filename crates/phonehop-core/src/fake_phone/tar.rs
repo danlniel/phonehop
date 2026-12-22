@@ -1,0 +1,790 @@
+//! Fake phone: its `tar`, which clashes, miscounts and gives up like the real one.
+//!
+//! What it does with an entry that does not fit follows the source of toybox `tar` in Android
+//! 9, 10, 11, 12, 13, 14 and 16. `the_fakes_tar_does_what_the_phones_does` compares both.
+
+use std::io::{Cursor, Read, Write};
+
+use super::FakeDevice;
+use super::tree::{Last, Node, Tree};
+use crate::device::{CmdOutput, SinkStream, SourceStream};
+use crate::{Error, Result};
+
+/// mtime of a file tar was still writing when the stream broke (tar sets the real one last).
+pub const PARTIAL_MTIME: u64 = 1_900_000_000;
+
+const BLOCK: usize = 512;
+
+/// `tar` on Android 9 and 10 keeps a size in 32 bits with a sign: this is the first one it
+/// gets wrong.
+pub(super) const INT_LIMIT: u64 = 1 << 31;
+
+/// Like toybox `tar -c -C root names…`: entry names keep a leading `./` if the name has one.
+/// Missing names are left out; the bool says whether one was missing.
+fn create(fs: &Tree, root: &str, names: &[&str], skips: &[String]) -> (Vec<u8>, bool) {
+    let mut b = tar::Builder::new(Vec::new());
+    let mut missing = false;
+    for name in names {
+        let Some(base) = fs
+            .walk(&format!("{root}/{name}"), Last::Keep)
+            .ok()
+            .filter(|place| place.missing == 0)
+            .map(|place| place.path)
+        else {
+            missing = true;
+            continue;
+        };
+        for (path, node) in fs.under(&base) {
+            let rel = format!("{name}{}", &path[base.len()..]);
+            let rel = rel.as_str();
+            if skips.iter().any(|s| match s.strip_suffix("/*") {
+                Some(dir) => rel.starts_with(&format!("{dir}/")),
+                None => rel == s || rel.starts_with(&format!("{s}/")),
+            }) {
+                continue;
+            }
+            let mut h = tar::Header::new_gnu();
+            match node {
+                Node::Dir { mtime } => {
+                    h.set_entry_type(tar::EntryType::Directory);
+                    h.set_size(0);
+                    h.set_mode(0o771);
+                    h.set_mtime(*mtime);
+                    b.append_data(&mut h, rel, std::io::empty()).unwrap();
+                }
+                Node::File { data, mtime } => {
+                    h.set_entry_type(tar::EntryType::Regular);
+                    h.set_size(data.len() as u64);
+                    h.set_mode(0o660);
+                    h.set_mtime(*mtime);
+                    b.append_data(&mut h, rel, data.as_slice()).unwrap();
+                }
+                Node::Link { target, mtime } => {
+                    h.set_entry_type(tar::EntryType::Symlink);
+                    h.set_size(0);
+                    h.set_mode(0o777);
+                    h.set_mtime(*mtime);
+                    b.append_link(&mut h, rel, target).unwrap();
+                }
+            }
+        }
+    }
+    (b.into_inner().unwrap(), missing)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    File,
+    HardLink,
+    Link,
+    Dir,
+    Special,
+}
+
+/// What became of an entry's data. Data that nobody read is taken for the next header.
+#[derive(PartialEq, Eq)]
+enum Data {
+    Read,
+    Unread,
+}
+
+/// A running `tar -x`.
+struct Extract<'a> {
+    fs: &'a mut Tree,
+    sdk: u32,
+    /// See `FakeDevice::tar_miscounts_from`.
+    int_limit: u64,
+    /// The folder of `-C`.
+    root: String,
+    input: &'a [u8],
+    at: usize,
+    errors: Vec<String>,
+}
+
+fn name_in(field: &[u8]) -> String {
+    let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).to_string()
+}
+
+fn is_header(block: &[u8]) -> bool {
+    let sum: u32 = block
+        .iter()
+        .enumerate()
+        .map(|(i, b)| u32::from(if (148..156).contains(&i) { b' ' } else { *b }))
+        .sum();
+    block[257..].starts_with(b"ustar")
+        && u32::from_str_radix(name_in(&block[148..156]).trim(), 8) == Ok(sum)
+}
+
+/// The `path=` of a pax header: records of `LEN NAME=VALUE\n`.
+fn pax_path(mut records: &[u8]) -> Option<String> {
+    while !records.is_empty() {
+        let space = records.iter().position(|b| *b == b' ')?;
+        let len: usize = std::str::from_utf8(&records[..space]).ok()?.parse().ok()?;
+        let record = records.get(space + 1..len.checked_sub(1)?)?;
+        if let Some(path) = record.strip_prefix(b"path=") {
+            return Some(String::from_utf8_lossy(path).to_string());
+        }
+        records = &records[len..];
+    }
+    None
+}
+
+impl Extract<'_> {
+    /// Android 9 and 10.
+    fn old(&self) -> bool {
+        self.sdk < 30
+    }
+
+    /// The size this phone's tar understands.
+    fn counted(&self, size: u64) -> u64 {
+        if !self.old() {
+            return size;
+        }
+        let low = size % (2 * self.int_limit);
+        if low >= self.int_limit { 0 } else { low }
+    }
+
+    /// The next `size` bytes; fewer when the input ends before.
+    fn take(&mut self, size: u64) -> &[u8] {
+        let from = self.at;
+        let left = self.input.len() - from;
+        self.at += usize::try_from(size).map_or(left, |n| n.min(left));
+        &self.input[from..self.at]
+    }
+
+    /// To the end of the archive; an Err ends tar at once.
+    fn run(&mut self) -> std::result::Result<(), &'static str> {
+        let (mut long_name, mut long_link) = (None, None);
+        let (mut size, mut blank) = (0u64, false);
+        loop {
+            // The old tar counts the bytes it read; the new one goes by the last header's
+            // size, whether it read that data or not.
+            let read = if self.old() { self.at as u64 } else { size };
+            let pad = read.next_multiple_of(BLOCK as u64) - read;
+            if (self.take(pad).len() as u64) < pad {
+                return Err("EOF");
+            }
+            let block = self.take(BLOCK as u64).to_vec();
+            match block.len() {
+                0 if self.old() => return Err("read error"),
+                0 => return Ok(()),
+                BLOCK => {}
+                _ if self.old() => return Err("invalid tar format"),
+                _ => return Err("short header"),
+            }
+            if block[0] == 0 {
+                if blank {
+                    return Ok(());
+                }
+                (blank, size) = (true, 0);
+                continue;
+            }
+            if !is_header(&block) {
+                return Err(if self.old() {
+                    "invalid tar format"
+                } else {
+                    "bad header"
+                });
+            }
+            if !self.old() {
+                blank = false;
+            }
+            let header = tar::Header::from_byte_slice(&block);
+            if self.old() && block[124] & 0x80 != 0 {
+                return Err("invalid param"); // a size of 8 GiB or more is not in octal
+            }
+            size = self.counted(header.entry_size().map_err(|_| "bad header")?);
+            let kind = match block[156] {
+                b'L' | b'K' | b'x' => {
+                    let data = self.take(size).to_vec();
+                    if (data.len() as u64) < size {
+                        return Err("short read");
+                    }
+                    match block[156] {
+                        b'L' => long_name = Some(name_in(&data)),
+                        b'K' => long_link = Some(name_in(&data)),
+                        _ => long_name = pax_path(&data).or(long_name),
+                    }
+                    continue;
+                }
+                0 | b'0' | b'7' => Kind::File,
+                b'1' => Kind::HardLink,
+                b'2' => Kind::Link,
+                b'5' => Kind::Dir,
+                b'3' | b'4' | b'6' => Kind::Special,
+                _ => {
+                    self.take(size);
+                    continue;
+                }
+            };
+            if !self.old() && kind != Kind::File {
+                size = 0;
+            }
+            let name = long_name.take().unwrap_or_else(|| {
+                let (prefix, name) = (name_in(&block[345..500]), name_in(&block[..100]));
+                if block[257..].starts_with(b"ustar\0") && !prefix.is_empty() {
+                    format!("{prefix}/{name}")
+                } else {
+                    name
+                }
+            });
+            let link = long_link
+                .take()
+                .unwrap_or_else(|| name_in(&block[157..257]));
+            let mtime = header.mtime().unwrap_or(0);
+            if self.extract(kind, name.trim_end_matches('/'), &link, size, mtime)? == Data::Read {
+                let left = (self.input.len() - self.at) as u64;
+                self.take(size);
+                if left < size {
+                    return Err("short read");
+                }
+            }
+        }
+    }
+
+    fn error(&mut self, name: &str, why: &str) {
+        self.errors.push(format!("tar: {name}: {why}"));
+    }
+
+    fn extract(
+        &mut self,
+        kind: Kind,
+        name: &str,
+        link: &str,
+        size: u64,
+        mtime: u64,
+    ) -> std::result::Result<Data, &'static str> {
+        let full = format!("{}/{name}", self.root);
+        let (above, last) = full.rsplit_once('/').expect("root is absolute");
+        if self.old() {
+            // A folder that cannot be made ends the entry, and nobody reads its data. A file
+            // right above it is not noticed here (`mkdir` says "exists"), only below.
+            if self.fs.walk(above, Last::Follow).is_err() {
+                self.error(name, "not created");
+                return Ok(Data::Unread);
+            }
+        } else {
+            let end = if kind == Kind::Dir {
+                Last::Keep
+            } else {
+                Last::Follow
+            };
+            let inside = format!("{}/", self.root);
+            match self.fs.walk(&full, end) {
+                Err(_) => {
+                    self.error(name, "bad symlink");
+                    return Ok(Data::Read);
+                }
+                Ok(place) if !format!("{}/", place.path).starts_with(&inside) => {
+                    self.error(name, "not under the folder");
+                    return Ok(Data::Read);
+                }
+                Ok(place) if kind == Kind::Dir => {
+                    if !matches!(self.fs.get(&place.path), None | Some(Node::Dir { .. })) {
+                        self.fs.remove(&place.path);
+                    }
+                }
+                Ok(_) => {}
+            }
+        }
+        let Ok(place) = self.fs.walk(&full, Last::Keep) else {
+            self.error(name, "can't open");
+            return Ok(Data::Read);
+        };
+        let existing = self.fs.get(&place.path);
+        if kind == Kind::Dir {
+            // `mkdir` on a name that is taken fails, and that is not looked at.
+            if matches!(existing, None | Some(Node::Dir { .. })) {
+                let _ = self.fs.put(&full, Node::Dir { mtime });
+            }
+            return Ok(Data::Read);
+        }
+        match existing {
+            None => {}
+            Some(Node::Dir { .. }) => {
+                let empty = self.fs.under(&place.path).count() == 1;
+                if self.old() {
+                    self.error(name, "can't open");
+                    return Ok(Data::Read);
+                }
+                if self.sdk < 31 || !empty {
+                    self.error(name, "can't remove");
+                    return Ok(Data::Unread);
+                }
+                self.fs.remove(&place.path);
+            }
+            Some(_) => self.fs.remove(&place.path),
+        }
+        let node = match kind {
+            Kind::File => {
+                let left = &self.input[self.at..];
+                let data = left[..left.len().min(size as usize)].to_vec();
+                // Input that ends inside a file leaves it cut short, stamped "now".
+                let whole = data.len() as u64 == size;
+                let mtime = if whole { mtime } else { PARTIAL_MTIME };
+                Node::File { data, mtime }
+            }
+            Kind::Link => Node::Link {
+                target: link.to_string(),
+                mtime,
+            },
+            Kind::HardLink => match self.fs.look(&format!("{}/{link}", self.root)) {
+                Ok((_, node @ Node::File { .. })) => node.clone(),
+                _ => {
+                    self.error(name, "can't link");
+                    return Ok(Data::Read);
+                }
+            },
+            Kind::Dir | Kind::Special => {
+                self.error(name, "can't create");
+                return Ok(Data::Read);
+            }
+        };
+        // A new file has the name that was sent, also when it took another one's place.
+        let above = self.fs.walk(above, Last::Follow).expect("walked before");
+        self.fs
+            .put(&format!("{}/{last}", above.path), node)
+            .map_err(|_| "can't create")?;
+        Ok(Data::Read)
+    }
+}
+
+fn extract(dev: &FakeDevice, root: &str, input: &[u8]) -> CmdOutput {
+    let mut st = dev.state.lock().unwrap();
+    let root = match st.fs.look(root) {
+        Ok((real, Node::Dir { .. })) => real,
+        other => {
+            let why = other.err().unwrap_or(super::tree::NOT_A_FOLDER);
+            return FakeDevice::out(1, "", &format!("tar: chdir '{root}': {why}\n"));
+        }
+    };
+    let mut tar = Extract {
+        fs: &mut st.fs,
+        sdk: dev.info.sdk,
+        int_limit: INT_LIMIT,
+        root,
+        input,
+        at: 0,
+        errors: Vec::new(),
+    };
+    if let Err(why) = tar.run() {
+        tar.errors.push(format!("tar: {why}"));
+    }
+    let code = i32::from(!tar.errors.is_empty());
+    FakeDevice::out(code, "", &tar.errors.join("\n"))
+}
+
+/// `tar -c`.
+pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream> {
+    let (a, skips) = take_excludes(a);
+    let st = dev.state.lock().unwrap();
+    let (bytes, code) = match a.as_slice() {
+        _ if !skips.is_empty() && st.faults.no_tar_exclude => (Vec::new(), 1),
+        // Real tar reads an operand starting with `-` as options and fails.
+        ["tar", "-c", "-f", "-", "-C", _, names @ ..]
+            if names.iter().any(|n| n.starts_with('-')) =>
+        {
+            (Vec::new(), 1)
+        }
+        ["tar", "-c", "-f", "-", "-C", root, names @ ..] if !names.is_empty() => {
+            if st.fs.look(root).is_ok() {
+                let (bytes, missing) = create(&st.fs, root, names, &skips);
+                (bytes, if missing { 1 } else { st.faults.tar_exit })
+            } else {
+                (Vec::new(), 1)
+            }
+        }
+        _ => (Vec::new(), 127),
+    };
+    Box::new(FakeSource {
+        data: Cursor::new(bytes),
+        code,
+    })
+}
+
+/// `tar -x`, and a command nobody knows.
+pub(super) fn write_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SinkStream> {
+    let root = match a {
+        ["tar", "-x", "-f", "-", "-C", root] => Some(root.to_string()),
+        _ => None,
+    };
+    let (cut_at, exit) = {
+        let mut st = dev.state.lock().unwrap();
+        (
+            st.faults.cut_restore_after.pop_front(),
+            st.faults.restore_exit.take(),
+        )
+    };
+    Box::new(FakeSink {
+        dev: dev.clone(),
+        root,
+        buf: Vec::new(),
+        cut_at,
+        cut: false,
+        exit,
+    })
+}
+
+/// Splits `--exclude PATTERN` pairs off a tar command. Phones match the pattern anchored,
+/// with everything below it (toybox 0.8.12 and 0.8.14, checked 2026-12-22). `[ab]` there
+/// also matches other names, so an unescaped wildcard in a test is a bug.
+fn take_excludes<'a>(argv: &[&'a str]) -> (Vec<&'a str>, Vec<String>) {
+    let (mut rest, mut skips) = (Vec::new(), Vec::new());
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        if argv[0] != "tar" || *a != "--exclude" {
+            rest.push(*a);
+            continue;
+        }
+        let mut literal = String::new();
+        let mut chars = it.next().expect("--exclude needs a pattern").chars();
+        while let Some(c) = chars.next() {
+            match c {
+                // A closing `/*` is everything below the folder, dot files too, not the folder.
+                '*' if literal.ends_with('/') && chars.as_str().is_empty() => literal.push(c),
+                '\\' => literal.extend(chars.next()),
+                '*' | '?' | '[' => panic!("a wildcard was sent to the phone's tar: {argv:?}"),
+                c => literal.push(c),
+            }
+        }
+        skips.push(literal);
+    }
+    (rest, skips)
+}
+
+struct FakeSource {
+    data: Cursor<Vec<u8>>,
+    code: i32,
+}
+
+impl Read for FakeSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.data.read(buf)
+    }
+}
+
+impl SourceStream for FakeSource {
+    fn finish(self: Box<Self>) -> Result<CmdOutput> {
+        Ok(FakeDevice::out(
+            self.code,
+            "",
+            if self.code == 0 { "" } else { "tar: failed" },
+        ))
+    }
+}
+
+struct FakeSink {
+    dev: FakeDevice,
+    root: Option<String>,
+    buf: Vec<u8>,
+    cut_at: Option<usize>,
+    cut: bool,
+    exit: Option<i32>,
+}
+
+impl Write for FakeSink {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if let Some(limit) = self.cut_at {
+            let room = limit.saturating_sub(self.buf.len());
+            if room == 0 {
+                self.cut = true;
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            let n = room.min(b.len());
+            self.buf.extend_from_slice(&b[..n]);
+            return Ok(n);
+        }
+        self.buf.extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl SinkStream for FakeSink {
+    fn finish(self: Box<Self>) -> Result<CmdOutput> {
+        if self.cut {
+            let exit = self.exit;
+            if let Some(root) = &self.root {
+                extract(&self.dev, root, &self.buf);
+            }
+            // With `fail_next_restore_exit` too, tar itself gave up mid-file: the phone stays.
+            if let Some(code) = exit {
+                return Ok(FakeDevice::out(code, "", "tar: write error"));
+            }
+            return Err(Error::DeviceGone(self.dev.info.serial.clone()));
+        }
+        match &self.root {
+            Some(root) => {
+                let mut out = extract(&self.dev, root, &self.buf);
+                if let Some(code) = self.exit {
+                    out.code = code;
+                    out.stderr = "tar: had errors".into();
+                }
+                Ok(out)
+            }
+            None => Ok(FakeDevice::out(127, "", "fake: unknown command")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::Device;
+    use crate::device::cmd::Cmd;
+
+    const R: &str = "/storage/emulated/0";
+    /// Names in app data are compared byte for byte.
+    const APP: &str = "/data/data/com.x";
+    const OLD: [u32; 2] = [28, 29];
+    const NEW: [u32; 3] = [30, 31, 34];
+
+    /// One raw entry: names and sizes a well-behaved tar library refuses to write.
+    fn entry(kind: tar::EntryType, name: &str, link: &str, size: u64, data: &[u8]) -> Vec<u8> {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(kind);
+        h.set_mode(0o660);
+        h.set_mtime(5);
+        h.set_size(size);
+        let old = h.as_old_mut();
+        old.name[..name.len()].copy_from_slice(name.as_bytes());
+        old.linkname[..link.len()].copy_from_slice(link.as_bytes());
+        h.set_cksum();
+        let mut v = h.as_bytes().to_vec();
+        v.extend_from_slice(data);
+        v.resize(v.len().next_multiple_of(512), 0);
+        v
+    }
+    fn file(name: &str, data: &[u8]) -> Vec<u8> {
+        entry(tar::EntryType::Regular, name, "", data.len() as u64, data)
+    }
+    fn dir(name: &str) -> Vec<u8> {
+        entry(tar::EntryType::Directory, name, "", 0, b"")
+    }
+    fn link(name: &str, target: &str) -> Vec<u8> {
+        entry(tar::EntryType::Symlink, name, target, 0, b"")
+    }
+    /// A complete archive.
+    fn archive(entries: &[Vec<u8>]) -> Vec<u8> {
+        let mut v = entries.concat();
+        v.resize(v.len() + 1024, 0);
+        v
+    }
+
+    fn phone(sdk: u32) -> FakeDevice {
+        let d = FakeDevice::android(sdk);
+        d.put_dir(APP, 0);
+        d
+    }
+
+    fn send(d: &FakeDevice, root: &str, bytes: &[u8]) -> CmdOutput {
+        let cmd = Cmd::new("tar").args(["-x", "-f", "-", "-C", root]);
+        let mut s = d.write_stream(&cmd).unwrap();
+        s.write_all(bytes).unwrap();
+        s.finish().unwrap()
+    }
+
+    fn text(d: &FakeDevice, path: &str) -> Option<String> {
+        d.file(path)
+            .map(|(data, _)| String::from_utf8_lossy(&data).to_string())
+    }
+
+    #[test]
+    fn tar_create_then_extract_keeps_content_and_mtime() {
+        let src = FakeDevice::android(34);
+        src.put_file(&format!("{R}/DCIM/x/y.jpg"), b"jpeg", 1_577_934_245);
+        let mut s = src
+            .read_stream(&Cmd::new("tar").args(["-c", "-f", "-", "-C", R, "DCIM"]))
+            .unwrap();
+        let mut bytes = Vec::new();
+        s.read_to_end(&mut bytes).unwrap();
+        assert_eq!(s.finish().unwrap().code, 0);
+
+        let dst = FakeDevice::android(34);
+        let mut w = dst
+            .write_stream(&Cmd::new("tar").args(["-x", "-f", "-", "-C", R]))
+            .unwrap();
+        w.write_all(&bytes).unwrap();
+        assert_eq!(w.finish().unwrap().code, 0);
+        assert_eq!(
+            dst.file(&format!("{R}/DCIM/x/y.jpg")),
+            Some((b"jpeg".to_vec(), 1_577_934_245))
+        );
+    }
+
+    #[test]
+    fn data_below_a_file_is_read_as_headers_on_android_9_and_10() {
+        let inner = file("evil", b"evil");
+        let tar = archive(&[file("f", b"1"), file("f/x/y", &inner), file("g", b"22")]);
+        for sdk in OLD {
+            let d = phone(sdk);
+            assert_eq!(send(&d, APP, &tar).code, 1);
+            assert_eq!(text(&d, &format!("{APP}/evil")).unwrap(), "evil", "{sdk}");
+        }
+        for sdk in NEW {
+            let d = phone(sdk);
+            assert_eq!(send(&d, APP, &tar).code, 1);
+            assert!(!d.exists(&format!("{APP}/evil")), "{sdk}");
+            assert_eq!(text(&d, &format!("{APP}/g")).unwrap(), "22", "{sdk}");
+            assert_eq!(text(&d, &format!("{APP}/f")).unwrap(), "1", "{sdk}");
+        }
+    }
+
+    #[test]
+    fn a_file_right_below_a_file_is_only_left_out() {
+        let inner = file("evil", b"evil");
+        let tar = archive(&[file("f", b"1"), file("f/x", &inner), file("g", b"22")]);
+        for sdk in OLD.into_iter().chain(NEW) {
+            let d = phone(sdk);
+            assert_eq!(send(&d, APP, &tar).code, 1);
+            assert!(!d.exists(&format!("{APP}/evil")), "{sdk}");
+            assert!(!d.exists(&format!("{APP}/f/x")), "{sdk}");
+            assert_eq!(text(&d, &format!("{APP}/g")).unwrap(), "22", "{sdk}");
+        }
+    }
+
+    #[test]
+    fn a_file_where_the_phone_has_a_full_folder_derails_android_11_and_later() {
+        let inner = file("evil", b"evil");
+        let tar = archive(&[file("plan", &inner), file("g", b"22")]);
+        for sdk in OLD.into_iter().chain(NEW) {
+            let d = phone(sdk);
+            d.put_file(&format!("{APP}/plan/a.txt"), b"mine", 1);
+            assert_eq!(send(&d, APP, &tar).code, 1);
+            assert_eq!(text(&d, &format!("{APP}/plan/a.txt")).unwrap(), "mine");
+            assert_eq!(d.exists(&format!("{APP}/evil")), sdk >= 30, "{sdk}");
+        }
+    }
+
+    #[test]
+    fn an_empty_folder_gives_way_to_a_file_from_android_12_on() {
+        let tar = archive(&[file("plan", b"text")]);
+        for sdk in OLD.into_iter().chain(NEW) {
+            let d = phone(sdk);
+            d.put_dir(&format!("{APP}/plan"), 1);
+            let code = send(&d, APP, &tar).code;
+            let written = text(&d, &format!("{APP}/plan")).is_some();
+            assert_eq!((code, written), (i32::from(sdk < 31), sdk >= 31), "{sdk}");
+        }
+    }
+
+    #[test]
+    fn a_folder_takes_the_place_of_a_file_from_android_11_on() {
+        let tar = archive(&[dir("plan/"), file("plan/a.txt", b"new")]);
+        for sdk in OLD.into_iter().chain(NEW) {
+            let d = phone(sdk);
+            d.put_file(&format!("{APP}/plan"), b"mine", 1);
+            let code = send(&d, APP, &tar).code;
+            assert_eq!(code, i32::from(sdk < 30), "{sdk}");
+            let kept = text(&d, &format!("{APP}/plan")).is_some();
+            assert_eq!(kept, sdk < 30, "{sdk}");
+            assert_eq!(d.exists(&format!("{APP}/plan/a.txt")), sdk >= 30, "{sdk}");
+        }
+    }
+
+    #[test]
+    fn sizes_from_2_gib_on_are_miscounted_on_android_9_and_10() {
+        let inner = file("evil", b"evil");
+        let huge = entry(tar::EntryType::Regular, "v.mp4", "", 3 << 30, &inner);
+        for sdk in OLD {
+            let d = phone(sdk);
+            assert_eq!(send(&d, APP, &archive(std::slice::from_ref(&huge))).code, 0);
+            assert_eq!(text(&d, &format!("{APP}/v.mp4")).unwrap(), "", "{sdk}");
+            assert!(d.exists(&format!("{APP}/evil")), "{sdk}");
+        }
+        // From 4 GiB on only the low 32 bits count.
+        let wrapped = entry(tar::EntryType::Regular, "v.mp4", "", (4 << 30) + 3, b"abc");
+        let d = phone(29);
+        assert_eq!(send(&d, APP, &archive(&[wrapped])).code, 0);
+        assert_eq!(text(&d, &format!("{APP}/v.mp4")).unwrap(), "abc");
+        for sdk in NEW {
+            let d = phone(sdk);
+            assert_eq!(send(&d, APP, &archive(std::slice::from_ref(&huge))).code, 1);
+            assert!(!d.exists(&format!("{APP}/evil")), "{sdk}");
+        }
+    }
+
+    #[test]
+    fn names_and_links_out_of_the_folder_work_only_on_android_9_and_10() {
+        let out = "/data/data/other";
+        let tar = archive(&[
+            file("../other/a", b"a"),
+            link("l", out),
+            file("l/b", b"b"),
+            file("in", b"in"),
+        ]);
+        for sdk in OLD.into_iter().chain(NEW) {
+            let d = phone(sdk);
+            d.put_dir(out, 0);
+            let code = send(&d, APP, &tar).code;
+            assert_eq!(code, i32::from(sdk >= 30), "{sdk}");
+            assert_eq!(d.exists(&format!("{out}/a")), sdk < 30, "{sdk}");
+            assert_eq!(d.exists(&format!("{out}/b")), sdk < 30, "{sdk}");
+            assert!(d.exists(&format!("{APP}/in")), "{sdk}");
+        }
+    }
+
+    #[test]
+    fn a_hard_link_gets_the_data_of_its_target() {
+        let hard = entry(tar::EntryType::Link, "b", "a", 0, b"");
+        let lost = entry(tar::EntryType::Link, "c", "nothing", 0, b"");
+        for sdk in OLD.into_iter().chain(NEW) {
+            let d = phone(sdk);
+            let tar = archive(&[file("a", b"data"), hard.clone()]);
+            assert_eq!(send(&d, APP, &tar).code, 0);
+            assert_eq!(text(&d, &format!("{APP}/b")).unwrap(), "data");
+            assert_eq!(send(&d, APP, &archive(std::slice::from_ref(&lost))).code, 1);
+            assert!(!d.exists(&format!("{APP}/c")));
+        }
+    }
+
+    #[test]
+    fn an_archive_without_its_end_is_complete_for_android_11_and_later() {
+        for sdk in OLD.into_iter().chain(NEW) {
+            let d = phone(sdk);
+            let code = send(&d, APP, &file("a", b"data")).code;
+            assert_eq!(code, i32::from(sdk < 30), "{sdk}");
+            assert!(d.exists(&format!("{APP}/a")));
+        }
+    }
+
+    #[test]
+    fn a_missing_folder_is_an_error_both_ways() {
+        let d = phone(34);
+        let out = send(&d, "/data/data/none", &archive(&[file("a", b"a")]));
+        assert_eq!(out.code, 1);
+        assert!(!d.exists("/data/data/none/a"));
+        let cmd = Cmd::new("tar").args(["-c", "-f", "-", "-C", "/data/data/none", "./a"]);
+        let mut s = d.read_stream(&cmd).unwrap();
+        let mut bytes = Vec::new();
+        s.read_to_end(&mut bytes).unwrap();
+        assert_eq!((bytes.len(), s.finish().unwrap().code), (0, 1));
+    }
+
+    #[test]
+    fn shared_storage_has_one_file_per_name_whatever_its_case() {
+        for (sdk, on_phone, sent, same) in [
+            (29, "Report.pdf", "report.PDF", true),
+            (34, "Report.pdf", "report.PDF", true),
+            // Android 11+: the kernel compares decomposed, case-folded names.
+            (34, "Cafe\u{301}.pdf", "Caf\u{e9}.pdf", true),
+            (34, "STRASSE.pdf", "Stra\u{df}e.pdf", true),
+            (29, "Cafe\u{301}.pdf", "Caf\u{e9}.pdf", false),
+        ] {
+            let d = phone(sdk);
+            d.put_file(&format!("{R}/Download/{on_phone}"), b"mine", 1);
+            let tar = archive(&[file(&format!("download/{sent}"), b"theirs")]);
+            assert_eq!(send(&d, R, &tar).code, 0);
+            assert_eq!(d.exists(&format!("{R}/Download/{on_phone}")), !same);
+            assert_eq!(text(&d, &format!("{R}/Download/{sent}")).unwrap(), "theirs");
+        }
+        let d = phone(34);
+        d.put_file(&format!("{APP}/A"), b"mine", 1);
+        send(&d, APP, &archive(&[file("a", b"theirs")]));
+        assert_eq!(text(&d, &format!("{APP}/A")).unwrap(), "mine");
+        assert_eq!(text(&d, &format!("{APP}/a")).unwrap(), "theirs");
+    }
+}
