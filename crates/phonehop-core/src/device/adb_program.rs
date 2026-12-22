@@ -310,7 +310,9 @@ mod tests {
             &|_| Ok(z.clone()),
         )
         .unwrap();
-        assert!(!tmp.path().parent().unwrap().join("evil").exists());
+        // The archive is unpacked in a folder inside the state folder: one level up is here.
+        assert!(!tmp.path().join("evil").exists());
+        assert!(tmp.path().join(&name).exists());
     }
 
     #[test]

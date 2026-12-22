@@ -453,12 +453,10 @@ mod tests {
         assert_eq!(dev.run(&cmd).unwrap().code, 255);
     }
 
-    /// Runs only with a phone or emulator: PHONEHOP_TEST_SERIAL=emulator-5554 cargo test -p phonehop-core real_device
     #[test]
+    #[ignore = "needs an emulator: set PHONEHOP_TEST_SERIAL"]
     fn real_device_probe_and_stream() {
-        let Ok(serial) = std::env::var("PHONEHOP_TEST_SERIAL") else {
-            return;
-        };
+        let serial = std::env::var("PHONEHOP_TEST_SERIAL").expect("PHONEHOP_TEST_SERIAL");
         let adb = Adb::new(
             std::env::var("PHONEHOP_ADB")
                 .unwrap_or_else(|_| "adb".into())
