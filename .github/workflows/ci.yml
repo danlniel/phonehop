@@ -1,7 +1,12 @@
 name: ci
 on:
   push:
+    # Not for tags: the release workflow calls this one.
+    branches: ['**']
   pull_request:
+  workflow_call:
+permissions:
+  contents: read
 jobs:
   check:
     strategy:
@@ -14,9 +19,10 @@ jobs:
             extra_target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           components: rustfmt, clippy
       - name: fmt
         if: matrix.os == 'ubuntu-latest'
@@ -29,3 +35,29 @@ jobs:
         run: |
           rustup target add ${{ matrix.extra_target }}
           cargo build --release --workspace --target ${{ matrix.extra_target }}
+  oldest-rust:
+    # The version that Cargo.toml and the README promise.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: version
+        id: rust
+        run: |
+          version="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
+          grep -q "\[Rust\](https://rustup.rs) $version or newer" README.md
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+      - run: cargo test --workspace --all-features --locked
+  by-hand:
+    # The promise that a backup opens without phonehop.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - run: sudo apt-get update && sudo apt-get install -y age zstd
+      - run: cargo build -p phonehop --features fake
+      - run: tests/by-hand.sh target/debug/phonehop
