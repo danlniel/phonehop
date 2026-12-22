@@ -144,6 +144,40 @@ mod with_fake_phone {
     }
 
     #[test]
+    fn a_damaged_journal_is_a_note_for_check_and_stops_a_backup() {
+        let p = phone_dir();
+        let state = tempfile::tempdir().unwrap();
+        let journal = state.path().join("journal.json");
+        std::fs::write(&journal, "[{").unwrap();
+        let message = format!(
+            "phonehop's cleanup journal {} is damaged",
+            journal.display()
+        );
+        let out = fake(&mut bin(), p.path())
+            .env("PHONEHOP_STATE_DIR", state.path())
+            .arg("check")
+            .output()
+            .unwrap();
+        let t = text(&out);
+        assert!(out.status.success(), "{t}");
+        assert!(t.contains(&format!("note: {message}")), "{t}");
+        assert!(t.contains("Photos & videos"), "{t}");
+
+        let dest = tempfile::tempdir().unwrap();
+        let out = fake(&mut bin(), p.path())
+            .env("PHONEHOP_STATE_DIR", state.path())
+            .args(["backup", "--no-encrypt", "--to"])
+            .arg(dest.path())
+            .output()
+            .unwrap();
+        let t = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{t}");
+        assert!(t.contains(&format!("error: {message}")), "{t}");
+        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
+        assert_eq!(std::fs::read_to_string(&journal).unwrap(), "[{");
+    }
+
+    #[test]
     fn inspect_and_verify_a_backup() {
         let p = phone_dir();
         let dest = tempfile::tempdir().unwrap();

@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::category::deviceid;
 use crate::cmd::Cmd;
@@ -23,6 +24,8 @@ pub enum Change {
     Setting {
         namespace: String,
         key: String,
+        /// Must be there, null included: without it the old value is not known.
+        #[serde(deserialize_with = "Option::deserialize")]
         old: Option<String>,
     },
     /// A temporary file or folder under PHONE_TEMP_ROOT.
@@ -82,15 +85,17 @@ impl Journal {
         self.dir.join("journal.json")
     }
 
-    fn load(&self) -> Result<Vec<Entry>> {
+    /// The entries as they are in the file: a newer phonehop's entries and fields must
+    /// survive every rewrite, also when this version cannot read them.
+    fn load(&self) -> Result<Vec<Value>> {
         match fs::read(self.file()) {
-            Ok(b) => Ok(serde_json::from_slice(&b)?),
+            Ok(b) => serde_json::from_slice(&b).map_err(|_| Error::JournalDamaged(self.file())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(e.into()),
         }
     }
 
-    fn save(&self, entries: &[Entry]) -> Result<()> {
+    fn save(&self, entries: &[Value]) -> Result<()> {
         let tmp = self.dir.join("journal.json.partial");
         let mut f = File::create(&tmp)?;
         f.write_all(&serde_json::to_vec_pretty(entries)?)?;
@@ -102,7 +107,7 @@ impl Journal {
 
     /// Runs `f` on the entries under the journal's lock, and saves them if `f` changed them.
     /// Two phonehop processes (two phones) never lose each other's entries.
-    fn locked<T>(&self, f: impl FnOnce(&mut Vec<Entry>) -> T) -> Result<T> {
+    fn locked<T>(&self, f: impl FnOnce(&mut Vec<Value>) -> Result<T>) -> Result<T> {
         fs::create_dir_all(&self.dir)?;
         let lock = OpenOptions::new()
             .create(true)
@@ -112,50 +117,75 @@ impl Journal {
         fs4::fs_std::FileExt::lock_exclusive(&lock)?;
         let mut entries = self.load()?;
         let before = entries.clone();
-        let out = f(&mut entries);
+        let out = f(&mut entries)?;
         if entries != before {
             self.save(&entries)?;
         }
         Ok(out) // dropping `lock` releases it
     }
 
+    /// The entries as they are; reading never creates the state folder: most runs have
+    /// nothing to undo.
+    fn read(&self) -> Result<Vec<Value>> {
+        if !self.file().exists() {
+            return Ok(Vec::new());
+        }
+        self.locked(|entries| Ok(entries.clone()))
+    }
+
     pub fn record(&self, serial: &str, change: Change) -> Result<u64> {
         self.locked(|entries| {
-            let id = entries.iter().map(|e| e.id).max().unwrap_or(0) + 1;
-            entries.push(Entry {
+            let last = entries.iter().filter_map(|v| v["id"].as_u64()).max();
+            let id = last.unwrap_or(0).saturating_add(1);
+            entries.push(serde_json::to_value(Entry {
                 id,
                 serial: serial.to_string(),
                 created_at: utc_iso(now_secs()),
                 change,
-            });
-            id
+            })?);
+            Ok(id)
         })
     }
 
+    /// Forgets an entry; one this version cannot read stays.
     pub fn clear(&self, id: u64) -> Result<()> {
-        self.locked(|entries| entries.retain(|e| e.id != id))
+        self.locked(|entries| {
+            entries.retain(|v| known(v).is_none_or(|e| e.id != id));
+            Ok(())
+        })
     }
 
+    /// This phone's open changes, without the entries this version cannot read.
     pub fn pending(&self, serial: &str) -> Result<Vec<Entry>> {
-        // Reading never creates the state folder: most runs have nothing to undo.
-        if !self.file().exists() {
-            return Ok(Vec::new());
-        }
-        self.locked(|entries| {
-            entries
-                .iter()
-                .filter(|e| e.serial == serial)
-                .cloned()
-                .collect()
-        })
+        let mut entries: Vec<Entry> = self.read()?.iter().filter_map(known).collect();
+        entries.retain(|e| e.serial == serial);
+        Ok(entries)
     }
 
     pub fn get(&self, id: u64) -> Result<Option<Entry>> {
-        if !self.file().exists() {
-            return Ok(None);
-        }
-        self.locked(|entries| entries.iter().find(|e| e.id == id).cloned())
+        Ok(self.read()?.iter().filter_map(known).find(|e| e.id == id))
     }
+
+    /// One notice per entry this version cannot read that is, or may be, for this phone.
+    fn unknown_notices(&self, serial: &str) -> Result<Vec<String>> {
+        Ok(self
+            .read()?
+            .iter()
+            .filter(|v| known(v).is_none() && v["serial"].as_str().is_none_or(|s| s == serial))
+            .map(|v| {
+                format!(
+                    "an entry from a newer phonehop ({}) in {} was left as it is; run that version to undo it",
+                    v["kind"].as_str().unwrap_or("unknown"),
+                    self.file().display()
+                )
+            })
+            .collect())
+    }
+}
+
+/// None for an entry a newer phonehop wrote, or one with fields missing.
+fn known(v: &Value) -> Option<Entry> {
+    Entry::deserialize(v).ok()
 }
 
 impl Journal {
@@ -362,7 +392,7 @@ fn recover_entry(
 /// Start of every job (spec §10): undo what an earlier run left on this phone, before
 /// anything else. One notice per entry; an undo that fails keeps its entry and says so.
 /// A stopped framework is started first, and waited for: settings cannot be put back
-/// while it is down.
+/// while it is down. Entries this version cannot read are left alone, with a notice.
 pub fn recover(dev: &dyn Device, journal: &Journal) -> Result<Vec<String>> {
     let mut notices = Vec::new();
     let (stopped, rest): (Vec<Entry>, Vec<Entry>) = journal
@@ -382,11 +412,13 @@ pub fn recover(dev: &dyn Device, journal: &Journal) -> Result<Vec<String>> {
     for e in &rest {
         recover_entry(dev, journal, e, &mut notices)?;
     }
+    notices.extend(journal.unknown_notices(&dev.info().serial)?);
     Ok(notices)
 }
 
 /// `recover` for a command that takes no part in the one-job-per-phone rule (`check`):
-/// while a job runs on this phone, its open changes are its own and stay.
+/// while a job runs on this phone, its open changes are its own and stay. A damaged journal
+/// is a notice here: `check` changes nothing on the phone, so it can still run.
 pub fn recover_unless_busy(dev: &dyn Device, journal: &Journal) -> Result<Vec<String>> {
     let serial = &dev.info().serial;
     if !journal.file().exists() && !journal.phone_lock_path(serial).exists() {
@@ -397,7 +429,10 @@ pub fn recover_unless_busy(dev: &dyn Device, journal: &Journal) -> Result<Vec<St
             "{PHONE_BUSY}; unfinished changes of earlier runs were not looked at"
         )]);
     };
-    recover(dev, journal)
+    match recover(dev, journal) {
+        Err(e @ Error::JournalDamaged(_)) => Ok(vec![e.to_string()]),
+        r => r,
+    }
 }
 
 #[cfg(test)]
@@ -571,6 +606,133 @@ mod tests {
         assert!(notices[0].contains("cut short"), "{notices:?}");
         assert!(notices[1].contains("com.example.chat"), "{notices:?}");
         assert_eq!(j.pending(&s).unwrap().len(), 2);
+    }
+
+    fn raw(dir: &Path) -> Vec<serde_json::Value> {
+        serde_json::from_slice(&std::fs::read(dir.join("journal.json")).unwrap()).unwrap()
+    }
+
+    /// Entries this version cannot read: a new kind, a known kind without its fields, no
+    /// `id` or `serial`, and not even an object.
+    fn unknown_entries(serial: &str) -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({"id": 7, "serial": serial, "created_at": "2027-01-01T00:00:00Z",
+                "kind": "sms_role", "old": {"holder": "com.example.sms", "users": [0, 10]}}),
+            serde_json::json!({"id": 3, "serial": serial, "created_at": "2027-01-01T00:00:00Z",
+                "kind": "phone_temp"}),
+            // Without `old` nobody knows what to put back; null would mean "was unset".
+            serde_json::json!({"id": 4, "serial": serial, "created_at": "2027-01-01T00:00:00Z",
+                "kind": "setting", "namespace": "global", "key": "other", "previous": "1"}),
+            serde_json::json!({"note": "no id, serial or kind"}),
+            serde_json::json!("x"),
+        ]
+    }
+
+    fn write_raw(dir: &Path, entries: &[serde_json::Value]) {
+        std::fs::write(
+            dir.join("journal.json"),
+            serde_json::to_vec(entries).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn unknown_entries_survive_every_rewrite_and_their_ids_are_not_reused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::new(tmp.path());
+        let unknown = unknown_entries("S1");
+        write_raw(tmp.path(), &unknown);
+        let id = j.record("S1", Change::FrameworkStopped).unwrap();
+        assert_eq!(id, 8);
+        assert_eq!(raw(tmp.path())[..5], unknown);
+        assert_eq!(j.pending("S1").unwrap().len(), 1);
+        assert!(j.get(7).unwrap().is_none());
+        j.clear(id).unwrap();
+        j.clear(7).unwrap();
+        assert_eq!(raw(tmp.path()), unknown);
+    }
+
+    /// A known kind with a field only a newer version has: undone here, but until then the
+    /// field stays for that version.
+    #[test]
+    fn a_rewrite_keeps_fields_it_does_not_know() {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::new(tmp.path());
+        let entry = serde_json::json!({"id": 1, "serial": "S1",
+            "created_at": "2027-01-01T00:00:00Z", "kind": "framework_stopped", "user": 10});
+        write_raw(tmp.path(), std::slice::from_ref(&entry));
+        let id = j.record("S2", Change::FrameworkStopped).unwrap();
+        j.clear(id).unwrap();
+        assert_eq!(raw(tmp.path()), [entry]);
+        assert_eq!(j.pending("S1").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn recover_skips_unknown_entries_with_a_notice_and_undoes_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::new(tmp.path());
+        let dev = FakeDevice::android(34);
+        let s = dev.info().serial.clone();
+        dev.set_setting("global", KEY, "0");
+        dev.put_file(&format!("{PHONE_TEMP_ROOT}/job1/a.apk"), b"x", 1);
+        j.record(&s, setting_change(Some("1"))).unwrap();
+        let mut entries = raw(tmp.path());
+        let unknown = unknown_entries(&s);
+        entries.extend(unknown.clone());
+        let other = serde_json::json!({"id": 9, "serial": "OTHER", "kind": "sms_role"});
+        entries.push(other.clone());
+        write_raw(tmp.path(), &entries);
+        j.record(
+            &s,
+            Change::PhoneTemp {
+                path: format!("{PHONE_TEMP_ROOT}/job1"),
+            },
+        )
+        .unwrap();
+
+        let notices = recover(&dev, &j).unwrap();
+        assert_eq!(dev.setting("global", KEY).as_deref(), Some("1"));
+        assert!(!dev.exists(&format!("{PHONE_TEMP_ROOT}/job1/a.apk")));
+        let path = tmp.path().join("journal.json");
+        let left: Vec<&String> = notices
+            .iter()
+            .filter(|n| n.contains("was left as it is"))
+            .collect();
+        let expected: Vec<String> = ["sms_role", "phone_temp", "setting", "unknown", "unknown"]
+            .iter()
+            .map(|kind| {
+                format!(
+                    "an entry from a newer phonehop ({kind}) in {} was left as it is; run that version to undo it",
+                    path.display()
+                )
+            })
+            .collect();
+        assert_eq!(left, expected.iter().collect::<Vec<_>>());
+        assert_eq!(notices.len(), 7, "{notices:?}");
+        let mut kept = unknown;
+        kept.push(other);
+        assert_eq!(raw(tmp.path()), kept);
+    }
+
+    #[test]
+    fn a_damaged_journal_is_named_and_left_alone() {
+        for damaged in ["", "[{\"id\": 1", "{\"id\": 1}"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let j = Journal::new(tmp.path());
+            let path = tmp.path().join("journal.json");
+            std::fs::write(&path, damaged).unwrap();
+            let dev = FakeDevice::android(34);
+            let expected = format!(
+                "phonehop's cleanup journal {} is damaged, so changes an earlier run made to a phone cannot be undone; look at it, then move it away to continue",
+                path.display()
+            );
+            assert_eq!(recover(&dev, &j).unwrap_err().to_string(), expected);
+            let err = j.record("S1", Change::FrameworkStopped).unwrap_err();
+            assert_eq!(err.to_string(), expected);
+            assert_eq!(recover_unless_busy(&dev, &j).unwrap(), [expected]);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
+            assert!(dev.log().is_empty(), "{:?}", dev.log());
+        }
     }
 
     #[test]
