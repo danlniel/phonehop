@@ -13,8 +13,11 @@ use crate::{Error, Result};
 pub const READ_SIZES_SCRIPT: &str =
     "for f; do if [ -f \"$f\" ]; then cat \"$f\" | wc -c; else echo missing; fi; done";
 
-/// Paths per `READ_SIZES_SCRIPT`: they all have to fit in one command.
+/// Paths per `READ_SIZES_SCRIPT`.
 const FILES_PER_COMMAND: usize = 20;
+
+/// Fewer when they are long: Windows takes 32,767 characters for the whole command line of adb.
+const MAX_COMMAND_BYTES: usize = 24_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrokenFile {
@@ -49,22 +52,32 @@ pub fn check_sizes(
     as_root: bool,
     doubtful: &[(&str, u64)],
 ) -> Result<SizeCheck> {
-    let mut found = SizeCheck::default();
-    for files in doubtful.chunks(FILES_PER_COMMAND) {
-        let mut cmd = Cmd::new("sh")
+    let read_sizes = |files: &[(&str, u64)]| {
+        let cmd = Cmd::new("sh")
             .args(["-c", READ_SIZES_SCRIPT, "sh"])
             .args(files.iter().map(|(path, _)| format!("{folder}/{path}")));
-        if as_root {
-            cmd = cmd.root();
+        if as_root { cmd.root() } else { cmd }
+    };
+    let mut found = SizeCheck::default();
+    let mut rest = doubtful;
+    while !rest.is_empty() {
+        let mut count = rest.len().min(FILES_PER_COMMAND);
+        let mut cmd = read_sizes(&rest[..count]);
+        while count > 1 && cmd.render_for(dev.info().root).len() > MAX_COMMAND_BYTES {
+            count /= 2;
+            cmd = read_sizes(&rest[..count]);
         }
+        let (files, later) = rest.split_at(count);
+        rest = later;
         let out = dev.run(&cmd)?.check(&cmd)?.text();
-        let mut sizes = out.lines().map(str::trim);
+        let mut sizes = out.split_inclusive('\n');
         for (path, size) in files {
-            // One line for each file, unless the phone was lost.
+            // One whole line for each file, unless the phone was lost.
             let there = sizes
                 .next()
+                .and_then(|line| line.strip_suffix('\n'))
                 .ok_or_else(|| Error::DeviceGone(dev.info().serial.clone()))?;
-            let there = there.parse::<u64>().ok();
+            let there = there.trim().parse::<u64>().ok();
             let path = path.to_string();
             match there {
                 Some(there) if there > *size => found.grown.push(path),
@@ -93,4 +106,43 @@ pub fn name_broken(broken: &[BrokenFile]) -> String {
         names.push_str(&format!(" and {} more", broken.len() - NAMED));
     }
     names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::STORAGE_ROOT as R;
+    use crate::fake_phone::FakeDevice;
+
+    /// adb before 35.0.1 ends with 0 when it loses the phone, here in the middle of a number.
+    #[test]
+    fn half_a_number_is_a_lost_phone_and_not_a_broken_file() {
+        let dev = FakeDevice::android(34);
+        dev.put_file(&format!("{R}/a"), &[1; 3_000], 1);
+        let check = || check_sizes(&dev, R, false, &[("a", 3_000)]);
+        for bytes in 0.."3000\n".len() {
+            dev.cut_next_answer_to("sh -c", bytes, 0);
+            let r = check();
+            assert!(matches!(r, Err(Error::DeviceGone(_))), "{bytes}: {r:?}");
+        }
+        assert!(check().unwrap().broken.is_empty());
+    }
+
+    /// Windows takes 32,767 characters for a whole command line.
+    #[test]
+    fn very_long_paths_are_checked_in_several_commands() {
+        let dev = FakeDevice::android(34);
+        let paths: Vec<String> = (10..40)
+            .map(|i| format!("{}{i}", "it's/".repeat(700)))
+            .collect();
+        for path in &paths {
+            dev.put_file(&format!("{R}/{path}"), b"1", 1);
+        }
+        let doubtful: Vec<(&str, u64)> = paths.iter().map(|p| (p.as_str(), 2)).collect();
+        let found = check_sizes(&dev, R, false, &doubtful).unwrap();
+        let broken: Vec<&str> = found.broken.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(broken, paths);
+        let longest = dev.log().iter().map(String::len).max().unwrap();
+        assert!(longest < 32_000, "{longest}");
+    }
 }
