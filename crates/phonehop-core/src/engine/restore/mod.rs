@@ -9,7 +9,7 @@ use crate::device::Device;
 use crate::device::storage::{RESTORE_RESERVE_BYTES, free_space, free_space_if_told};
 use crate::engine::RECONNECT_TIMEOUT;
 use crate::engine::job_run::{Ctx, PROGRESS_STEP, device_label, is_fatal, mb};
-use crate::engine::restore::plan::plan_restore;
+use crate::engine::restore::plan::{RestorePlan, plan_restore};
 use crate::engine::selection::nothing_to_do;
 use crate::format::{BackupDir, Password};
 use crate::journal::{self, Change, Journal, RestoreLog};
@@ -20,8 +20,9 @@ use crate::time::{now_secs, utc_iso};
 use crate::{Error, Result};
 
 mod apps;
+mod device_id;
 pub(super) mod plan;
-mod system;
+mod wifi;
 
 fn count_files(n: u64) -> String {
     if n == 1 {
@@ -102,6 +103,17 @@ impl<'a> RestoreJob<'a> {
     }
 }
 
+fn system_items(plan: &RestorePlan) -> Vec<String> {
+    let mut v = Vec::new();
+    if !plan.wifi.is_empty() {
+        v.push("wifi".to_string());
+    }
+    if !plan.deviceid.is_empty() {
+        v.push("deviceid".to_string());
+    }
+    v
+}
+
 pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Report> {
     let dev = job.device;
     let info = dev.info().clone();
@@ -174,7 +186,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         items: apps::item_names(&plan)
             .into_iter()
             .chain(names.iter().cloned())
-            .chain(system::restore_item_names(&plan))
+            .chain(system_items(&plan))
             .collect(),
         total_bytes: needed + app_bytes,
     });
@@ -420,7 +432,8 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         stopped,
         reconnect_timeout: job.reconnect_timeout,
     };
-    system::restore_system(&mut ctx, &dir, &job, &plan, &not_updated);
+    wifi::restore_wifi(&mut ctx, &dir, &plan);
+    device_id::restore_device_ids(&mut ctx, &dir, &job, &plan, &not_updated);
     let Ctx { items, stopped, .. } = ctx;
 
     let report = Report {

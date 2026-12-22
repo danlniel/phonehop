@@ -20,7 +20,8 @@ use crate::time::{now_secs, utc_iso};
 use crate::{Error, Result};
 
 mod apps;
-mod system;
+mod device_id;
+mod wifi;
 
 pub fn disk_free(path: &Path) -> Result<u64> {
     Ok(fs4::available_space(path)?)
@@ -65,6 +66,14 @@ impl<'a> BackupJob<'a> {
 
 fn item_name(top: &TopEntry) -> String {
     format!("{}:{}", top.category.id(), top.name)
+}
+
+fn system_items(selected: &[CategoryId]) -> Vec<String> {
+    [CategoryId::Wifi, CategoryId::DeviceId]
+        .into_iter()
+        .filter(|c| selected.contains(c))
+        .map(|c| c.id().to_string())
+        .collect()
 }
 
 pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathBuf, Report)> {
@@ -126,7 +135,7 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
             .iter()
             .map(|(t, _)| item_name(t))
             .chain(app_plan.item_names())
-            .chain(system::item_names(&selected))
+            .chain(system_items(&selected))
             .collect(),
         total_bytes: total,
     });
@@ -244,7 +253,12 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
         reconnect_timeout: job.reconnect_timeout,
     };
     let records = apps::backup_apps(&mut ctx, &dir, &job, &app_plan, &mut parts);
-    system::backup_system(&mut ctx, &dir, &job, &selected, &app_plan, &mut parts);
+    if selected.contains(&CategoryId::Wifi) {
+        wifi::backup_wifi(&mut ctx, &dir, &job, &mut parts);
+    }
+    if selected.contains(&CategoryId::DeviceId) {
+        device_id::backup_device_ids(&mut ctx, &dir, &job, &app_plan, &mut parts);
+    }
     let Ctx { items, stopped, .. } = ctx;
 
     let categories = states
