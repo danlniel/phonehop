@@ -301,18 +301,9 @@ struct Target {
 }
 
 impl Target {
-    /// Shared storage (ext, obb) ignores case.
-    fn key(&self, path: &str) -> String {
-        match self.loc {
-            Location::Ce | Location::De => path.to_string(),
-            Location::Ext | Location::Obb => path.to_lowercase(),
-        }
-    }
-
     /// `rel` is one of the links sent before, or lies below one.
     fn through_link(&self, rel: &str) -> bool {
-        let key = self.key(rel);
-        let mut p = key.as_str();
+        let mut p = rel;
         loop {
             if self.links.contains(p) {
                 return true;
@@ -329,11 +320,11 @@ impl Target {
     fn close(&mut self, sent: Result<()>) -> Result<()> {
         let sent = sent.and_then(|()| Ok(self.tar.finish()?));
         let out = std::mem::replace(self.tar.get_mut(), Box::new(Closed)).finish();
-        let broken_pipe =
-            matches!(&sent, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe);
         match (sent, out) {
             (_, Err(e @ Error::DeviceGone(_))) => Err(e),
-            (sent, Ok(out)) if out.code != 0 && (sent.is_ok() || broken_pipe) => {
+            (sent, Ok(out))
+                if out.code != 0 && sent.as_ref().err().is_none_or(Error::is_broken_pipe) =>
+            {
                 Err(Error::Command {
                     cmd: format!("tar -x -f - -C {}", self.folder),
                     code: out.code,
@@ -474,8 +465,15 @@ fn send_entries(
                 continue;
             };
             if matches!(kind, EntryKind::Symlink { .. }) {
-                let key = t.key(rel);
-                t.links.insert(key);
+                // Shared storage holds none, and it folds names (case, accents) in ways
+                // `through_link` could not follow.
+                if matches!(loc, Location::Ext | Location::Obb) {
+                    stats
+                        .warnings
+                        .push(format!("skipped {full}: shared storage holds no links"));
+                    continue;
+                }
+                t.links.insert(rel.to_string());
             }
             let size = match kind {
                 EntryKind::File { size } => Some(size),
@@ -504,27 +502,76 @@ fn send_entries(
     Ok(())
 }
 
-/// The old data is deleted before the new data arrives, so it must fit: what is free plus
-/// what the app's data takes now. A phone that does not say how much is free is not held up.
-fn check_space(dev: &dyn Device, pkg: &str, parts: &[PartInfo]) -> Result<()> {
+/// Left free on the phone, as for photos and files: Android slows down when it is full.
+const RESERVE: u64 = 100 * 1024 * 1024;
+const BLOCK: u64 = 4096;
+
+/// Space the backup's entries take on the phone (whole blocks) and the locations they are in.
+fn wanted_space(
+    root: &Path,
+    parts: &[PartInfo],
+    password: Option<&Password>,
+) -> Result<(u64, Vec<Location>)> {
+    let (mut bytes, mut locations) = (0u64, Vec::new());
+    for part in parts {
+        for entry in open_part(root, part, password)?.entries()? {
+            let e = entry?;
+            bytes = bytes.saturating_add(e.size().div_ceil(BLOCK).max(1).saturating_mul(BLOCK));
+            let path = e.path()?;
+            let prefix = path.components().next().map(|c| c.as_os_str());
+            if let Some(l) = prefix
+                .and_then(|p| p.to_str())
+                .and_then(Location::from_prefix)
+                .filter(|l| !locations.contains(l))
+            {
+                locations.push(l);
+            }
+        }
+    }
+    Ok((bytes, locations))
+}
+
+/// The old data is deleted before the new data arrives, so the new data must fit: into what
+/// is free plus what deleting frees (not the caches, not places the backup does not hold).
+/// A phone that does not say how much is free is not held up.
+fn check_space(
+    dev: &dyn Device,
+    pkg: &str,
+    root: &Path,
+    parts: &[PartInfo],
+    password: Option<&Password>,
+) -> Result<()> {
     let df = dev.run(&Cmd::new("df").args(["-k", STORAGE_ROOT]))?;
     let Ok(free_kb) = parse_df_available_kb(&df.text()) else {
         return Ok(());
     };
-    let now = data_sizes(dev, &[pkg.to_string()])?
-        .get(pkg)
-        .copied()
-        .unwrap_or(0);
-    let available = (free_kb * 1024).saturating_add(now);
-    let needed: u64 = parts.iter().map(|p| p.uncompressed_bytes).sum();
-    if needed > available {
-        return Err(Error::Phone(format!(
-            "not enough free space on the phone for this app's data (need {} MB, have {} MB); it was left as it is",
-            needed.div_ceil(1_048_576),
-            available / 1_048_576
-        )));
+    let free = free_kb.saturating_mul(1024);
+    let at_most = parts.iter().fold(RESERVE, |n, p| {
+        n.saturating_add(p.uncompressed_bytes)
+            .saturating_add(p.entries.saturating_mul(BLOCK))
+    });
+    if at_most <= free {
+        return Ok(()); // nearly always: no need to read the parts twice
     }
-    Ok(())
+    let (needed, locations) = wanted_space(root, parts, password)?;
+    let mut freed = 0u64;
+    for loc in locations {
+        let du = outside_keep(&loc.folder(pkg, dev.info().sdk))
+            .args(["-exec", "du", "-s", "-k", "{}", "+"])
+            .root();
+        for (_, kb) in parse_du_k(&dev.run(&du)?.text()) {
+            freed = freed.saturating_add(kb.saturating_mul(1024));
+        }
+    }
+    let available = free.saturating_add(freed);
+    if needed <= freed || needed.saturating_add(RESERVE) <= available {
+        return Ok(());
+    }
+    Err(Error::Phone(format!(
+        "not enough free space on the phone for this app's data (need {} MB, have {} MB); it was left as it is",
+        needed.saturating_add(RESERVE).div_ceil(1_048_576),
+        available / 1_048_576
+    )))
 }
 
 /// Replaces the app's data with the backup's (spec §8.6). Nothing is changed unless the
@@ -553,8 +600,15 @@ pub fn restore_data(
             "{pkg} is part of Android on this phone; its data was left as it is"
         )));
     }
-    check_space(dev, pkg, parts)?;
     let serial = dev.info().serial.clone();
+    // An entry from an earlier attempt: the old data is gone, nothing is left to protect.
+    let cut_before = journal
+        .pending(&serial)?
+        .iter()
+        .any(|e| matches!(&e.change, Change::AppDataRestore { package } if package == pkg));
+    if !cut_before {
+        check_space(dev, pkg, root, parts, password)?;
+    }
     journal.record(
         &serial,
         Change::AppDataRestore {
@@ -958,6 +1012,77 @@ mod tests {
         assert!(err.contains("not enough free space"), "{err}");
         assert!(target.exists(&old));
         assert!(journal.pending(&target.info().serial).unwrap().is_empty());
+    }
+
+    /// What stays on the phone (caches, places the backup does not hold) frees nothing.
+    #[test]
+    fn space_that_is_not_freed_does_not_count() {
+        for kept in [
+            format!("/data/data/{P}/cache/big"),
+            format!("/data/media/0/Android/obb/{P}/main.obb"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let big = vec![1u8; 500_000];
+            let parts = hand_made(
+                tmp.path(),
+                &[("ce/files/new", EntryKind::File { size: 500_000 }, &big)],
+            );
+            let target = rooted(34);
+            target.install_app(FakeApp::new(P, 7));
+            let old = format!("/data/data/{P}/files/old.txt");
+            target.put_file(&old, b"old", 1);
+            target.put_file(&kept, &vec![1u8; 200_000_000], 1);
+            target.set_free_kb(1);
+            let journal = Journal::new(tmp.path().join(".state"));
+            let r = restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {});
+            assert!(r.is_err(), "{kept}");
+            assert!(target.exists(&old), "{kept}");
+        }
+    }
+
+    /// New data that takes no more room than the old always fits, and a second attempt is
+    /// never held up: the old data is gone by then.
+    #[test]
+    fn a_restore_that_fits_is_not_held_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let big = vec![1u8; 500_000];
+        let parts = hand_made(
+            tmp.path(),
+            &[("ce/files/a", EntryKind::File { size: 500_000 }, &big)],
+        );
+        let target = rooted(34);
+        target.install_app(FakeApp::new(P, 7));
+        target.put_file(&format!("/data/data/{P}/files/a"), &vec![2u8; 600_000], 1);
+        target.set_free_kb(1);
+        let journal = Journal::new(tmp.path().join(".state"));
+        target.cut_next_restore_after(1000);
+        let first = restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {});
+        assert!(matches!(first, Err(Error::DeviceGone(_))), "{first:?}");
+        restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {}).unwrap();
+    }
+
+    /// Shared storage holds no links, and it folds names in ways we cannot copy exactly.
+    #[test]
+    fn links_never_go_into_shared_storage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let link = EntryKind::Symlink { target: ".".into() };
+        let file = EntryKind::File { size: 1 };
+        let parts = hand_made(
+            tmp.path(),
+            &[
+                ("ext/\u{df}", link.clone(), b""),
+                ("ext/ss/a", file.clone(), b"x"),
+                ("obb/l", link, b""),
+                ("obb/main.obb", file, b"x"),
+            ],
+        );
+        let target = rooted(34);
+        target.install_app(FakeApp::new(P, 7));
+        let journal = Journal::new(tmp.path().join(".state"));
+        let st = restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {}).unwrap();
+        assert!(!target.exists(&format!("/data/media/0/Android/data/{P}/\u{df}")));
+        assert!(!target.exists(&format!("/data/media/0/Android/obb/{P}/l")));
+        assert_eq!((st.files, st.warnings.len()), (2, 2), "{:?}", st.warnings);
     }
 
     /// Android's own parts (settings, SMS database) run under uids below 10000.

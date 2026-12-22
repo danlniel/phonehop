@@ -1,12 +1,15 @@
 //! The engine's Wi-Fi and device ID steps (spec §8.6).
 
+use std::collections::BTreeSet;
+
 use super::apps::AppBackupPlan;
 use super::{
-    BackupJob, Ctx, ItemReport, Outcome, RestoreJob, RestorePlan, SeriesSpec, write_series,
+    BackupJob, Ctx, Event, ItemReport, Outcome, RestoreJob, RestorePlan, SeriesSpec, write_series,
 };
 use crate::capability::CategoryId;
 use crate::category::{deviceid, wifi};
 use crate::format::{BackupDir, PartInfo};
+use crate::journal::Change;
 
 pub(crate) fn item_names(selected: &[CategoryId]) -> Vec<String> {
     [CategoryId::Wifi, CategoryId::DeviceId]
@@ -86,6 +89,7 @@ pub(crate) fn restore_system(
     dir: &BackupDir,
     job: &RestoreJob<'_>,
     plan: &RestorePlan,
+    not_updated: &BTreeSet<String>,
 ) {
     let dev = ctx.dev;
     if !plan.wifi.is_empty() && !ctx.stopped_before("wifi", CategoryId::Wifi) {
@@ -131,12 +135,25 @@ pub(crate) fn restore_system(
             return;
         }
         ctx.started("deviceid", 0);
+        let mut left_out = Vec::new();
+        let sink = &mut *ctx.sink;
         let result = deviceid::read_backup(dir.root(), &plan.deviceid, dir.password()).and_then(
             |mut ids| {
                 // --apps: only the picked apps get their ID, as in a backup.
                 if let Some(picked) = &job.apps {
                     ids.retain(|i| picked.contains(&i.package));
                 }
+                // As for permissions: the app on the phone may be someone else's.
+                ids.retain(|i| {
+                    let keep = !not_updated.contains(&i.package);
+                    if !keep {
+                        left_out.push(format!(
+                            "{}: the backup's version of the app could not be installed",
+                            i.package
+                        ));
+                    }
+                    keep
+                });
                 deviceid::restore(
                     dev,
                     &job.journal,
@@ -144,6 +161,15 @@ pub(crate) fn restore_system(
                     job.framework_settle,
                     job.framework_timeout,
                     job.reconnect_timeout,
+                    &mut || {
+                        sink.emit(&Event::Waiting {
+                            reason: format!(
+                                "Phone {} disconnected while its screen was restarting. Plug it back in; waiting up to {} seconds.",
+                                dev.info().serial,
+                                job.reconnect_timeout.as_secs()
+                            ),
+                        })
+                    },
                 )
             },
         );
@@ -162,6 +188,7 @@ pub(crate) fn restore_system(
                     .iter()
                     .map(|p| format!("{p}: the app is not installed"))
                     .collect();
+                warnings.append(&mut left_out);
                 if s.invalid > 0 {
                     warnings.push(format!(
                         "{} device IDs in the backup are not valid and were left out",
@@ -170,7 +197,20 @@ pub(crate) fn restore_system(
                 }
                 ctx.done("deviceid", CategoryId::DeviceId, detail, warnings);
             }
-            Err(e) => ctx.fail("deviceid", CategoryId::DeviceId, &e),
+            Err(e) => {
+                let stopped = job
+                    .journal
+                    .pending(&dev.info().serial)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|e| matches!(e.change, Change::FrameworkStopped));
+                let warnings = if stopped {
+                    vec!["Android may still be stopped on the phone, so its screen can stay black: connect the phone and run phonehop check, or restart the phone".into()]
+                } else {
+                    Vec::new()
+                };
+                ctx.fail_with("deviceid", CategoryId::DeviceId, &e, warnings);
+            }
         }
     }
 }

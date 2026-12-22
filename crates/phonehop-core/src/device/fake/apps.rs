@@ -131,6 +131,7 @@ pub(super) struct PkgState {
     pub(super) labels: BTreeMap<String, String>,
     /// See `FakeDevice::grants_written_after`.
     grant_write_delay: Option<std::time::Duration>,
+    write_stops: Option<String>,
     recent_grants: Vec<(String, String, std::time::Instant)>,
 }
 
@@ -164,6 +165,11 @@ impl FakeDevice {
     /// a few seconds after `pm grant` left the app with no granted permission).
     pub fn grants_written_after(&self, delay: std::time::Duration) {
         self.state.lock().unwrap().pkg.grant_write_delay = Some(delay);
+    }
+
+    /// The next `install-write` stops reading at once and answers this.
+    pub fn stop_next_install_write(&self, answer: &str) {
+        self.state.lock().unwrap().pkg.write_stops = Some(answer.into());
     }
 
     /// Installs `app` as if from a store (test setup and the end of a fake install):
@@ -614,6 +620,11 @@ fn outside_keep(dev: &FakeDevice, dir: &str, action: &[&str]) -> CmdOutput {
                 }
             }
         }
+        ["du", "-s", "-k"] => {
+            let du = Cmd::new("du").args(["-s", "-k"]).args(children);
+            return crate::device::Device::run(dev, &du)
+                .unwrap_or_else(|_| FakeDevice::out(1, "", ""));
+        }
         _ => return FakeDevice::out(127, "", "fake: unknown find action"),
     }
     FakeDevice::out(0, "", "")
@@ -649,10 +660,14 @@ struct InstallWrite {
     name: String,
     size: u64,
     buf: Vec<u8>,
+    stops: Option<String>,
 }
 
 impl Write for InstallWrite {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.stops.is_some() {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
         self.buf.extend_from_slice(b);
         Ok(b.len())
     }
@@ -669,7 +684,11 @@ impl SinkStream for InstallWrite {
             name,
             size,
             buf,
+            stops,
         } = *self;
+        if let Some(answer) = stops {
+            return Ok(FakeDevice::out(1, answer, ""));
+        }
         if buf.len() as u64 != size {
             return Ok(FakeDevice::out(
                 1,
@@ -699,6 +718,7 @@ pub(super) fn write_stream(dev: &FakeDevice, a: &[&str]) -> Option<Box<dyn SinkS
             name: name.to_string(),
             size: size.parse().ok()?,
             buf: Vec::new(),
+            stops: dev.state.lock().unwrap().pkg.write_stops.take(),
         })),
         _ => None,
     }

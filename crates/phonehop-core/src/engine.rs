@@ -345,10 +345,23 @@ impl Ctx<'_, '_> {
     }
 
     pub fn fail(&mut self, item: &str, category: CategoryId, e: &Error) {
+        self.fail_with(item, category, e, Vec::new());
+    }
+
+    pub fn fail_with(
+        &mut self,
+        item: &str,
+        category: CategoryId,
+        e: &Error,
+        warnings: Vec<String>,
+    ) {
         if is_fatal(e) {
             self.stopped = Some(e.to_string());
         }
-        self.finish(failed(item, category, e));
+        self.finish(ItemReport {
+            warnings,
+            ..failed(item, category, e)
+        });
     }
 
     /// Once the job has stopped, every later item is reported as not reached.
@@ -951,7 +964,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         stopped: None,
         reconnect_timeout: job.reconnect_timeout,
     };
-    apps::restore_apps(&mut ctx, &dir, &job, &plan);
+    let not_updated = apps::restore_apps(&mut ctx, &dir, &job, &plan);
     let Ctx {
         mut items,
         mut stopped,
@@ -1183,7 +1196,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         stopped,
         reconnect_timeout: job.reconnect_timeout,
     };
-    system::restore_system(&mut ctx, &dir, &job, &plan);
+    system::restore_system(&mut ctx, &dir, &job, &plan, &not_updated);
     let Ctx { items, stopped, .. } = ctx;
 
     let report = Report {
@@ -2350,6 +2363,87 @@ mod tests {
             "{i:?}"
         );
         assert!(target.app(CHAT).unwrap().granted.is_empty());
+    }
+
+    #[test]
+    fn photos_and_files_cannot_be_swapped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = full_backup(tmp.path());
+        let dir = BackupDir::open(&backup, Some(Password::new("pw"))).unwrap();
+        let mut m: Manifest = dir.read_json("manifest.json").unwrap();
+        for p in m.parts.iter_mut().filter(|p| p.series == "media/Download") {
+            p.category = CategoryId::Photos;
+        }
+        let target = rooted_target();
+        let p = plan_restore(target.info(), &m, true, Some(&[CategoryId::Photos]), None).unwrap();
+        assert_eq!(p.media.len(), 1, "{:?}", p.media);
+        assert_eq!(p.rejected.len(), 1);
+    }
+
+    #[test]
+    fn an_app_whose_install_failed_gets_no_device_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = full_backup(tmp.path());
+        let target = rooted_target();
+        target.install_app(FakeApp::new(CHAT, 5).signed_by("someone-else"));
+        let report = run_restore(confirmed(&target, &backup), &mut |_: &Event| {}).unwrap();
+        let ssaid = String::from_utf8(target.file(SSAID_PATH).unwrap().0).unwrap();
+        assert!(!ssaid.contains(CHAT), "{ssaid}");
+        let i = report.items.iter().find(|i| i.item == "deviceid").unwrap();
+        assert!(
+            i.warnings
+                .iter()
+                .any(|w| w.contains("could not be installed")),
+            "{i:?}"
+        );
+    }
+
+    /// The report, whether a wait was announced, whether the framework runs afterwards.
+    fn device_id_after_a_pulled_cable(command: &str, stay_gone: bool) -> (Report, bool, bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = full_backup(tmp.path());
+        let target = rooted_target();
+        target.install_app(FakeApp::new(CHAT, 7));
+        target.disconnect_on(command, 1);
+        if stay_gone {
+            target.stay_gone();
+        }
+        let mut j = confirmed(&target, &backup);
+        j.only = Some(vec![CategoryId::DeviceId]);
+        let mut waited = false;
+        let report = run_restore(j, &mut |e: &Event| {
+            waited |= matches!(e, Event::Waiting { reason } if reason.contains("Plug it back in"));
+        })
+        .unwrap();
+        (report, waited, target.framework_running())
+    }
+
+    #[test]
+    fn a_black_screen_is_announced_and_explained() {
+        let (report, waited, running) = device_id_after_a_pulled_cable("start", false);
+        assert!(waited && running);
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+
+        let (report, waited, running) = device_id_after_a_pulled_cable("start", true);
+        assert!(waited && !running);
+        assert_eq!(report.exit_code(), 1, "{report:?}");
+        assert!(
+            report.items[0]
+                .warnings
+                .iter()
+                .any(|w| w.contains("run phonehop check")),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn device_ids_that_may_be_missing_say_so() {
+        let (report, _, running) = device_id_after_a_pulled_cable("stop", false);
+        assert!(running);
+        assert!(
+            matches!(&report.items[0].outcome, Outcome::Failed { error } if error.contains("run the restore again")),
+            "{report:?}"
+        );
     }
 
     #[test]

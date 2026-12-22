@@ -27,6 +27,13 @@ pub enum Error {
     Phone(String),
 }
 
+impl Error {
+    /// We could not write on: whoever read our stream stopped, and knows why.
+    pub fn is_broken_pipe(&self) -> bool {
+        matches!(self, Error::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe)
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl fmt::Display for Error {

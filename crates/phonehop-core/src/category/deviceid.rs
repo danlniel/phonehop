@@ -205,18 +205,16 @@ pub struct DeviceIdStats {
 }
 
 /// Starts the framework, also when the cable was pulled meanwhile: a phone left without it
-/// shows a black screen. Starting one that runs changes nothing.
-fn start_framework(dev: &dyn Device, reconnect: Duration) -> Result<()> {
-    run_root(dev, &["start"])
-        .or_else(|_| {
-            dev.wait_until_back(reconnect)?;
-            run_root(dev, &["start"])
-        })
-        .map_err(|e| {
-            Error::Phone(format!(
-                "the phone's Android framework is stopped and could not be started again ({e}), so its screen stays black: connect the phone and run phonehop check, or restart the phone"
-            ))
-        })
+/// shows a black screen. Starting one that runs changes nothing. `waiting` is called before
+/// the wait for a lost phone.
+fn start_framework(dev: &dyn Device, reconnect: Duration, waiting: &mut dyn FnMut()) -> Result<()> {
+    run_root(dev, &["start"]).or_else(|e| {
+        if matches!(e, Error::DeviceGone(_)) {
+            waiting();
+        }
+        dev.wait_until_back(reconnect)?;
+        run_root(dev, &["start"])
+    })
 }
 
 /// Spec §8.6: the settings provider rewrites this file from memory while it runs, so the
@@ -231,6 +229,7 @@ pub fn restore(
     settle: Duration,
     wait: Duration,
     reconnect: Duration,
+    waiting: &mut dyn FnMut(),
 ) -> Result<DeviceIdStats> {
     let uids = apps::uids(dev)?;
     let (text, abx) = xml::read_phone_xml(dev, SSAID_PATH)?;
@@ -262,12 +261,18 @@ pub fn restore(
         .and_then(|()| run_root(dev, &["mv", &new_path, SSAID_PATH]));
     // Whatever failed above. A phone that stays away keeps the journal entry: the next run
     // starts its framework.
-    start_framework(dev, reconnect)?;
+    start_framework(dev, reconnect, waiting)?;
     if written.is_err() {
         let _ = run_root(dev, &["rm", "-f", &new_path]);
     }
     journal.clear(id)?;
-    written?;
+    written.map_err(|e| match e {
+        // The phone is back by now, so this is no longer a lost phone.
+        Error::DeviceGone(_) => Error::Phone(
+            "the phone was disconnected while its device IDs were written, so they may be missing: run the restore again".into(),
+        ),
+        e => e,
+    })?;
     wait_for_framework(dev, wait)?;
     Ok(stats)
 }
@@ -429,6 +434,7 @@ mod tests {
             Duration::ZERO,
             Duration::from_secs(1),
             Duration::ZERO,
+            &mut || {},
         )
         .unwrap();
         assert_eq!((st.restored, st.not_installed.len()), (1, 0));
@@ -479,7 +485,8 @@ mod tests {
                 &ids,
                 Duration::ZERO,
                 Duration::from_secs(1),
-                Duration::ZERO
+                Duration::ZERO,
+                &mut || {}
             )
             .is_err()
         );
@@ -525,6 +532,7 @@ mod tests {
             Duration::ZERO,
             Duration::from_secs(1),
             Duration::ZERO,
+            &mut || {},
         )
         .unwrap();
         assert!(dev.framework_running());
@@ -532,7 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn a_phone_that_stays_away_is_explained_and_started_by_the_next_run() {
+    fn a_phone_that_stays_away_is_started_by_the_next_run() {
         let tmp = tempfile::tempdir().unwrap();
         let dev = FakeDevice::android(34).with_root(RootMode::Adbd);
         dev.install_app(FakeApp::new(E2E, 1));
@@ -548,10 +556,11 @@ mod tests {
             Duration::ZERO,
             Duration::from_secs(1),
             Duration::ZERO,
+            &mut || {},
         )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("run phonehop check"), "{err}");
+        .unwrap_err();
+        assert!(matches!(err, Error::DeviceGone(_)), "{err}");
+        assert_eq!(journal.pending(&dev.info().serial).unwrap().len(), 1);
         assert!(!dev.framework_running());
         dev.come_back();
         crate::journal::recover(&dev, &journal).unwrap();
@@ -571,6 +580,7 @@ mod tests {
             Duration::ZERO,
             Duration::from_secs(1),
             Duration::ZERO,
+            &mut || {},
         )
         .unwrap();
         assert_eq!(
@@ -616,6 +626,7 @@ mod tests {
             Duration::from_millis(300),
             Duration::from_secs(1),
             Duration::ZERO,
+            &mut || {},
         )
         .unwrap();
         assert_eq!(dev.app(E2E).unwrap().granted, vec![CAMERA.to_string()]);

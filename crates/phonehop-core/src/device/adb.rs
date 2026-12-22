@@ -33,6 +33,12 @@ pub fn classify_failure(serial: &str, stderr: &str) -> Option<Error> {
     gone.then(|| Error::DeviceGone(serial.to_string()))
 }
 
+/// adb ends like this when the phone goes away while a command runs: exit 255, no message.
+/// A program on the phone that exits 255 says why on stdout or stderr.
+fn silent_loss(code: i32, stdout: &[u8], stderr: &str) -> bool {
+    code == 255 && stdout.is_empty() && stderr.trim().is_empty()
+}
+
 impl Adb {
     pub fn new(path: PathBuf) -> Self {
         Adb { path }
@@ -133,11 +139,22 @@ impl AdbDevice {
             if let Some(e) = classify_failure(&self.info.serial, &stderr) {
                 return Err(e);
             }
+            // A short command may also really answer 255 with nothing: ask adb.
+            if silent_loss(code, &stdout, &stderr) && !self.connected() {
+                return Err(Error::DeviceGone(self.info.serial.clone()));
+            }
         }
         Ok(CmdOutput {
             code,
             stdout,
             stderr,
+        })
+    }
+
+    fn connected(&self) -> bool {
+        self.adb.devices().is_ok_and(|list| {
+            list.iter()
+                .any(|d| d.serial == self.info.serial && d.state == "device")
         })
     }
 
@@ -213,13 +230,8 @@ impl Device for AdbDevice {
     fn wait_until_back(&self, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            if let Ok(list) = self.adb.devices() {
-                if list
-                    .iter()
-                    .any(|d| d.serial == self.info.serial && d.state == "device")
-                {
-                    return Ok(());
-                }
+            if self.connected() {
+                return Ok(());
             }
             std::thread::sleep(Duration::from_secs(1));
         }
@@ -255,6 +267,9 @@ impl SourceStream for AdbSource {
         if code != 0 {
             if let Some(e) = classify_failure(&serial, &stderr) {
                 return Err(e);
+            }
+            if silent_loss(code, &[], &stderr) {
+                return Err(Error::DeviceGone(serial));
             }
         }
         Ok(CmdOutput {
@@ -305,6 +320,9 @@ impl SinkStream for AdbSink {
         if code != 0 {
             if let Some(e) = classify_failure(&serial, &stderr) {
                 return Err(e);
+            }
+            if silent_loss(code, &stdout, &stderr) {
+                return Err(Error::DeviceGone(serial));
             }
         }
         Ok(CmdOutput {
@@ -374,6 +392,64 @@ mod tests {
             );
         }
         assert!(classify_failure("ABC", "tar: DCIM: No such file or directory").is_none());
+    }
+
+    /// A stand-in for adb: `devices` prints `listed`, everything else runs `body`.
+    #[cfg(unix)]
+    fn scripted(dir: &Path, listed: &str, body: &str) -> AdbDevice {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("adb");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = devices ]; then printf 'List of devices attached\\n{listed}'; exit 0; fi\n{body}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        AdbDevice {
+            adb: Adb::new(path),
+            info: DeviceInfo {
+                serial: "S1".into(),
+                model: String::new(),
+                manufacturer: String::new(),
+                android_release: String::new(),
+                sdk: 34,
+                abi: String::new(),
+                root: RootMode::None,
+            },
+        }
+    }
+
+    /// adb 36 and 37 end like this when the phone goes away while a command runs: exit 255
+    /// and not one word (checked with a server that drops the connection).
+    #[cfg(unix)]
+    #[test]
+    fn a_silent_255_is_a_lost_phone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = scripted(tmp.path(), "", "cat >/dev/null; exit 255");
+        let cmd = Cmd::new("tar");
+        let gone = |r: Result<CmdOutput>| matches!(r, Err(Error::DeviceGone(s)) if s == "S1");
+        assert!(gone(dev.write_stream(&cmd).unwrap().finish()));
+        assert!(gone(dev.read_stream(&cmd).unwrap().finish()));
+        assert!(gone(dev.run(&cmd)));
+    }
+
+    /// A program on the phone can exit 255, too: it says why, or the phone is still there.
+    #[cfg(unix)]
+    #[test]
+    fn a_255_from_the_phone_stays_an_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cmd = Cmd::new("pm");
+        let dev = scripted(
+            tmp.path(),
+            "S1 device\\n",
+            "cat >/dev/null; echo Failure; exit 255",
+        );
+        let out = dev.write_stream(&cmd).unwrap().finish().unwrap();
+        assert_eq!((out.code, out.text().trim()), (255, "Failure"));
+        let dev = scripted(tmp.path(), "S1 device\\n", "exit 255");
+        assert_eq!(dev.run(&cmd).unwrap().code, 255);
     }
 
     /// Runs only with a phone or emulator: PHONEHOP_TEST_SERIAL=emulator-5554 cargo test -p phonehop-core real_device

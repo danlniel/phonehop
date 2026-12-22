@@ -437,13 +437,18 @@ pub fn restore_series(
     let finished = sink.finish();
     match (sent, finished) {
         (_, Err(e @ Error::DeviceGone(_))) => Err(e),
+        // tar's own words (like a full disk), not our broken pipe.
+        (sent, Ok(out))
+            if out.code != 0 && sent.as_ref().err().is_none_or(Error::is_broken_pipe) =>
+        {
+            Err(Error::Command {
+                cmd: cmd.render(),
+                code: out.code,
+                stderr: out.stderr,
+            })
+        }
         (Err(e), _) => Err(e),
         (Ok(_), Err(e)) => Err(e),
-        (Ok(_), Ok(out)) if out.code != 0 => Err(Error::Command {
-            cmd: cmd.render(),
-            code: out.code,
-            stderr: out.stderr,
-        }),
         (Ok(()), Ok(_)) => Ok(()),
     }
 }
@@ -717,6 +722,26 @@ mod tests {
             &mut |_| Ok(()),
         )
         .map(|()| s)
+    }
+
+    #[test]
+    fn a_tar_that_gives_up_midway_is_quoted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = backup_of(&phone(), tmp.path(), "DCIM");
+        let target = FakeDevice::android(34);
+        target.cut_next_restore_after(600);
+        target.fail_next_restore_exit(1);
+        let err = restore(
+            &target,
+            tmp.path(),
+            &parts,
+            None,
+            &HashMap::new(),
+            Conflict::KeepPhone,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("tar: write error"), "{err}");
     }
 
     #[test]

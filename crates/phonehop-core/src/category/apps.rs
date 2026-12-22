@@ -539,14 +539,17 @@ fn write_and_commit(
                 &mut *sink,
             );
             let out = sink.finish()?;
-            copied?;
-            if out.code != 0 {
+            let copied = copied.map(|_| ()).map_err(Error::from);
+            // pm's own words (like a full phone), not our broken pipe.
+            let pm_stopped = copied.as_ref().err().is_none_or(Error::is_broken_pipe);
+            if out.code != 0 && pm_stopped {
                 return Err(Error::Phone(install_failure_message(&format!(
                     "{}{}",
                     out.text(),
                     out.stderr
                 ))));
             }
+            copied?;
             written += 1;
         }
     }
@@ -950,6 +953,28 @@ mod tests {
         assert!(err.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE"), "{err}");
         assert_eq!(target.open_sessions(), 0);
         assert!(journal.pending(&target.info().serial).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_phone_that_stops_reading_an_apk_is_quoted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rec, parts) = backed_up(tmp.path());
+        let target = FakeDevice::android(34);
+        target.stop_next_install_write("Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]");
+        let journal = Journal::new(tmp.path().join(".state"));
+        let err = install(
+            &target,
+            &journal,
+            tmp.path(),
+            &parts,
+            None,
+            &rec,
+            false,
+            &mut |_| {},
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("the phone is full"), "{err}");
     }
 
     #[test]

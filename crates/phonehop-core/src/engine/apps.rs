@@ -2,10 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{
-    BackupJob, Ctx, RestoreJob, RestorePlan, SeriesSpec, failed, is_fatal, mb, with_retry,
-    write_series,
-};
+use super::{BackupJob, Ctx, RestoreJob, RestorePlan, SeriesSpec, mb, with_retry, write_series};
 use crate::Error;
 use crate::Result;
 use crate::capability::{CategoryId, Reason, app_restore_state};
@@ -231,15 +228,17 @@ pub(crate) fn item_names(plan: &RestorePlan) -> Vec<String> {
 }
 
 /// Installs (Play Protect paused around them when asked), then permissions, then app data
-/// (spec §8.2 steps 1–3).
+/// (spec §8.2 steps 1–3). Returns the packages whose install failed.
 pub(crate) fn restore_apps(
     ctx: &mut Ctx<'_, '_>,
     dir: &BackupDir,
     job: &RestoreJob<'_>,
     plan: &RestorePlan,
-) {
+) -> BTreeSet<String> {
+    // An older app that stays on the phone because its update failed may be someone else's.
+    let mut not_updated: BTreeSet<String> = BTreeSet::new();
     if plan.installs() == 0 && plan.permission_apps() == 0 && plan.data_apps() == 0 {
-        return;
+        return not_updated;
     }
     let dev = ctx.dev;
     let sdk = dev.info().sdk;
@@ -254,12 +253,10 @@ pub(crate) fn restore_apps(
                     .unwrap_or(CategoryId::Apps);
                 ctx.fail(&n, c, &e);
             }
-            return;
+            return not_updated;
         }
     };
 
-    // An older app that stays on the phone because its update failed may be someone else's.
-    let mut not_updated: BTreeSet<&str> = BTreeSet::new();
     if plan.wants(CategoryId::Apps) {
         let todo: Vec<&AppRecord> = plan
             .apps
@@ -337,7 +334,7 @@ pub(crate) fn restore_apps(
                             ctx.done(&item, CategoryId::Apps, detail, warnings);
                         }
                         Err(e) => {
-                            not_updated.insert(&rec.package);
+                            not_updated.insert(rec.package.clone());
                             ctx.fail(&item, CategoryId::Apps, &e);
                         }
                     }
@@ -367,7 +364,7 @@ pub(crate) fn restore_apps(
                 );
                 continue;
             }
-            if not_updated.contains(rec.package.as_str()) {
+            if not_updated.contains(&rec.package) {
                 ctx.skipped(
                     &item,
                     CategoryId::Permissions,
@@ -461,24 +458,21 @@ pub(crate) fn restore_apps(
                     ctx.done(&item, CategoryId::AppData, detail, warnings);
                 }
                 Err(e) => {
-                    let mut report = failed(&item, CategoryId::AppData, &e);
                     let half_done = job
                         .journal
                         .pending(&dev.info().serial)
                         .unwrap_or_default()
                         .iter()
                         .any(|e| matches!(&e.change, Change::AppDataRestore { package } if *package == rec.package));
-                    if half_done {
-                        report.warnings.push(
-                            "its data on the phone may be only partly replaced: restore it again or clear the app's data".into(),
-                        );
-                    }
-                    if is_fatal(&e) {
-                        ctx.stopped = Some(e.to_string());
-                    }
-                    ctx.finish(report);
+                    let warnings = if half_done {
+                        vec!["its data on the phone may be only partly replaced: restore it again or clear the app's data".into()]
+                    } else {
+                        Vec::new()
+                    };
+                    ctx.fail_with(&item, CategoryId::AppData, &e, warnings);
                 }
             }
         }
     }
+    not_updated
 }

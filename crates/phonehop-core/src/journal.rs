@@ -178,15 +178,18 @@ impl Journal {
     /// lock, which is only ever held for a moment while the file is read or written.
     pub fn lock_phone(&self, serial: &str) -> Result<Option<PhoneLock>> {
         let path = self.phone_lock_path(serial);
+        let named =
+            |e: std::io::Error| std::io::Error::new(e.kind(), format!("{}: {e}", path.display()));
         if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
+            fs::create_dir_all(dir).map_err(named)?;
         }
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(path)?;
-        let locked = fs4::fs_std::FileExt::try_lock_exclusive(&file)?;
+            .open(&path)
+            .map_err(named)?;
+        let locked = fs4::fs_std::FileExt::try_lock_exclusive(&file).map_err(named)?;
         Ok(locked.then_some(PhoneLock { _file: file }))
     }
 
@@ -635,6 +638,18 @@ mod tests {
         let dev = FakeDevice::android(34);
         assert!(recover_unless_busy(&dev, &j).unwrap().is_empty());
         assert!(!tmp.path().join("state").exists());
+    }
+
+    #[test]
+    fn a_state_folder_that_cannot_be_used_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("state");
+        std::fs::write(&file, b"x").unwrap();
+        let err = Journal::new(&file)
+            .lock_phone("S1")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("phones"), "{err}");
     }
 
     #[test]

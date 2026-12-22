@@ -138,7 +138,7 @@ impl SeriesKind {
     /// phonehop knows).
     pub fn allows(&self, c: CategoryId) -> bool {
         match self {
-            SeriesKind::Media { .. } => matches!(c, CategoryId::Photos | CategoryId::Files),
+            SeriesKind::Media { top } => crate::category::media::classify(top) == Some(c),
             SeriesKind::AppApk { .. } => c == CategoryId::Apps,
             SeriesKind::AppData { .. } => c == CategoryId::AppData,
             SeriesKind::Wifi => c == CategoryId::Wifi,
