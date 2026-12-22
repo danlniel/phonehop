@@ -126,10 +126,10 @@ Backup saved in: backups/phonehop_20261222-105936Z_sdk-gphone64-x86-64
 | `phonehop check` | Shows what can be backed up, with sizes and reasons; `--apps` lists every app |
 | `phonehop backup --to FOLDER` | Makes a new backup inside the folder |
 | `phonehop restore BACKUP` | Restores a backup to the connected phone |
-| `phonehop verify BACKUP` | Checks that the files in a backup are undamaged |
+| `phonehop verify BACKUP` | Checks that a backup is undamaged and that it finished |
 | `phonehop inspect BACKUP` | Shows what is inside a backup |
 
-**Before you wipe a phone,** make sure the backup finished: `phonehop backup` ended without "Stopped early", and its summary lists nothing as `FAILED` and nothing you need as `skipped`. `phonehop verify` finds damaged files, but it does not tell you that a backup was cut short.
+**Before you wipe a phone,** run `phonehop verify` on the backup, with the password if it has one. It says "Backup is OK" only when the backup is undamaged and finished; otherwise it names what is missing. Also read any warnings it lists, and check that the summary of `phonehop backup` shows nothing you need as `skipped`.
 
 With more than one phone connected, choose one with `-d SERIAL`. phonehop runs one backup or restore per phone at a time; the same phone over USB and over Wi-Fi counts as two phones. `phonehop COMMAND --help` lists every option.
 
@@ -140,15 +140,15 @@ With more than one phone connected, choose one with `-d SERIAL`. phonehop runs o
 | `--only photos,files` | backup, restore | Only these kinds: `photos`, `files`, `apps`, `permissions`, `appdata`, `wifi`, `deviceid` |
 | `--apps com.example.chat` | backup, restore | Only these apps, separated by commas. Photos and files are still included unless you leave them out with `--only` |
 | `--exclude 'Download/*.iso'` | backup | Skips matching files; can be repeated |
-| `--overwrite` | restore | Replaces files the phone already has |
+| `--overwrite` | restore | Replaces files the phone already has. Without a terminal, or with `--json`, it also needs `--yes` |
 
 ### Scripts
 
-Without a terminal to ask in, a restore starts right away, even without `--yes`.
+Without a terminal to ask in, a restore starts right away, even without `--yes`; only `--overwrite` needs it.
 
 | Option | Works with | What it does |
 |---|---|---|
-| `--json` | every command | Prints JSON instead of text. **A restore then starts without asking**, also with `--overwrite` |
+| `--json` | every command | Prints JSON instead of text. A restore then starts without asking |
 | `--password-file FILE` | backup, restore, verify, inspect | Reads the password from the first line of a file; or set `PHONEHOP_PASSWORD` |
 | `--no-encrypt` | backup | Makes a backup without a password |
 | `--yes` | restore | Answers yes to the restore questions, including replacing app data and restoring device IDs. Without it, scripts skip those two |
@@ -159,7 +159,7 @@ Without a terminal to ask in, a restore starts right away, even without `--yes`.
 |---|---|
 | 0 | Done |
 | 1 | Failed |
-| 2 | Finished, but some items failed |
+| 2 | Finished, but some items failed. For `verify`: undamaged, but the backup is incomplete, or the password is needed to tell |
 | 64 | The command was not used correctly |
 
 ## Apps
@@ -172,7 +172,7 @@ A backup keeps each app's APK files, its version and the store it came from. A r
 
 ## Your data stays readable without phonehop
 
-A backup is a folder of standard files: tar archives compressed with [zstd](https://facebook.github.io/zstd/), and encrypted with [age](https://age-encryption.org) when you set a password. `README.txt` inside every backup has the commands to unpack it by hand. To check the files without the password, run `phonehop verify`, or `sha256sum -c checksums.sha256` in the backup's folder.
+A backup is a folder of standard files: tar archives compressed with [zstd](https://facebook.github.io/zstd/), and encrypted with [age](https://age-encryption.org) when you set a password. `README.txt` inside every backup has the commands to unpack it by hand. To check the files for damage without the password, run `phonehop verify`, or `sha256sum -c checksums.sha256` in the backup's folder.
 
 An encrypted backup cannot be opened without its password, and phonehop cannot recover a lost one. Keep the password somewhere safe.
 
