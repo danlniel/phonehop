@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::category::permissions;
 use crate::device::packages;
 use crate::engine::RestorePlan;
-use crate::engine::job_run::Ctx;
+use crate::engine::job_run::JobRun;
 use crate::model::category::CategoryId;
 
 pub(crate) fn restore_permissions(
-    ctx: &mut Ctx<'_, '_>,
+    run: &mut JobRun,
     plan: &RestorePlan,
     installed: &BTreeMap<String, u64>,
     not_updated: &BTreeSet<String>,
@@ -17,14 +17,14 @@ pub(crate) fn restore_permissions(
     if !plan.wants(CategoryId::Permissions) {
         return;
     }
-    let dev = ctx.dev;
+    let dev = run.dev;
     for rec in plan.apps.iter().filter(|a| !a.permissions.is_empty()) {
         let item = format!("permissions:{}", rec.package);
-        if ctx.stopped_before(&item, CategoryId::Permissions) {
+        if run.stopped_before(&item, CategoryId::Permissions) {
             continue;
         }
         if !installed.contains_key(&rec.package) {
-            ctx.skipped(
+            run.skipped(
                 &item,
                 CategoryId::Permissions,
                 "the app is not installed".into(),
@@ -32,7 +32,7 @@ pub(crate) fn restore_permissions(
             continue;
         }
         if not_updated.contains(&rec.package) {
-            ctx.skipped(
+            run.skipped(
                 &item,
                 CategoryId::Permissions,
                 "the backup's version of the app could not be installed".into(),
@@ -44,18 +44,18 @@ pub(crate) fn restore_permissions(
         let requested = match packages::package_details(dev, &rec.package) {
             Ok(d) => d.requested,
             Err(e) => {
-                ctx.fail(&item, CategoryId::Permissions, &e);
+                run.fail(&item, CategoryId::Permissions, &e);
                 continue;
             }
         };
         match permissions::grant_all(dev, &rec.package, &rec.permissions, &requested) {
-            Ok(s) => ctx.done(
+            Ok(s) => run.done(
                 &item,
                 CategoryId::Permissions,
                 format!("{} of {} granted", s.granted, s.total),
                 s.warnings,
             ),
-            Err(e) => ctx.fail(&item, CategoryId::Permissions, &e),
+            Err(e) => run.fail(&item, CategoryId::Permissions, &e),
         }
     }
 }

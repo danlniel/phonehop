@@ -2,21 +2,21 @@
 
 use crate::category::wifi;
 use crate::engine::RestorePlan;
-use crate::engine::job_run::Ctx;
+use crate::engine::job_run::JobRun;
 use crate::format::BackupDir;
 use crate::model::category::CategoryId;
 use crate::model::report::{ItemReport, Outcome};
 
-pub(crate) fn restore_wifi(ctx: &mut Ctx<'_, '_>, dir: &BackupDir, plan: &RestorePlan) {
-    if plan.wifi.is_empty() || ctx.stopped_before("wifi", CategoryId::Wifi) {
+pub(crate) fn restore_wifi(run: &mut JobRun, dir: &BackupDir, plan: &RestorePlan) {
+    if plan.wifi.is_empty() || run.stopped_before("wifi", CategoryId::Wifi) {
         return;
     }
-    let dev = ctx.dev;
-    ctx.started("wifi", 0);
+    let dev = run.dev;
+    run.started("wifi", 0);
     let result =
         wifi::read_backup(dir.series(&plan.wifi)).and_then(|b| wifi::restore(dev, &b.networks));
     match result {
-        Ok(s) if s.failed.is_empty() => ctx.done(
+        Ok(s) if s.failed.is_empty() => run.done(
             "wifi",
             CategoryId::Wifi,
             format!("{} networks added", s.added),
@@ -28,7 +28,7 @@ pub(crate) fn restore_wifi(ctx: &mut Ctx<'_, '_>, dir: &BackupDir, plan: &Restor
                 .iter()
                 .map(|(n, why)| format!("{n}: {why}"))
                 .collect();
-            ctx.finish(ItemReport {
+            run.finish(ItemReport {
                 item: "wifi".into(),
                 category: CategoryId::Wifi,
                 outcome: Outcome::Failed {
@@ -41,6 +41,6 @@ pub(crate) fn restore_wifi(ctx: &mut Ctx<'_, '_>, dir: &BackupDir, plan: &Restor
                 warnings,
             });
         }
-        Err(e) => ctx.fail("wifi", CategoryId::Wifi, &e),
+        Err(e) => run.fail("wifi", CategoryId::Wifi, &e),
     }
 }

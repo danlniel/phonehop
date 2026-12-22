@@ -3,24 +3,24 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::category::shared_storage::{self, PhoneSkips, TopEntry};
 use crate::device::Device;
 use crate::engine::RECONNECT_TIMEOUT;
-use crate::engine::job_run::{Ctx, PROGRESS_STEP, device_label, is_fatal, mb};
+use crate::engine::job_run::JobRun;
 use crate::engine::selection::{nothing_to_do, select};
 use crate::format::header::FORMAT_VERSION;
 use crate::format::part_writer::{DEFAULT_SPLIT_BYTES, PartSeriesWriter};
 use crate::format::{BackupDir, BackupOptions, CategoryRecord, Manifest, PartInfo, Password};
-use crate::journal::{self, Journal};
+use crate::journal::Journal;
 use crate::model::capability::backup_states;
 use crate::model::category::CategoryId;
 use crate::model::event::{Event, EventSink};
-use crate::model::report::{ItemReport, Outcome, Report, failed, not_reached};
+use crate::model::report::Report;
 use crate::time::{now_secs, utc_iso};
 use crate::{Error, Result};
 
 mod apps;
 mod device_id;
+mod shared_storage;
 mod wifi;
 
 pub fn disk_free(path: &Path) -> Result<u64> {
@@ -64,8 +64,40 @@ impl<'a> BackupJob<'a> {
     }
 }
 
-fn item_name(top: &TopEntry) -> String {
-    format!("{}:{}", top.category.id(), top.name)
+/// A running backup: the job, its folder and the parts written so far.
+struct BackupRun<'a, 's> {
+    run: JobRun<'a, 's>,
+    job: &'a BackupJob<'a>,
+    dir: &'a BackupDir,
+    parts: Vec<PartInfo>,
+}
+
+impl BackupRun<'_, '_> {
+    /// Writes one part series, with the one retry. The parts of a failed attempt are removed,
+    /// except when only its last step, finishing the last part, fails.
+    fn write_series<T>(
+        &mut self,
+        item: &str,
+        series: &str,
+        category: CategoryId,
+        bytes_total: u64,
+        mut body: impl FnMut(&mut PartSeriesWriter, &mut dyn FnMut(u64)) -> Result<T>,
+    ) -> Result<T> {
+        let (dir, job) = (self.dir, self.job);
+        let (value, parts) = self.run.with_retry(item, bytes_total, |progress| {
+            let spec = dir.part_spec(series, category, job.level, job.split_bytes);
+            let mut w = PartSeriesWriter::new(spec);
+            match body(&mut w, progress) {
+                Ok(v) => w.finish().map(|parts| (v, parts)),
+                Err(e) => {
+                    w.abort();
+                    Err(e)
+                }
+            }
+        })?;
+        self.parts.extend(parts);
+        Ok(value)
+    }
 }
 
 fn system_items(selected: &[CategoryId]) -> Vec<String> {
@@ -79,43 +111,17 @@ fn system_items(selected: &[CategoryId]) -> Vec<String> {
 pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathBuf, Report)> {
     let dev = job.device;
     let info = dev.info().clone();
-    let started_at = utc_iso(now_secs());
+    let mut run = JobRun::new("backup", dev, &mut *sink, job.reconnect_timeout);
     let _phone = job.journal.lock_phone_for_job(&info.serial)?;
-    for message in journal::recover(dev, &job.journal)? {
-        sink.emit(&Event::Notice { message });
-    }
+    run.recover(&job.journal)?;
     let states = backup_states(&info, job.password.is_some());
-    let (selected, mut items) = select(&states, job.only.as_deref());
+    let (selected, mut left_out) = select(&states, job.only.as_deref());
     if selected.is_empty() {
-        return Err(nothing_to_do("back up", &items));
+        return Err(nothing_to_do("back up", &left_out));
     }
-    let wants_media = selected
-        .iter()
-        .any(|c| matches!(c, CategoryId::Photos | CategoryId::Files));
-    let mut tops: Vec<(TopEntry, PhoneSkips)> = Vec::new();
-    if wants_media {
-        for mut top in shared_storage::scan(dev)? {
-            if !selected.contains(&top.category) {
-                continue;
-            }
-            if shared_storage::excludes_all_below(&top.name, &job.excludes) {
-                items.push(ItemReport {
-                    item: item_name(&top),
-                    category: top.category,
-                    outcome: Outcome::Skipped {
-                        reason: "left out by the exclude rules".into(),
-                    },
-                    warnings: vec![],
-                });
-                continue;
-            }
-            let (bytes, skips) = shared_storage::plan_excludes(dev, &top, &job.excludes)?;
-            top.bytes = bytes;
-            tops.push((top, skips));
-        }
-    }
+    let folders = shared_storage::plan_folders(dev, &selected, &job.excludes, &mut left_out)?;
     let app_plan = apps::plan_backup(dev, &selected, job.apps.as_deref())?;
-    let total: u64 = tops.iter().map(|(t, _)| t.bytes).sum::<u64>() + app_plan.bytes();
+    let total: u64 = folders.iter().map(|(t, _)| t.bytes).sum::<u64>() + app_plan.bytes();
     std::fs::create_dir_all(&job.dest_parent)?;
     let free = (job.free_space)(&job.dest_parent)?;
     if free < total {
@@ -128,138 +134,30 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
     if let Some(wf) = job.work_factor {
         dir = dir.with_work_factor(wf);
     }
-    sink.emit(&Event::Started {
-        job: "backup".into(),
-        device: device_label(&info),
-        items: tops
-            .iter()
-            .map(|(t, _)| item_name(t))
-            .chain(app_plan.item_names())
-            .chain(system_items(&selected))
-            .collect(),
-        total_bytes: total,
-    });
-    for it in &items {
-        sink.emit(&Event::ItemFinished { report: it.clone() });
-    }
+    let items = folders
+        .iter()
+        .map(|(t, _)| shared_storage::item_name(t))
+        .chain(app_plan.item_names())
+        .chain(system_items(&selected))
+        .collect();
+    run.announce(items, total, left_out);
 
-    let mut parts: Vec<PartInfo> = Vec::new();
-    let mut stopped: Option<String> = None;
-    for (top, skips) in &tops {
-        let item = item_name(top);
-        if stopped.is_some() {
-            items.push(not_reached(&item, top.category));
-            continue;
-        }
-        sink.emit(&Event::ItemStarted {
-            item: item.clone(),
-            bytes_total: top.bytes,
-        });
-        let series = format!("media/{}", top.name);
-        let mut retried = false;
-        let report = loop {
-            let mut writer = PartSeriesWriter::new(dir.part_spec(
-                &series,
-                top.category,
-                job.level,
-                job.split_bytes,
-            ));
-            let (mut done, mut shown) = (0u64, 0u64);
-            let result = shared_storage::backup_series(
-                dev,
-                top,
-                &mut writer,
-                &job.excludes,
-                skips,
-                &mut |n| {
-                    done += n;
-                    if done - shown >= PROGRESS_STEP {
-                        shown = done;
-                        sink.emit(&Event::Progress {
-                            item: item.clone(),
-                            bytes_done: done,
-                            bytes_total: top.bytes,
-                        });
-                    }
-                },
-            );
-            if done > shown {
-                sink.emit(&Event::Progress {
-                    item: item.clone(),
-                    bytes_done: done,
-                    bytes_total: top.bytes,
-                });
-            }
-            match result {
-                Ok(stats) => match writer.finish() {
-                    Ok(p) => {
-                        parts.extend(p);
-                        let mut detail = format!("{} files, {}", stats.files, mb(stats.bytes));
-                        if stats.excluded > 0 {
-                            detail.push_str(&format!(
-                                ", {} skipped by exclude rules",
-                                stats.excluded
-                            ));
-                        }
-                        break ItemReport {
-                            item: item.clone(),
-                            category: top.category,
-                            outcome: Outcome::Done { detail },
-                            warnings: stats.warnings,
-                        };
-                    }
-                    Err(e) => {
-                        if is_fatal(&e) {
-                            stopped = Some(e.to_string());
-                        }
-                        break failed(&item, top.category, &e);
-                    }
-                },
-                Err(Error::DeviceGone(serial)) if !retried => {
-                    writer.abort();
-                    retried = true;
-                    sink.emit(&Event::Waiting {
-                        reason: format!(
-                            "Phone {serial} disconnected. Plug it back in; waiting up to {} seconds.",
-                            job.reconnect_timeout.as_secs()
-                        ),
-                    });
-                    if let Err(e) = dev.wait_until_back(job.reconnect_timeout) {
-                        stopped = Some(e.to_string());
-                        break failed(&item, top.category, &e);
-                    }
-                }
-                Err(e) => {
-                    writer.abort();
-                    if is_fatal(&e) {
-                        stopped = Some(e.to_string());
-                    }
-                    break failed(&item, top.category, &e);
-                }
-            }
-        };
-        sink.emit(&Event::ItemFinished {
-            report: report.clone(),
-        });
-        items.push(report);
-    }
-
-    // Apps, then Wi-Fi and device ID (spec §8.1 step 6).
-    let mut ctx = Ctx {
-        dev,
-        sink: &mut *sink,
-        items,
-        stopped,
-        reconnect_timeout: job.reconnect_timeout,
+    // Photos and files, then apps, Wi-Fi and device IDs (spec §8.1).
+    let mut backup = BackupRun {
+        run,
+        job: &job,
+        dir: &dir,
+        parts: Vec::new(),
     };
-    let records = apps::backup_apps(&mut ctx, &dir, &job, &app_plan, &mut parts);
+    shared_storage::backup_folders(&mut backup, &folders);
+    let records = apps::backup_apps(&mut backup, &app_plan);
     if selected.contains(&CategoryId::Wifi) {
-        wifi::backup_wifi(&mut ctx, &dir, &job, &mut parts);
+        wifi::backup_wifi(&mut backup);
     }
     if selected.contains(&CategoryId::DeviceId) {
-        device_id::backup_device_ids(&mut ctx, &dir, &job, &app_plan, &mut parts);
+        device_id::backup_device_ids(&mut backup, &app_plan);
     }
-    let Ctx { items, stopped, .. } = ctx;
+    let BackupRun { run, parts, .. } = backup;
 
     let categories = states
         .iter()
@@ -286,14 +184,7 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
     };
     dir.write_json("manifest.json", &manifest)?;
     dir.write_checksums(&parts)?;
-    let report = Report {
-        job: "backup".into(),
-        device: device_label(&info),
-        started_at,
-        finished_at: utc_iso(now_secs()),
-        stopped,
-        items,
-    };
+    let report = run.into_report();
     dir.write_json("report.json", &report)?;
     sink.emit(&Event::Finished {
         report: report.clone(),

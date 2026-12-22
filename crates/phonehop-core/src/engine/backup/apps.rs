@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use crate::category::{app_data, apps, permissions};
 use crate::device::{Device, packages};
-use crate::engine::BackupJob;
-use crate::engine::job_run::{Ctx, SeriesSpec, mb, write_series};
-use crate::format::{AppRecord, BackupDir, PartInfo, app_key};
+use crate::engine::backup::BackupRun;
+use crate::engine::job_run::mb;
+use crate::format::{AppRecord, app_key};
 use crate::model::category::CategoryId;
 use crate::{Error, Result};
 
@@ -98,25 +98,19 @@ pub(crate) fn plan_backup(
     })
 }
 
-pub(crate) fn backup_apps(
-    ctx: &mut Ctx<'_, '_>,
-    dir: &BackupDir,
-    job: &BackupJob<'_>,
-    plan: &AppBackupPlan,
-    parts: &mut Vec<PartInfo>,
-) -> Vec<AppRecord> {
+pub(crate) fn backup_apps(backup: &mut BackupRun, plan: &AppBackupPlan) -> Vec<AppRecord> {
     let mut records = Vec::new();
     if !(plan.with_apks || plan.with_permissions || plan.with_data) {
         return records; // device IDs alone need no app records
     }
-    let encrypted = dir.header().encrypted;
-    let dev = ctx.dev;
+    let encrypted = backup.dir.header().encrypted;
+    let dev = backup.run.dev;
     for (index, app) in plan.apps.iter().enumerate() {
         let pkg = app.package().to_string();
         let items = plan.items_of(&pkg);
-        if ctx.stopped.is_some() {
+        if backup.run.has_stopped() {
             for (item, c) in &items {
-                ctx.stopped_before(item, *c);
+                backup.run.stopped_before(item, *c);
             }
             continue;
         }
@@ -124,7 +118,7 @@ pub(crate) fn backup_apps(
             Ok(d) => d,
             Err(e) => {
                 for (item, c) in &items {
-                    ctx.fail(item, *c, &e);
+                    backup.run.fail(item, *c, &e);
                 }
                 continue;
             }
@@ -133,33 +127,28 @@ pub(crate) fn backup_apps(
         if plan.with_apks {
             let item = format!("apps:{pkg}");
             let series = rec.apk_series();
-            ctx.started(&item, app.apk_bytes());
-            let spec = SeriesSpec {
-                series: &series,
-                category: CategoryId::Apps,
-                level: job.level,
-                split_bytes: job.split_bytes,
-                item: &item,
-                bytes_total: app.apk_bytes(),
-            };
-            match write_series(ctx, dir, spec, |w, p| apps::backup_apks(dev, app, w, p)) {
-                Ok((stats, p)) => {
+            backup.run.started(&item, app.apk_bytes());
+            match backup.write_series(&item, &series, CategoryId::Apps, app.apk_bytes(), |w, p| {
+                apps::backup_apks(dev, app, w, p)
+            }) {
+                Ok(stats) => {
                     rec.apks = stats.names;
                     rec.apk_bytes = stats.bytes;
-                    parts.extend(p);
                     let detail = format!("{} ({})", rec.version_name, mb(rec.apk_bytes));
-                    ctx.done(&item, CategoryId::Apps, detail, stats.warnings);
+                    backup
+                        .run
+                        .done(&item, CategoryId::Apps, detail, stats.warnings);
                 }
                 Err(e) => {
                     rec.apks.clear();
-                    ctx.fail(&item, CategoryId::Apps, &e);
+                    backup.run.fail(&item, CategoryId::Apps, &e);
                 }
             }
         }
         if plan.with_permissions {
             rec.permissions = permissions::recorded(&details);
             let detail = format!("{} granted permissions", rec.permissions.len());
-            ctx.done(
+            backup.run.done(
                 &format!("permissions:{pkg}"),
                 CategoryId::Permissions,
                 detail,
@@ -168,28 +157,21 @@ pub(crate) fn backup_apps(
         }
         if plan.with_data {
             let item = format!("appdata:{pkg}");
-            if !ctx.stopped_before(&item, CategoryId::AppData) {
+            if !backup.run.stopped_before(&item, CategoryId::AppData) {
                 let est = plan.data_bytes.get(&pkg).copied().unwrap_or(0);
                 let series = rec.data_series();
-                ctx.started(&item, est);
-                let spec = SeriesSpec {
-                    series: &series,
-                    category: CategoryId::AppData,
-                    level: job.level,
-                    split_bytes: job.split_bytes,
-                    item: &item,
-                    bytes_total: est,
-                };
-                match write_series(ctx, dir, spec, |w, p| {
+                backup.run.started(&item, est);
+                match backup.write_series(&item, &series, CategoryId::AppData, est, |w, p| {
                     app_data::backup_data(dev, &pkg, w, p)
                 }) {
-                    Ok((stats, p)) => {
+                    Ok(stats) => {
                         rec.data_bytes = stats.bytes;
-                        parts.extend(p);
                         let detail = format!("{} files, {}", stats.files, mb(stats.bytes));
-                        ctx.done(&item, CategoryId::AppData, detail, stats.warnings);
+                        backup
+                            .run
+                            .done(&item, CategoryId::AppData, detail, stats.warnings);
                     }
-                    Err(e) => ctx.fail(&item, CategoryId::AppData, &e),
+                    Err(e) => backup.run.fail(&item, CategoryId::AppData, &e),
                 }
             }
         }

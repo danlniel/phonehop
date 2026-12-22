@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::category::apps::{self, InstallDecision};
 use crate::device::packages;
-use crate::engine::job_run::{Ctx, with_retry_steps};
+use crate::engine::job_run::JobRun;
 use crate::engine::{RestoreJob, RestorePlan};
 use crate::format::{AppRecord, BackupDir};
 use crate::journal;
@@ -43,13 +43,13 @@ pub(crate) fn item_names(plan: &RestorePlan) -> Vec<String> {
 /// The apps on the phone, by version code. None when no app, permission or app data is to be
 /// restored, or when the phone does not say: then each of those items has failed.
 pub(crate) fn installed_apps(
-    ctx: &mut Ctx<'_, '_>,
+    run: &mut JobRun,
     plan: &RestorePlan,
 ) -> Option<BTreeMap<String, u64>> {
     if plan.installs() == 0 && plan.permission_apps() == 0 && plan.data_apps() == 0 {
         return None;
     }
-    match packages::installed_versions(ctx.dev) {
+    match packages::installed_versions(run.dev) {
         Ok(v) => Some(v),
         Err(e) => {
             for n in item_names(plan) {
@@ -58,7 +58,7 @@ pub(crate) fn installed_apps(
                     .next()
                     .and_then(CategoryId::from_id)
                     .unwrap_or(CategoryId::Apps);
-                ctx.fail(&n, c, &e);
+                run.fail(&n, c, &e);
             }
             None
         }
@@ -68,7 +68,7 @@ pub(crate) fn installed_apps(
 /// Installs the apps, with Play Protect paused around them when asked, and adds them to
 /// `installed`. Returns the packages whose install failed.
 pub(crate) fn restore_apps(
-    ctx: &mut Ctx<'_, '_>,
+    run: &mut JobRun,
     dir: &BackupDir,
     job: &RestoreJob<'_>,
     plan: &RestorePlan,
@@ -78,7 +78,7 @@ pub(crate) fn restore_apps(
     if !plan.wants(CategoryId::Apps) {
         return not_updated;
     }
-    let dev = ctx.dev;
+    let dev = run.dev;
     let sdk = dev.info().sdk;
     let todo: Vec<&AppRecord> = plan
         .apps
@@ -95,12 +95,12 @@ pub(crate) fn restore_apps(
     if job.pause_play_protect && installs > 0 {
         match apps::pause_play_protect(dev, &job.journal) {
             Ok(id) => paused = id,
-            Err(e) => ctx.notice(format!("Play Protect could not be paused: {e}")),
+            Err(e) => run.notice(format!("Play Protect could not be paused: {e}")),
         }
     }
     for rec in todo {
         let item = format!("apps:{}", rec.package);
-        if ctx.stopped_before(&item, CategoryId::Apps) {
+        if run.stopped_before(&item, CategoryId::Apps) {
             continue;
         }
         let parts = &plan.app_parts[&rec.apk_series()];
@@ -112,14 +112,14 @@ pub(crate) fn restore_apps(
                     Reason::NeedsNewerAndroid.message(),
                     s.detail.unwrap_or_default()
                 );
-                ctx.skipped(&item, CategoryId::Apps, reason);
+                run.skipped(&item, CategoryId::Apps, reason);
             }
-            InstallDecision::SameInstalled => ctx.skipped(
+            InstallDecision::SameInstalled => run.skipped(
                 &item,
                 CategoryId::Apps,
                 format!("the phone already has version {}", rec.version_name),
             ),
-            InstallDecision::NewerInstalled(v) => ctx.skipped(
+            InstallDecision::NewerInstalled(v) => run.skipped(
                 &item,
                 CategoryId::Apps,
                 format!("the phone has a newer version (version code {v})"),
@@ -129,8 +129,8 @@ pub(crate) fn restore_apps(
                     .installer
                     .as_ref()
                     .is_some_and(|i| installed.contains_key(i));
-                ctx.started(&item, rec.apk_bytes);
-                let result = with_retry_steps(ctx, &item, rec.apk_bytes, |step| {
+                run.started(&item, rec.apk_bytes);
+                let result = run.with_retry_steps(&item, rec.apk_bytes, |step| {
                     apps::install(
                         dev,
                         &job.journal,
@@ -151,11 +151,11 @@ pub(crate) fn restore_apps(
                             ));
                         }
                         let detail = format!("{} installed", rec.version_name);
-                        ctx.done(&item, CategoryId::Apps, detail, warnings);
+                        run.done(&item, CategoryId::Apps, detail, warnings);
                     }
                     Err(e) => {
                         not_updated.insert(rec.package.clone());
-                        ctx.fail(&item, CategoryId::Apps, &e);
+                        run.fail(&item, CategoryId::Apps, &e);
                     }
                 }
             }
@@ -163,7 +163,7 @@ pub(crate) fn restore_apps(
     }
     if let Some(id) = paused {
         if let Err(e) = journal::undo_now(dev, &job.journal, id) {
-            ctx.notice(format!(
+            run.notice(format!(
                 "Play Protect could not be switched back on: {e}; the next phonehop run does it"
             ));
         }

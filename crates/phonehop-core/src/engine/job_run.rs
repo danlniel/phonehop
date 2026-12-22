@@ -3,19 +3,19 @@
 use std::time::Duration;
 
 use crate::device::Device;
-use crate::format::part_writer::PartSeriesWriter;
-use crate::format::{BackupDir, PartInfo};
+use crate::journal::{self, Journal};
 use crate::model::category::CategoryId;
 use crate::model::event::{Event, EventSink, InstallStep};
 use crate::model::phone::DeviceInfo;
-use crate::model::report::{ItemReport, Outcome, failed, not_reached};
+use crate::model::report::{ItemReport, Outcome, Report, failed, not_reached};
+use crate::time::{now_secs, utc_iso};
 use crate::{Error, Result};
 
 /// Progress events go out once per this many bytes: about 10 000 for a 10 GB job, not one
 /// per read (`--json` prints every event).
-pub const PROGRESS_STEP: u64 = 1024 * 1024;
+const PROGRESS_STEP: u64 = 1024 * 1024;
 
-pub(crate) fn is_fatal(e: &Error) -> bool {
+fn is_fatal(e: &Error) -> bool {
     matches!(
         e,
         Error::WrongPassword | Error::NoSpace { .. } | Error::DeviceGone(_)
@@ -26,25 +26,66 @@ pub(crate) fn mb(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_048_576.0)
 }
 
-pub(crate) fn device_label(info: &DeviceInfo) -> String {
+fn device_label(info: &DeviceInfo) -> String {
     format!("{} ({})", info.display_name(), info.serial)
 }
 
-/// What the steps of one job share.
-pub(crate) struct Ctx<'a, 's> {
+/// A running job: what its steps share.
+pub(crate) struct JobRun<'a, 's> {
+    job: &'static str,
     pub dev: &'a dyn Device,
-    pub sink: &'s mut dyn EventSink,
-    pub items: Vec<ItemReport>,
-    pub stopped: Option<String>,
-    pub reconnect_timeout: Duration,
+    sink: &'s mut dyn EventSink,
+    items: Vec<ItemReport>,
+    stopped: Option<String>,
+    reconnect_timeout: Duration,
+    started_at: String,
 }
 
-impl Ctx<'_, '_> {
+impl<'a, 's> JobRun<'a, 's> {
+    pub fn new(
+        job: &'static str,
+        dev: &'a dyn Device,
+        sink: &'s mut dyn EventSink,
+        reconnect_timeout: Duration,
+    ) -> Self {
+        JobRun {
+            job,
+            dev,
+            sink,
+            items: Vec::new(),
+            stopped: None,
+            reconnect_timeout,
+            started_at: utc_iso(now_secs()),
+        }
+    }
+
     pub fn finish(&mut self, report: ItemReport) {
         self.sink.emit(&Event::ItemFinished {
             report: report.clone(),
         });
         self.items.push(report);
+    }
+
+    /// The start of the job as its events tell it: what it will do, and the items that are
+    /// left out from the beginning.
+    pub fn announce(&mut self, items: Vec<String>, total_bytes: u64, left_out: Vec<ItemReport>) {
+        self.sink.emit(&Event::Started {
+            job: self.job.into(),
+            device: device_label(self.dev.info()),
+            items,
+            total_bytes,
+        });
+        for report in left_out {
+            self.finish(report);
+        }
+    }
+
+    /// Undoes what an earlier run left on this phone, and says so (spec §10).
+    pub fn recover(&mut self, journal: &Journal) -> Result<()> {
+        for message in journal::recover(self.dev, journal)? {
+            self.notice(message);
+        }
+        Ok(())
     }
 
     pub fn started(&mut self, item: &str, bytes_total: u64) {
@@ -56,6 +97,10 @@ impl Ctx<'_, '_> {
 
     pub fn notice(&mut self, message: String) {
         self.sink.emit(&Event::Notice { message });
+    }
+
+    pub fn waiting(&mut self, reason: String) {
+        self.sink.emit(&Event::Waiting { reason });
     }
 
     pub fn skipped(&mut self, item: &str, category: CategoryId, reason: String) {
@@ -102,6 +147,15 @@ impl Ctx<'_, '_> {
         });
     }
 
+    /// No later item is started.
+    pub fn stop(&mut self, reason: String) {
+        self.stopped = Some(reason);
+    }
+
+    pub fn has_stopped(&self) -> bool {
+        self.stopped.is_some()
+    }
+
     /// Once the job has stopped, every later item is reported as not reached.
     pub fn stopped_before(&mut self, item: &str, category: CategoryId) -> bool {
         if self.stopped.is_none() {
@@ -110,107 +164,95 @@ impl Ctx<'_, '_> {
         self.finish(not_reached(item, category));
         true
     }
-}
 
-/// One part series of a backup.
-pub(crate) struct SeriesSpec<'a> {
-    pub series: &'a str,
-    pub category: CategoryId,
-    pub level: i32,
-    pub split_bytes: u64,
-    pub item: &'a str,
-    pub bytes_total: u64,
-}
-
-/// Runs one step, retrying it once from its start after a disconnect (spec §10).
-pub(crate) fn with_retry<T>(
-    ctx: &mut Ctx<'_, '_>,
-    item: &str,
-    bytes_total: u64,
-    mut body: impl FnMut(&mut dyn FnMut(u64)) -> Result<T>,
-) -> Result<T> {
-    with_retry_steps(ctx, item, bytes_total, |step| {
-        body(&mut |n| step(InstallStep::Bytes(n)))
-    })
-}
-
-/// `with_retry` for a step that may also wait for the user; said once, retry included.
-pub(crate) fn with_retry_steps<T>(
-    ctx: &mut Ctx<'_, '_>,
-    item: &str,
-    bytes_total: u64,
-    mut body: impl FnMut(&mut dyn FnMut(InstallStep)) -> Result<T>,
-) -> Result<T> {
-    let mut retried = false;
-    let mut said_waiting = false;
-    loop {
-        let (mut done, mut shown) = (0u64, 0u64);
-        let result = {
-            let sink = &mut *ctx.sink;
-            body(&mut |step| {
-                let n = match step {
-                    InstallStep::Bytes(n) => n,
-                    InstallStep::Waiting(reason) => {
-                        if !std::mem::replace(&mut said_waiting, true) {
-                            sink.emit(&Event::Waiting { reason });
-                        }
-                        return;
-                    }
-                };
-                done += n;
-                if done - shown >= PROGRESS_STEP {
-                    shown = done;
-                    sink.emit(&Event::Progress {
-                        item: item.to_string(),
-                        bytes_done: done,
-                        bytes_total,
-                    });
-                }
-            })
-        };
-        if done > shown {
-            ctx.sink.emit(&Event::Progress {
-                item: item.to_string(),
-                bytes_done: done,
-                bytes_total,
-            });
+    /// Like `stopped_before`, for photos and files: the report names those that were not
+    /// reached, but no event does.
+    pub fn stopped_before_folder(&mut self, item: &str, category: CategoryId) -> bool {
+        if self.stopped.is_none() {
+            return false;
         }
-        match result {
-            Err(Error::DeviceGone(serial)) if !retried => {
-                retried = true;
-                ctx.sink.emit(&Event::Waiting {
-                    reason: format!(
-                        "Phone {serial} disconnected. Plug it back in; waiting up to {} seconds.",
-                        ctx.reconnect_timeout.as_secs()
-                    ),
+        self.items.push(not_reached(item, category));
+        true
+    }
+
+    /// Runs one step, retrying it once from its start after a disconnect (spec §10).
+    pub fn with_retry<T>(
+        &mut self,
+        item: &str,
+        bytes_total: u64,
+        mut body: impl FnMut(&mut dyn FnMut(u64)) -> Result<T>,
+    ) -> Result<T> {
+        self.with_retry_steps(item, bytes_total, |step| {
+            body(&mut |n| step(InstallStep::Bytes(n)))
+        })
+    }
+
+    /// `with_retry` for a step that may also wait for the user; said once, retry included.
+    pub fn with_retry_steps<T>(
+        &mut self,
+        item: &str,
+        bytes_total: u64,
+        mut body: impl FnMut(&mut dyn FnMut(InstallStep)) -> Result<T>,
+    ) -> Result<T> {
+        let mut retried = false;
+        let mut said_waiting = false;
+        loop {
+            let (mut done, mut shown) = (0u64, 0u64);
+            let result = {
+                let sink = &mut *self.sink;
+                body(&mut |step| {
+                    let n = match step {
+                        InstallStep::Bytes(n) => n,
+                        InstallStep::Waiting(reason) => {
+                            if !std::mem::replace(&mut said_waiting, true) {
+                                sink.emit(&Event::Waiting { reason });
+                            }
+                            return;
+                        }
+                    };
+                    done += n;
+                    if done - shown >= PROGRESS_STEP {
+                        shown = done;
+                        sink.emit(&Event::Progress {
+                            item: item.to_string(),
+                            bytes_done: done,
+                            bytes_total,
+                        });
+                    }
+                })
+            };
+            if done > shown {
+                self.sink.emit(&Event::Progress {
+                    item: item.to_string(),
+                    bytes_done: done,
+                    bytes_total,
                 });
-                ctx.dev.wait_until_back(ctx.reconnect_timeout)?;
             }
-            other => return other,
+            match result {
+                Err(Error::DeviceGone(serial)) if !retried => {
+                    retried = true;
+                    self.sink.emit(&Event::Waiting {
+                        reason: format!(
+                            "Phone {serial} disconnected. Plug it back in; waiting up to {} seconds.",
+                            self.reconnect_timeout.as_secs()
+                        ),
+                    });
+                    // It fails only with `DeviceGone`, and that error stops the job.
+                    self.dev.wait_until_back(self.reconnect_timeout)?;
+                }
+                other => return other,
+            }
         }
     }
-}
 
-/// Writes one part series; a failed attempt leaves no parts behind.
-pub(crate) fn write_series<T>(
-    ctx: &mut Ctx<'_, '_>,
-    dir: &BackupDir,
-    spec: SeriesSpec<'_>,
-    mut body: impl FnMut(&mut PartSeriesWriter, &mut dyn FnMut(u64)) -> Result<T>,
-) -> Result<(T, Vec<PartInfo>)> {
-    with_retry(ctx, spec.item, spec.bytes_total, |progress| {
-        let mut w = PartSeriesWriter::new(dir.part_spec(
-            spec.series,
-            spec.category,
-            spec.level,
-            spec.split_bytes,
-        ));
-        match body(&mut w, progress) {
-            Ok(v) => w.finish().map(|parts| (v, parts)),
-            Err(e) => {
-                w.abort();
-                Err(e)
-            }
+    pub fn into_report(self) -> Report {
+        Report {
+            job: self.job.into(),
+            device: device_label(self.dev.info()),
+            started_at: self.started_at,
+            finished_at: utc_iso(now_secs()),
+            stopped: self.stopped,
+            items: self.items,
         }
-    })
+    }
 }
