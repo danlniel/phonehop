@@ -3,14 +3,14 @@
 use crate::Result;
 use crate::category::app_data::long_links::LongLinks;
 use crate::category::app_data::{DataFolder, DataStats, force_stop, need_root};
-use crate::category::phone_tar;
+use crate::category::phone_tar::{self, StoredNames};
 use crate::device::Device;
 use crate::device::cmd::Cmd;
 use crate::device::parse::parse_ls;
 use crate::device::root_shell::root_cmd;
 use crate::format::part_writer::PartSeriesWriter;
 use crate::format::safe_path::safe_rel_path;
-use crate::format::tar_entry::EntryMeta;
+use crate::format::tar_entry::{EntryKind, EntryMeta};
 
 /// The app is force-stopped, then each existing location is read with one root `tar -c`.
 pub fn backup(
@@ -45,6 +45,8 @@ pub fn backup(
             .args(names)
             .root();
         let own = loc.targets_of_links(pkg);
+        let mut stored =
+            StoredNames::new(&format!("{}/", loc.prefix()), loc.is_in_shared_storage());
         let copied = phone_tar::copy(dev, &cmd, writer, progress, |entry| {
             let path = entry.path_bytes();
             let raw = String::from_utf8_lossy(&path);
@@ -55,10 +57,8 @@ pub fn backup(
             let Some(kind) = phone_tar::entry_kind(entry, &rel, &own, &mut stats.warnings)? else {
                 return Ok(None);
             };
-            let folder = format!("{}/", loc.prefix());
-            stats
-                .warnings
-                .extend(phone_tar::changed_name(&path, &folder, &rel));
+            let is_folder = kind == EntryKind::Dir;
+            let rel = stored.store(&path, &rel, is_folder, &mut stats.warnings);
             if let Some(size) = kind.file_size() {
                 stats.files += 1;
                 stats.bytes += size;

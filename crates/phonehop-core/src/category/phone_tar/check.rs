@@ -4,6 +4,7 @@
 
 use std::fmt;
 
+use super::names::name_some;
 use crate::device::Device;
 use crate::device::cmd::Cmd;
 use crate::{Error, Result};
@@ -95,17 +96,7 @@ pub fn check_sizes(
 
 /// Names the first of the `broken` files.
 pub fn name_broken(broken: &[BrokenFile]) -> String {
-    const NAMED: usize = 5;
-    let named: Vec<String> = broken
-        .iter()
-        .take(NAMED)
-        .map(BrokenFile::to_string)
-        .collect();
-    let mut names = named.join(", ");
-    if broken.len() > NAMED {
-        names.push_str(&format!(" and {} more", broken.len() - NAMED));
-    }
-    names
+    name_some(&broken.iter().map(BrokenFile::to_string).collect::<Vec<_>>())
 }
 
 #[cfg(test)]

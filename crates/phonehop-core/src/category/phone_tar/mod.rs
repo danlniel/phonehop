@@ -8,41 +8,19 @@ use crate::Result;
 use crate::format::safe_path::check_link_target;
 use crate::format::tar_entry::EntryKind;
 
+use names::escaped;
+
 mod check;
 mod copy;
+mod names;
 mod pattern;
 mod send;
 
 pub use check::{BrokenFile, READ_SIZES_SCRIPT, SizeCheck, check_sizes, name_broken};
 pub use copy::{Copied, copy, unopened};
+pub use names::{StoredNames, name_some};
 pub use pattern::{MAX_PATTERN_BYTES, pattern_bytes, tar_pattern};
 pub use send::{MAKE_FOLDER_SCRIPT, MAKE_LINK_SCRIPT, Sender, Target, WRITE_ONE_SCRIPT};
-
-/// Bytes that are no text are shown as `\xe4`.
-fn escaped(name: &[u8]) -> String {
-    let mut shown = String::new();
-    for chunk in name.utf8_chunks() {
-        shown.push_str(chunk.valid());
-        for byte in chunk.invalid() {
-            shown.push_str(&format!("\\x{byte:02x}"));
-        }
-    }
-    shown
-}
-
-/// A backup holds only names that are valid text. What to tell the user when the last name of
-/// this path from the phone is none, and is stored in `folder` as `rel`. The names above it
-/// have entries of their own.
-pub fn changed_name(path: &[u8], folder: &str, rel: &str) -> Option<String> {
-    let path = path.strip_prefix(b"./").unwrap_or(path);
-    let path = path.strip_suffix(b"/").unwrap_or(path);
-    let name = path.rsplit(|b| *b == b'/').next()?;
-    std::str::from_utf8(name).err()?;
-    Some(format!(
-        "{folder}{}: its name is not valid text, so a restore will write it as {folder}{rel}",
-        escaped(path)
-    ))
-}
 
 /// The same as `entry_kind` for a link to `target`.
 pub fn link_kind(

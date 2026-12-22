@@ -1,13 +1,15 @@
 //! Copies the folders of shared storage into the backup.
 
-use crate::category::phone_tar::{self, Copied, MAX_PATTERN_BYTES, pattern_bytes, tar_pattern};
+use crate::category::phone_tar::{
+    self, Copied, MAX_PATTERN_BYTES, StoredNames, pattern_bytes, tar_pattern,
+};
 use crate::category::shared_storage::TopFolder;
 use crate::category::shared_storage::exclude::{PhoneSkips, is_excluded};
 use crate::device::cmd::Cmd;
 use crate::device::{CmdOutput, Device, STORAGE_ROOT};
 use crate::format::part_writer::PartSeriesWriter;
 use crate::format::safe_path::safe_rel_path;
-use crate::format::tar_entry::EntryMeta;
+use crate::format::tar_entry::{EntryKind, EntryMeta};
 use crate::{Error, Result};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -100,7 +102,7 @@ fn why_nothing_came(
         return (out.code != 0 && excluded == 0).then(|| out.stderr.trim().to_string());
     }
     named.retain(|file| safe_rel_path(file).is_ok_and(|rel| !is_excluded(&rel, excludes)));
-    (!named.is_empty()).then(|| named.join(", "))
+    (!named.is_empty()).then(|| phone_tar::name_some(&named))
 }
 
 /// Adds patterns for `files`, which tar named, and returns their paths. None when one of them
@@ -137,6 +139,7 @@ fn stream_top(
         .args(patterns.iter().flat_map(|p| ["--exclude", p.as_str()]))
         .arg(operand);
     let mut stats = BackupStats::default();
+    let mut names = StoredNames::new("", true);
     let copied = phone_tar::copy(dev, &cmd, writer, progress, |entry| {
         let path = entry.path_bytes();
         let raw = String::from_utf8_lossy(&path);
@@ -155,9 +158,8 @@ fn stream_top(
         let Some(kind) = phone_tar::entry_kind(entry, &rel, &[], &mut stats.warnings)? else {
             return Ok(None);
         };
-        stats
-            .warnings
-            .extend(phone_tar::changed_name(&path, "", &rel));
+        let is_folder = kind == EntryKind::Dir;
+        let rel = names.store(&path, &rel, is_folder, &mut stats.warnings);
         if let Some(size) = kind.file_size() {
             stats.files += 1;
             stats.bytes += size;
@@ -396,6 +398,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The new phone could keep only one of them.
+    #[test]
+    fn names_that_differ_only_in_case_once_they_are_text_get_a_number() {
+        let dev = FakeDevice::android(34);
+        for (file, name) in [("1.jpg", b"\xd6a.jpg"), ("2.jpg", b"\xcaA.jpg")] {
+            dev.put_file(&format!("{R}/DCIM/{file}"), b"1", 1);
+            dev.name_is_no_text(&format!("{R}/DCIM/{file}"), name);
+        }
+        let stats = try_backup(&dev, "DCIM").unwrap();
+        assert_eq!(stats.warnings.len(), 2, "{stats:?}");
+        assert!(
+            stats.warnings[1].ends_with(" as DCIM/�A (2).jpg"),
+            "{stats:?}"
+        );
     }
 
     /// Killed right after its last byte. Files that it could not read would not be named.

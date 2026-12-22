@@ -35,8 +35,7 @@ impl LongLinks {
     /// stops there, and says so.
     pub fn find(dev: &dyn Device, loc: DataFolder, folder: &str) -> Result<LongLinks> {
         let mut found = LongLinks::default();
-        let holds_links = matches!(loc, DataFolder::Ce | DataFolder::De);
-        if dev.info().sdk >= 30 || !holds_links {
+        if dev.info().sdk >= 30 || loc.is_in_shared_storage() {
             return Ok(found);
         }
         let find = Cmd::new("find")

@@ -101,7 +101,7 @@ crates/phonehop-core/src/
     undo.rs           undo entries, now or at the next start
 
   category/
-    phone_tar/        the phone's tar: copy (reading), send (writing), check (sizes afterwards), pattern (--exclude)
+    phone_tar/        the phone's tar: copy (reading), send (writing), check (sizes afterwards), names (as stored), pattern (--exclude)
     shared_storage/   photos and files
     apps/             APK files, installing, Play Protect
     app_data/         app data (root); long_links reads what tar on Android 9 and 10 cannot
