@@ -144,40 +144,46 @@ wait_for_phone() {
 }
 
 # Why the emulator was lost: the logs of both sides, and whether plain adb can read the file.
-why_lost() { # why_lost FILE
+PLAIN_ADB=untried
+why_lost() { # why_lost FILE SIZE   (FILE may be "")
   echo "--- adb's log on this computer:"
-  tail -n 25 "${TMPDIR:-/tmp}/adb.$(id -u).log" || true
+  tail -n 10 "${TMPDIR:-/tmp}/adb.$(id -u).log" || true
   if ! wait_for_phone; then echo "--- the phone did not come back within a minute"; return; fi
   echo "--- the phone: how long it and adbd have been running, memory, adbd's log, crashes"
   sh_phone "uptime; ps -A -o PID,ETIME,NAME | grep -w adbd; head -n 3 /proc/meminfo" || true
-  sh_phone "logcat -d -b all -v time | grep -iE 'adbd|lmkd|lowmemory|tombstoned|F/DEBUG|killinfo|am_kill' | tail -n 50" || true
+  sh_phone "logcat -d -b all -v time -s adbd:V lowmemorykiller:V tombstoned:V DEBUG:V am_kill:V | tail -n 25" || true
   [ -n "$1" ] || return 0
-  echo "--- the same file with plain adb, without phonehop:"
+  echo "--- the same file ($2 bytes) with plain adb, without phonehop:"
   local try got
+  [ "$PLAIN_ADB" != untried ] || PLAIN_ADB=lost
   for try in 1 2 3; do
     wait_for_phone || true
-    got=$({ "$ADB" -s "$S" shell -T "cat '$1'" || echo "adb: exit $?" >&2; } | wc -c)
+    got=$({ "$ADB" -s "$S" shell -T "cat '$1'" || echo "adb: exit $?" >&2; } | wc -c | tr -d ' ')
     echo "try $try: $got bytes"
+    [ "$got" != "$2" ] || PLAIN_ADB=worked
   done
   wait_for_phone || true
 }
 
-# Runs phonehop with a lot of data. An emulator can lose its connection under that load, even
-# twice in a row, so then it may try again. What phonehop does with a lost phone is tested
-# elsewhere.
-heavy() { # heavy FILE ARGUMENTS…   (FILE: a big file on the phone to try without phonehop, or "")
-  local try code file="$1"
-  shift
+# Runs phonehop with a lot of data. Some emulators on GitHub lose their connection then, for
+# phonehop and for plain adb: seen on Android 12, 15 and 16, not every time, cause unknown.
+# So it may try again. What phonehop does with a lost phone is tested elsewhere.
+# Returns 75 when phonehop lost the phone every time and plain adb never got the file either.
+heavy() { # heavy FILE SIZE ARGUMENTS…   (FILE: what to try with plain adb, or "")
+  local try code file="$1" size="$2"
+  shift 2
+  PLAIN_ADB=untried
   for try in 1 2 3; do
     code=0
     "$PH" "$@" > "$OUT/heavy.log" 2>&1 || code=$?
     cat "$OUT/heavy.log"
     grep -q "disconnected" "$OUT/heavy.log" || return "$code"
     echo "--- the emulator was lost (try $try, exit $code)"
-    why_lost "$file"
+    why_lost "$file" "$size"
     echo "---"
     [ "$code" != 0 ] || return 0
   done
+  [ "$PLAIN_ADB" != lost ] || return 75
   return "$code"
 }
 
@@ -185,7 +191,7 @@ heavy() { # heavy FILE ARGUMENTS…   (FILE: a big file on the phone to try with
 # it takes no space on the computer. Marks at its start, at 2 GiB and at its end show whether
 # every byte is in its place.
 big_file_round_trip() {
-  local D="$R/Download/ph e2e" B before after
+  local D="$R/Download/ph e2e" B before after size=2202009604 code=0
   if [ "$(sh_phone "getprop ro.build.version.sdk" | tr -d '\r')" -lt 30 ]; then
     echo "big file: not on Android 9 and 10, whose tar cannot unpack files of 2 GiB and more"
     return 0
@@ -193,11 +199,20 @@ big_file_round_trip() {
   sh_phone "rm -rf '$D'; mkdir -p '$D'"
   sh_phone "cd '$D' && echo start > big && echo '2 GiB' | dd of=big bs=1048576 seek=2048 conv=notrunc 2>/dev/null && echo end | dd of=big bs=1048576 seek=2100 conv=notrunc 2>/dev/null && echo small > small"
   before="$(sh_phone "cd '$D' && stat -c '%s %n' big small && sha256sum big small")"
-  grep -q '^2202009604 big' <<<"$before" || { echo "FAIL: could not make the big file: $before"; exit 1; }
-  heavy "$D/big" backup -d "$S" --to "$OUT/big" --only files --no-encrypt
+  grep -q "^$size big" <<<"$before" || { echo "FAIL: could not make the big file: $before"; exit 1; }
+  heavy "$D/big" "$size" backup -d "$S" --to "$OUT/big" --only files --no-encrypt || code=$?
+  if [ "$code" = 75 ]; then
+    local why="this emulator loses its connection while the file is read, with plain adb too"
+    echo "NOT CHECKED: a file of more than 2 GiB: $why"
+    [ -z "${GITHUB_ACTIONS:-}" ] || echo "::warning title=File of more than 2 GiB not checked::$why"
+    sh_phone "rm -rf '$D'"
+    rm -rf "$OUT/big"
+    return 0
+  fi
+  [ "$code" = 0 ] || { echo "FAIL: backup of a file of more than 2 GiB (exit $code)"; exit 1; }
   B="$(ls -d "$OUT/big"/phonehop_* | tail -1)"
   sh_phone "rm -rf '$D'"
-  heavy "" restore -d "$S" --yes "$B"
+  heavy "" 0 restore -d "$S" --yes "$B"
   after="$(sh_phone "cd '$D' && stat -c '%s %n' big small && sha256sum big small")"
   diff <(echo "$before") <(echo "$after")
   sh_phone "rm -rf '$D'"
