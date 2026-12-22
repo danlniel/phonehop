@@ -603,9 +603,15 @@ mod tests {
     fn data_that_tar_leaves_unread_is_never_taken_for_entries() {
         let mut attacks: Vec<(Vec<u8>, EntryMeta)> = Vec::new();
         for hidden in hidden_entries() {
-            for data in behind_the_padding(&hidden).into_iter().chain([hidden]) {
-                attacks.push((data, file("z", 0)));
+            let mut all = behind_the_padding(&hidden);
+            // One byte more: only a tar that goes on with the first byte finds it now. That is
+            // the one of Android 9 and 10, which wants a magic.
+            let header = if hidden[0] == 0 { BLOCK } else { 0 };
+            if hidden[header + 257..].starts_with(b"ustar") {
+                all.push([hidden.as_slice(), b"x"].concat());
             }
+            all.push(hidden);
+            attacks.extend(all.into_iter().map(|data| (data, file("z", 0))));
         }
         for size in [340, 400, 450, 511] {
             attacks.push((into_the_next_header(size, &file("b", 0)), file("b", 0)));
