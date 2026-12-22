@@ -5,7 +5,7 @@ use std::path::Path;
 use phonehop_core::format::Password;
 use phonehop_core::{Error, Result};
 
-use crate::prompt;
+use crate::prompt::{self, NewPassword};
 
 pub fn read_file(path: &Path) -> Result<Password> {
     let text = std::fs::read_to_string(path)?;
@@ -40,7 +40,9 @@ pub fn for_reading(encrypted: bool, file: Option<&Path>) -> Result<Option<Passwo
         return Ok(Some(p));
     }
     if prompt::can_ask() {
-        return Ok(Some(prompt::backup_password()?));
+        if let Some(p) = prompt::backup_password()? {
+            return Ok(Some(p));
+        }
     }
     Err(Error::Usage(
         "This backup is encrypted. Use --password-file FILE or set PHONEHOP_PASSWORD.".into(),
@@ -75,9 +77,13 @@ pub fn decide_backup(
     if tty {
         return Ok(BackupPassword::Prompt);
     }
-    Err(Error::Usage(
+    Err(no_password())
+}
+
+fn no_password() -> Error {
+    Error::Usage(
         "No password given. Use --password-file FILE, set PHONEHOP_PASSWORD, or pass --no-encrypt to store the backup unencrypted.".into(),
-    ))
+    )
 }
 
 pub fn for_backup(no_encrypt: bool, file: Option<&Path>) -> Result<Option<Password>> {
@@ -85,7 +91,11 @@ pub fn for_backup(no_encrypt: bool, file: Option<&Path>) -> Result<Option<Passwo
     match decide_backup(no_encrypt, file, env, prompt::can_ask())? {
         BackupPassword::Plain => Ok(None),
         BackupPassword::Use(p) => Ok(Some(p)),
-        BackupPassword::Prompt => prompt::new_password(),
+        BackupPassword::Prompt => match prompt::new_password()? {
+            NewPassword::Use(p) => Ok(Some(p)),
+            NewPassword::Without => Ok(None),
+            NewPassword::NoAnswer => Err(no_password()),
+        },
     }
 }
 

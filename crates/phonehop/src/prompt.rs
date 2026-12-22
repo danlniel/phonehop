@@ -1,6 +1,6 @@
 //! Every question phonehop asks in a terminal.
 
-use std::io::IsTerminal;
+use std::io::{BufRead, ErrorKind, IsTerminal};
 use std::path::Path;
 
 use phonehop_core::Result;
@@ -14,71 +14,99 @@ pub fn can_ask() -> bool {
     has_fake_answers() || std::io::stdin().is_terminal()
 }
 
-fn read_line() -> Result<String> {
+/// One typed line; `None` at the end of the input (Ctrl-D).
+fn read_line() -> Result<Option<String>> {
     if let Some(typed) = fake_answer() {
-        return Ok(typed.unwrap_or_default());
+        return Ok(typed);
     }
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(line)
+    let mut line = Vec::new();
+    std::io::stdin().lock().read_until(b'\n', &mut line)?;
+    Ok((!line.is_empty()).then(|| String::from_utf8_lossy(&line).into_owned()))
 }
 
-fn read_password(question: &str) -> Result<String> {
+/// One typed password; `None` at the end of the input (Ctrl-D).
+fn read_password(question: &str) -> Result<Option<String>> {
     if let Some(typed) = fake_answer() {
         eprint!("{question}");
-        return Ok(typed.unwrap_or_default());
+        return Ok(typed);
     }
-    Ok(rpassword::prompt_password(question)?)
-}
-
-/// A `[Y/n]` / `[y/N]` answer; anything unclear takes the default.
-fn answer(line: &str, default_yes: bool) -> bool {
-    match line.trim().to_ascii_lowercase().as_str() {
-        "y" | "yes" => true,
-        "n" | "no" => false,
-        _ => default_yes,
+    match rpassword::prompt_password(question) {
+        Ok(typed) => Ok(Some(typed)),
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 
+/// What a line means as an answer to a `[Y/n]` / `[y/N]` question; `None`: ask again.
+fn answer(line: &str, default_yes: bool) -> Option<bool> {
+    match line.trim().to_lowercase().as_str() {
+        "" => Some(default_yes),
+        "y" | "yes" => Some(true),
+        "n" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Every yes-or-no question. An empty line takes the default, the end of the input means no.
 pub fn ask(question: &str, default_yes: bool) -> Result<bool> {
-    eprint!(
-        "{question} {} ",
-        if default_yes { "[Y/n]" } else { "[y/N]" }
-    );
-    Ok(answer(&read_line()?, default_yes))
+    let choices = if default_yes { "[Y/n]" } else { "[y/N]" };
+    loop {
+        eprint!("{question} {choices} ");
+        let Some(line) = read_line()? else {
+            eprintln!();
+            return Ok(false);
+        };
+        if let Some(yes) = answer(&line, default_yes) {
+            return Ok(yes);
+        }
+        eprintln!("Please answer y or n.");
+    }
 }
 
-/// Only a plain `n` means no here.
 pub fn download_adb(folder: &Path) -> Result<bool> {
-    eprint!(
-        "adb was not found. Download Google's platform-tools {} (about 15 MB) into {}? [Y/n] ",
+    let question = format!(
+        "adb was not found. Download Google's platform-tools {} (about 15 MB) into {}?",
         adb_program::PLATFORM_TOOLS_VERSION,
         folder.display()
     );
-    Ok(!read_line()?.trim().eq_ignore_ascii_case("n"))
+    ask(&question, true)
 }
 
-/// The password of an existing backup.
-pub fn backup_password() -> Result<Password> {
-    Ok(Password::new(read_password("Backup password: ")?))
+/// The password of an existing backup; `None` when the user gives none.
+pub fn backup_password() -> Result<Option<Password>> {
+    let typed = read_password("Backup password: ")?;
+    Ok(typed.filter(|t| !t.is_empty()).map(Password::new))
 }
 
-/// The password of a new backup, typed twice; None when the user wants none.
-pub fn new_password() -> Result<Option<Password>> {
+/// The user's choice for a new backup.
+pub enum NewPassword {
+    Use(Password),
+    /// The user agreed to a backup that anyone can read.
+    Without,
+    /// The input ended before there was a choice.
+    NoAnswer,
+}
+
+/// The password of a new backup, typed twice.
+pub fn new_password() -> Result<NewPassword> {
     loop {
-        let a = read_password("Password to protect the backup (leave empty for none): ")?;
+        let question = "Password to protect the backup (leave empty for none): ";
+        let Some(a) = read_password(question)? else {
+            return Ok(NewPassword::NoAnswer);
+        };
         if a.is_empty() {
-            eprint!(
-                "Save the backup WITHOUT a password? Anyone with the files can read them. [y/N] "
-            );
-            if read_line()?.trim().eq_ignore_ascii_case("y") {
-                return Ok(None);
+            let question =
+                "Save the backup WITHOUT a password? Anyone with the files can read them.";
+            if ask(question, false)? {
+                return Ok(NewPassword::Without);
             }
             continue;
         }
-        let b = read_password("Type it again: ")?;
+        let Some(b) = read_password("Type it again: ")? else {
+            return Ok(NewPassword::NoAnswer);
+        };
         if a == b {
-            return Ok(Some(Password::new(a)));
+            return Ok(NewPassword::Use(Password::new(a)));
         }
         eprintln!("The passwords don't match. Try again.");
     }
@@ -90,11 +118,20 @@ mod tests {
 
     #[test]
     fn answers_and_defaults() {
-        assert!(answer("\n", true));
-        assert!(!answer("", false));
-        assert!(answer("Y\n", false));
-        assert!(answer("yes", false));
-        assert!(!answer("n", true));
-        assert!(!answer("maybe", false));
+        for default in [true, false] {
+            for (line, want) in [
+                ("\n", Some(default)),
+                ("  \r\n", Some(default)),
+                ("y\n", Some(true)),
+                ("Yes\r\n", Some(true)),
+                ("n", Some(false)),
+                (" NO \n", Some(false)),
+                ("maybe\n", None),
+                ("cancel\n", None),
+                ("yn\n", None),
+            ] {
+                assert_eq!(answer(line, default), want, "{line:?}, default {default}");
+            }
+        }
     }
 }
