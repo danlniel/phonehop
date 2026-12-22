@@ -372,11 +372,14 @@ mod tests {
     fn a_pin_that_was_just_entered_is_waited_for() {
         let dev = FakeDevice::android(34);
         dev.lock();
-        dev.unlocks_slowly(60); // looks, 40 ms apart: 2.4 s
+        dev.unlocks_slowly(u32::MAX);
         let user = dev.clone();
         let user = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(2));
+            // Each of the two takes less than the wait, both together take longer.
+            std::thread::sleep(Duration::from_millis(2_400));
             user.unlock();
+            std::thread::sleep(Duration::from_millis(2_400));
+            user.unlocks_slowly(0);
         });
         let (result, said) = waits(&dev, Duration::from_secs(4));
         user.join().unwrap();

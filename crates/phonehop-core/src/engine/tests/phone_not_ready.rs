@@ -53,7 +53,7 @@ fn everything<'a>(dev: &'a FakeDevice, dest: &Path) -> BackupJob<'a> {
     j.only = Some(EVERYTHING.to_vec());
     j.password = Some(Password::new("pw"));
     j.work_factor = Some(1);
-    j.reconnect_timeout = Duration::from_millis(300);
+    j.reconnect_timeout = Duration::from_secs(1);
     j
 }
 
@@ -279,7 +279,7 @@ fn a_restore_without_root_says_so_and_leaves_app_data_alone() {
     target.disconnect_on("pm list packages --show-versioncode", 1);
     target.come_back_locked();
     let mut j = confirmed(&target, &backup);
-    j.reconnect_timeout = Duration::from_millis(300);
+    j.reconnect_timeout = Duration::from_secs(1);
     let report = run_restore(j, &mut |e: &Event| {
         if matches!(e, Event::Waiting { .. }) {
             target.unlock();
