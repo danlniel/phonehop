@@ -1,4 +1,4 @@
-//! Backups to a computer whose disk fills up.
+//! Backups to a computer whose disk fills up, or cannot hold a large file.
 
 use std::path::Path;
 
@@ -73,4 +73,35 @@ fn a_full_disk_never_costs_the_folders_that_were_done() {
         assert_eq!(checked.entries_checked > 0, photos);
     }
     assert!(stopped_after_the_photos > 5, "{stopped_after_the_photos}");
+}
+
+/// FAT32 refuses files over 4 GiB. Whether that shows while the file is written or when its
+/// part is closed, the file is named, and the other folders are backed up.
+#[test]
+fn a_file_too_large_for_the_drive_is_named_and_the_other_folders_go_on() {
+    for size in [300_000, 10_100] {
+        let dev = FakeDevice::android(34);
+        dev.put_file(&format!("{R}/DCIM/a.jpg"), &noise(3000), 1);
+        dev.put_file(&format!("{R}/DCIM/big.mp4"), &noise(size), 1);
+        dev.put_file(&format!("{R}/Download/doc.pdf"), &noise(3000), 1);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut job = job(&dev, tmp.path());
+        job.split_bytes = 5000;
+        job.space_reserve = 0;
+        let disk = SmallDisk::with_largest_file(tmp.path(), 10_000);
+        let (dir, report) = run_backup(job, &mut |_: &Event| {}).unwrap();
+        drop(disk);
+        assert_eq!((report.stopped.as_ref(), report.exit_code()), (None, 2));
+        let photos = report.items.iter().find(|i| i.item == "photos:DCIM");
+        let Outcome::Failed { error } = &photos.unwrap().outcome else {
+            panic!("{photos:?}");
+        };
+        assert!(
+            error.starts_with("DCIM/big.mp4: ") && error.contains("4 GB"),
+            "{error}"
+        );
+        assert!(is_done(&report, "files:Download"));
+        assert_eq!(partial_files(&dir), Vec::<String>::new());
+        assert!(!dir.join("media/DCIM.0001.tar.zst").exists());
+    }
 }

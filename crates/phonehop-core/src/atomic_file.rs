@@ -105,8 +105,16 @@ pub(crate) mod small_disk {
     use std::io;
     use std::path::{Path, PathBuf};
 
+    use crate::atomic_file::partial_path;
+
     thread_local! {
-        static DISK: RefCell<Option<(PathBuf, u64)>> = const { RefCell::new(None) };
+        static DISK: RefCell<Option<Disk>> = const { RefCell::new(None) };
+    }
+
+    struct Disk {
+        folder: PathBuf,
+        bytes: u64,
+        largest_file: u64,
     }
 
     /// While this lives, the files below `folder` have room for `bytes` in all, as on a disk
@@ -116,7 +124,21 @@ pub(crate) mod small_disk {
 
     impl SmallDisk {
         pub fn new(folder: &Path, bytes: u64) -> SmallDisk {
-            DISK.set(Some((folder.into(), bytes)));
+            DISK.set(Some(Disk {
+                folder: folder.into(),
+                bytes,
+                largest_file: u64::MAX,
+            }));
+            SmallDisk
+        }
+
+        /// A drive like FAT32, which refuses files over a certain size.
+        pub fn with_largest_file(folder: &Path, largest_file: u64) -> SmallDisk {
+            DISK.set(Some(Disk {
+                folder: folder.into(),
+                bytes: u64::MAX,
+                largest_file,
+            }));
             SmallDisk
         }
     }
@@ -127,14 +149,21 @@ pub(crate) mod small_disk {
         }
     }
 
-    /// How many of `wanted` bytes still fit; the error of a full disk when none do.
+    /// How many of `wanted` bytes still fit; the error of such a disk when none do.
     pub(super) fn room_for(file: &Path, wanted: usize) -> io::Result<usize> {
         DISK.with_borrow(|disk| match disk {
-            Some((folder, size)) if wanted > 0 && file.starts_with(folder) => {
-                match size.saturating_sub(used(folder)) {
-                    0 => Err(io::ErrorKind::StorageFull.into()),
-                    free => Ok(wanted.min(usize::try_from(free).unwrap_or(usize::MAX))),
+            Some(d) if wanted > 0 && file.starts_with(&d.folder) => {
+                let written = std::fs::metadata(partial_path(file))?.len();
+                let in_file = d.largest_file.saturating_sub(written);
+                let on_disk = d.bytes.saturating_sub(used(&d.folder));
+                if in_file == 0 {
+                    return Err(io::ErrorKind::FileTooLarge.into());
                 }
+                if on_disk == 0 {
+                    return Err(io::ErrorKind::StorageFull.into());
+                }
+                let room = usize::try_from(in_file.min(on_disk)).unwrap_or(usize::MAX);
+                Ok(wanted.min(room))
             }
             _ => Ok(wanted),
         })

@@ -4,13 +4,25 @@ use std::path::PathBuf;
 
 use super::crypto::{Password, encrypt_writer};
 use super::manifest::PartInfo;
-use crate::Result;
 use crate::atomic_file::{self, AtomicFile, partial_path};
 use crate::checksum::HashWriter;
 use crate::format::tar_entry::{EntryKind, EntryMeta, append_entry};
 use crate::model::category::CategoryId;
+use crate::{Error, Result};
 
 pub const DEFAULT_SPLIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// The most tar data a part takes, unless a single file has more: a little less than twice
+/// the split size. With the default that is below 4 GiB, the largest file a FAT32 drive
+/// holds; the rest of it is for what zstd and age add.
+fn most_bytes(split_bytes: u64) -> u64 {
+    split_bytes.saturating_mul(2) - split_bytes / 64
+}
+
+/// What an entry takes in the tar: its header, and its content in whole blocks.
+fn tar_bytes(content: u64) -> u64 {
+    content.div_ceil(512).saturating_add(1).saturating_mul(512)
+}
 
 /// Series names keep the phone's real folder name; file names must also be valid on Windows.
 pub fn windows_safe_name(series: &str) -> String {
@@ -75,6 +87,8 @@ impl PartOutput {
 
 struct OpenPart {
     rel: String,
+    /// Its first entry: in a part that is too large for the drive, the file that is.
+    first: String,
     tar: tar::Builder<zstd::stream::write::Encoder<'static, PartOutput>>,
     entries: u64,
     uncompressed: u64,
@@ -102,7 +116,7 @@ impl PartSeriesWriter {
         }
     }
 
-    fn open_next(&mut self) -> Result<()> {
+    fn open_next(&mut self, first: &str) -> Result<()> {
         let suffix = if self.spec.password.is_some() {
             ".age"
         } else {
@@ -141,6 +155,7 @@ impl PartSeriesWriter {
         let z = zstd::stream::write::Encoder::new(sealed, self.spec.level)?;
         self.open = Some(OpenPart {
             rel,
+            first: first.into(),
             tar: tar::Builder::new(z),
             entries: 0,
             uncompressed: 0,
@@ -150,14 +165,21 @@ impl PartSeriesWriter {
     }
 
     fn close_open(&mut self) -> Result<()> {
-        let Some(p) = self.open.take() else {
+        let Some(part) = self.open.take() else {
             return Ok(());
         };
+        let first = part.first.clone();
+        let part = self.close(part).map_err(|e| explain_too_large(e, &first))?;
+        self.done.push(part);
+        Ok(())
+    }
+
+    fn close(&self, p: OpenPart) -> Result<PartInfo> {
         let z = p.tar.into_inner()?;
         let sealed = z.finish()?;
         let (out, sha256, bytes) = sealed.finish()?.finish();
         atomic_file::commit(out)?;
-        self.done.push(PartInfo {
+        Ok(PartInfo {
             path: p.rel,
             series: self.spec.series.clone(),
             category: self.spec.category,
@@ -165,23 +187,28 @@ impl PartSeriesWriter {
             bytes,
             entries: p.entries,
             uncompressed_bytes: p.uncompressed,
-        });
-        Ok(())
+        })
     }
 
     pub fn append(&mut self, entry: &EntryMeta, data: &mut dyn Read) -> Result<()> {
+        let content = entry.kind.file_size().unwrap_or(0);
         let full = match &self.open {
             None => true,
-            Some(p) => p.uncompressed >= self.spec.split_bytes,
+            Some(p) => {
+                let with_this = p.uncompressed.saturating_add(tar_bytes(content));
+                p.uncompressed >= self.spec.split_bytes
+                    || with_this > most_bytes(self.spec.split_bytes)
+            }
         };
         if full {
             self.close_open()?;
-            self.open_next()?;
+            self.open_next(&entry.path)?;
         }
         let p = self.open.as_mut().expect("opened above");
-        let size = append_entry(&mut p.tar, entry, data)?;
+        let size = append_entry(&mut p.tar, entry, data)
+            .map_err(|e| explain_too_large(e.into(), &p.first))?;
         p.entries += 1;
-        p.uncompressed += 512 + size.div_ceil(512) * 512;
+        p.uncompressed += tar_bytes(size);
         Ok(())
     }
 
@@ -201,6 +228,19 @@ impl Drop for PartSeriesWriter {
             // A part that stays is not in the manifest, so nothing reads it.
             let _ = fs::remove_file(self.spec.root.join(&part.path));
         }
+    }
+}
+
+/// The drive refused a part because of its size. That is one large file: see `most_bytes`.
+fn explain_too_large(e: Error, file: &str) -> Error {
+    match e {
+        Error::Io(io) if io.kind() == io::ErrorKind::FileTooLarge => Error::Io(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!(
+                "{file}: too large for the drive the backup goes to. A FAT32 drive holds files up to 4 GB; use a drive with exFAT, or leave this file out"
+            ),
+        )),
+        e => e,
     }
 }
 
@@ -225,7 +265,6 @@ pub fn append_json_entry<T: serde::Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Error;
     use crate::atomic_file::noise;
     use crate::atomic_file::small_disk::SmallDisk;
     use crate::checksum::sha256_file;
@@ -389,6 +428,24 @@ mod tests {
         );
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].entries, 1);
+    }
+
+    /// FAT32 holds files up to 4 GiB, twice the split size. Only one file that is larger by
+    /// itself may pass that.
+    #[test]
+    fn a_part_does_not_grow_past_twice_the_split_size_because_of_its_last_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sizes = [6000, 15_000, 500, 500, 30_000, 500];
+        let items: Vec<_> = sizes
+            .iter()
+            .map(|n| file(&format!("DCIM/{n}"), &noise(*n), 1))
+            .collect();
+        let parts = write(spec(tmp.path(), 10_000, None), &items);
+        let entries: Vec<u64> = parts.iter().map(|p| p.entries).collect();
+        assert_eq!(entries, [1, 1, 2, 1, 1], "{parts:?}");
+        let over = |p: &&PartInfo| p.uncompressed_bytes > 20_000 - 20_000 / 128;
+        assert_eq!(parts.iter().filter(over).count(), 1);
+        assert_eq!(read_all(tmp.path(), &parts, None).len(), sizes.len());
     }
 
     #[test]

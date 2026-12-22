@@ -61,7 +61,7 @@ A **series** is all the parts that belong together. Its name is the path without
 
 - **Key.** `<key>` is the package name in a plain backup, and a number (`0001`, `0002`, …) in an encrypted one. The manifest says which app each number is.
 - **Photos or files.** `DCIM`, `Pictures` and `Movies` belong to the category `photos`, every other folder to `files`. `Android` is never read.
-- **Splitting.** A new part starts when the current one already holds 2 GiB of tar data, counted as 512 bytes per entry plus the content rounded up to 512. One file is never split, so a part with a big video can be much larger.
+- **Splitting.** A new part starts when the current one already holds 2 GiB of tar data, counted as 512 bytes per entry plus the content rounded up to 512. It also starts when the next file would take the part to nearly 4 GiB, because FAT32 drives hold no larger file. One file is never split, so a part with a very big video can still be larger. On a FAT32 drive that folder fails, and the report names the file.
 - **File names.** Part names must also work on Windows. Characters that Windows refuses (`< > : " \ | ? *` and control characters) become `_`, and so does a dot or space at the end. If two folders then share a name, the second one gets `~2`. The real name is in the manifest, in `series`.
 
 ### Inside the tar
