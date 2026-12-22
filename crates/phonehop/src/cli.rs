@@ -93,7 +93,7 @@ pub struct RestoreArgs {
     /// Pause Play Protect's "Verify apps over USB" while apps install (switched back on after)
     #[arg(long)]
     pub pause_play_protect: bool,
-    /// Replace files the phone already has with the backup's version
+    /// Replace files the phone already has with the backup's version (in scripts: with --yes)
     #[arg(long)]
     pub overwrite: bool,
     #[arg(long)]

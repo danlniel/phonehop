@@ -378,6 +378,54 @@ mod with_fake_phone {
         }
     }
 
+    fn restore(backup: &Path, dump: &Path, args: &[&str]) -> Output {
+        let p = phone_dir();
+        std::fs::write(p.path().join("Download/doc.pdf"), b"the phone's own").unwrap();
+        fake(&mut bin(), p.path())
+            .env("PHONEHOP_FAKE_DUMP", dump)
+            .arg("restore")
+            .args(args)
+            .arg(backup)
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn overwrite_without_a_terminal_needs_yes() {
+        let dest = tempfile::tempdir().unwrap();
+        let backup = make_backup(dest.path(), None, false);
+        for args in [&["--overwrite"][..], &["--overwrite", "--json"][..]] {
+            let dump = tempfile::tempdir().unwrap();
+            let out = restore(&backup, dump.path(), args);
+            let t = text(&out);
+            assert_eq!(out.status.code(), Some(64), "{args:?}: {t}");
+            assert!(
+                t.contains(
+                    "--overwrite replaces files on the phone; add --yes to do that without a terminal"
+                ),
+                "{args:?}: {t}"
+            );
+            assert_eq!(std::fs::read_dir(dump.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn overwrite_with_yes_and_a_plain_restore_run_without_a_terminal() {
+        let dest = tempfile::tempdir().unwrap();
+        let backup = make_backup(dest.path(), None, false);
+        for (args, want) in [
+            (&["--overwrite", "--yes"][..], &b"pdf"[..]),
+            (&[][..], &b"the phone's own"[..]),
+            (&["--json"][..], &b"the phone's own"[..]),
+        ] {
+            let dump = tempfile::tempdir().unwrap();
+            let out = restore(&backup, dump.path(), args);
+            assert_eq!(out.status.code(), Some(0), "{args:?}: {}", text(&out));
+            let got = std::fs::read(dump.path().join("Download/doc.pdf")).unwrap();
+            assert_eq!(got, want, "{args:?}");
+        }
+    }
+
     fn only_entry(dir: &Path) -> std::path::PathBuf {
         let mut it = std::fs::read_dir(dir).unwrap();
         let p = it.next().unwrap().unwrap().path();
