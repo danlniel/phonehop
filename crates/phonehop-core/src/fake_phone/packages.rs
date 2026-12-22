@@ -808,11 +808,12 @@ pub(super) fn after_mkdir(dev: &FakeDevice, dir: &str) {
             .filter(|p| !p.is_empty() && !p.contains('/'))
     };
     let sdcardfs = dev.info.sdk <= 29;
+    let shared_obb = dev.info.sdk <= 28 || dev.state.lock().unwrap().faults.shared_obb;
     let (lower, gid) = match (view("data"), view("obb")) {
         (Some(p), _) => (format!("/data/media/0/Android/data/{p}"), 1078),
         // One folder for all users. Android 10 stopped that (`unshared_obb` in its
         // sdcard.cpp; seen on an emulator), except on a kernel that is too old for it.
-        (_, Some(p)) if dev.info.sdk <= 28 => (format!("/data/media/obb/{p}"), 1079),
+        (_, Some(p)) if shared_obb => (format!("/data/media/obb/{p}"), 1079),
         (_, Some(p)) => (format!("/data/media/0/Android/obb/{p}"), 1079),
         _ => return,
     };

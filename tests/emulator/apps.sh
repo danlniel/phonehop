@@ -187,11 +187,6 @@ if [ "$SDK" -le 28 ]; then OBB=/data/media/obb/$PKG; else OBB=/data/media/0/Andr
 BEFORE=$(probe write)
 check_places "$BEFORE" ce de ext obb
 sh_phone "ls $OBB/obb.txt" | grep -q "^$OBB/obb.txt$" || fail "obb files are not in $OBB on this Android"
-RESTORED="ce de ext obb"
-if [ "$SDK" = 29 ]; then
-  RESTORED="ce de ext"
-  known_bug "obb files are missing from a backup of Android 10. phonehop looks for them where Android 9 keeps them."
-fi
 OWN_ID=$(field android_id "$BEFORE")
 [ -n "$OWN_ID" ] && [ "$OWN_ID" != null ] || fail "the test app has no ANDROID_ID: $BEFORE"
 # The settings provider writes the new device ID to its file a little later.
@@ -241,15 +236,9 @@ check_app
 same_owner_and_label "$CE" "$CE/files/ce.txt"
 same_owner_and_label "$DE" "$DE/files/de.txt"
 same_owner_and_label "$EXT" "$EXT/files/ext.txt"
-if [ "$SDK" = 29 ]; then
-  [ "$(sh_phone "[ -e $OBB/obb.txt ] && echo there || echo missing")" = missing ] ||
-    fail "obb files come back on Android 10 now: remove this known bug from apps.sh and check them like the others"
-else
-  same_owner_and_label "$OBB" "$OBB/obb.txt"
-fi
+same_owner_and_label "$OBB" "$OBB/obb.txt"
 AFTER=$(probe)
-# shellcheck disable=SC2086  # a list of words
-check_places "$AFTER" $RESTORED
+check_places "$AFTER" ce de ext obb
 [ "$(field android_id "$AFTER")" = "$OLD_ID" ] || fail "the app sees device ID $(field android_id "$AFTER") after the restore, not the backup's"
 echo "  the app reads its restored files and sees its old device ID"
 if [ "$SDK" -gt 30 ]; then

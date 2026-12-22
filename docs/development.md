@@ -153,10 +153,7 @@ tests/emulator/run.sh emulator-5554 ./target/release/phonehop    # files
 tests/emulator/apps.sh emulator-5554 ./target/release/phonehop   # apps; set ANDROID_HOME first
 ```
 
-Where phonehop has a known bug, `apps.sh` leaves that part out and prints `KNOWN BUG, NOT CHECKED`. On GitHub the run shows it as a warning. Remove the skip together with the bug:
-
-- Android 10: obb files are missing from the backup. The script fails when they come back, so this skip cannot be forgotten.
-- Android 11: Wi-Fi networks are not restored.
+Where phonehop has a known bug, `apps.sh` leaves that part out and prints `KNOWN BUG, NOT CHECKED`. On GitHub the run shows it as a warning. Remove the skip together with the bug. There is one now: on Android 11, Wi-Fi networks are not restored.
 
 `run.sh` also sends a file of more than 2 GiB. Some emulators on GitHub lose their connection during that, for phonehop and for plain `adb`. The script then prints the logs of both sides and tries again. It skips the file, with `NOT CHECKED` and a warning on the run, only when plain `adb` lost it more often than not. If plain `adb` gets the file and phonehop does not, the script fails.
 

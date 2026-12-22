@@ -1,12 +1,12 @@
 //! Copies an app's data folders into the backup.
 
 use crate::Result;
-use crate::category::app_data::{DataFolder, DataStats, NEVER_TOUCHED, force_stop, need_root};
+use crate::category::app_data::{
+    DataFolder, DataStats, NEVER_TOUCHED, cannot_list, force_stop, list_folder, need_root,
+};
 use crate::category::phone_tar;
 use crate::device::Device;
 use crate::device::cmd::Cmd;
-use crate::device::parse::parse_ls;
-use crate::device::root_shell::root_cmd;
 use crate::format::part_writer::PartSeriesWriter;
 use crate::format::safe_path::safe_rel_path;
 use crate::format::tar_entry::EntryMeta;
@@ -20,15 +20,18 @@ pub fn backup(
 ) -> Result<DataStats> {
     need_root(dev)?;
     force_stop(dev, pkg)?;
-    let sdk = dev.info().sdk;
     let mut stats = DataStats::default();
     for loc in DataFolder::ALL {
-        let folder = loc.folder(pkg, sdk);
-        let ls = dev.run(&root_cmd("ls", &["-1a", &folder]))?;
-        if ls.code != 0 {
-            continue; // this app has no such folder
-        }
-        let names: Vec<String> = parse_ls(&ls.text())
+        let folder = loc.find(dev, pkg)?;
+        let Some(names) = list_folder(dev, &folder)? else {
+            // Not every app has the others, but each has this one: Android made it when it
+            // installed the app.
+            if loc == DataFolder::Ce {
+                return Err(cannot_list(&folder, "No such file or directory"));
+            }
+            continue;
+        };
+        let names: Vec<String> = names
             .into_iter()
             .filter(|n| !NEVER_TOUCHED.contains(&n.as_str()))
             .map(|n| format!("./{n}"))
@@ -74,7 +77,8 @@ pub fn backup(
 
 #[cfg(test)]
 mod tests {
-    use crate::category::app_data::tests::{backed_up, names};
+    use crate::category::app_data::backup;
+    use crate::category::app_data::tests::{P, backed_up, backup_of, names, rooted, seed, writer};
 
     #[test]
     fn backs_up_four_locations_without_caches_or_lib() {
@@ -101,5 +105,56 @@ mod tests {
                 .iter()
                 .any(|p| n.starts_with(p))
         }));
+    }
+
+    /// Every app has a `ce` folder. When it cannot be listed (not unlocked since the restart,
+    /// root taken away, the app moved to an SD card), the backup would lack the app's data.
+    #[test]
+    fn app_data_that_cannot_be_listed_is_an_error_not_an_empty_app() {
+        for (code, why) in [
+            (1, "No such file or directory"),
+            (1, "Permission denied"),
+            (-1, "timed out"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = rooted(34);
+            seed(&d);
+            d.fail_next(&format!("ls -1a /data/data/{P}"), code, why);
+            let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
+            let err = backup(&d, P, &mut w, &mut |_| {}).unwrap_err().to_string();
+            assert!(err.contains(why) && err.contains("/data/data/"), "{err}");
+        }
+    }
+
+    /// Not every app has the other three folders. That they are not there is fine, that the
+    /// phone does not say is not.
+    #[test]
+    fn only_a_folder_that_is_not_there_is_left_out() {
+        for folder in [
+            format!("/data/user_de/0/{P}"),
+            format!("/data/media/0/Android/data/{P}"),
+            format!("/data/media/0/Android/obb/{P}"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = rooted(34);
+            seed(&d);
+            d.fail_next(
+                &format!("ls -1a {folder}"),
+                1,
+                &format!("ls: {folder}: No such file or directory"),
+            );
+            let (stats, _) = backup_of(&d, tmp.path());
+            assert!(stats.files >= 2 && stats.warnings.is_empty(), "{stats:?}");
+
+            let tmp = tempfile::tempdir().unwrap();
+            d.fail_next(
+                &format!("ls -1a {folder}"),
+                1,
+                &format!("ls: {folder}: Permission denied"),
+            );
+            let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
+            let err = backup(&d, P, &mut w, &mut |_| {}).unwrap_err().to_string();
+            assert!(err.contains("Permission denied"), "{folder}: {err}");
+        }
     }
 }

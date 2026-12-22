@@ -89,10 +89,10 @@ fn start_location(
     app_uid: u32,
     loc: DataFolder,
 ) -> Result<OpenFolder> {
-    let folder = loc.folder(pkg, dev.info().sdk);
     if let Some(view) = loc.view(pkg) {
         run_ok(dev, &root_cmd("mkdir", &["-p", &view]))?;
     }
+    let folder = loc.find(dev, pkg)?;
     // A folder that root made through the storage view belongs to root (spike 2026-12-21,
     // change 5b): it gets the app's uid with the folder's group, as Android sets it up.
     let owner = match owner_of(dev, &folder)? {
@@ -283,7 +283,7 @@ fn check_space(dev: &dyn Device, pkg: &str, series: SeriesReader) -> Result<()> 
     let (needed, locations) = wanted_space(series)?;
     let mut freed = 0u64;
     for loc in locations {
-        let du = find_replaceable(&loc.folder(pkg, dev.info().sdk))
+        let du = find_replaceable(&loc.find(dev, pkg)?)
             .args(["-exec", "du", "-s", "-k", "{}", "+"])
             .root();
         for (_, kb) in parse_du_k(&dev.run(&du)?.text()) {
@@ -460,6 +460,28 @@ mod tests {
         let obb = format!("/data/media/obb/{P}/main.7.obb");
         assert_eq!(target.file(&obb).map(|f| f.0), Some(b"obb".to_vec()));
         assert_eq!(target.owner(&obb), Some((1023, 1023)));
+    }
+
+    /// See `DataFolder::places`.
+    #[test]
+    fn android_10_gets_obb_files_where_it_looks_for_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = backed_up(tmp.path());
+        for (old_kernel, place) in [
+            (false, "/data/media/0/Android/obb"),
+            (true, "/data/media/obb"),
+        ] {
+            let target = rooted(29);
+            if old_kernel {
+                target.has_the_kernel_of_android_9();
+            }
+            target.install_app(FakeApp::new(P, 7));
+            let journal = Journal::new(tmp.path().join(".state"));
+            restored(&target, &journal, tmp.path(), &parts).unwrap();
+            let obb = format!("{place}/{P}/main.7.obb");
+            assert_eq!(target.file(&obb).map(|f| f.0), Some(b"obb".to_vec()));
+            assert_eq!(target.owner(&obb), Some((1023, 1023)));
+        }
     }
 
     #[test]

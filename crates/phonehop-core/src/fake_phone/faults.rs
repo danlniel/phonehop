@@ -48,6 +48,8 @@ pub(super) struct Faults {
     pub(super) adb_root_lost: bool,
     /// An old toybox: its tar does not know `--exclude`.
     pub(super) no_tar_exclude: bool,
+    /// See `FakeDevice::has_the_kernel_of_android_9`.
+    pub(super) shared_obb: bool,
     /// Exit code of every `tar -c` that finds its folder.
     pub(super) tar_exit: i32,
     /// See `FakeDevice::grants_written_after`.
@@ -181,6 +183,12 @@ impl FakeDevice {
     /// Behaves like a phone whose tar has no `--exclude`.
     pub fn no_tar_exclude(&self) {
         self.state.lock().unwrap().faults.no_tar_exclude = true;
+    }
+
+    /// An Android 10 on a kernel that is too old for obb files per user: they stay where
+    /// Android 9 has them.
+    pub fn has_the_kernel_of_android_9(&self) {
+        self.state.lock().unwrap().faults.shared_obb = true;
     }
 
     pub fn set_tar_exit(&self, code: i32) {

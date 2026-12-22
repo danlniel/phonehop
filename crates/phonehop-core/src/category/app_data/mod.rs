@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::device::cmd::Cmd;
-use crate::device::parse::parse_du_k;
+use crate::device::parse::{parse_du_k, parse_ls};
 use crate::device::root_shell::{root_cmd, run_ok};
 use crate::device::{Device, STORAGE_ROOT};
 use crate::{Error, Result};
@@ -47,16 +47,41 @@ impl DataFolder {
     }
 
     /// The real folder (for ext/obb the one under /data/media, never the storage view).
-    /// obb moved into the user's folder with Android 11 (spike 2026-12-21: API 37 uses
-    /// /data/media/0/Android/obb; /data/media/obb is the sdcardfs place, API ≤ 29).
+    /// Android 9 keeps obb files in one place for all users. From Android 10 on each user has
+    /// their own, but see `places`.
     pub fn folder(self, pkg: &str, sdk: u32) -> String {
         match self {
             DataFolder::Ce => format!("/data/data/{pkg}"),
             DataFolder::De => format!("/data/user_de/0/{pkg}"),
             DataFolder::Ext => format!("/data/media/0/Android/data/{pkg}"),
-            DataFolder::Obb if sdk <= 29 => format!("/data/media/obb/{pkg}"),
+            DataFolder::Obb if sdk <= 28 => format!("/data/media/obb/{pkg}"),
             DataFolder::Obb => format!("/data/media/0/Android/obb/{pkg}"),
         }
+    }
+
+    /// Every place this Android version may keep it in, the likely one first: an Android 10
+    /// with the kernel of Android 9 still has obb files in the old place (`unshared_obb` in
+    /// Android's sdcard.cpp).
+    fn places(self, pkg: &str, sdk: u32) -> Vec<String> {
+        let mut places = vec![self.folder(pkg, sdk)];
+        if self == DataFolder::Obb && sdk == 29 {
+            places.push(self.folder(pkg, 28));
+        }
+        places
+    }
+
+    /// The folder this phone uses. It only asks when there is more than one place.
+    fn find(self, dev: &dyn Device, pkg: &str) -> Result<String> {
+        let sdk = dev.info().sdk;
+        let places = self.places(pkg, sdk);
+        if places.len() > 1 {
+            for place in places {
+                if list_folder(dev, &place)?.is_some() {
+                    return Ok(place);
+                }
+            }
+        }
+        Ok(self.folder(pkg, sdk))
     }
 
     /// The storage view of ext/obb: creating the folder there lets Android set it up.
@@ -77,6 +102,26 @@ fn need_root(dev: &dyn Device) -> Result<()> {
             "app data needs root on this phone; it was left as it is".into(),
         ))
     }
+}
+
+/// The names in a folder, or None when there is no such folder. Every other failure is an
+/// error: a folder that cannot be listed is not an empty one.
+fn list_folder(dev: &dyn Device, folder: &str) -> Result<Option<Vec<String>>> {
+    let ls = dev.run(&root_cmd("ls", &["-1a", folder]))?;
+    if ls.code == 0 {
+        return Ok(Some(parse_ls(&ls.text())));
+    }
+    if ls.stderr.contains("No such file or directory") {
+        return Ok(None);
+    }
+    Err(cannot_list(folder, &ls.stderr))
+}
+
+fn cannot_list(folder: &str, why: &str) -> Error {
+    Error::Phone(format!(
+        "the app's folder {folder} could not be listed: {}",
+        why.trim()
+    ))
 }
 
 /// `find <folder> -mindepth 1 -maxdepth 1 ! -name cache ! -name code_cache ! -name lib`
@@ -106,15 +151,16 @@ pub fn sizes(dev: &dyn Device, packages: &[String]) -> Result<BTreeMap<String, u
     for chunk in packages.chunks(50) {
         let paths: Vec<String> = chunk
             .iter()
-            .flat_map(|p| DataFolder::ALL.map(|l| l.folder(p, sdk)))
+            .flat_map(|p| DataFolder::ALL.map(|l| l.places(p, sdk)))
+            .flatten()
             .collect();
         let cmd = Cmd::new("du").args(["-s", "-k"]).args(paths).root();
         // du exits non-zero for a folder that does not exist and still prints the others.
         for (path, kb) in parse_du_k(&dev.run(&cmd)?.text()) {
-            if let Some(pkg) = chunk
-                .iter()
-                .find(|p| DataFolder::ALL.iter().any(|l| l.folder(p, sdk) == path))
-            {
+            if let Some(pkg) = chunk.iter().find(|p| {
+                let mut folders = DataFolder::ALL.iter();
+                folders.any(|l| l.places(p, sdk).contains(&path))
+            }) {
                 *sizes.entry(pkg.clone()).or_insert(0) += kb * 1024;
             }
         }
@@ -169,7 +215,7 @@ mod tests {
     }
 
     /// API 34: obb lives under /data/media/0/Android/obb (spike 2026-12-21, change 5a);
-    /// /data/media/obb is the Android ≤ 10 place and is not read on 30+.
+    /// /data/media/obb is the place of Android 9 and some Android 10, and is not read on 30+.
     pub(super) fn seeded() -> FakeDevice {
         let d = rooted(34);
         seed(&d);
@@ -219,14 +265,13 @@ mod tests {
             DataFolder::Ext.folder(P, 29),
             format!("/data/media/0/Android/data/{P}")
         );
-        assert_eq!(
-            DataFolder::Obb.folder(P, 29),
-            format!("/data/media/obb/{P}")
-        );
-        assert_eq!(
-            DataFolder::Obb.folder(P, 30),
-            format!("/data/media/0/Android/obb/{P}")
-        );
+        for (sdk, obb) in [
+            (28, format!("/data/media/obb/{P}")),
+            (29, format!("/data/media/0/Android/obb/{P}")),
+            (30, format!("/data/media/0/Android/obb/{P}")),
+        ] {
+            assert_eq!(DataFolder::Obb.folder(P, sdk), obb, "{sdk}");
+        }
         assert_eq!(
             DataFolder::Obb.view(P),
             Some(format!("/storage/emulated/0/Android/obb/{P}"))
@@ -242,5 +287,25 @@ mod tests {
         // ce, de, ext and obb hold a few bytes each; the fake du rounds each folder up to 1 KiB.
         assert_eq!(sizes[P], 4 * 1024, "{sizes:?}");
         assert_eq!(sizes.get("x.y").copied().unwrap_or(0), 0);
+    }
+
+    /// Android 10 keeps obb files with the user's other files, and Android 9 in one place for
+    /// all users. An Android 10 with the kernel of Android 9 still does it the old way.
+    #[test]
+    fn obb_files_are_found_where_this_phone_keeps_them() {
+        let new = format!("/data/media/0/Android/obb/{P}");
+        let old = format!("/data/media/obb/{P}");
+        for (sdk, folder) in [(28, &old), (29, &new), (29, &old), (30, &new)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = rooted(sdk);
+            seed(&d);
+            d.put_file(&format!("{folder}/main.7.obb"), b"obb", 1);
+            let (_, parts) = backup_of(&d, tmp.path());
+            let names = names(tmp.path(), &parts);
+            let found = names.iter().any(|n| n == "obb/main.7.obb");
+            assert!(found, "{sdk} {folder}: {names:?}");
+            let sizes = sizes(&d, &[P.to_string()]).unwrap();
+            assert_eq!(sizes[P], 4 * 1024, "{sdk} {folder}: {sizes:?}");
+        }
     }
 }
