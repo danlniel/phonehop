@@ -35,3 +35,30 @@ fn verify_says_what_it_could_not_check_without_the_password() {
     assert_eq!(code, Some(0), "{text}");
     assert!(!text.contains("not checked"), "{text}");
 }
+
+/// Values that a later version may write into the manifest.
+#[test]
+fn inspect_shows_what_it_knows_of_a_newer_backup() {
+    let tmp = tempfile::tempdir().unwrap();
+    for name in ["header.json", "manifest.json"] {
+        std::fs::copy(v010("plain").join(name), tmp.path().join(name)).unwrap();
+    }
+    let path = tmp.path().join("manifest.json");
+    let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut part = m["parts"][0].clone();
+    part["series"] = "holograms".into();
+    part["category"] = "holograms".into();
+    m["parts"].as_array_mut().unwrap().push(part);
+    m["categories"][1]["included"] = false.into();
+    m["categories"][1]["newer_reason"] = "needs_a_nose".into();
+    std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+    let (code, text) = run("inspect", tmp.path(), &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("photos     DCIM"), "{text}");
+    assert!(
+        text.contains("also has data from a newer phonehop"),
+        "{text}"
+    );
+    let (_, text) = run("inspect", &v010("plain"), &[]);
+    assert!(!text.contains("newer phonehop"), "{text}");
+}

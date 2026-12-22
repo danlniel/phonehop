@@ -19,9 +19,14 @@ pub enum CategoryId {
     Calendar,
     Wifi,
     DeviceId,
+    /// Any other value in a backup: a newer phonehop wrote it. Never written, and not in
+    /// `ALL`, so nobody can pick it.
+    #[serde(other)]
+    Other,
 }
 
 impl CategoryId {
+    /// The categories this phonehop knows.
     pub const ALL: [CategoryId; 11] = [
         CategoryId::Photos,
         CategoryId::Files,
@@ -49,6 +54,7 @@ impl CategoryId {
             CategoryId::Calendar => "calendar",
             CategoryId::Wifi => "wifi",
             CategoryId::DeviceId => "deviceid",
+            CategoryId::Other => "other",
         }
     }
 
@@ -74,6 +80,7 @@ impl CategoryId {
             CategoryId::Calendar => "Calendar",
             CategoryId::Wifi => "Wi-Fi networks",
             CategoryId::DeviceId => "Device ID",
+            CategoryId::Other => "Data only a newer phonehop knows",
         }
     }
 

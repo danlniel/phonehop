@@ -130,7 +130,7 @@ Wi-Fi passwords and device IDs are only in these parts, never in the manifest or
 | `permissions` | The permissions granted at backup time. Empty when permissions were not backed up |
 | `data_bytes` | Size of the app data. 0 when it was not backed up |
 
-**`reason` and `newer_reason`:** phonehop 0.1.0 cannot read a manifest with a reason it does not know. So `reason` only holds the five it knows (`needs_root_here`, `target_not_rooted`, `made_without_root`, `not_selected_at_backup`, `not_yet_supported`), and every later one goes into `newer_reason`.
+**`reason` and `newer_reason`:** phonehop 0.1.0 cannot read a manifest with a reason it does not know. So `reason` only holds the five it knows (`needs_root_here`, `target_not_rooted`, `made_without_root`, `not_selected_at_backup`, `not_yet_supported`), and every later one goes into `newer_reason`. A reader must expect values it does not know in both, and in `category`.
 
 ## `report.json`
 
@@ -204,5 +204,5 @@ For a change to the format this means:
 
 - Add optional fields with a default. Never rename a field, remove one or change what it means.
 - New data gets a new series name.
-- `category` and `reason` in the manifest only take values that 0.1.0 knows, or it cannot read the manifest at all.
+- `category` and `reason` in the manifest only take values that 0.1.0 knows, or it cannot read the manifest at all. 0.2.0 fails in the same way on a new value in `newer_reason`. From 0.2.1 on, a reader takes a value it does not know as "other": it skips that data with a warning and restores the rest.
 - Raise `version` only when an old reader would do something wrong with the new backup. It then refuses the backup and asks for an update.
