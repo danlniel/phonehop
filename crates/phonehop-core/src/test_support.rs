@@ -1,0 +1,141 @@
+//! Test data and builders for unit tests.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::category::device_id::SSAID_PATH;
+use crate::category::wifi::STORE_NEW;
+use crate::device::STORAGE_ROOT as R;
+use crate::engine::{BackupJob, RestoreJob, run_backup};
+use crate::fake_phone::{FakeApp, FakeDevice};
+use crate::format::Password;
+use crate::model::category::CategoryId;
+use crate::model::event::Event;
+use crate::model::phone::RootMode;
+
+pub fn source_phone() -> FakeDevice {
+    let d = FakeDevice::android(34);
+    d.put_file(&format!("{R}/DCIM/Camera/a.jpg"), b"jpeg-a", 1_600_000_000);
+    d.put_file(
+        &format!("{R}/Download/doc.pdf"),
+        &[7u8; 3000],
+        1_600_000_001,
+    );
+    d
+}
+
+pub fn job<'a>(dev: &'a FakeDevice, dest: &Path) -> BackupJob<'a> {
+    let mut j = BackupJob::new(dev, dest.to_path_buf());
+    j.free_space = |_| Ok(u64::MAX);
+    j.reconnect_timeout = Duration::from_millis(10);
+    j.now = 1_577_934_245;
+    j.journal = crate::journal::Journal::new(dest.join(".state"));
+    j
+}
+
+pub fn backup_of(dev: &FakeDevice, dest: &Path, pw: Option<&str>) -> PathBuf {
+    let mut j = job(dev, dest);
+    j.password = pw.map(Password::new);
+    j.work_factor = Some(10);
+    run_backup(j, &mut |_: &Event| {}).unwrap().0
+}
+
+pub fn restore_job<'a>(dev: &'a FakeDevice, backup: &Path, pw: Option<&str>) -> RestoreJob<'a> {
+    let mut j = RestoreJob::new(dev, backup.to_path_buf());
+    j.password = pw.map(Password::new);
+    j.reconnect_timeout = Duration::from_millis(10);
+    j.journal = crate::journal::Journal::new(backup.parent().unwrap().join(".state"));
+    j
+}
+
+pub fn camera_phone(files: &[(&str, usize)]) -> FakeDevice {
+    let d = FakeDevice::android(34);
+    for (i, (name, len)) in files.iter().enumerate() {
+        d.put_file(
+            &format!("{R}/DCIM/Camera/{name}"),
+            &vec![i as u8; *len],
+            1_600_000_000 + i as u64,
+        );
+    }
+    d
+}
+pub const CHAT: &str = "com.example.chat";
+pub const CAMERA: &str = "android.permission.CAMERA";
+pub const WIFI_XML: &str = "<WifiConfigStoreData><NetworkList><Network><WifiConfiguration><string name=\"ConfigKey\">&quot;Home&quot;WPA_PSK</string><string name=\"SSID\">&quot;Home&quot;</string><string name=\"PreSharedKey\">&quot;homepass1&quot;</string></WifiConfiguration></Network></NetworkList></WifiConfigStoreData>";
+pub const SSAID_XML: &str = "<settings version=\"-1\">\n<setting id=\"1\" name=\"10102\" value=\"abcdef0123456789\" package=\"com.example.chat\" defaultValue=\"abcdef0123456789\" defaultSysSet=\"false\" tag=\"null\" />\n</settings>\n";
+
+pub fn store() -> FakeApp {
+    let mut s = FakeApp::new("com.android.vending", 1);
+    s.system = true;
+    s
+}
+
+/// A rooted phone with photos, one store app, its data, a Wi-Fi network and its ID.
+pub fn app_phone() -> FakeDevice {
+    let d = source_phone().with_root(RootMode::Adbd);
+    d.install_app(store());
+    d.install_app(
+        FakeApp::new(CHAT, 7)
+            .with_split("config.de")
+            .granted_now(&[CAMERA])
+            .from_store("com.android.vending"),
+    );
+    d.put_file(
+        &format!("/data/data/{CHAT}/files/hello.txt"),
+        b"hello",
+        1_600_000_000,
+    );
+    d.put_file(STORE_NEW, WIFI_XML.as_bytes(), 1);
+    d.put_file(SSAID_PATH, SSAID_XML.as_bytes(), 1);
+    d
+}
+
+pub const EVERYTHING: [CategoryId; 7] = [
+    CategoryId::Photos,
+    CategoryId::Files,
+    CategoryId::Apps,
+    CategoryId::Permissions,
+    CategoryId::AppData,
+    CategoryId::Wifi,
+    CategoryId::DeviceId,
+];
+
+pub fn full_backup(dir: &Path) -> PathBuf {
+    let dev = app_phone();
+    let mut j = job(&dev, dir);
+    j.password = Some(Password::new("pw"));
+    j.work_factor = Some(10);
+    j.only = Some(EVERYTHING.to_vec());
+    run_backup(j, &mut |_: &Event| {}).unwrap().0
+}
+
+pub fn rooted_target() -> FakeDevice {
+    let t = FakeDevice::android(35)
+        .with_serial("NEW01")
+        .with_root(RootMode::Adbd);
+    t.install_app(store());
+    t.install_app(FakeApp::new("org.other.app", 1));
+    t.put_file(SSAID_PATH, b"<settings version=\"-1\">\n</settings>\n", 1);
+    t
+}
+
+pub fn confirmed<'a>(target: &'a FakeDevice, backup: &Path) -> RestoreJob<'a> {
+    let mut j = restore_job(target, backup, Some("pw"));
+    j.only = Some(EVERYTHING.to_vec());
+    j.confirm_app_data = true;
+    j.confirm_device_id = true;
+    j.framework_timeout = Duration::from_secs(1);
+    j.framework_settle = Duration::ZERO;
+    j
+}
+
+/// A backup of chat's APKs in `dir`, and the restore of it to `target`.
+pub fn apps_restore<'a>(dir: &Path, target: &'a FakeDevice) -> RestoreJob<'a> {
+    let dev = app_phone();
+    let mut j = job(&dev, dir);
+    j.only = Some(vec![CategoryId::Apps]);
+    let backup = run_backup(j, &mut |_: &Event| {}).unwrap().0;
+    let mut j = restore_job(target, &backup, None);
+    j.only = Some(vec![CategoryId::Apps]);
+    j
+}

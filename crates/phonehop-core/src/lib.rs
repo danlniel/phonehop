@@ -11,6 +11,8 @@ pub mod format;
 pub mod journal;
 pub mod model;
 pub mod state_dir;
+#[cfg(test)]
+mod test_support;
 pub mod time;
 pub mod xml;
 

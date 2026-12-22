@@ -1,0 +1,216 @@
+//! Restores of photos and files.
+
+use crate::Error;
+use crate::category::shared_storage::Conflict;
+use crate::device::STORAGE_ROOT as R;
+use crate::engine::run_restore;
+use crate::fake_phone::FakeDevice;
+use crate::format::Manifest;
+use crate::model::category::CategoryId;
+use crate::model::event::Event;
+use crate::model::report::Outcome;
+use crate::test_support::{backup_of, camera_phone, restore_job, source_phone};
+
+#[test]
+fn restore_round_trip_to_a_new_phone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&source_phone(), tmp.path(), None);
+    let target = FakeDevice::android(35).with_serial("NEW01");
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 0);
+    let names: Vec<&str> = report.items.iter().map(|i| i.item.as_str()).collect();
+    assert_eq!(names, vec!["photos:DCIM", "files:Download", "media-scan"]);
+    assert_eq!(
+        target.file(&format!("{R}/DCIM/Camera/a.jpg")),
+        Some((b"jpeg-a".to_vec(), 1_600_000_000))
+    );
+    assert_eq!(
+        target.file(&format!("{R}/Download/doc.pdf")).unwrap().1,
+        1_600_000_001
+    );
+    assert!(target.log().iter().any(|c| c.starts_with("content call")));
+}
+
+#[test]
+fn encrypted_restore_needs_the_right_password() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&source_phone(), tmp.path(), Some("pw"));
+    let target = FakeDevice::android(34);
+    assert!(matches!(
+        run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}),
+        Err(Error::Usage(_))
+    ));
+    assert!(matches!(
+        run_restore(
+            restore_job(&target, &backup, Some("bad")),
+            &mut |_: &Event| {}
+        ),
+        Err(Error::WrongPassword)
+    ));
+    let report = run_restore(
+        restore_job(&target, &backup, Some("pw")),
+        &mut |_: &Event| {},
+    )
+    .unwrap();
+    assert_eq!(report.exit_code(), 0);
+    assert!(target.exists(&format!("{R}/DCIM/Camera/a.jpg")));
+}
+
+#[test]
+fn only_files_and_full_phone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&source_phone(), tmp.path(), None);
+    let target = FakeDevice::android(34);
+    let mut j = restore_job(&target, &backup, None);
+    j.only = Some(vec![CategoryId::Files]);
+    run_restore(j, &mut |_: &Event| {}).unwrap();
+    assert!(target.exists(&format!("{R}/Download/doc.pdf")));
+    assert!(!target.exists(&format!("{R}/DCIM/Camera/a.jpg")));
+
+    let full = FakeDevice::android(34);
+    full.set_free_kb(1);
+    assert!(matches!(
+        run_restore(restore_job(&full, &backup, None), &mut |_: &Event| {}),
+        Err(Error::NoSpace { .. })
+    ));
+}
+
+#[test]
+fn a_skipped_link_shows_in_the_restore_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = source_phone();
+    src.put_link(&format!("{R}/DCIM/Camera/latest.jpg"), "a.jpg");
+    let backup = backup_of(&src, tmp.path(), None);
+    let target = FakeDevice::android(34);
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.items[0].item, "photos:DCIM");
+    assert_eq!(report.items[0].warnings.len(), 1, "{report:?}");
+    assert!(!target.exists(&format!("{R}/DCIM/Camera/latest.jpg")));
+}
+
+#[test]
+fn a_nearly_full_phone_still_gets_the_files_it_misses() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = camera_phone(&[("big.mp4", 40_000), ("new.jpg", 3_000)]);
+    let backup = backup_of(&src, tmp.path(), None);
+    let target = camera_phone(&[("big.mp4", 40_000)]);
+    target.set_free_kb(8);
+    let mut j = restore_job(&target, &backup, None);
+    j.space_reserve = 0;
+    let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    let (data, _) = target.file(&format!("{R}/DCIM/Camera/new.jpg")).unwrap();
+    assert_eq!(data.len(), 3_000);
+}
+
+#[test]
+fn running_out_of_space_stops_at_a_file_boundary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = camera_phone(&[("f1.jpg", 6_000), ("f2.jpg", 6_000), ("f3.jpg", 6_000)]);
+    src.put_file(&format!("{R}/Download/d.pdf"), b"d", 1);
+    let backup = backup_of(&src, tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.put_file(&format!("{R}/DCIM/other.jpg"), b"o", 1);
+    // Each file takes 8 KiB (rounded up to 4 KiB blocks): two fit, the third doesn't.
+    target.set_free_kb(20);
+    let mut j = restore_job(&target, &backup, None);
+    j.space_reserve = 0;
+    let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 1, "{report:?}");
+    assert!(report.stopped.is_some());
+    for f in ["f1.jpg", "f2.jpg"] {
+        let (data, _) = target.file(&format!("{R}/DCIM/Camera/{f}")).unwrap();
+        assert_eq!(data.len(), 6_000, "{f}");
+    }
+    assert!(!target.exists(&format!("{R}/DCIM/Camera/f3.jpg")));
+    let photos = &report.items[0];
+    assert_eq!(photos.item, "photos:DCIM");
+    match &photos.outcome {
+        Outcome::Failed { error } => assert!(
+            error.contains("2 files restored") && error.contains("1 file not restored"),
+            "{error}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(report.items[1].item, "files:Download");
+    assert!(matches!(report.items[1].outcome, Outcome::Skipped { .. }));
+    assert!(report.items.iter().any(|i| i.item == "media-scan"));
+}
+
+#[test]
+fn space_used_by_a_failed_series_still_counts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = camera_phone(&[("f.jpg", 6_000)]);
+    src.put_file(&format!("{R}/Download/d.pdf"), &[1u8; 6_000], 1);
+    let backup = backup_of(&src, tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.put_file(&format!("{R}/DCIM/other.jpg"), b"o", 1);
+    target.set_free_kb(12);
+    // DCIM's tar writes f.jpg (8 KiB), then reports an error: that space is used all the same.
+    target.fail_next_restore_exit(1);
+    let mut j = restore_job(&target, &backup, None);
+    j.space_reserve = 0;
+    let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+    assert!(target.exists(&format!("{R}/DCIM/Camera/f.jpg")));
+    assert!(!target.exists(&format!("{R}/Download/d.pdf")), "{report:?}");
+    assert_eq!(report.exit_code(), 1);
+}
+
+#[test]
+fn a_kept_phone_file_is_named_with_both_sizes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&source_phone(), tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.put_file(&format!("{R}/Download/doc.pdf"), b"mine", 1);
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    let files = report
+        .items
+        .iter()
+        .find(|i| i.item == "files:Download")
+        .unwrap();
+    assert!(
+        files.warnings.iter().any(|w| w.contains("Download/doc.pdf")
+            && w.contains("4 bytes")
+            && w.contains("3000 bytes")),
+        "{files:?}"
+    );
+}
+
+#[test]
+fn damaged_part_fails_its_item_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&source_phone(), tmp.path(), None);
+    let m: Manifest = crate::format::BackupDir::open(&backup, None)
+        .unwrap()
+        .read_json("manifest.json")
+        .unwrap();
+    let p = backup.join(&m.parts[0].path);
+    let mut b = std::fs::read(&p).unwrap();
+    b[10] ^= 1;
+    std::fs::write(&p, b).unwrap();
+    let target = FakeDevice::android(34);
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 2);
+    assert!(matches!(report.items[0].outcome, Outcome::Failed { .. }));
+    assert!(matches!(report.items[1].outcome, Outcome::Done { .. }));
+}
+
+#[test]
+fn conflict_policy_is_passed_through() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&source_phone(), tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.put_file(&format!("{R}/Download/doc.pdf"), b"mine", 1);
+    run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(
+        target.file(&format!("{R}/Download/doc.pdf")).unwrap().0,
+        b"mine"
+    );
+    let mut j = restore_job(&target, &backup, None);
+    j.conflict = Conflict::Overwrite;
+    run_restore(j, &mut |_: &Event| {}).unwrap();
+    assert_eq!(
+        target.file(&format!("{R}/Download/doc.pdf")).unwrap().0,
+        vec![7u8; 3000]
+    );
+}
