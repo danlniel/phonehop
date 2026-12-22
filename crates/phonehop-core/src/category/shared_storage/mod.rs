@@ -10,39 +10,38 @@ use crate::{Error, Result};
 
 mod backup;
 mod exclude;
-mod gallery;
+pub mod gallery;
 mod restore;
 
-pub use backup::{SeriesStats, backup_series};
+pub use backup::{BackupStats, backup};
 pub use exclude::{
     PhoneSkips, default_excluded, excludes_all_below, glob_match, is_excluded, plan_excludes,
 };
-pub use gallery::rescan;
-pub use restore::{Conflict, RestoreRules, RestoreStats, restore_series};
+pub use restore::{Conflict, RestoreRules, RestoreStats, restore};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TopEntry {
+pub struct TopFolder {
     pub name: String,
     pub category: CategoryId,
     pub bytes: u64,
 }
 
-pub fn scan(dev: &dyn Device) -> Result<Vec<TopEntry>> {
+pub fn list_top_folders(dev: &dyn Device) -> Result<Vec<TopFolder>> {
     let ls = Cmd::new("ls").args(["-1a", STORAGE_ROOT]);
     let names = parse_ls(&dev.run(&ls)?.check(&ls)?.text());
-    let tops: Vec<(String, CategoryId)> = names
+    let folders: Vec<(String, CategoryId)> = names
         .into_iter()
         .filter_map(|n| classify(&n).map(|c| (n, c)))
         .collect();
-    if tops.is_empty() {
+    if folders.is_empty() {
         return Ok(Vec::new());
     }
     let du = Cmd::new("du")
         .args(["-s", "-k"])
-        .args(tops.iter().map(|(n, _)| format!("{STORAGE_ROOT}/{n}")));
+        .args(folders.iter().map(|(n, _)| format!("{STORAGE_ROOT}/{n}")));
     // du exits non-zero when a subfolder is unreadable but still prints totals.
     let sizes = parse_du_k(&dev.run(&du)?.text());
-    Ok(tops
+    Ok(folders
         .into_iter()
         .map(|(name, category)| {
             let path = format!("{STORAGE_ROOT}/{name}");
@@ -51,7 +50,7 @@ pub fn scan(dev: &dyn Device) -> Result<Vec<TopEntry>> {
                 .find(|(p, _)| *p == path)
                 .map(|(_, k)| *k)
                 .unwrap_or(0);
-            TopEntry {
+            TopFolder {
                 name,
                 category,
                 bytes: kb * 1024,
@@ -60,10 +59,10 @@ pub fn scan(dev: &dyn Device) -> Result<Vec<TopEntry>> {
         .collect())
 }
 
-pub fn existing_files(dev: &dyn Device, tops: &[String]) -> Result<HashMap<String, (u64, u64)>> {
+pub fn list_files(dev: &dyn Device, folders: &[String]) -> Result<HashMap<String, (u64, u64)>> {
     let mut out = HashMap::new();
     let prefix = format!("{STORAGE_ROOT}/");
-    for top in tops {
+    for top in folders {
         let cmd = Cmd::new("find")
             .arg(format!("{STORAGE_ROOT}/{top}"))
             .args(["-type", "f", "-exec", "stat", "-c", "%s %Y %n", "{}", "+"]);
@@ -118,8 +117,8 @@ mod tests {
 
     #[test]
     fn scan_lists_top_folders_with_sizes() {
-        let tops = scan(&phone()).unwrap();
-        let names: Vec<(&str, CategoryId, u64)> = tops
+        let folders = list_top_folders(&phone()).unwrap();
+        let names: Vec<(&str, CategoryId, u64)> = folders
             .iter()
             .map(|t| (t.name.as_str(), t.category, t.bytes))
             .collect();
@@ -139,10 +138,10 @@ mod tests {
         dev: &FakeDevice,
         top: &str,
         excludes: &[&str],
-    ) -> (SeriesStats, Vec<String>, u64, Vec<String>) {
+    ) -> (BackupStats, Vec<String>, u64, Vec<String>) {
         let tmp = tempfile::tempdir().unwrap();
         let excludes: Vec<String> = excludes.iter().map(|s| s.to_string()).collect();
-        let top = TopEntry {
+        let top = TopFolder {
             name: top.into(),
             category: CategoryId::Files,
             bytes: 999,
@@ -153,7 +152,7 @@ mod tests {
             &format!("media/{}", top.name),
             CategoryId::Files,
         ));
-        let stats = backup_series(dev, &top, &mut w, &excludes, &skips, &mut |_| {}).unwrap();
+        let stats = backup(dev, &top, &mut w, &excludes, &skips, &mut |_| {}).unwrap();
         let mut files = Vec::new();
         for p in w.finish().unwrap() {
             let mut ar = open_part(tmp.path(), &p, None).unwrap();
@@ -184,12 +183,12 @@ mod tests {
     pub(super) fn backup_of(dev: &FakeDevice, root: &Path, name: &str) -> Vec<PartInfo> {
         let spec = part_spec(root, &format!("media/{name}"), CategoryId::Photos);
         let mut w = Writer::new(spec);
-        let top = TopEntry {
+        let top = TopFolder {
             name: name.into(),
             category: CategoryId::Photos,
             bytes: 0,
         };
-        backup_series(dev, &top, &mut w, &[], &PhoneSkips::default(), &mut |_| {}).unwrap();
+        backup(dev, &top, &mut w, &[], &PhoneSkips::default(), &mut |_| {}).unwrap();
         w.finish().unwrap()
     }
 
@@ -199,6 +198,6 @@ mod tests {
         target.put_file(&format!("{R}/DCIM/Camera/mine.jpg"), b"mine", 1);
         // What AdbDevice::run returns when `find` outlives its timeout.
         target.fail_next_run(-1, "timed out");
-        assert!(existing_files(&target, &["DCIM".into()]).is_err());
+        assert!(list_files(&target, &["DCIM".into()]).is_err());
     }
 }

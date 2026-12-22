@@ -8,7 +8,7 @@ use phonehop_core::model::capability::parse_only;
 use phonehop_core::{Error, Result};
 
 use crate::cli::{Cli, RestoreArgs};
-use crate::connect::{finish_phone, open_phone};
+use crate::connect::{open_phone, save_fake_phone};
 use crate::password;
 use crate::render::{JsonEvents, TextProgress};
 
@@ -103,7 +103,7 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
     } else {
         run_restore(job, &mut TextProgress::new())
     };
-    finish_phone(&phone)?;
+    save_fake_phone(&phone)?;
     Ok(result?.exit_code())
 }
 

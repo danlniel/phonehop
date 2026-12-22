@@ -19,11 +19,11 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
     #[command(subcommand)]
-    pub command: Cmd,
+    pub command: Command,
 }
 
 #[derive(Subcommand, Debug)]
-pub enum Cmd {
+pub enum Command {
     /// List connected phones
     Devices,
     /// Show what can be backed up from a phone, with sizes and reasons

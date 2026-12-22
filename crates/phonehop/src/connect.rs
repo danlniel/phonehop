@@ -80,7 +80,7 @@ fn adb(cli: &Cli) -> Result<Adb> {
             return Err(Error::AdbNotFound);
         }
     }
-    let path = adb_program::install(&state_dir(), &pinned, &adb_program::http_fetch)?;
+    let path = adb_program::download(&state_dir(), &pinned, &adb_program::http_fetch)?;
     Ok(Adb::new(path))
 }
 
@@ -143,7 +143,7 @@ pub fn open_phone(cli: &Cli, serial: Option<&str>) -> Result<Phone> {
 
 /// Ends a command's use of the phone. With the fake phone and
 /// `PHONEHOP_FAKE_DUMP=<dir>`, writes the phone's storage there.
-pub fn finish_phone(phone: &Phone) -> Result<()> {
+pub fn save_fake_phone(phone: &Phone) -> Result<()> {
     #[cfg(feature = "fake")]
     if let (Phone::Fake(d), Some(dir)) = (phone, std::env::var_os("PHONEHOP_FAKE_DUMP")) {
         d.dump_to_dir(dir.as_ref())?;

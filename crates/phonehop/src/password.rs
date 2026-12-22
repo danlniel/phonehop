@@ -21,7 +21,7 @@ fn from_env() -> Option<Password> {
 }
 
 /// A password if one was supplied (file or env); never prompts.
-pub fn optional(file: Option<&Path>) -> Result<Option<Password>> {
+pub fn from_file_or_env(file: Option<&Path>) -> Result<Option<Password>> {
     match file {
         Some(f) => Ok(Some(read_file(f)?)),
         None => Ok(from_env()),
@@ -33,7 +33,7 @@ pub fn for_reading(encrypted: bool, file: Option<&Path>) -> Result<Option<Passwo
     if !encrypted {
         return Ok(None);
     }
-    if let Some(p) = optional(file)? {
+    if let Some(p) = from_file_or_env(file)? {
         return Ok(Some(p));
     }
     if std::io::stdin().is_terminal() {
@@ -47,7 +47,7 @@ pub fn for_reading(encrypted: bool, file: Option<&Path>) -> Result<Option<Passwo
 
 /// How a new backup gets its password.
 #[derive(Debug)]
-pub enum BackupPw {
+pub enum BackupPassword {
     Plain,
     Use(Password),
     Prompt,
@@ -60,18 +60,18 @@ pub fn decide_backup(
     file: Option<&Path>,
     env: Option<String>,
     tty: bool,
-) -> Result<BackupPw> {
+) -> Result<BackupPassword> {
     if no_encrypt {
-        return Ok(BackupPw::Plain);
+        return Ok(BackupPassword::Plain);
     }
     if let Some(f) = file {
-        return Ok(BackupPw::Use(read_file(f)?));
+        return Ok(BackupPassword::Use(read_file(f)?));
     }
     if let Some(e) = env.filter(|s| !s.is_empty()) {
-        return Ok(BackupPw::Use(Password::new(e)));
+        return Ok(BackupPassword::Use(Password::new(e)));
     }
     if tty {
-        return Ok(BackupPw::Prompt);
+        return Ok(BackupPassword::Prompt);
     }
     Err(Error::Usage(
         "No password given. Use --password-file FILE, set PHONEHOP_PASSWORD, or pass --no-encrypt to store the backup unencrypted.".into(),
@@ -104,9 +104,9 @@ fn prompt_new() -> Result<Option<Password>> {
 pub fn for_backup(no_encrypt: bool, file: Option<&Path>) -> Result<Option<Password>> {
     let env = std::env::var("PHONEHOP_PASSWORD").ok();
     match decide_backup(no_encrypt, file, env, std::io::stdin().is_terminal())? {
-        BackupPw::Plain => Ok(None),
-        BackupPw::Use(p) => Ok(Some(p)),
-        BackupPw::Prompt => prompt_new(),
+        BackupPassword::Plain => Ok(None),
+        BackupPassword::Use(p) => Ok(Some(p)),
+        BackupPassword::Prompt => prompt_new(),
     }
 }
 
@@ -118,15 +118,15 @@ mod tests {
     fn backup_password_decisions() {
         assert!(matches!(
             decide_backup(true, None, None, false).unwrap(),
-            BackupPw::Plain
+            BackupPassword::Plain
         ));
         assert!(matches!(
             decide_backup(false, None, Some("x".into()), false).unwrap(),
-            BackupPw::Use(_)
+            BackupPassword::Use(_)
         ));
         assert!(matches!(
             decide_backup(false, None, None, true).unwrap(),
-            BackupPw::Prompt
+            BackupPassword::Prompt
         ));
         let err = decide_backup(false, None, None, false)
             .unwrap_err()
@@ -140,7 +140,7 @@ mod tests {
         std::fs::write(&f, "secret\n").unwrap();
         assert!(matches!(
             decide_backup(false, Some(&f), None, false).unwrap(),
-            BackupPw::Use(_)
+            BackupPassword::Use(_)
         ));
         std::fs::write(&f, "\n").unwrap();
         assert!(decide_backup(false, Some(&f), None, false).is_err());

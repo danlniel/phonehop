@@ -12,7 +12,7 @@ pub(crate) fn restore_permissions(
     run: &mut JobRun,
     plan: &RestorePlan,
     installed: &BTreeMap<String, u64>,
-    not_updated: &BTreeSet<String>,
+    failed_installs: &BTreeSet<String>,
 ) {
     if !plan.wants(CategoryId::Permissions) {
         return;
@@ -31,7 +31,7 @@ pub(crate) fn restore_permissions(
             );
             continue;
         }
-        if not_updated.contains(&rec.package) {
+        if failed_installs.contains(&rec.package) {
             run.skipped(
                 &item,
                 CategoryId::Permissions,

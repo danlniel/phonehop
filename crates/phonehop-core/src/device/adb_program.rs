@@ -98,7 +98,7 @@ fn staging_dir(state_dir: &Path) -> PathBuf {
     ))
 }
 
-pub fn install(
+pub fn download(
     state_dir: &Path,
     pinned: &Pinned,
     fetch: &dyn Fn(&str) -> Result<Vec<u8>>,
@@ -208,7 +208,7 @@ mod tests {
             url: "https://example.invalid/pt.zip",
             sha256: &digest,
         };
-        let path = install(tmp.path(), &pinned, &|_| Ok(z.clone())).unwrap();
+        let path = download(tmp.path(), &pinned, &|_| Ok(z.clone())).unwrap();
         assert!(path.is_file());
         #[cfg(unix)]
         {
@@ -247,7 +247,7 @@ mod tests {
             url: "u",
             sha256: &digest,
         };
-        install(tmp.path(), &pinned, &|_| Ok(z.clone())).unwrap();
+        download(tmp.path(), &pinned, &|_| Ok(z.clone())).unwrap();
         assert!(rival.join("half").is_file());
         let left: Vec<String> = std::fs::read_dir(tmp.path())
             .unwrap()
@@ -274,7 +274,7 @@ mod tests {
             url: "u",
             sha256: &digest,
         };
-        let got = install(tmp.path(), &pinned, &|_| Ok(z.clone()));
+        let got = download(tmp.path(), &pinned, &|_| Ok(z.clone()));
         std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(got.unwrap(), dest.join(adb_file_name()));
         assert!(dest.join(adb_file_name()).is_file());
@@ -289,7 +289,7 @@ mod tests {
             sha256: "00",
         };
         assert!(matches!(
-            install(tmp.path(), &pinned, &|_| Ok(z.clone())),
+            download(tmp.path(), &pinned, &|_| Ok(z.clone())),
             Err(Error::Download(_))
         ));
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
@@ -301,7 +301,7 @@ mod tests {
         let name = format!("platform-tools/{}", adb_file_name());
         let z = zip_with(&[("../evil", b"x"), (&name, b"x")]);
         let digest = sha(&z);
-        install(
+        download(
             tmp.path(),
             &Pinned {
                 url: "u",
@@ -329,7 +329,7 @@ mod tests {
             url: "https://example.invalid/pt.zip",
             sha256: &digest,
         };
-        assert!(install(tmp.path(), &pinned, &|_| Ok(z.clone())).is_err());
+        assert!(download(tmp.path(), &pinned, &|_| Ok(z.clone())).is_err());
         assert_eq!(locate(None, None, None, tmp.path()).unwrap(), None);
     }
 

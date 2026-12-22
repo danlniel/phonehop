@@ -9,7 +9,7 @@ use crate::cli::Cli;
 use crate::password;
 
 pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32> {
-    let pw = password::optional(password_file)?;
+    let pw = password::from_file_or_env(password_file)?;
     let dir = BackupDir::open(backup, pw)?;
     let r = verify(&dir)?;
     if cli.json {

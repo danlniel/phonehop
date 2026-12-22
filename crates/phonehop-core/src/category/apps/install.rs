@@ -3,13 +3,13 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-use crate::counting_reader::Counting;
+use crate::counting_reader::CountingReader;
 use crate::device::cmd::Cmd;
 use crate::device::{CmdOutput, Device};
 use crate::format::AppRecord;
 use crate::format::part_reader::SeriesReader;
 use crate::journal::{Change, Journal, undo_now};
-use crate::model::event::InstallStep;
+use crate::model::event::StepProgress;
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +100,7 @@ fn write_and_commit(
     series: SeriesReader,
     rec: &AppRecord,
     notice_after: Duration,
-    step: &mut dyn FnMut(InstallStep),
+    step: &mut dyn FnMut(StepProgress),
 ) -> Result<()> {
     let mut written = 0usize;
     for part in series.parts() {
@@ -120,9 +120,9 @@ fn write_and_commit(
                 .arg("-");
             let mut sink = dev.write_stream(&cmd)?;
             let copied = std::io::copy(
-                &mut Counting {
+                &mut CountingReader {
                     inner: &mut e,
-                    progress: &mut |n| step(InstallStep::Bytes(n)),
+                    progress: &mut |n| step(StepProgress::Bytes(n)),
                 },
                 &mut *sink,
             );
@@ -150,7 +150,7 @@ fn write_and_commit(
     }
     let commit = Cmd::new("pm").args(["install-commit".to_string(), session.to_string()]);
     let out = run_noticing(dev, &commit, notice_after, || {
-        step(InstallStep::Waiting(format!(
+        step(StepProgress::Waiting(format!(
             "Waiting for the phone: {} is not installed yet; if the phone asks about it (Play Protect), answer there",
             rec.package
         )));
@@ -192,7 +192,7 @@ pub fn install(
     rec: &AppRecord,
     with_installer: bool,
     notice_after: Duration,
-    step: &mut dyn FnMut(InstallStep),
+    step: &mut dyn FnMut(StepProgress),
 ) -> Result<()> {
     close_earlier_sessions(dev, journal)?;
     series.verify()?;
@@ -251,7 +251,7 @@ mod tests {
             true,
             INSTALL_NOTICE_AFTER,
             &mut |s| {
-                if let InstallStep::Bytes(n) = s {
+                if let StepProgress::Bytes(n) = s {
                     sent += n;
                 }
             },

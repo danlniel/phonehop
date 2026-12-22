@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use crate::category::{app_data, apps, permissions};
 use crate::device::{Device, packages};
 use crate::engine::backup::BackupRun;
-use crate::engine::job_run::mb;
+use crate::engine::job_run::megabytes;
 use crate::format::{AppRecord, app_key};
 use crate::model::category::CategoryId;
 use crate::{Error, Result};
@@ -85,7 +85,7 @@ pub(crate) fn plan_backup(
     }
     let data_bytes = if with_data {
         let names: Vec<String> = list.iter().map(|a| a.package().to_string()).collect();
-        app_data::data_sizes(dev, &names)?
+        app_data::sizes(dev, &names)?
     } else {
         BTreeMap::new()
     };
@@ -129,12 +129,12 @@ pub(crate) fn backup_apps(backup: &mut BackupRun, plan: &AppBackupPlan) -> Vec<A
             let series = rec.apk_series();
             backup.run.started(&item, app.apk_bytes());
             match backup.write_series(&item, &series, CategoryId::Apps, app.apk_bytes(), |w, p| {
-                apps::backup_apks(dev, app, w, p)
+                apps::backup(dev, app, w, p)
             }) {
                 Ok(stats) => {
                     rec.apks = stats.names;
                     rec.apk_bytes = stats.bytes;
-                    let detail = format!("{} ({})", rec.version_name, mb(rec.apk_bytes));
+                    let detail = format!("{} ({})", rec.version_name, megabytes(rec.apk_bytes));
                     backup
                         .run
                         .done(&item, CategoryId::Apps, detail, stats.warnings);
@@ -162,11 +162,11 @@ pub(crate) fn backup_apps(backup: &mut BackupRun, plan: &AppBackupPlan) -> Vec<A
                 let series = rec.data_series();
                 backup.run.started(&item, est);
                 match backup.write_series(&item, &series, CategoryId::AppData, est, |w, p| {
-                    app_data::backup_data(dev, &pkg, w, p)
+                    app_data::backup(dev, &pkg, w, p)
                 }) {
                     Ok(stats) => {
                         rec.data_bytes = stats.bytes;
-                        let detail = format!("{} files, {}", stats.files, mb(stats.bytes));
+                        let detail = format!("{} files, {}", stats.files, megabytes(stats.bytes));
                         backup
                             .run
                             .done(&item, CategoryId::AppData, detail, stats.warnings);

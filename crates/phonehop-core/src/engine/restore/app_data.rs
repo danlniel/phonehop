@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::category::app_data;
-use crate::engine::job_run::{JobRun, mb};
+use crate::engine::job_run::{JobRun, megabytes};
 use crate::engine::{RestoreJob, RestorePlan};
 use crate::format::BackupDir;
 use crate::journal::Change;
@@ -67,12 +67,12 @@ pub(crate) fn restore_app_data(
         let parts = &plan.app_parts[&rec.data_series()];
         run.started(&item, rec.data_bytes);
         let result = run.with_retry(&item, rec.data_bytes, |p| {
-            app_data::restore_data(dev, &job.journal, &rec.package, dir.series(parts), p)
+            app_data::restore(dev, &job.journal, &rec.package, dir.series(parts), p)
         });
         match result {
             Ok(s) => {
                 warnings.extend(s.warnings);
-                let detail = format!("{} files, {}", s.files, mb(s.bytes));
+                let detail = format!("{} files, {}", s.files, megabytes(s.bytes));
                 run.done(&item, CategoryId::AppData, detail, warnings);
             }
             Err(e) => {

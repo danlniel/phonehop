@@ -15,7 +15,7 @@ pub(crate) fn restore_device_ids(
     dir: &BackupDir,
     job: &RestoreJob<'_>,
     plan: &RestorePlan,
-    not_updated: &BTreeSet<String>,
+    failed_installs: &BTreeSet<String>,
 ) {
     if plan.deviceid.is_empty() || run.stopped_before("deviceid", CategoryId::DeviceId) {
         return;
@@ -43,7 +43,7 @@ pub(crate) fn restore_device_ids(
         }
         // As for permissions: the app on the phone may be someone else's.
         ids.retain(|i| {
-            let keep = !not_updated.contains(&i.package);
+            let keep = !failed_installs.contains(&i.package);
             if !keep {
                 left_out.push(format!(
                     "{}: the backup's version of the app could not be installed",

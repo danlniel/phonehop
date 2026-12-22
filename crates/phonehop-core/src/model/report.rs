@@ -64,25 +64,27 @@ impl Report {
 /// text (0.1.0 and 0.2.0 wrote the same), so it must not change.
 pub(crate) const NOT_REACHED: &str = "the job stopped before this item";
 
-pub(crate) fn not_reached(item: &str, category: CategoryId) -> ItemReport {
-    ItemReport {
-        item: item.into(),
-        category,
-        outcome: Outcome::Skipped {
-            reason: NOT_REACHED.into(),
-        },
-        warnings: vec![],
+impl ItemReport {
+    pub fn not_reached(item: &str, category: CategoryId) -> Self {
+        ItemReport {
+            item: item.into(),
+            category,
+            outcome: Outcome::Skipped {
+                reason: NOT_REACHED.into(),
+            },
+            warnings: vec![],
+        }
     }
-}
 
-pub(crate) fn failed(item: &str, category: CategoryId, e: &Error) -> ItemReport {
-    ItemReport {
-        item: item.into(),
-        category,
-        outcome: Outcome::Failed {
-            error: e.to_string(),
-        },
-        warnings: vec![],
+    pub fn failed(item: &str, category: CategoryId, e: &Error) -> Self {
+        ItemReport {
+            item: item.into(),
+            category,
+            outcome: Outcome::Failed {
+                error: e.to_string(),
+            },
+            warnings: vec![],
+        }
     }
 }
 

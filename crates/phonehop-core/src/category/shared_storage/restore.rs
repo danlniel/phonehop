@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::category::phone_tar;
-use crate::counting_reader::Counting;
+use crate::counting_reader::CountingReader;
 use crate::device::cmd::Cmd;
 use crate::device::{Device, STORAGE_ROOT};
 use crate::format::part_reader::SeriesReader;
@@ -22,14 +22,14 @@ pub enum Conflict {
 #[derive(Debug, Clone, Copy)]
 pub struct RestoreRules<'a> {
     /// Files on the phone before the job (rel path → size, mtime).
-    pub existing: &'a HashMap<String, (u64, u64)>,
+    pub on_phone: &'a HashMap<String, (u64, u64)>,
     pub conflict: Conflict,
     /// Bytes the files may take on the phone, each rounded up to 4 KiB. Before a file would
     /// go past it, the stream ends at that file's boundary and nothing more is sent.
-    pub budget: u64,
+    pub space_left: u64,
     /// Lower-case paths an interrupted earlier restore of this backup was writing: they are
     /// phonehop's own, so a different version on the phone is replaced, not kept.
-    pub replace: &'a std::collections::HashSet<String>,
+    pub cut_short: &'a std::collections::HashSet<String>,
 }
 
 const BLOCK: u64 = 4096;
@@ -42,13 +42,13 @@ pub struct RestoreStats {
     pub conflicts: u64,
     pub restored: Vec<String>,
     pub warnings: Vec<String>,
-    /// Space the sent files take, counted against the budget.
-    pub charged: u64,
-    /// The budget ran out: `not_restored` files were not sent.
+    /// Space the sent files take, counted against `space_left`.
+    pub space_used: u64,
+    /// `space_left` ran out: `not_restored` files were not sent.
     pub full: bool,
     pub not_restored: u64,
     /// The file being sent when the stream broke: it may be cut short on the phone.
-    pub in_flight: Option<String>,
+    pub being_written: Option<String>,
 }
 
 /// The top-level folder a media series restores into: one plain name, never `Android`.
@@ -68,8 +68,8 @@ fn send_parts<W: std::io::Write>(
     log: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<()> {
     // Shared storage ignores case: Report.pdf on the phone is the same file as report.pdf.
-    let existing: HashMap<String, (u64, u64)> = rules
-        .existing
+    let on_phone: HashMap<String, (u64, u64)> = rules
+        .on_phone
         .iter()
         .map(|(k, v)| (k.to_lowercase(), *v))
         .collect();
@@ -80,7 +80,7 @@ fn send_parts<W: std::io::Write>(
         for entry in ar.entries()? {
             let mut e = entry?;
             let rel = safe_rel_path(&e.path()?.to_string_lossy())?;
-            // Only `existing` (the series' own folder) guards against overwriting, and
+            // Only `on_phone` (the series' own folder) guards against overwriting, and
             // Android/ is never restored: an entry anywhere else is refused.
             if rel != top && !rel.starts_with(&format!("{top}/")) {
                 return Err(Error::UnsafePath(rel));
@@ -103,12 +103,12 @@ fn send_parts<W: std::io::Write>(
             };
             if let EntryKind::File { size } = kind {
                 let lower = rel.to_lowercase();
-                if let Some(&(have_size, have_mtime)) = existing.get(&lower) {
+                if let Some(&(have_size, have_mtime)) = on_phone.get(&lower) {
                     if have_size == size && have_mtime == mtime {
                         stats.identical += 1;
                         continue;
                     }
-                    if rules.conflict == Conflict::KeepPhone && !rules.replace.contains(&lower) {
+                    if rules.conflict == Conflict::KeepPhone && !rules.cut_short.contains(&lower) {
                         stats.conflicts += 1;
                         // A file an interrupted restore cut short looks like this, too.
                         stats.warnings.push(format!(
@@ -118,12 +118,12 @@ fn send_parts<W: std::io::Write>(
                     }
                 }
                 let cost = size.div_ceil(BLOCK) * BLOCK;
-                if stats.full || stats.charged + cost > rules.budget {
+                if stats.full || stats.space_used + cost > rules.space_left {
                     stats.full = true;
                     stats.not_restored += 1;
                     continue;
                 }
-                stats.charged += cost;
+                stats.space_used += cost;
                 stats.files += 1;
                 stats.bytes += size;
                 stats.restored.push(rel.clone());
@@ -134,7 +134,7 @@ fn send_parts<W: std::io::Write>(
             let is_file = matches!(kind, EntryKind::File { .. });
             if is_file {
                 log(&rel)?;
-                stats.in_flight = Some(rel.clone());
+                stats.being_written = Some(rel.clone());
             }
             let meta = EntryMeta {
                 path: rel,
@@ -142,13 +142,13 @@ fn send_parts<W: std::io::Write>(
                 mode,
                 kind,
             };
-            let mut counted = Counting {
+            let mut counted = CountingReader {
                 inner: &mut e,
                 progress: &mut *progress,
             };
             append_entry(&mut b, &meta, &mut counted)?;
             if is_file {
-                stats.in_flight = None;
+                stats.being_written = None;
             }
         }
     }
@@ -158,7 +158,7 @@ fn send_parts<W: std::io::Write>(
 
 /// Streams one series into the phone's `tar -x`. `stats` is filled as it goes, so it also
 /// says what was sent when the series fails.
-pub fn restore_series(
+pub fn restore(
     dev: &dyn Device,
     series: SeriesReader,
     rules: &RestoreRules,
@@ -176,7 +176,7 @@ pub fn restore_series(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::category::shared_storage::existing_files;
+    use crate::category::shared_storage::list_files;
     use crate::category::shared_storage::tests::{R, backup_of, phone};
     use crate::fake_phone::FakeDevice;
     use crate::format::part_writer::PartSeriesWriter;
@@ -195,13 +195,13 @@ mod tests {
     ) -> Result<RestoreStats> {
         let none = std::collections::HashSet::new();
         let rules = RestoreRules {
-            existing,
+            on_phone: existing,
             conflict,
-            budget: u64::MAX,
-            replace: &none,
+            space_left: u64::MAX,
+            cut_short: &none,
         };
         let mut s = RestoreStats::default();
-        restore_series(
+        super::restore(
             dev,
             SeriesReader::new(root, parts, pw),
             &rules,
@@ -253,18 +253,18 @@ mod tests {
         let parts = backup_of(&src, tmp.path(), "DCIM");
         let target = FakeDevice::android(34);
         target.put_file(&format!("{R}/DCIM/Camera/a.jpg"), b"jp", 1_900_000_000);
-        let existing = existing_files(&target, &["DCIM".into()]).unwrap();
+        let existing = list_files(&target, &["DCIM".into()]).unwrap();
         let replace: std::collections::HashSet<String> =
             ["dcim/camera/a.jpg".to_string()].into_iter().collect();
         let rules = RestoreRules {
-            existing: &existing,
+            on_phone: &existing,
             conflict: Conflict::KeepPhone,
-            budget: u64::MAX,
-            replace: &replace,
+            space_left: u64::MAX,
+            cut_short: &replace,
         };
         let mut s = RestoreStats::default();
         let mut logged = Vec::new();
-        restore_series(
+        super::restore(
             &target,
             SeriesReader::new(tmp.path(), &parts, None),
             &rules,
@@ -289,7 +289,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let parts = backup_of(&phone(), tmp.path(), "DCIM");
         let target = FakeDevice::android(34);
-        let existing = existing_files(&target, &["DCIM".into()]).unwrap();
+        let existing = list_files(&target, &["DCIM".into()]).unwrap();
         assert!(existing.is_empty());
         let s = restore(
             &target,
@@ -324,7 +324,7 @@ mod tests {
         let parts = w.finish().unwrap();
         let target = FakeDevice::android(34);
         target.put_file(&format!("{R}/DCIM/a.jpg"), b"mine", 1);
-        let existing = existing_files(&target, &["DCIM".into()]).unwrap();
+        let existing = list_files(&target, &["DCIM".into()]).unwrap();
         let s = restore(
             &target,
             tmp.path(),
@@ -350,7 +350,7 @@ mod tests {
         ] {
             let dir = tmp.path().join(path.replace('/', "_"));
             let parts = crafted_part(&dir, series, path);
-            let existing = existing_files(&target, &["DCIM".into()]).unwrap();
+            let existing = list_files(&target, &["DCIM".into()]).unwrap();
             let r = restore(&target, &dir, &parts, None, &existing, Conflict::KeepPhone);
             assert!(
                 matches!(r, Err(Error::UnsafePath(_))),
@@ -374,7 +374,7 @@ mod tests {
         let parts = backup_of(&src, tmp.path(), "Download");
         let target = FakeDevice::android(34);
         target.put_file(&format!("{R}/Download/Report.pdf"), b"phone-own", 9);
-        let existing = existing_files(&target, &["Download".into()]).unwrap();
+        let existing = list_files(&target, &["Download".into()]).unwrap();
         let s = restore(
             &target,
             tmp.path(),
@@ -399,7 +399,7 @@ mod tests {
         let target = FakeDevice::android(34);
         target.put_file(&format!("{R}/DCIM/Camera/same.jpg"), b"same", 5);
         target.put_file(&format!("{R}/DCIM/Camera/diff.jpg"), b"phone-own", 9);
-        let existing = existing_files(&target, &["DCIM".into(), "Missing".into()]).unwrap();
+        let existing = list_files(&target, &["DCIM".into(), "Missing".into()]).unwrap();
         assert_eq!(existing.get("DCIM/Camera/same.jpg"), Some(&(4, 5)));
 
         let s = restore(

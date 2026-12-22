@@ -48,9 +48,9 @@ impl<F: FnMut(&Event)> EventSink for F {
     }
 }
 
-/// What an install tells its caller while it runs.
+/// What a step tells the running job.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InstallStep {
+pub enum StepProgress {
     /// So many more bytes were sent.
     Bytes(u64),
     /// The phone has everything and is taking its time; the text says what to do.

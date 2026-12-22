@@ -33,7 +33,7 @@ pub enum Security {
 
 impl Security {
     /// The type argument of `cmd wifi add-network`.
-    pub fn arg(self) -> &'static str {
+    pub fn add_network_arg(self) -> &'static str {
         match self {
             Security::Open => "open",
             Security::Owe => "owe",
@@ -43,7 +43,7 @@ impl Security {
     }
 
     /// The type column of `cmd wifi list-networks`.
-    pub fn listed(self) -> &'static str {
+    pub fn list_networks_label(self) -> &'static str {
         match self {
             Security::Open => "open",
             Security::Owe => "owe",
@@ -172,7 +172,7 @@ pub fn restore_script(networks: &[Network]) -> String {
         let mut cmd = Cmd::new("cmd")
             .args(["wifi", "add-network"])
             .arg(n.ssid.as_str())
-            .arg(n.security.arg());
+            .arg(n.security.add_network_arg());
         if let Some(p) = &n.passphrase {
             cmd = cmd.arg(p.as_str());
         }
@@ -254,7 +254,7 @@ pub fn parse_restore_output(out: &str, networks: &[Network]) -> WifiRestoreStats
             (Some(Ok(())), Some(rows))
                 if rows
                     .iter()
-                    .any(|(s, t)| s == n.ssid.trim() && t == n.security.listed()) =>
+                    .any(|(s, t)| s == n.ssid.trim() && t == n.security.list_networks_label()) =>
             {
                 st.added += 1;
                 continue;

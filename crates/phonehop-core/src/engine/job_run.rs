@@ -5,9 +5,9 @@ use std::time::Duration;
 use crate::device::Device;
 use crate::journal::{self, Journal};
 use crate::model::category::CategoryId;
-use crate::model::event::{Event, EventSink, InstallStep};
+use crate::model::event::{Event, EventSink, StepProgress};
 use crate::model::phone::DeviceInfo;
-use crate::model::report::{ItemReport, Outcome, Report, failed, not_reached};
+use crate::model::report::{ItemReport, Outcome, Report};
 use crate::time::{now_secs, utc_iso};
 use crate::{Error, Result};
 
@@ -15,14 +15,7 @@ use crate::{Error, Result};
 /// per read (`--json` prints every event).
 const PROGRESS_STEP: u64 = 1024 * 1024;
 
-fn is_fatal(e: &Error) -> bool {
-    matches!(
-        e,
-        Error::WrongPassword | Error::NoSpace { .. } | Error::DeviceGone(_)
-    ) || matches!(e, Error::Io(io) if io.kind() == std::io::ErrorKind::StorageFull)
-}
-
-pub(crate) fn mb(bytes: u64) -> String {
+pub(crate) fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_048_576.0)
 }
 
@@ -138,12 +131,12 @@ impl<'a, 's> JobRun<'a, 's> {
         e: &Error,
         warnings: Vec<String>,
     ) {
-        if is_fatal(e) {
+        if e.ends_job() {
             self.stopped = Some(e.to_string());
         }
         self.finish(ItemReport {
             warnings,
-            ..failed(item, category, e)
+            ..ItemReport::failed(item, category, e)
         });
     }
 
@@ -161,7 +154,7 @@ impl<'a, 's> JobRun<'a, 's> {
         if self.stopped.is_none() {
             return false;
         }
-        self.finish(not_reached(item, category));
+        self.finish(ItemReport::not_reached(item, category));
         true
     }
 
@@ -171,7 +164,7 @@ impl<'a, 's> JobRun<'a, 's> {
         if self.stopped.is_none() {
             return false;
         }
-        self.items.push(not_reached(item, category));
+        self.items.push(ItemReport::not_reached(item, category));
         true
     }
 
@@ -183,7 +176,7 @@ impl<'a, 's> JobRun<'a, 's> {
         mut body: impl FnMut(&mut dyn FnMut(u64)) -> Result<T>,
     ) -> Result<T> {
         self.with_retry_steps(item, bytes_total, |step| {
-            body(&mut |n| step(InstallStep::Bytes(n)))
+            body(&mut |n| step(StepProgress::Bytes(n)))
         })
     }
 
@@ -192,7 +185,7 @@ impl<'a, 's> JobRun<'a, 's> {
         &mut self,
         item: &str,
         bytes_total: u64,
-        mut body: impl FnMut(&mut dyn FnMut(InstallStep)) -> Result<T>,
+        mut body: impl FnMut(&mut dyn FnMut(StepProgress)) -> Result<T>,
     ) -> Result<T> {
         let mut retried = false;
         let mut said_waiting = false;
@@ -202,8 +195,8 @@ impl<'a, 's> JobRun<'a, 's> {
                 let sink = &mut *self.sink;
                 body(&mut |step| {
                     let n = match step {
-                        InstallStep::Bytes(n) => n,
-                        InstallStep::Waiting(reason) => {
+                        StepProgress::Bytes(n) => n,
+                        StepProgress::Waiting(reason) => {
                             if !std::mem::replace(&mut said_waiting, true) {
                                 sink.emit(&Event::Waiting { reason });
                             }

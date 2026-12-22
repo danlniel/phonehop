@@ -562,7 +562,7 @@ pub(super) fn run(dev: &FakeDevice, _cmd: &Cmd, a: &[&str]) -> Option<CmdOutput>
             action @ ..,
             "{}",
             "+",
-        ] => outside_keep(dev, dir, action),
+        ] => find_replaceable(dev, dir, action),
         ["chown", owner, path] => match (parse_owner(owner), dev.exists(path)) {
             (Some(o), true) => {
                 dev.state
@@ -606,8 +606,8 @@ fn parse_owner(owner: &str) -> Option<(u32, u32)> {
 }
 
 /// `find <dir> -mindepth 1 -maxdepth 1 ! -name cache ! -name code_cache ! -name lib -exec
-/// <action> {} +`: the children of `dir` outside KEEP, each with everything below it.
-fn outside_keep(dev: &FakeDevice, dir: &str, action: &[&str]) -> CmdOutput {
+/// <action> {} +`: the children of `dir` outside NEVER_TOUCHED, each with everything below it.
+fn find_replaceable(dev: &FakeDevice, dir: &str, action: &[&str]) -> CmdOutput {
     if !dev.exists(dir) {
         return FakeDevice::out(1, "", &format!("find: {dir}: No such file or directory"));
     }

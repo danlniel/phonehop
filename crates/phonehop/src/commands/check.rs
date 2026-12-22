@@ -8,7 +8,7 @@ use phonehop_core::model::capability::{Availability, CategoryState, Reason, back
 use phonehop_core::model::category::CategoryId;
 
 use crate::cli::Cli;
-use crate::connect::{finish_phone, open_phone};
+use crate::connect::{open_phone, save_fake_phone};
 use crate::render::{AppRow, app_table, category_lines, human_bytes};
 
 /// The "needs a rooted phone" hint only helps when some row is locked for that reason.
@@ -38,7 +38,7 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
             .iter()
             .any(|s| s.category == c && s.availability.is_available())
     };
-    let tops = shared_storage::scan(dev)?;
+    let tops = shared_storage::list_top_folders(dev)?;
     let app_list = if ready(CategoryId::Apps)
         || ready(CategoryId::Permissions)
         || ready(CategoryId::AppData)
@@ -49,7 +49,7 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
     };
     let data: BTreeMap<String, u64> = if ready(CategoryId::AppData) {
         let names: Vec<String> = app_list.iter().map(|a| a.package().to_string()).collect();
-        app_data::data_sizes(dev, &names)?
+        app_data::sizes(dev, &names)?
     } else {
         BTreeMap::new()
     };
@@ -164,7 +164,7 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
             );
         }
     }
-    finish_phone(&phone)?;
+    save_fake_phone(&phone)?;
     Ok(0)
 }
 

@@ -2,7 +2,7 @@
 
 use std::io::Read;
 
-use crate::counting_reader::Counting;
+use crate::counting_reader::CountingReader;
 use crate::device::cmd::Cmd;
 use crate::device::{CmdOutput, Device, SinkStream};
 use crate::format::part_writer::PartSeriesWriter;
@@ -55,7 +55,7 @@ pub fn copy(
 ) -> Result<(CmdOutput, u64)> {
     let mut stream = dev.read_stream(cmd)?;
     let mut received = 0;
-    let mut counted = Counting {
+    let mut counted = CountingReader {
         inner: &mut *stream,
         progress: &mut |n| received += n,
     };
@@ -65,7 +65,7 @@ pub fn copy(
             let Some(meta) = accept(&entry)? else {
                 continue;
             };
-            let mut data = Counting {
+            let mut data = CountingReader {
                 inner: &mut entry,
                 progress: &mut *progress,
             };

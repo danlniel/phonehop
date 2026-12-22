@@ -19,7 +19,7 @@ pub struct ApkStats {
 }
 
 /// One `tar -c` of the app's APK folder, re-packed into the `apps/<key>/apk` series.
-pub fn backup_apks(
+pub fn backup(
     dev: &dyn Device,
     app: &PhoneApp,
     writer: &mut PartSeriesWriter,

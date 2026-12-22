@@ -129,10 +129,10 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     // Apps first: permissions and app data need them, and their size decides how much room
     // photos and files have. Device IDs last: they restart the Android framework (spec §8.2).
     // An older app that stays on the phone because its update failed may be someone else's.
-    let mut not_updated: BTreeSet<String> = BTreeSet::new();
+    let mut failed_installs: BTreeSet<String> = BTreeSet::new();
     if let Some(mut installed) = apps::installed_apps(&mut run, &plan) {
-        not_updated = apps::restore_apps(&mut run, &dir, &job, &plan, &mut installed);
-        permissions::restore_permissions(&mut run, &plan, &installed, &not_updated);
+        failed_installs = apps::restore_apps(&mut run, &dir, &job, &plan, &mut installed);
+        permissions::restore_permissions(&mut run, &plan, &installed, &failed_installs);
         app_data::restore_app_data(&mut run, &dir, &job, &plan, &installed);
     }
     if !folders.is_empty() {
@@ -140,7 +140,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         folders.restore(&mut run, &dir, &job, plan.installs() > 0, backup_id)?;
     }
     wifi::restore_wifi(&mut run, &dir, &plan);
-    device_id::restore_device_ids(&mut run, &dir, &job, &plan, &not_updated);
+    device_id::restore_device_ids(&mut run, &dir, &job, &plan, &failed_installs);
 
     let report = run.into_report();
     sink.emit(&Event::Finished {

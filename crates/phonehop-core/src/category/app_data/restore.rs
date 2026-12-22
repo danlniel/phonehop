@@ -3,9 +3,11 @@
 use std::collections::BTreeSet;
 use std::io::Write;
 
-use crate::category::app_data::{DataStats, KEEP, Location, force_stop, need_root, outside_keep};
+use crate::category::app_data::{
+    DataFolder, DataStats, NEVER_TOUCHED, find_replaceable, force_stop, need_root,
+};
 use crate::category::phone_tar;
-use crate::counting_reader::Counting;
+use crate::counting_reader::CountingReader;
 use crate::device::parse::parse_du_k;
 use crate::device::root_shell::{root_cmd, run_ok};
 use crate::device::storage::{RESTORE_RESERVE_BYTES, free_space_if_told};
@@ -32,9 +34,9 @@ fn owner_of(dev: &dyn Device, path: &str) -> Result<Option<(u32, u32)>> {
 }
 
 /// Takes a stream's place in a `tar::Builder` once the stream itself is finished.
-struct Closed;
+struct ClosedStream;
 
-impl Write for Closed {
+impl Write for ClosedStream {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         Ok(b.len())
     }
@@ -43,14 +45,14 @@ impl Write for Closed {
     }
 }
 
-impl SinkStream for Closed {
+impl SinkStream for ClosedStream {
     fn finish(self: Box<Self>) -> Result<CmdOutput> {
         Err(Error::Format("the stream is closed".into()))
     }
 }
 
-struct Target {
-    loc: Location,
+struct OpenFolder {
+    loc: DataFolder,
     folder: String,
     owner: String,
     tar: tar::Builder<Box<dyn SinkStream>>,
@@ -58,7 +60,7 @@ struct Target {
     links: BTreeSet<String>,
 }
 
-impl Target {
+impl OpenFolder {
     /// `rel` is one of the links sent before, or lies below one.
     fn through_link(&self, rel: &str) -> bool {
         let mut p = rel;
@@ -76,12 +78,17 @@ impl Target {
     /// Ends the stream, also after an entry could not be sent.
     fn close(&mut self, sent: Result<()>) -> Result<()> {
         let sent = sent.and_then(|()| Ok(self.tar.finish()?));
-        let sink = std::mem::replace(self.tar.get_mut(), Box::new(Closed));
+        let sink = std::mem::replace(self.tar.get_mut(), Box::new(ClosedStream));
         phone_tar::end_extract(sent, sink, format!("tar -x -f - -C {}", self.folder))
     }
 }
 
-fn start_location(dev: &dyn Device, pkg: &str, app_uid: u32, loc: Location) -> Result<Target> {
+fn start_location(
+    dev: &dyn Device,
+    pkg: &str,
+    app_uid: u32,
+    loc: DataFolder,
+) -> Result<OpenFolder> {
     let folder = loc.folder(pkg, dev.info().sdk);
     if let Some(view) = loc.view(pkg) {
         run_ok(dev, &root_cmd("mkdir", &["-p", &view]))?;
@@ -99,12 +106,12 @@ fn start_location(dev: &dyn Device, pkg: &str, app_uid: u32, loc: Location) -> R
     };
     run_ok(
         dev,
-        &outside_keep(&folder)
+        &find_replaceable(&folder)
             .args(["-exec", "rm", "-rf", "{}", "+"])
             .root(),
     )?;
     let sink = dev.write_stream(&root_cmd("tar", &["-x", "-f", "-", "-C", &folder]))?;
-    Ok(Target {
+    Ok(OpenFolder {
         loc,
         folder,
         owner,
@@ -113,13 +120,13 @@ fn start_location(dev: &dyn Device, pkg: &str, app_uid: u32, loc: Location) -> R
     })
 }
 
-fn finish_location(dev: &dyn Device, mut t: Target) -> Result<()> {
+fn finish_location(dev: &dyn Device, mut t: OpenFolder) -> Result<()> {
     t.close(Ok(()))?;
-    let Target { folder, owner, .. } = t;
+    let OpenFolder { folder, owner, .. } = t;
     run_ok(dev, &root_cmd("chown", &[&owner, &folder]))?;
     run_ok(
         dev,
-        &outside_keep(&folder)
+        &find_replaceable(&folder)
             .args(["-exec", "chown", "-R", owner.as_str(), "{}", "+"])
             .root(),
     )?;
@@ -138,7 +145,7 @@ fn restore_locations(
 ) -> Result<DataStats> {
     force_stop(dev, pkg)?;
     let mut stats = DataStats::default();
-    let mut open: Option<Target> = None;
+    let mut open: Option<OpenFolder> = None;
     let sent = send_entries(dev, pkg, app_uid, series, &mut open, &mut stats, progress);
     match (sent, open.take()) {
         (Ok(()), Some(t)) => finish_location(dev, t)?,
@@ -156,11 +163,11 @@ fn send_entries(
     pkg: &str,
     app_uid: u32,
     series: SeriesReader,
-    open: &mut Option<Target>,
+    open: &mut Option<OpenFolder>,
     stats: &mut DataStats,
     progress: &mut dyn FnMut(u64),
 ) -> Result<()> {
-    let mut done: Vec<Location> = Vec::new();
+    let mut done: Vec<DataFolder> = Vec::new();
     for part in series.parts() {
         let mut ar = series.open(part)?;
         for entry in ar.entries()? {
@@ -170,10 +177,10 @@ fn send_entries(
                 .split_once('/')
                 .ok_or_else(|| Error::UnsafePath(full.clone()))?;
             let loc =
-                Location::from_prefix(prefix).ok_or_else(|| Error::UnsafePath(full.clone()))?;
+                DataFolder::from_prefix(prefix).ok_or_else(|| Error::UnsafePath(full.clone()))?;
             // Kept on the phone, and `lib` is a link out of the app's folder. No backup of
             // ours holds them.
-            if KEEP.contains(&rel.split('/').next().unwrap_or(rel)) {
+            if NEVER_TOUCHED.contains(&rel.split('/').next().unwrap_or(rel)) {
                 stats
                     .warnings
                     .push(format!("skipped {full}: not part of a backup"));
@@ -204,7 +211,7 @@ fn send_entries(
             if matches!(kind, EntryKind::Symlink { .. }) {
                 // Shared storage holds none, and it folds names (case, accents) in ways
                 // `through_link` could not follow.
-                if matches!(loc, Location::Ext | Location::Obb) {
+                if matches!(loc, DataFolder::Ext | DataFolder::Obb) {
                     stats
                         .warnings
                         .push(format!("skipped {full}: shared storage holds no links"));
@@ -222,7 +229,7 @@ fn send_entries(
             append_entry(
                 &mut t.tar,
                 &meta,
-                &mut Counting {
+                &mut CountingReader {
                     inner: &mut e,
                     progress: &mut *progress,
                 },
@@ -239,7 +246,7 @@ fn send_entries(
 const BLOCK: u64 = 4096;
 
 /// Space the backup's entries take on the phone (whole blocks) and the locations they are in.
-fn wanted_space(series: SeriesReader) -> Result<(u64, Vec<Location>)> {
+fn wanted_space(series: SeriesReader) -> Result<(u64, Vec<DataFolder>)> {
     let (mut bytes, mut locations) = (0u64, Vec::new());
     for part in series.parts() {
         for entry in series.open(part)?.entries()? {
@@ -249,7 +256,7 @@ fn wanted_space(series: SeriesReader) -> Result<(u64, Vec<Location>)> {
             let prefix = path.components().next().map(|c| c.as_os_str());
             if let Some(l) = prefix
                 .and_then(|p| p.to_str())
-                .and_then(Location::from_prefix)
+                .and_then(DataFolder::from_prefix)
                 .filter(|l| !locations.contains(l))
             {
                 locations.push(l);
@@ -276,7 +283,7 @@ fn check_space(dev: &dyn Device, pkg: &str, series: SeriesReader) -> Result<()> 
     let (needed, locations) = wanted_space(series)?;
     let mut freed = 0u64;
     for loc in locations {
-        let du = outside_keep(&loc.folder(pkg, dev.info().sdk))
+        let du = find_replaceable(&loc.folder(pkg, dev.info().sdk))
             .args(["-exec", "du", "-s", "-k", "{}", "+"])
             .root();
         for (_, kb) in parse_du_k(&dev.run(&du)?.text()) {
@@ -299,7 +306,7 @@ fn check_space(dev: &dyn Device, pkg: &str, series: SeriesReader) -> Result<()> 
 /// Replaces the app's data with the backup's (spec §8.6). Nothing is changed unless the
 /// phone has root and the app is installed. Journaled; the entry is cleared only when
 /// every location is done, so a half-replaced app is reported by the next run.
-pub fn restore_data(
+pub fn restore(
     dev: &dyn Device,
     journal: &Journal,
     pkg: &str,
@@ -308,7 +315,7 @@ pub fn restore_data(
 ) -> Result<DataStats> {
     need_root(dev)?;
     series.verify()?;
-    let Some((app_uid, _)) = owner_of(dev, &Location::Ce.folder(pkg, dev.info().sdk))? else {
+    let Some((app_uid, _)) = owner_of(dev, &DataFolder::Ce.folder(pkg, dev.info().sdk))? else {
         return Err(Error::Phone(format!(
             "{pkg} is not installed on this phone, so its data was not restored"
         )));
@@ -345,7 +352,7 @@ pub fn restore_data(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::category::app_data::backup::backup_data;
+    use crate::category::app_data::backup::backup;
     use crate::category::app_data::tests::{P, backed_up, backup_of, names, rooted, seed, writer};
     use crate::device::cmd::Cmd;
     use crate::fake_phone::{FakeApp, FakeDevice};
@@ -360,7 +367,7 @@ mod tests {
         parts: &[PartInfo],
     ) -> Result<DataStats> {
         let series = SeriesReader::new(root, parts, None);
-        restore_data(target, journal, P, series, &mut |_| {})
+        restore(target, journal, P, series, &mut |_| {})
     }
 
     /// Parts as a hand-made backup could hold them: any path, any link.
@@ -501,7 +508,7 @@ mod tests {
         assert!(err.contains("root"), "{err}");
         assert!(journal.pending(&target.info().serial).unwrap().is_empty());
         let mut w = writer(&tmp.path().join("x"), "apps/x.y/data");
-        assert!(backup_data(&target, P, &mut w, &mut |_| {}).is_err());
+        assert!(backup(&target, P, &mut w, &mut |_| {}).is_err());
         w.abort();
         assert!(target.log().is_empty(), "{:?}", target.log());
     }

@@ -2,7 +2,7 @@
 
 use crate::Result;
 use crate::category::phone_tar;
-use crate::category::shared_storage::TopEntry;
+use crate::category::shared_storage::TopFolder;
 use crate::category::shared_storage::exclude::{PhoneSkips, is_excluded};
 use crate::device::cmd::Cmd;
 use crate::device::{CmdOutput, Device, STORAGE_ROOT};
@@ -11,7 +11,7 @@ use crate::format::safe_path::safe_rel_path;
 use crate::format::tar_entry::EntryMeta;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct SeriesStats {
+pub struct BackupStats {
     pub files: u64,
     pub bytes: u64,
     /// Files left out by the exclude rules, on the phone or here.
@@ -19,14 +19,14 @@ pub struct SeriesStats {
     pub warnings: Vec<String>,
 }
 
-pub fn backup_series(
+pub fn backup(
     dev: &dyn Device,
-    top: &TopEntry,
+    top: &TopFolder,
     writer: &mut PartSeriesWriter,
     excludes: &[String],
     skips: &PhoneSkips,
     progress: &mut dyn FnMut(u64),
-) -> Result<SeriesStats> {
+) -> Result<BackupStats> {
     let (mut stats, mut out, received) =
         stream_top(dev, top, writer, excludes, &skips.patterns, progress)?;
     if out.code != 0 && received == 0 && !skips.patterns.is_empty() {
@@ -50,19 +50,19 @@ pub fn backup_series(
 /// the phone sent.
 fn stream_top(
     dev: &dyn Device,
-    top: &TopEntry,
+    top: &TopFolder,
     writer: &mut PartSeriesWriter,
     excludes: &[String],
     patterns: &[String],
     progress: &mut dyn FnMut(u64),
-) -> Result<(SeriesStats, CmdOutput, u64)> {
+) -> Result<(BackupStats, CmdOutput, u64)> {
     // `./` keeps a folder named like `-x` from being read as a tar option.
     let operand = format!("./{}", top.name);
     let cmd = Cmd::new("tar")
         .args(["-c", "-f", "-", "-C", STORAGE_ROOT])
         .args(patterns.iter().flat_map(|p| ["--exclude", p.as_str()]))
         .arg(operand);
-    let mut stats = SeriesStats::default();
+    let mut stats = BackupStats::default();
     let (out, received) = phone_tar::copy(dev, &cmd, writer, progress, |entry| {
         let raw = entry.path()?.to_string_lossy().to_string();
         let Ok(rel) = safe_rel_path(&raw) else {
@@ -109,7 +109,7 @@ mod tests {
     fn backs_up_a_folder_skipping_excluded_entries() {
         let tmp = tempfile::tempdir().unwrap();
         let dev = phone();
-        let top = TopEntry {
+        let top = TopFolder {
             name: "DCIM".into(),
             category: CategoryId::Photos,
             bytes: 0,
@@ -117,7 +117,7 @@ mod tests {
         let spec = part_spec(tmp.path(), "media/DCIM", CategoryId::Photos);
         let mut w = PartSeriesWriter::new(spec);
         let mut seen = 0u64;
-        let stats = backup_series(&dev, &top, &mut w, &[], &PhoneSkips::default(), &mut |n| {
+        let stats = backup(&dev, &top, &mut w, &[], &PhoneSkips::default(), &mut |n| {
             seen += n
         })
         .unwrap();
@@ -205,13 +205,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dev = phone();
         let spec = |s: &str| part_spec(tmp.path(), s, CategoryId::Files);
-        let gone = TopEntry {
+        let gone = TopFolder {
             name: "Nope".into(),
             category: CategoryId::Files,
             bytes: 0,
         };
         let mut w = PartSeriesWriter::new(spec("media/Nope"));
-        let stats = backup_series(
+        let stats = backup(
             &dev,
             &gone,
             &mut w,
@@ -225,14 +225,14 @@ mod tests {
         w.abort();
 
         dev.disconnect_next(1);
-        let top = TopEntry {
+        let top = TopFolder {
             name: "Download".into(),
             category: CategoryId::Files,
             bytes: 0,
         };
         let mut w = PartSeriesWriter::new(spec("media/Download"));
         assert!(matches!(
-            backup_series(&dev, &top, &mut w, &[], &PhoneSkips::default(), &mut |_| {}),
+            backup(&dev, &top, &mut w, &[], &PhoneSkips::default(), &mut |_| {}),
             Err(Error::DeviceGone(_))
         ));
         w.abort();

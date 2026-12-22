@@ -1,14 +1,14 @@
 //! Backs up photos and files, one top-level folder at a time (spec §8.1).
 
 use crate::Result;
-use crate::category::shared_storage::{self, PhoneSkips, TopEntry};
+use crate::category::shared_storage::{self, PhoneSkips, TopFolder};
 use crate::device::Device;
 use crate::engine::backup::BackupRun;
-use crate::engine::job_run::mb;
+use crate::engine::job_run::megabytes;
 use crate::model::category::CategoryId;
 use crate::model::report::{ItemReport, Outcome};
 
-pub(super) fn item_name(top: &TopEntry) -> String {
+pub(super) fn item_name(top: &TopFolder) -> String {
     format!("{}:{}", top.category.id(), top.name)
 }
 
@@ -19,13 +19,13 @@ pub(super) fn plan_folders(
     selected: &[CategoryId],
     excludes: &[String],
     left_out: &mut Vec<ItemReport>,
-) -> Result<Vec<(TopEntry, PhoneSkips)>> {
+) -> Result<Vec<(TopFolder, PhoneSkips)>> {
     let wants_media = selected
         .iter()
         .any(|c| matches!(c, CategoryId::Photos | CategoryId::Files));
-    let mut folders: Vec<(TopEntry, PhoneSkips)> = Vec::new();
+    let mut folders: Vec<(TopFolder, PhoneSkips)> = Vec::new();
     if wants_media {
-        for mut top in shared_storage::scan(dev)? {
+        for mut top in shared_storage::list_top_folders(dev)? {
             if !selected.contains(&top.category) {
                 continue;
             }
@@ -48,7 +48,7 @@ pub(super) fn plan_folders(
     Ok(folders)
 }
 
-pub(super) fn backup_folders(backup: &mut BackupRun, folders: &[(TopEntry, PhoneSkips)]) {
+pub(super) fn backup_folders(backup: &mut BackupRun, folders: &[(TopFolder, PhoneSkips)]) {
     let dev = backup.run.dev;
     let excludes = &backup.job.excludes;
     for (top, skips) in folders {
@@ -59,11 +59,11 @@ pub(super) fn backup_folders(backup: &mut BackupRun, folders: &[(TopEntry, Phone
         backup.run.started(&item, top.bytes);
         let series = format!("media/{}", top.name);
         let written = backup.write_series(&item, &series, top.category, top.bytes, |w, p| {
-            shared_storage::backup_series(dev, top, w, excludes, skips, p)
+            shared_storage::backup(dev, top, w, excludes, skips, p)
         });
         match written {
             Ok(stats) => {
-                let mut detail = format!("{} files, {}", stats.files, mb(stats.bytes));
+                let mut detail = format!("{} files, {}", stats.files, megabytes(stats.bytes));
                 if stats.excluded > 0 {
                     detail.push_str(&format!(", {} skipped by exclude rules", stats.excluded));
                 }

@@ -1,7 +1,7 @@
 //! Copies an app's data folders into the backup.
 
 use crate::Result;
-use crate::category::app_data::{DataStats, KEEP, Location, force_stop, need_root};
+use crate::category::app_data::{DataFolder, DataStats, NEVER_TOUCHED, force_stop, need_root};
 use crate::category::phone_tar;
 use crate::device::Device;
 use crate::device::cmd::Cmd;
@@ -12,7 +12,7 @@ use crate::format::safe_path::safe_rel_path;
 use crate::format::tar_entry::EntryMeta;
 
 /// The app is force-stopped, then each existing location is read with one root `tar -c`.
-pub fn backup_data(
+pub fn backup(
     dev: &dyn Device,
     pkg: &str,
     writer: &mut PartSeriesWriter,
@@ -22,7 +22,7 @@ pub fn backup_data(
     force_stop(dev, pkg)?;
     let sdk = dev.info().sdk;
     let mut stats = DataStats::default();
-    for loc in Location::ALL {
+    for loc in DataFolder::ALL {
         let folder = loc.folder(pkg, sdk);
         let ls = dev.run(&root_cmd("ls", &["-1a", &folder]))?;
         if ls.code != 0 {
@@ -30,7 +30,7 @@ pub fn backup_data(
         }
         let names: Vec<String> = parse_ls(&ls.text())
             .into_iter()
-            .filter(|n| !KEEP.contains(&n.as_str()))
+            .filter(|n| !NEVER_TOUCHED.contains(&n.as_str()))
             .map(|n| format!("./{n}"))
             .collect();
         if names.is_empty() {

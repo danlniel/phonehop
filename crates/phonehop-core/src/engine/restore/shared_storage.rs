@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::category::shared_storage::{self, RestoreRules, RestoreStats};
 use crate::device::Device;
 use crate::device::storage::{free_space, free_space_if_told};
-use crate::engine::job_run::{JobRun, mb};
+use crate::engine::job_run::{JobRun, megabytes};
 use crate::engine::{RestoreJob, RestorePlan};
 use crate::format::{BackupDir, PartInfo};
 use crate::journal::{self, Change, Journal, RestoreLog};
@@ -24,7 +24,7 @@ fn count_files(n: u64) -> String {
 
 /// One warning per file a broken stream may have left cut short on the phone. Pipe and adb
 /// buffers mean the cut can also be in a file written just before.
-fn cut_short(files: &BTreeSet<String>) -> impl Iterator<Item = String> + '_ {
+fn cut_short_warnings(files: &BTreeSet<String>) -> impl Iterator<Item = String> + '_ {
     files.iter().map(|p| {
         format!(
             "{p} may be cut short on the phone (so may a file written just before it): delete it there and run the restore again"
@@ -38,36 +38,36 @@ pub(super) struct Folders {
     items: Vec<(String, Vec<PartInfo>)>,
     /// Identical files are skipped, others are kept or replaced. Also for a retry: a file a
     /// broken stream left half-written is ours to replace, not the phone's own version.
-    existing: HashMap<String, (u64, u64)>,
+    on_phone: HashMap<String, (u64, u64)>,
     free: u64,
 }
 
 impl Folders {
     /// Looks at the phone, and refuses when the backup cannot fit.
     pub fn check(dev: &dyn Device, plan: &RestorePlan, space_reserve: u64) -> Result<Folders> {
-        let tops: Vec<String> = plan
+        let names: Vec<String> = plan
             .media
             .iter()
             .map(|(s, _)| s.strip_prefix("media/").unwrap_or(s).to_string())
             .collect();
-        let existing = if tops.is_empty() {
+        let on_phone = if names.is_empty() {
             HashMap::new()
         } else {
-            shared_storage::existing_files(dev, &tops)?
+            shared_storage::list_files(dev, &names)?
         };
-        let items = plan.media.iter().zip(&tops).map(|((_, parts), top)| {
-            let item = format!("{}:{top}", parts[0].category.id());
+        let items = plan.media.iter().zip(&names).map(|((_, parts), name)| {
+            let item = format!("{}:{name}", parts[0].category.id());
             (item, parts.clone())
         });
         let folders = Folders {
             items: items.collect(),
-            existing,
+            on_phone,
             free: free_space(dev)?,
         };
         // The backup's total is what gets written only when the phone has none of these
         // files; otherwise the guard in the stream decides, file by file.
         let needed = folders.bytes().saturating_add(space_reserve);
-        if !folders.is_empty() && folders.existing.is_empty() && needed > folders.free {
+        if !folders.is_empty() && folders.on_phone.is_empty() && needed > folders.free {
             return Err(Error::NoSpace {
                 needed,
                 available: folders.free,
@@ -107,7 +107,7 @@ impl Folders {
         } else {
             self.free
         };
-        let mut budget = free.saturating_sub(job.space_reserve);
+        let mut space_left = free.saturating_sub(job.space_reserve);
         let mut restored: Vec<String> = Vec::new();
         let mut phone_gone = false;
         // A folder failed after files went into its stream: one may be cut short on the phone.
@@ -120,21 +120,21 @@ impl Folders {
             let total = size_of(parts);
             run.started(item, total);
             let rules = RestoreRules {
-                existing: &self.existing,
+                on_phone: &self.on_phone,
                 conflict: job.conflict,
-                budget,
-                replace: &written.replace,
+                space_left,
+                cut_short: &written.cut_short,
             };
             // Over both attempts: whether a file went into a stream (and into the restore
             // log), the files a broken stream was writing and no later attempt finished,
             // and the most space an attempt took.
             let mut sent_any = false;
             let mut cut: BTreeSet<String> = BTreeSet::new();
-            let mut charged = 0u64;
+            let mut space_used = 0u64;
             let mut stats = RestoreStats::default();
             let result = run.with_retry(item, total, |progress| {
                 stats = RestoreStats::default();
-                let sent = shared_storage::restore_series(
+                let sent = shared_storage::restore(
                     dev,
                     dir.series(parts),
                     &rules,
@@ -145,8 +145,8 @@ impl Folders {
                         written.log.append(path)
                     },
                 );
-                charged = charged.max(stats.charged);
-                let writing = stats.in_flight.take();
+                space_used = space_used.max(stats.space_used);
+                let writing = stats.being_written.take();
                 for path in &stats.restored {
                     if Some(path) != writing.as_ref() {
                         cut.remove(path);
@@ -157,11 +157,11 @@ impl Folders {
             });
             failed_mid_stream |= sent_any && (result.is_err() || stats.full);
             // Whatever an attempt wrote takes space, even when the folder then failed.
-            budget = budget.saturating_sub(charged);
+            space_left = space_left.saturating_sub(space_used);
             let mut warnings = stats.warnings;
             match result {
                 Ok(()) => {
-                    warnings.extend(cut_short(&cut));
+                    warnings.extend(cut_short_warnings(&cut));
                     restored.extend(stats.restored);
                     if stats.full {
                         run.stop("the phone is full".into());
@@ -181,7 +181,7 @@ impl Folders {
                         let detail = format!(
                             "{} files restored ({}), {} already there, {} kept the phone's own version",
                             stats.files,
-                            mb(stats.bytes),
+                            megabytes(stats.bytes),
                             stats.identical,
                             stats.conflicts
                         );
@@ -190,7 +190,7 @@ impl Folders {
                 }
                 Err(e) => {
                     phone_gone |= matches!(e, Error::DeviceGone(_));
-                    run.fail_with(item, category, &e, cut_short(&cut).collect());
+                    run.fail_with(item, category, &e, cut_short_warnings(&cut).collect());
                 }
             }
         }
@@ -212,7 +212,7 @@ fn size_of(parts: &[PartInfo]) -> u64 {
 }
 
 fn refresh_gallery(run: &mut JobRun, restored: &[String]) {
-    let outcome = match shared_storage::rescan(run.dev, restored) {
+    let outcome = match shared_storage::gallery::refresh(run.dev, restored) {
         Ok(()) => Outcome::Done {
             detail: "gallery and file apps will show the restored files".into(),
         },
@@ -235,7 +235,7 @@ struct WrittenFiles {
     /// Journal entry and log file of each of those restores; this one is the last.
     entries: Vec<(u64, String)>,
     /// What the earlier ones were writing, in lower case: ours to replace (spec §8.5).
-    replace: HashSet<String>,
+    cut_short: HashSet<String>,
 }
 
 impl WrittenFiles {
@@ -243,22 +243,22 @@ impl WrittenFiles {
     /// refused one leaves nothing to finish.
     fn open(run: &mut JobRun, journal: &Journal, backup_id: String) -> Result<WrittenFiles> {
         let serial = &run.dev.info().serial;
-        let mut replace: HashSet<String> = HashSet::new();
+        let mut cut_short: HashSet<String> = HashSet::new();
         let mut entries: Vec<(u64, String)> = Vec::new();
         for e in journal.pending(serial)? {
             if let Change::RestoreFiles { backup, log } = &e.change {
                 if *backup == backup_id {
                     for p in journal::read_log(&journal.log_path(log))? {
-                        replace.insert(p.to_lowercase());
+                        cut_short.insert(p.to_lowercase());
                     }
                     entries.push((e.id, log.clone()));
                 }
             }
         }
-        if !replace.is_empty() {
+        if !cut_short.is_empty() {
             run.notice(format!(
                 "An earlier restore of this backup was cut short; {} file(s) it was writing are replaced if they differ.",
-                replace.len()
+                cut_short.len()
             ));
         }
         let name = format!("restore-{}-{}.log", now_secs(), std::process::id());
@@ -272,7 +272,7 @@ impl WrittenFiles {
         Ok(WrittenFiles {
             log,
             entries,
-            replace,
+            cut_short,
         })
     }
 

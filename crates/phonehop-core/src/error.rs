@@ -35,6 +35,14 @@ impl Error {
     pub fn is_broken_pipe(&self) -> bool {
         matches!(self, Error::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe)
     }
+
+    /// No later item of a job could work either, so the job stops here.
+    pub fn ends_job(&self) -> bool {
+        matches!(
+            self,
+            Error::WrongPassword | Error::NoSpace { .. } | Error::DeviceGone(_)
+        ) || matches!(self, Error::Io(e) if e.kind() == std::io::ErrorKind::StorageFull)
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

@@ -7,7 +7,7 @@ mod backup;
 mod install;
 mod play_protect;
 
-pub use backup::{ApkStats, backup_apks, record_for};
+pub use backup::{ApkStats, backup, record_for};
 pub use install::{
     INSTALL_NOTICE_AFTER, InstallDecision, decide, install, install_failure_message,
 };
@@ -50,7 +50,7 @@ mod tests {
         let rec = record_for(&app, &details, "com.example.chat".into());
         let mut w = PartSeriesWriter::new(part_spec(root, &rec.apk_series(), CategoryId::Apps));
         let mut seen = 0;
-        let stats = backup_apks(&src, &app, &mut w, &mut |n| seen += n).unwrap();
+        let stats = backup(&src, &app, &mut w, &mut |n| seen += n).unwrap();
         assert_eq!(stats.names, vec!["base.apk", "split_config.de.apk"]);
         assert_eq!(seen, stats.bytes);
         (rec, w.finish().unwrap())

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::Result;
-use crate::category::shared_storage::TopEntry;
+use crate::category::shared_storage::TopFolder;
 use crate::device::cmd::Cmd;
 use crate::device::parse::parse_stat_listing;
 use crate::device::quote::sh_quote;
@@ -99,7 +99,7 @@ const MAX_PATTERN_BYTES: usize = 24_000;
 /// exact path is filtered on the computer, as everything is once more by `copy_entries`.
 pub fn plan_excludes(
     dev: &dyn Device,
-    top: &TopEntry,
+    top: &TopFolder,
     excludes: &[String],
 ) -> Result<(u64, PhoneSkips)> {
     if excludes.is_empty() {

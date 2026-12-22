@@ -19,7 +19,7 @@ fn file_uri(path: &str) -> String {
     uri
 }
 
-pub fn rescan(dev: &dyn Device, restored: &[String]) -> Result<()> {
+pub fn refresh(dev: &dyn Device, restored: &[String]) -> Result<()> {
     if dev.info().sdk >= 29 {
         let cmd = Cmd::new("content").args([
             "call",
@@ -68,7 +68,7 @@ mod tests {
     #[test]
     fn rescan_command_depends_on_android_version() {
         let new = FakeDevice::android(34);
-        rescan(&new, &["DCIM/a.jpg".into()]).unwrap();
+        refresh(&new, &["DCIM/a.jpg".into()]).unwrap();
         assert!(
             new.log().contains(
                 &"content call --uri content://media --method scan_volume --arg external_primary"
@@ -81,7 +81,7 @@ mod tests {
         );
 
         let mid = FakeDevice::android(30);
-        rescan(&mid, &["DCIM/a.jpg".into()]).unwrap();
+        refresh(&mid, &["DCIM/a.jpg".into()]).unwrap();
         assert!(
             mid.log().iter().any(|c| c.starts_with("content call")),
             "tries scan_volume first"
@@ -93,7 +93,7 @@ mod tests {
 
         let old = FakeDevice::android(28);
         let files: Vec<String> = (0..150).map(|i| format!("DCIM/{i}.jpg")).collect();
-        rescan(&old, &files).unwrap();
+        refresh(&old, &files).unwrap();
         assert!(
             old.log().iter().all(|c| !c.starts_with("content call")),
             "API 28 skips scan_volume"
@@ -109,7 +109,7 @@ mod tests {
 
         // In a URI, `#` starts a fragment, `?` a query and `%` an escape: encode them.
         let odd = FakeDevice::android(28);
-        rescan(&odd, &["DCIM/a#1 100%?.jpg".into()]).unwrap();
+        refresh(&odd, &["DCIM/a#1 100%?.jpg".into()]).unwrap();
         assert!(
             odd.log()
                 .iter()

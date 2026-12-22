@@ -13,7 +13,7 @@ use crate::model::category::CategoryId;
 pub const DEFAULT_SPLIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Series names keep the phone's real folder name; file names must also be valid on Windows.
-pub fn file_safe(series: &str) -> String {
+pub fn windows_safe_name(series: &str) -> String {
     let mut s: String = series
         .chars()
         .map(|c| {
@@ -44,31 +44,31 @@ pub struct PartSpec {
 
 type FileSink = HashWriter<BufWriter<File>>;
 
-enum Sealed {
+enum PartOutput {
     Plain(FileSink),
     Age(age::stream::StreamWriter<FileSink>),
 }
 
-impl Write for Sealed {
+impl Write for PartOutput {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            Sealed::Plain(w) => w.write(buf),
-            Sealed::Age(w) => w.write(buf),
+            PartOutput::Plain(w) => w.write(buf),
+            PartOutput::Age(w) => w.write(buf),
         }
     }
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            Sealed::Plain(w) => w.flush(),
-            Sealed::Age(w) => w.flush(),
+            PartOutput::Plain(w) => w.flush(),
+            PartOutput::Age(w) => w.flush(),
         }
     }
 }
 
-impl Sealed {
+impl PartOutput {
     fn finish(self) -> io::Result<FileSink> {
         match self {
-            Sealed::Plain(w) => Ok(w),
-            Sealed::Age(w) => w.finish(),
+            PartOutput::Plain(w) => Ok(w),
+            PartOutput::Age(w) => w.finish(),
         }
     }
 }
@@ -76,7 +76,7 @@ impl Sealed {
 struct OpenPart {
     rel: String,
     fin: PathBuf,
-    tar: tar::Builder<zstd::stream::write::Encoder<'static, Sealed>>,
+    tar: tar::Builder<zstd::stream::write::Encoder<'static, PartOutput>>,
     entries: u64,
     uncompressed: u64,
 }
@@ -112,7 +112,7 @@ impl PartSeriesWriter {
             None => {
                 // Different folder names can map to one file name ("Notes " and "Notes_"):
                 // never write over another series' parts.
-                let base = file_safe(&self.spec.series);
+                let base = windows_safe_name(&self.spec.series);
                 let taken = |stem: &str| {
                     let first = self.spec.root.join(format!("{stem}.0001.tar.zst{suffix}"));
                     first.exists() || partial_path(&first).exists()
@@ -134,8 +134,8 @@ impl PartSeriesWriter {
         }
         let hw = HashWriter::new(BufWriter::new(File::create(partial_path(&fin))?));
         let sealed = match &self.spec.password {
-            Some(pw) => Sealed::Age(encrypt_writer(hw, pw, self.spec.work_factor)?),
-            None => Sealed::Plain(hw),
+            Some(pw) => PartOutput::Age(encrypt_writer(hw, pw, self.spec.work_factor)?),
+            None => PartOutput::Plain(hw),
         };
         let z = zstd::stream::write::Encoder::new(sealed, self.spec.level)?;
         self.open = Some(OpenPart {
@@ -325,9 +325,12 @@ mod tests {
 
     #[test]
     fn file_names_are_windows_safe() {
-        assert_eq!(file_safe("media/DCIM"), "media/DCIM");
-        assert_eq!(file_safe("media/Notes: 2020?"), "media/Notes_ 2020_");
-        assert_eq!(file_safe("media/odd."), "media/odd_");
+        assert_eq!(windows_safe_name("media/DCIM"), "media/DCIM");
+        assert_eq!(
+            windows_safe_name("media/Notes: 2020?"),
+            "media/Notes_ 2020_"
+        );
+        assert_eq!(windows_safe_name("media/odd."), "media/odd_");
     }
 
     #[test]

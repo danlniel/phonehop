@@ -74,9 +74,9 @@ pub(crate) fn restore_apps(
     plan: &RestorePlan,
     installed: &mut BTreeMap<String, u64>,
 ) -> BTreeSet<String> {
-    let mut not_updated: BTreeSet<String> = BTreeSet::new();
+    let mut failed_installs: BTreeSet<String> = BTreeSet::new();
     if !plan.wants(CategoryId::Apps) {
-        return not_updated;
+        return failed_installs;
     }
     let dev = run.dev;
     let sdk = dev.info().sdk;
@@ -154,7 +154,7 @@ pub(crate) fn restore_apps(
                         run.done(&item, CategoryId::Apps, detail, warnings);
                     }
                     Err(e) => {
-                        not_updated.insert(rec.package.clone());
+                        failed_installs.insert(rec.package.clone());
                         run.fail(&item, CategoryId::Apps, &e);
                     }
                 }
@@ -168,5 +168,5 @@ pub(crate) fn restore_apps(
             ));
         }
     }
-    not_updated
+    failed_installs
 }
