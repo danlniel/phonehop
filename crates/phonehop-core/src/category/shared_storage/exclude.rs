@@ -69,12 +69,13 @@ pub struct PhoneSkips {
 /// `is_excluded` alone does not say that: `DCIM/?amera` matches a folder, not its files.
 pub fn excludes_all_below(rel: &str, user: &[String]) -> bool {
     rel.split('/').any(|c| c == ".thumbnails")
-        || user.iter().any(|g| {
-            let g = g.trim_end_matches('/');
-            g == rel
-                || rel.starts_with(&format!("{g}/"))
-                || (g.ends_with('*') && glob_match(g, rel))
-        })
+        || user.iter().any(|rule| rule_covers_all_below(rule, rel))
+}
+
+/// The same for one rule of the user alone.
+pub fn rule_covers_all_below(rule: &str, rel: &str) -> bool {
+    let g = rule.trim_end_matches('/');
+    g == rel || rel.starts_with(&format!("{g}/")) || (g.ends_with('*') && glob_match(g, rel))
 }
 
 /// True when a rule like `DCIM/Camera/*` leaves out everything below `dir`, whatever its

@@ -14,7 +14,7 @@ pub mod gallery;
 mod restore;
 
 pub use backup::backup;
-pub use exclude::{PhoneSkips, excludes_all_below, plan_excludes};
+pub use exclude::{PhoneSkips, excludes_all_below, plan_excludes, rule_covers_all_below};
 pub use restore::{Conflict, RestoreRules, RestoreStats, restore};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

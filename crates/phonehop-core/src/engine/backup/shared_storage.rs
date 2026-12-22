@@ -42,9 +42,7 @@ pub(super) fn plan_folders(
                     },
                     warnings: vec![],
                 });
-                idle_rules.retain(|r| {
-                    !shared_storage::excludes_all_below(&top.name, std::slice::from_ref(r))
-                });
+                idle_rules.retain(|r| !shared_storage::rule_covers_all_below(r, &top.name));
                 continue;
             }
             let (bytes, skips) = shared_storage::plan_excludes(dev, &top, excludes)?;

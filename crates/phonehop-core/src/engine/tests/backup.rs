@@ -104,6 +104,8 @@ fn an_exclude_rule_that_leaves_nothing_out_is_mentioned() {
         let tmp = tempfile::tempdir().unwrap();
         let dev = source_phone();
         dev.put_file("/storage/emulated/0/Movies/big.mp4", &[1; 900], 1);
+        // Left out whatever the rules are, so it shows nothing about them.
+        dev.put_file("/storage/emulated/0/.thumbnails/t.jpg", &[1; 9], 1);
         let mut j = job(&dev, tmp.path());
         j.excludes = rules.iter().map(|r| r.to_string()).collect();
         j.only = only;
