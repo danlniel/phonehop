@@ -1,0 +1,285 @@
+# Architecture
+
+phonehop backs up an Android phone to a computer and restores the backup to a phone, over a cable or Wi-Fi.
+It is one program for the computer. It talks to the phone through `adb` and installs nothing on it.
+
+This page is for people who want to change the code. It says where things are, what may use what, and where new code goes.
+What a backup looks like on disk is in [backup-format.md](backup-format.md).
+
+## Two crates
+
+| Crate | What it is |
+|---|---|
+| `crates/phonehop-core` | A library that does all the work: phone, backup format, backup, restore |
+| `crates/phonehop` | The command line. It reads options, asks questions and prints. It makes no decision about your data |
+
+A **face** is a program on top of the library. The command line is the only one so far. Everything a second face would need belongs in the library.
+
+## The layers
+
+A module uses only modules below it.
+
+```
+   crates/phonehop            commands, questions, output
+          |
+   engine, survey             whole jobs: plan, run the steps, report
+          |
+      category                how photos, apps, Wi-Fi … are read and written
+      /      \
+ journal    format            what to undo after a crash | the backup on disk
+     |         |
+  device       |              the phone: commands, adb, what it answers
+      \       /
+       model                  plain types: categories, reports, events
+          |
+   small helpers              errors, time, files, checksums, XML
+```
+
+The rules:
+
+1. `format` never uses `device`. A backup can be read and checked with no phone connected.
+2. `journal` and `format` do not know each other.
+3. `model` holds data and simple rules. It opens no file and sends no command.
+4. Only `device`, `journal` and `category` build phone commands. `engine` calls them.
+5. A category never uses another category. What two of them need goes one layer down.
+6. The command line does not use `category`. It asks `engine` or `survey`.
+7. No released code uses the fake phone.
+8. New texts in the library do not name commands or options, because another face may not have them. A few older texts still do.
+
+The test `crates/phonehop-core/tests/layers.rs` fails when a module breaks a layer rule.
+
+## The library, module by module
+
+```
+crates/phonehop-core/src/
+  error.rs            the one error type
+  time.rs             UTC timestamps
+  state_dir.rs        phonehop's own folder on the computer
+  atomic_file.rs      write to .partial, sync, rename
+  checksum.rs         SHA-256
+  counting_reader.rs  a reader that reports progress
+  xml.rs              a small XML reader and writer
+
+  model/
+    category.rs       the categories, and which folder belongs to which
+    capability.rs     what a phone can give or take, and why not
+    phone.rs          model, Android version, root
+    package_name.rs   what a valid app id is
+    report.rs         the result of a job, item by item
+    event.rs          what a running job tells its face
+
+  device/
+    mod.rs            the Device trait
+    cmd.rs, quote.rs  build phone commands safely
+    adb.rs            Device through adb
+    adb_program.rs    find adb, or download it
+    parse.rs          read the output of small commands
+    packages.rs       the installed apps
+    storage.rs        free space
+    settings.rs       read and write a system setting
+    framework.rs      stop and start Android's upper half, and wait for it
+    root_shell.rs     run as root, read and write system files
+
+  format/
+    header.rs         header.json, readable without the password
+    crypto.rs         passwords and encryption
+    backup_dir.rs     the backup folder
+    manifest.rs       what the backup holds
+    series.rs         names of part series
+    tar_entry.rs      one file or folder inside a part
+    tar_guard.rs      refuses tar headers that phonehop never writes
+    part_writer.rs    writes a series, split into parts
+    part_reader.rs    checks and opens the parts of a series
+    safe_path.rs      refuses paths that leave their folder
+    verify.rs         is a backup undamaged and complete?
+
+  journal/
+    mod.rs            the journal: changes on a phone that must be undone
+    phone_lock.rs     one job per phone at a time
+    restore_log.rs    the files a restore was writing
+    undo.rs           undo entries, now or at the next start
+
+  category/
+    phone_tar.rs      the phone's tar, reading and writing
+    shared_storage/   photos and files
+    apps/             APK files, installing, Play Protect
+    app_data/         app data (root)
+    permissions.rs
+    wifi.rs
+    device_id.rs
+
+  engine/
+    job_run.rs        a running job: items, events, one retry, waiting for the phone
+    selection.rs      which categories run
+    backup/           run_backup, one file per category
+    restore/          plan_restore and run_restore, one file per category
+
+  survey.rs           what a phone holds, with sizes
+  fake_phone/         a phone in memory, for tests
+  test_support.rs     test data and builders, only in tests
+```
+
+## The command line
+
+```
+crates/phonehop/src/
+  main.rs         parse, run, exit code
+  cli.rs          commands and options
+  phones.rs       list phones and pick one
+  adb_setup.rs    find adb, or ask to download it
+  fake_setup.rs   use a folder as the phone (feature `fake`)
+  prompt.rs       every question
+  password.rs     where the password comes from
+  render.rs       text and JSON output
+  commands/       one file per command
+```
+
+## Words used in the code
+
+| Word | Meaning |
+|---|---|
+| category | A kind of data: `photos`, `files`, `apps`, `permissions`, `appdata`, `wifi`, `deviceid` |
+| item | One line of the report: `photos:DCIM`, `apps:com.example.chat`, `wifi` |
+| part | One file of a backup: a tar archive, compressed, and encrypted if there is a password |
+| series | The parts that belong together, such as `media/DCIM` |
+| manifest | The list of everything in the backup |
+| journal | A file on the computer with the changes on the phone that must be undone |
+
+## How a backup runs
+
+| Step | Module |
+|---|---|
+| 1. Read the options, pick the phone, ask for a password | command line |
+| 2. Lock the phone; undo what an interrupted job left on it | `journal` |
+| 3. Decide which categories run, and why others do not | `engine/selection`, `model/capability` |
+| 4. List folders and apps, with sizes | `category`, `device/packages` |
+| 5. Check the free space, create the backup folder | `engine/backup`, `format/backup_dir` |
+| 6. Photos and files: one series per top-level folder | `engine/backup/shared_storage` |
+| 7. Each app: APK files, permissions, data | `engine/backup/apps` |
+| 8. Wi-Fi networks, then device IDs | `engine/backup/wifi`, `device_id` |
+| 9. Write the manifest, the checksums, the report | `format/backup_dir` |
+
+The bytes flow through memory in small pieces. No copy is made on the phone:
+
+```
+tar on the phone → adb → category/phone_tar → format/part_writer → .partial file → final name
+```
+
+The report is written last. A backup without one was interrupted.
+
+## How a restore runs
+
+| Step | Module |
+|---|---|
+| 1. Read the manifest, pick the phone, ask what needs a yes | command line, `engine/restore/plan` |
+| 2. Lock the phone; undo what an interrupted job left on it | `journal` |
+| 3. Plan: what goes to this phone, what is skipped, why | `engine/restore/plan` |
+| 4. Check the free space | `engine/restore` |
+| 5. Install apps | `engine/restore/apps`, `category/apps/install` |
+| 6. Grant permissions, then restore app data | `engine/restore/permissions`, `app_data` |
+| 7. Photos and files, then refresh the gallery | `engine/restore/shared_storage` |
+| 8. Wi-Fi networks | `engine/restore/wifi` |
+| 9. Device IDs, last, because Android restarts for them | `engine/restore/device_id` |
+
+```
+part file → format/part_reader (checksum, decrypt, unpack) → category/phone_tar → adb → tar on the phone
+```
+
+`plan_restore` changes nothing. The command line calls it to know what to ask, and `run_restore` calls it again to do the work.
+
+## Changes that must be undone
+
+Some steps change the phone for a short time. Examples: an open install session, a paused Play Protect check, a stopped Android.
+
+The rule: **write the journal entry first, then change the phone, then undo, then remove the entry.** If phonehop is killed in between, the entry is still there, and the next backup or restore of that phone undoes it before anything else.
+
+A new kind of change needs three things: an entry in `journal/mod.rs`, its undo in `journal/undo.rs`, and a test that stops the job in the middle.
+
+## The phone: `Device`
+
+All access to a phone goes through one trait in `device/mod.rs`:
+
+| Method | For |
+|---|---|
+| `info` | Model, Android version, root |
+| `run` | A short command with its output |
+| `read_stream` | A command whose output is read while it runs |
+| `write_stream` | A command that is fed while it runs |
+| `wait_until_back` | Wait for the same phone after the cable was pulled |
+
+There are two phones behind it:
+
+- **`AdbDevice`** starts `adb`.
+- **`FakeDevice`** (`fake_phone/`) is a phone in memory. It has files, apps, settings and root. It can lose its connection at a chosen moment, fill up, or refuse a command.
+
+The fake phone knows only the exact commands that phonehop sends, and it fails on any other. When you change a phone command, change its answer there too, and check the command on an emulator. The fake phone shows that phonehop does what you think. Only a real Android shows that Android does.
+
+Build commands with `Cmd`, never by joining strings. `Cmd` quotes every argument, so a file called `it's; rm -rf` stays a file name.
+
+## Events, reports, exit codes
+
+A job does not print. It sends **events** to an `EventSink` and returns a **report**.
+
+| Event | When |
+|---|---|
+| `started` | The plan is ready: items and total size |
+| `item_started`, `progress`, `item_finished` | For one item |
+| `waiting` | The phone is gone, or the user must do something on it |
+| `notice` | Something to know that is not an item |
+| `finished` | The report, and the backup's folder |
+
+With `--json`, each event is one line. Scripts read these lines, and `report.json` in a backup has the same report. So names and fields in `model/event.rs` and `model/report.rs` are a promise: add fields, do not rename or remove them.
+
+Every item ends as **done**, **skipped** (with a reason) or **failed** (with an error). Nothing is left out silently.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Everything was done |
+| 1 | The job failed or stopped early |
+| 2 | The job finished, but some items failed |
+| 64 | The command was not used correctly |
+
+`Report::exit_code` decides between 0, 1 and 2 for a job. `verify` has its own rule in `format/verify.rs`: 1 for a damaged backup, 2 for one that is incomplete or cannot be judged without its password.
+
+## Errors
+
+- There is one error type, `Error` in `error.rs`. Each message says what happened and, where possible, what to do.
+- **An error in one item does not stop the job.** The item is reported as failed, and the next one starts.
+- **Some errors end the job,** because every later item would fail too: the phone stayed away, a disk is full, the password is wrong. `Error::ends_job` lists them.
+- **A lost phone is not an error at first.** `engine/job_run.rs` waits for it, then tries the item once more from its start. No other module waits or tries again.
+- A problem that does not spoil the item is a warning in its report.
+- Never ignore an error without a comment that says why it is safe.
+
+## Names
+
+- Files are named after what the user knows: `app_data`, `device_id`, `shared_storage`.
+- A category has the same file name in `category/`, `engine/backup/` and `engine/restore/`.
+- `backup` reads the phone and writes parts. `restore` does the opposite. `list_…` asks the phone. `parse_…` only reads text. `plan_…` changes nothing. `run_…` is a whole job.
+- A type's name makes sense without its module.
+- Constants say their unit: `_BYTES`, `_TIMEOUT`.
+- Words in the command line, in JSON and in backups are fixed, even where the code uses another spelling: `appdata`, `deviceid`.
+
+## Where new code goes
+
+| You want to add | Put it here |
+|---|---|
+| A category | Its id in `model/category.rs`; when it is available in `model/capability.rs`; its series name in `format/series.rs`; reading and writing in `category/<name>.rs`; its steps in `engine/backup/<name>.rs` and `engine/restore/<name>.rs`; its size in `survey.rs` |
+| A phone command | `device/` if it is about the phone in general, `category/` if one category needs it. Then its answer in `fake_phone/` |
+| A command or option | `cli.rs` and `commands/`. The work itself goes into the library |
+| A question to the user | `prompt.rs`. Also say what happens without a terminal and with `--json` |
+| A check of a backup | `format/verify.rs` |
+| A change on the phone that must be undone | `journal/` (see above) |
+| Something in the backup's files | `format/`. Old backups must still open: add optional fields, and never change the meaning of an old one |
+
+## Tests
+
+| Where | What |
+|---|---|
+| Next to the code | One module: parsing, tar, paths, encryption |
+| `engine/tests/` | Whole jobs on the fake phone, with pulled cables and full disks |
+| `crates/phonehop/tests/` | The real program with a fake phone: options, texts, JSON, exit codes |
+| `crates/phonehop-core/tests/compat.rs` | Backups made by older versions still open |
+| `crates/phonehop-core/tests/layers.rs` | The layer rules on this page |
+| `tests/emulator/` | The real program with a real Android |
+
+Test data comes from emulators only, never from a real phone.
