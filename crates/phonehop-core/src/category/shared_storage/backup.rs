@@ -356,6 +356,25 @@ mod tests {
         }
     }
 
+    /// tar's message has a line break in the middle of the name.
+    #[test]
+    fn a_name_that_cannot_be_read_from_tars_message_fails_the_folder() {
+        for sdk in [28, 29] {
+            let src = FakeDevice::android(sdk);
+            for (name, size) in [
+                ("a.txt", 10),
+                ("b\nx.bin", 1_024),
+                ("c.txt", 500),
+                ("d", 10),
+            ] {
+                src.put_file(&format!("{R}/Download/{name}"), &vec![7; size], 1);
+            }
+            src.tar_cannot_open(&format!("{R}/Download/b\nx.bin"));
+            let error = try_backup(&src, "Download").unwrap_err().to_string();
+            assert!(error.contains("b"), "{sdk}: {error}");
+        }
+    }
+
     #[test]
     fn a_file_android_10_can_neither_open_nor_skip_fails_the_folder() {
         // No exact tar pattern exists for this name.

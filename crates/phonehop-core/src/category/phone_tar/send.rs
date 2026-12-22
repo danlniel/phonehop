@@ -13,6 +13,9 @@ use crate::{Error, Result};
 
 const BLOCK: usize = 512;
 
+/// How much of a file `may_hide_entries` has to see.
+const START: usize = 3 * BLOCK;
+
 /// The longest name and the longest path that Android takes.
 const MAX_NAME: usize = 255;
 const MAX_PATH: usize = 4_095;
@@ -46,7 +49,7 @@ impl Target {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Sent {
+enum Accepted {
     Folder,
     File,
     Link,
@@ -57,7 +60,7 @@ enum Sent {
 /// When the phone's tar cannot use an entry it often leaves the entry's data unread and takes
 /// it for the next header. So a hand-made backup could hide entries in a file's data, past
 /// every check of paths, and an honest one would lose the rest of its folder. Two things
-/// prevent that: `refuses` finds the entries that do not fit, and data that looks like a
+/// prevent that: `accept` finds the entries that do not fit, and data that could pass for a
 /// header never goes to tar at all.
 ///
 /// tar starts with the first entry: from Android 11 on it refuses an archive without any.
@@ -66,8 +69,10 @@ pub struct Sender<'a> {
     folder: String,
     target: Target,
     tar: Option<tar::Builder<Box<dyn SinkStream>>>,
-    /// Everything sent, by the name as the phone compares it, and the folders above it.
-    sent: HashMap<String, (String, Sent)>,
+    /// The entries so far and the folders above them, by the name as the phone compares it.
+    accepted: HashMap<String, (String, Accepted)>,
+    /// The entry that was accepted last, until it is sent.
+    next: Option<String>,
     /// Files of this size or more do not go through tar.
     too_large: u64,
 }
@@ -113,47 +118,73 @@ impl<R: Read> Read for Exactly<R> {
     }
 }
 
-/// Could a tar take this block for a header? Any that does compares this sum; what else
-/// they look at differs.
-fn sum_of_a_header(block: &[u8; BLOCK]) -> bool {
-    let field = String::from_utf8_lossy(&block[148..156]).to_string();
-    let field = field.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}');
-    let (sign, digits) = match field.strip_prefix('-') {
-        Some(digits) => (-1, digits),
-        None => (1, field.strip_prefix('+').unwrap_or(field)),
-    };
-    let digits: String = digits.chars().take_while(|c| c.is_digit(8)).collect();
-    let Ok(said) = i64::from_str_radix(&digits, 8) else {
+/// Could a tar take the block that starts with these bytes for a header? The rest of it, if
+/// there is any, is in the next entry's header. The rules of all Android versions together:
+/// - a magic, or from Android 11 on a zero in its place;
+/// - the sum of the bytes as an octal number, for which later versions may also read on into
+///   the next field. toybox leaves out the last 12 bytes, others do not, and bytes are signed
+///   on some phones.
+fn could_be_a_header(known: &[u8]) -> bool {
+    let mut block = [0; BLOCK];
+    block[..known.len()].copy_from_slice(known);
+    if known.len() > 257 && block[257] != 0 && !block[257..].starts_with(b"ustar") {
         return false;
+    }
+    let field: Vec<char> = block[148..].iter().map(|b| char::from(*b)).collect();
+    let blanks = |c: &&char| c.is_ascii_whitespace() || **c == '\u{b}';
+    let field = &field[field.iter().take_while(blanks).count()..];
+    let (sign, field) = match field.first() {
+        Some('-') => (-1, &field[1..]),
+        Some('+') => (1, &field[1..]),
+        _ => (1, field),
     };
-    // toybox leaves out the last 12 bytes, others do not. Bytes are signed on some phones.
+    let mut said = vec![0i64];
+    for digit in field.iter().map_while(|c| c.to_digit(8)).take(8) {
+        said.push(said[said.len() - 1] * 8 + i64::from(digit));
+    }
+    if known.len() < BLOCK {
+        return said.len() > 1;
+    }
     let sum = |end: usize, byte: fn(u8) -> i64| -> i64 {
         let summed = block[..148].iter().chain(&block[156..end]);
         8 * i64::from(b' ') + summed.map(|b| byte(*b)).sum::<i64>()
     };
     [500, BLOCK].iter().any(|end| {
         let sums = [sum(*end, i64::from), sum(*end, |b| i64::from(b as i8))];
-        sums.contains(&(sign * said))
+        said.iter().any(|n| sums.contains(&(sign * n)))
     })
 }
 
-/// Would a tar that comes upon this data find an entry in it? One block that starts with a
-/// zero passes for the first half of the end mark; tar stops at the second one, and at a
-/// block that is no header.
-fn looks_like_an_archive(start: &[u8]) -> bool {
-    let block = |n: usize| {
-        let mut block = [0; BLOCK];
-        let data = start.get(n * BLOCK..).unwrap_or_default();
-        let len = data.len().min(BLOCK);
-        block[..len].copy_from_slice(&data[..len]);
-        block
-    };
-    let (first, second) = (block(0), block(1));
-    if first[0] == 0 {
-        second[0] != 0 && sum_of_a_header(&second)
-    } else {
-        sum_of_a_header(&first)
+/// Would a tar that leaves the data of this file unread find an entry in it? `start` holds
+/// its first bytes, `START` of them if it has as many.
+///
+/// Android 9 and 10 go on with the first byte. Later versions skip as many bytes as fill up
+/// the last block, and so also read what follows this entry. A block that starts with a zero
+/// passes for half of the end mark, and tar goes on with the second one. It stops at the
+/// second half of the mark, and at a block that is no header.
+fn may_hide_entries(start: &[u8], size: u64) -> bool {
+    let padding = (BLOCK - (size % BLOCK as u64) as usize) % BLOCK;
+    let mut stream = start.to_vec();
+    if start.len() as u64 == size {
+        stream.resize(start.len() + padding, 0);
     }
+    let block = |at: usize| {
+        let rest = stream.get(at..).unwrap_or_default();
+        &rest[..rest.len().min(BLOCK)]
+    };
+    [0, padding].into_iter().any(|at| {
+        let (first, second) = (block(at), block(at + BLOCK));
+        match (first.first(), second.first()) {
+            (None, _) => false,
+            (Some(0), Some(0)) => false,
+            (Some(0), Some(_)) => could_be_a_header(second),
+            // The second one starts in the header of the next entry: with `at` 0 at its first
+            // byte, as it should. Otherwise in its middle, and for a file of up to 256 bytes
+            // in the last half, where our headers have only zeros in the place of a sum.
+            (Some(0), None) => at > 0 && size > 256,
+            (Some(_), _) => could_be_a_header(first),
+        }
+    })
 }
 
 /// `key` up to each of its slashes, the shortest first.
@@ -168,7 +199,8 @@ impl<'a> Sender<'a> {
             folder: folder.to_string(),
             target,
             tar: None,
-            sent: HashMap::new(),
+            accepted: HashMap::new(),
+            next: None,
             too_large: if dev.info().sdk < 30 {
                 TOO_LARGE_FOR_OLD_TAR
             } else {
@@ -186,25 +218,28 @@ impl<'a> Sender<'a> {
         }
     }
 
-    /// Why the phone cannot take this entry after those sent before; None when it can. A
-    /// backup that contradicts itself is an error: phonehop never writes one.
-    pub fn refuses(&self, path: &str, is_folder: bool) -> Result<Option<String>> {
+    /// The next entry of the backup: why the phone cannot have it together with those before
+    /// it; None when it can. A backup that contradicts itself is an error: phonehop never
+    /// writes one. Ask for every entry, also for one that is then not sent because the phone
+    /// has it: a later one could take its place.
+    pub fn accept(&mut self, path: &str, kind: &EntryKind) -> Result<Option<String>> {
         let full = self.folder.len() + 1 + path.len();
         if full > MAX_PATH || path.split('/').any(|name| name.len() > MAX_NAME) {
             return Ok(Some("its name is too long for Android".into()));
         }
         let key = self.key(path);
+        let is_folder = *kind == EntryKind::Dir;
         let blocked = above(&key)
-            .filter_map(|k| self.sent.get(k))
-            .find(|(_, sent)| *sent != Sent::Folder)
+            .filter_map(|k| self.accepted.get(k))
+            .find(|(_, before)| *before != Accepted::Folder)
             .or_else(|| {
-                self.sent
+                self.accepted
                     .get(&key)
-                    .filter(|(_, sent)| !(is_folder && *sent == Sent::Folder))
+                    .filter(|(_, before)| !(is_folder && *before == Accepted::Folder))
             });
         match blocked {
-            None => Ok(None),
-            Some((_, Sent::Link)) => Ok(Some("it would go through a link".into())),
+            None => {}
+            Some((_, Accepted::Link)) => return Ok(Some("it would go through a link".into())),
             Some((other, _)) => {
                 let same_name = path == other
                     || path.starts_with(&format!("{other}/"))
@@ -214,33 +249,34 @@ impl<'a> Sender<'a> {
                         "{path} does not fit with {other}, which is in this backup, too"
                     )));
                 }
-                Ok(Some(format!(
+                return Ok(Some(format!(
                     "for this phone its name is the same as {other}"
-                )))
+                )));
             }
         }
+        for (key, path) in above(&key).zip(above(path)) {
+            if !self.accepted.contains_key(key) {
+                let folder = (path.to_string(), Accepted::Folder);
+                self.accepted.insert(key.to_string(), folder);
+            }
+        }
+        let kind = match kind {
+            EntryKind::Dir => Accepted::Folder,
+            EntryKind::File { .. } => Accepted::File,
+            EntryKind::Symlink { .. } => Accepted::Link,
+        };
+        self.accepted.insert(key, (path.to_string(), kind));
+        self.next = Some(path.to_string());
+        Ok(None)
     }
 
-    /// Sends one entry. After an error nothing more can be sent.
+    /// Sends one entry, usually the one just accepted. After an error nothing more can be sent.
     pub fn send(&mut self, entry: &EntryMeta, data: &mut dyn Read) -> Result<()> {
-        let is_folder = entry.kind == EntryKind::Dir;
-        if let Some(why) = self.refuses(&entry.path, is_folder)? {
-            return Err(Error::Format(format!("{}: {why}", entry.path)));
-        }
-        let kind = match entry.kind {
-            EntryKind::Dir => Sent::Folder,
-            EntryKind::File { .. } => Sent::File,
-            EntryKind::Symlink { .. } => Sent::Link,
-        };
-        let key = self.key(&entry.path);
-        for (key, path) in above(&key).zip(above(&entry.path)) {
-            if !self.sent.contains_key(key) {
-                let folder = (path.to_string(), Sent::Folder);
-                self.sent.insert(key.to_string(), folder);
+        if self.next.take().as_ref() != Some(&entry.path) {
+            if let Some(why) = self.accept(&entry.path, &entry.kind)? {
+                return Err(Error::Format(format!("{}: {why}", entry.path)));
             }
         }
-        self.sent.insert(key, (entry.path.clone(), kind));
-
         let size = entry.kind.file_size().unwrap_or(0);
         let mut data = Exactly {
             inner: data,
@@ -248,10 +284,10 @@ impl<'a> Sender<'a> {
         };
         let mut start = Vec::new();
         data.by_ref()
-            .take(2 * BLOCK as u64)
+            .take(START as u64)
             .read_to_end(&mut start)
             .map_err(|e| self.stop(e.into()))?;
-        let alone = size >= self.too_large || looks_like_an_archive(&start);
+        let alone = size >= self.too_large || may_hide_entries(&start, size);
         let mut data = start.as_slice().chain(data);
         if alone {
             self.write_alone(entry, &mut data)
@@ -426,58 +462,180 @@ mod tests {
             .cksum()
             .unwrap();
         spaced[148..156].copy_from_slice(format!(" +{sum:05o}\0").as_bytes());
-        vec![plain, after_a_blank, without_magic, odd_end, spaced]
+        // `sscanf("%8o")` does not count blanks: the number goes on into the type.
+        let mut wide = without_magic.clone();
+        wide[156] = b'0';
+        for filler in 1..=8 {
+            wide[330] = filler;
+            wide = with_sum(wide, |_| {});
+            let sum = tar::Header::from_byte_slice(&wide[..BLOCK])
+                .cksum()
+                .unwrap();
+            if sum % 8 == 0 {
+                wide[148..156].copy_from_slice(format!("{:>8o}", sum / 8).as_bytes());
+                break;
+            }
+        }
+        vec![plain, after_a_blank, without_magic, odd_end, spaced, wide]
+    }
+
+    /// The bytes tar gets for one entry, up to the end of `data`.
+    fn raw(entry: &EntryMeta, data: &[u8]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        append_entry(&mut b, entry, &mut &data[..]).unwrap();
+        std::mem::take(b.get_mut())
+    }
+
+    /// From Android 11 on, tar leaves out as many bytes as fill up the last block before it
+    /// looks for a header, also when it did not read the data. So a header hides there.
+    fn behind_the_padding(hidden: &[u8]) -> Vec<Vec<u8>> {
+        [1, 12, 200, 511]
+            .map(|pad| {
+                let mut data = [vec![b'x'; pad], hidden.to_vec()].concat();
+                data.resize(data.len().next_multiple_of(BLOCK) + 2 * BLOCK - pad, 0);
+                data
+            })
+            .to_vec()
+    }
+
+    /// The same with a file of less than a block: the header goes on in the next entry's.
+    fn into_the_next_header(size: usize, next: &EntryMeta) -> Vec<u8> {
+        let (pad, inside) = (BLOCK - size, 2 * size - BLOCK);
+        let mut block = hidden_entry()[..inside].to_vec();
+        block.resize(size, 0);
+        block.extend_from_slice(&raw(next, b"")[..pad]);
+        let block = with_sum(block, |_| {});
+        [&vec![b'x'; pad][..], &block[..inside]].concat()
+    }
+
+    /// The whole header is in the link that comes next: the file only has a zero where tar
+    /// looks first, which it takes for half of the end mark.
+    fn in_the_next_link(size: usize) -> (Vec<u8>, EntryMeta) {
+        let at = BLOCK - size; // where in the link's header tar looks
+        for date in 0..64 {
+            let mut said = 0u32;
+            for _ in 0..20 {
+                let fields =
+                    format!("0000644 0000000 0000000 00000000000 {date:011o} {said:07o} 0");
+                let link = EntryMeta {
+                    path: format!("{}evil", "n".repeat(at)),
+                    mtime: 1,
+                    mode: 0o777,
+                    kind: EntryKind::Symlink {
+                        target: "m".repeat(at + 100 - 157) + &fields,
+                    },
+                };
+                let block = [&raw(&link, b"")[at..], &vec![0; at][..]].concat();
+                let summed = block[..148].iter().chain(&block[156..500]);
+                let sum = 256 + summed.map(|b| u32::from(*b)).sum::<u32>();
+                if sum == said {
+                    return (vec![0; size], link);
+                }
+                said = sum;
+            }
+        }
+        panic!("no such link for {size}");
     }
 
     #[test]
     fn entries_hidden_in_data_are_found_and_ordinary_data_is_not() {
-        for (i, data) in hidden_entries().iter().enumerate() {
-            assert!(looks_like_an_archive(data), "{i}");
+        let found = |data: &[u8]| {
+            let start = &data[..data.len().min(START)];
+            may_hide_entries(start, data.len() as u64)
+        };
+        for (i, hidden) in hidden_entries().iter().enumerate() {
+            assert!(found(hidden), "{i}");
+            for data in behind_the_padding(hidden) {
+                assert!(found(&data), "{i} {}", data.len());
+            }
         }
-        let noise = crate::atomic_file::noise(1_024);
-        let mut jpeg = noise.clone();
-        jpeg[..4].copy_from_slice(b"\xff\xd8\xff\xe0");
+        for size in [340, 400, 450, 511] {
+            assert!(found(&into_the_next_header(size, &file("b", 0))), "{size}");
+            assert!(found(&vec![0; size]), "{size}");
+        }
+        // An x86 phone adds up signed bytes, and before Android 11 no number was a zero.
+        let mut signed = [0; BLOCK];
+        signed[..5].copy_from_slice(b"evil1");
+        signed[257..262].copy_from_slice(b"ustar");
+        let mut sum: i64 = 256 + signed.iter().map(|b| i64::from(*b)).sum::<i64>();
+        for byte in &mut signed[270..] {
+            let step = sum.min(128);
+            *byte = (256 - step) as u8;
+            sum -= step;
+        }
+        assert!(found(&signed));
+        let noise = crate::atomic_file::noise(1_300);
+        let text = b"There are 0 or 007 files here. ".repeat(50);
         let blanks = [vec![0; 1_024], hidden_entry()].concat();
-        for data in [
-            &b""[..],
-            b"x",
-            &[0; 700],
-            &[b'0'; 1_024],
-            &noise,
-            &jpeg,
-            &blanks,
-        ] {
-            assert!(
-                !looks_like_an_archive(data),
-                "{:?}",
-                &data[..data.len().min(8)]
-            );
+        for size in [1, 100, 256, 300, 511, 512, 513, 700, 1_024, 1_100, 1_300] {
+            assert!(!found(&noise[..size]), "{size}");
+            assert!(!found(&text[..size]), "{size}");
+            assert!(!found(&[b'0'; 1_300][..size]), "{size}");
+        }
+        for data in [&b""[..], &[0; 100], &[0; 700], &[0; 5_000], &blanks] {
+            assert!(!found(data), "{}", data.len());
         }
     }
 
     /// Something on the phone is in the way that the listing did not show.
     #[test]
     fn data_that_tar_leaves_unread_is_never_taken_for_entries() {
+        let mut attacks: Vec<(Vec<u8>, EntryMeta)> = Vec::new();
+        for hidden in hidden_entries() {
+            for data in behind_the_padding(&hidden).into_iter().chain([hidden]) {
+                attacks.push((data, file("z", 0)));
+            }
+        }
+        for size in [340, 400, 450, 511] {
+            attacks.push((into_the_next_header(size, &file("b", 0)), file("b", 0)));
+        }
+        for size in [420, 440, 455] {
+            attacks.push(in_the_next_link(size));
+        }
+        let mut worked = std::collections::BTreeSet::new();
         for sdk in SDKS {
-            for (i, data) in hidden_entries().iter().enumerate() {
+            for (i, (data, next)) in attacks.iter().enumerate() {
                 for (folder, target) in [(R, Target::SharedStorage), (APP, Target::AppFolder)] {
-                    let d = rooted(sdk);
-                    d.put_file(&format!("{folder}/f"), b"mine", 1);
-                    d.put_file(&format!("{folder}/g/mine"), b"mine", 1);
                     for path in ["f/x/y", "g"] {
+                        let phone = || {
+                            let d = rooted(sdk);
+                            d.put_file(&format!("{folder}/f"), b"mine", 1);
+                            d.put_file(&format!("{folder}/g/mine"), b"mine", 1);
+                            d
+                        };
+                        let evil = |d: &FakeDevice| d.exists(&format!("{folder}/evil"));
+                        let bad = file(path, data.len());
+
+                        // What tar does with it, to be sure that this is an attack.
+                        let d = phone();
+                        let cmd = root_cmd("tar", &["-x", "-f", "-", "-C", folder]);
+                        let mut sink = d.write_stream(&cmd).unwrap();
+                        let mut archive = [raw(&file("a", 0), b""), raw(&bad, data)].concat();
+                        archive.resize(archive.len().next_multiple_of(BLOCK), 0);
+                        archive.extend_from_slice(&raw(next, b""));
+                        archive.extend_from_slice(&[0; 1_024]);
+                        sink.write_all(&archive).unwrap();
+                        sink.finish().unwrap();
+                        if evil(&d) {
+                            worked.insert(i);
+                        }
+
+                        let d = phone();
                         let mut s = Sender::new(&d, folder, target);
                         s.send(&file("a", 1), &mut &b"a"[..]).unwrap();
-                        let sent = s.send(&file(path, data.len()), &mut data.as_slice());
-                        assert!(sent.is_err(), "{sdk} {i} {path}");
-                        drop(s);
-                        assert!(!d.exists(&format!("{folder}/evil")), "{sdk} {i} {path}");
+                        let sent = s
+                            .send(&bad, &mut data.as_slice())
+                            .and_then(|()| s.send(next, &mut io::empty()));
+                        assert!(sent.is_err() || s.finish().is_err(), "{sdk} {i} {path}");
+                        assert!(!evil(&d), "{sdk} {i} {path}");
                         assert!(d.exists(&format!("{folder}/a")), "{sdk} {i} {path}");
+                        assert!(d.exists(&format!("{folder}/f")), "{sdk} {i}");
+                        assert!(d.exists(&format!("{folder}/g/mine")), "{sdk} {i}");
                     }
-                    assert!(d.exists(&format!("{folder}/f")), "{sdk} {i}");
-                    assert!(d.exists(&format!("{folder}/g/mine")), "{sdk} {i}");
                 }
             }
         }
+        assert_eq!(worked.len(), attacks.len(), "{worked:?}");
     }
 
     #[test]
@@ -608,7 +766,12 @@ mod tests {
             let folder = if target == Target::AppFolder { APP } else { R };
             let mut s = Sender::new(&d, folder, target);
             s.send(&file(sent, 1), &mut &b"1"[..]).unwrap();
-            s.refuses(path, is_folder)
+            let kind = if is_folder {
+                EntryKind::Dir
+            } else {
+                EntryKind::File { size: 1 }
+            };
+            s.accept(path, &kind)
         };
         for target in [Target::SharedStorage, Target::AppFolder] {
             for (sent, path, is_folder) in [

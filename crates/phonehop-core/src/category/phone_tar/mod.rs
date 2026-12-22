@@ -8,9 +8,11 @@ use crate::Result;
 use crate::format::safe_path::check_link_target;
 use crate::format::tar_entry::EntryKind;
 
+mod check;
 mod copy;
 mod send;
 
+pub use check::{BrokenFile, READ_SIZES_SCRIPT, SizeCheck, check_sizes, name_broken};
 pub use copy::{Copied, copy};
 pub use send::{Sender, Target, WRITE_ONE_SCRIPT};
 

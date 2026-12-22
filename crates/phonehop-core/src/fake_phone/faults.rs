@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
-use super::{FakeDevice, Node};
+use super::{FakeDevice, Node, PARTIAL_MTIME};
 use crate::device::CmdOutput;
 use crate::device::cmd::Cmd;
 use crate::{Error, Result};
@@ -54,7 +54,9 @@ pub(super) struct Faults {
     pub(super) unopenable: BTreeSet<String>,
     /// Files whose data is lost at the end of the next restore that writes them.
     pub(super) emptied: BTreeSet<String>,
-    /// The same, at the next gallery refresh.
+    /// Files that an app adds a byte to when the next restore wrote them.
+    pub(super) grown: BTreeSet<String>,
+    /// The same as `emptied`, at the next gallery refresh.
     pub(super) emptied_by_refresh: BTreeSet<String>,
     /// (file, size that listings show for it)
     pub(super) old_sizes: BTreeMap<String, u64>,
@@ -207,6 +209,25 @@ impl FakeDevice {
     pub fn empty_after_restore(&self, path: &str) {
         let faults = &mut self.state.lock().unwrap().faults;
         faults.emptied.insert(path.into());
+    }
+
+    /// An app adds something to this file right after the next restore wrote it.
+    pub fn grow_after_restore(&self, path: &str) {
+        let faults = &mut self.state.lock().unwrap().faults;
+        faults.grown.insert(path.into());
+    }
+
+    pub(super) fn grow_files(&self) {
+        let st = &mut *self.state.lock().unwrap();
+        let fs = &mut st.fs;
+        st.faults.grown.retain(|path| match fs.get(path) {
+            Some(Node::File { data, .. }) => {
+                let (mut data, mtime) = (data.clone(), PARTIAL_MTIME);
+                data.push(b'+');
+                fs.put(path, Node::File { data, mtime }).is_err()
+            }
+            _ => true,
+        });
     }
 
     /// Empties the files that such a fault names, as far as they exist.

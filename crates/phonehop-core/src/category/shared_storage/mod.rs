@@ -18,7 +18,7 @@ mod sent;
 pub use backup::backup;
 pub use exclude::{PhoneSkips, excludes_all_below, plan_excludes, rule_covers_all_below};
 pub use restore::{Conflict, RestoreRules, RestoreStats, restore};
-pub use sent::{READ_SIZES_SCRIPT, SentFiles};
+pub use sent::SentFiles;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopFolder {

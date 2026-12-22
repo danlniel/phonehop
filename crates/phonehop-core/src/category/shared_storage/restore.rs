@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use crate::category::phone_tar::{Sender, Target};
+use crate::category::phone_tar::{BrokenFile, Sender, Target};
 use crate::category::shared_storage::{PhoneFiles, SentFiles};
 use crate::counting_reader::CountingReader;
 use crate::device::{Device, STORAGE_ROOT};
@@ -49,8 +49,8 @@ pub struct RestoreStats {
     /// `space_left` ran out: `not_restored` files were not sent.
     pub full: bool,
     pub not_restored: u64,
-    /// Files that are not whole on the phone after the end, each with what is there.
-    pub broken: Vec<String>,
+    /// Files that are not whole on the phone after the end.
+    pub broken: Vec<BrokenFile>,
 }
 
 /// The top-level folder a media series restores into: one plain name, never `Android`.
@@ -139,7 +139,7 @@ fn send_parts(
                 stats.conflicts += u64::from(is_file);
                 continue;
             }
-            if let Some(why) = sender.refuses(&rel, !is_file)? {
+            if let Some(why) = sender.accept(&rel, &kind)? {
                 stats.warnings.push(format!("skipped {rel}: {why}"));
                 continue;
             }
@@ -226,7 +226,14 @@ pub fn restore(
         sent.written();
     }
     ended?;
-    stats.broken = sent.broken(dev)?;
+    let sizes = sent.check(dev)?;
+    stats.broken = sizes.broken;
+    stats.warnings.extend(
+        sizes
+            .grown
+            .iter()
+            .map(|path| format!("{path} has already changed on the phone since it was restored")),
+    );
     Ok(())
 }
 
@@ -270,48 +277,75 @@ mod tests {
         .map(|()| s)
     }
 
-    /// A photo with this name was taken while phonehop waited for the phone.
-    #[test]
-    fn a_later_try_replaces_only_what_an_earlier_one_sent() {
+    /// Three photos in a backup of DCIM.
+    fn three_photos(root: &Path) -> Vec<PartInfo> {
         let src = FakeDevice::android(34);
-        src.put_file(&format!("{R}/DCIM/a.jpg"), &[1; 3_000], 1);
-        src.put_file(&format!("{R}/DCIM/b.jpg"), &[2; 3_000], 1);
-        let tmp = tempfile::tempdir().unwrap();
-        let parts = backup_of(&src, tmp.path(), "DCIM");
-        let dev = FakeDevice::android(34);
-        dev.cut_next_restore_after(2 * 512 + 1_000);
+        for (i, name) in ["a", "b", "c"].iter().enumerate() {
+            let data = vec![i as u8 + 1; 3_000];
+            src.put_file(&format!("{R}/DCIM/{name}.jpg"), &data, 1);
+        }
+        backup_of(&src, root, "DCIM")
+    }
+
+    /// One try of a job that found nothing in DCIM when it began.
+    fn one_try(
+        dev: &FakeDevice,
+        root: &Path,
+        parts: &[PartInfo],
+        sent: &mut SentFiles,
+    ) -> Result<RestoreStats> {
         let rules = RestoreRules {
             on_phone: &PhoneFiles::default(),
             conflict: Conflict::KeepPhone,
             space_left: u64::MAX,
             cut_short: &HashSet::new(),
         };
+        let mut stats = RestoreStats::default();
+        let series = SeriesReader::new(root, parts, None);
+        let (progress, log) = (&mut |_| {}, &mut |_: &str| Ok(()));
+        super::restore(dev, series, &rules, sent, &mut stats, progress, log).map(|()| stats)
+    }
+
+    /// A photo with this name was taken while phonehop waited for the phone.
+    #[test]
+    fn a_later_try_replaces_only_what_an_earlier_one_sent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = three_photos(tmp.path());
+        let dev = FakeDevice::android(34);
+        dev.cut_next_restore_after(2 * 512 + 1_000);
         let mut sent = SentFiles::default();
-        let mut one_try = || {
-            let mut stats = RestoreStats::default();
-            let series = SeriesReader::new(tmp.path(), &parts, None);
-            super::restore(
-                &dev,
-                series,
-                &rules,
-                &mut sent,
-                &mut stats,
-                &mut |_| {},
-                &mut |_| Ok(()),
-            )
-            .map(|()| stats)
-        };
-        assert!(matches!(one_try(), Err(Error::DeviceGone(_))));
+        let first = one_try(&dev, tmp.path(), &parts, &mut sent);
+        assert!(matches!(first, Err(Error::DeviceGone(_))));
         dev.wait_until_back(std::time::Duration::ZERO).unwrap();
         // This one was cut after its last byte: tar had no time to set its date.
         dev.put_file(&format!("{R}/DCIM/a.jpg"), &[9; 3_000], 77);
         dev.put_file(&format!("{R}/DCIM/b.jpg"), b"new", 9);
-        let stats = one_try().unwrap();
-        assert_eq!((stats.files, stats.conflicts), (1, 1), "{stats:?}");
-        let a = dev.file(&format!("{R}/DCIM/a.jpg")).unwrap();
-        assert!(a == (vec![1; 3_000], 1));
+        let stats = one_try(&dev, tmp.path(), &parts, &mut sent).unwrap();
+        assert_eq!((stats.files, stats.conflicts), (2, 1), "{stats:?}");
+        let file = |name: &str| dev.file(&format!("{R}/DCIM/{name}.jpg")).unwrap();
+        assert!(file("a") == (vec![1; 3_000], 1));
+        assert_eq!(file("b"), (b"new".to_vec(), 9));
+        assert!(file("c") == (vec![3; 3_000], 1));
+    }
+
+    /// adb took every file, but only the first one arrived.
+    #[test]
+    fn a_larger_file_than_the_one_sent_is_somebody_elses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = three_photos(tmp.path());
+        let dev = FakeDevice::android(34);
+        dev.lose_next_restore_after(2 * 512 + 1_000);
+        let mut sent = SentFiles::default();
+        let first = one_try(&dev, tmp.path(), &parts, &mut sent);
+        assert!(matches!(first, Err(Error::DeviceGone(_))));
+        dev.wait_until_back(std::time::Duration::ZERO).unwrap();
+        dev.put_file(&format!("{R}/DCIM/b.jpg"), &[8; 3_001], 9);
+        let stats = one_try(&dev, tmp.path(), &parts, &mut sent).unwrap();
+        assert_eq!((stats.files, stats.conflicts), (2, 1), "{stats:?}");
+        assert!(stats.warnings[0].contains("DCIM/b.jpg"), "{stats:?}");
+        assert!(stats.broken.is_empty(), "{stats:?}");
         let b = dev.file(&format!("{R}/DCIM/b.jpg")).unwrap();
-        assert_eq!(b, (b"new".to_vec(), 9));
+        assert!(b == (vec![8; 3_001], 9));
     }
 
     /// A hand-made part for `series` holding one file entry at `path`.

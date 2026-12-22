@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
+use crate::category::phone_tar::{BrokenFile, name_broken};
 use crate::category::shared_storage::{self, PhoneFiles, RestoreRules, RestoreStats, SentFiles};
 use crate::device::Device;
 use crate::device::storage::{free_space, free_space_if_told, storage_key};
@@ -32,16 +33,12 @@ fn cut_short_warnings(files: &BTreeSet<String>) -> impl Iterator<Item = String> 
     })
 }
 
-/// `broken` files, at least one: how many they are, and the first of them.
-fn not_whole(broken: &[String]) -> String {
-    const NAMED: usize = 5;
-    let mut names = broken[..broken.len().min(NAMED)].join(", ");
-    if broken.len() > NAMED {
-        names.push_str(&format!(" and {} more", broken.len() - NAMED));
-    }
+/// The error about `broken` files, at least one.
+fn not_whole(broken: &[BrokenFile]) -> String {
     format!(
-        "{} not whole on the phone: {names}. Run the restore again to replace what is broken.",
-        count_files(broken.len() as u64)
+        "{} not whole on the phone: {}. Run the restore again to replace what is broken.",
+        count_files(broken.len() as u64),
+        name_broken(broken)
     )
 }
 
@@ -118,6 +115,8 @@ impl Folders {
         let mut phone_gone = false;
         // A folder failed after files went into its stream: one may be cut short on the phone.
         let mut unfinished = false;
+        // Files known not to be whole.
+        let mut broken: Vec<String> = Vec::new();
         let mut whole_folders: Vec<SentFiles> = Vec::new();
         for (item, parts) in &self.items {
             let category = parts[0].category;
@@ -150,8 +149,8 @@ impl Folders {
                 space_used = space_used.max(stats.space_used);
                 result
             });
-            let all_whole = result.is_ok() && !stats.full && stats.broken.is_empty();
-            unfinished |= !sent.is_empty() && !all_whole;
+            unfinished |= !sent.is_empty() && (result.is_err() || stats.full);
+            broken.extend(stats.broken.iter().map(|f| f.path.clone()));
             // Whatever an attempt wrote takes space, even when the folder then failed.
             space_left = space_left.saturating_sub(space_used);
             let mut warnings = stats.warnings;
@@ -207,12 +206,12 @@ impl Folders {
         // Every folder finished, or failed before sending a file: nothing is left cut short,
         // by this run or earlier ones. Otherwise the next restore of this backup replaces
         // those files. A phone lost from here on changes nothing about them.
-        let mut finished = !run.has_stopped() && !phone_gone && !unfinished;
+        let finished = !run.has_stopped() && !phone_gone && !unfinished;
         if !restored.is_empty() && !phone_gone {
-            finished &= refresh_gallery(run, &restored, &whole_folders);
+            broken.extend(refresh_gallery(run, &restored, &whole_folders));
         }
         if finished {
-            written.forget(&job.journal)?;
+            written.forget_all_but(&job.journal, run.dev, &broken)?;
         }
         Ok(())
     }
@@ -223,32 +222,31 @@ fn size_of(parts: &[PartInfo]) -> u64 {
 }
 
 /// Shows the restored files in the gallery, then looks once more whether the files of these
-/// folders are whole: an emulator had an empty file after this step once. False when one is
-/// not.
-fn refresh_gallery(run: &mut JobRun, restored: &[String], folders: &[SentFiles]) -> bool {
-    let (outcome, all_whole) = match shared_storage::gallery::refresh(run.dev, restored) {
+/// folders are whole: an emulator had an empty file after this step once. Returns those that
+/// are not.
+fn refresh_gallery(run: &mut JobRun, restored: &[String], folders: &[SentFiles]) -> Vec<String> {
+    let mut broken: Vec<BrokenFile> = Vec::new();
+    let outcome = match shared_storage::gallery::refresh(run.dev, restored) {
         Ok(()) => {
-            let broken: Result<Vec<Vec<String>>> =
-                folders.iter().map(|sent| sent.broken(run.dev)).collect();
-            match broken.map(|b| b.concat()) {
-                Ok(broken) if broken.is_empty() => {
-                    let detail = "gallery and file apps will show the restored files".into();
-                    (Outcome::Done { detail }, true)
-                }
-                Ok(broken) => {
-                    let error = not_whole(&broken);
-                    (Outcome::Failed { error }, false)
-                }
-                Err(e) => {
-                    let error = format!("{e}; the restored files could not be checked again");
-                    (Outcome::Failed { error }, true)
-                }
+            let checked = folders.iter().try_for_each(|sent| {
+                broken.extend(sent.check(run.dev)?.broken);
+                Ok::<(), Error>(())
+            });
+            match checked {
+                _ if !broken.is_empty() => Outcome::Failed {
+                    error: not_whole(&broken),
+                },
+                Ok(()) => Outcome::Done {
+                    detail: "gallery and file apps will show the restored files".into(),
+                },
+                Err(e) => Outcome::Failed {
+                    error: format!("{e}; the restored files could not be checked again"),
+                },
             }
         }
-        Err(e) => {
-            let error = format!("{e}; restart the phone to make restored photos appear");
-            (Outcome::Failed { error }, true)
-        }
+        Err(e) => Outcome::Failed {
+            error: format!("{e}; restart the phone to make restored photos appear"),
+        },
     };
     run.finish(ItemReport {
         item: "media-scan".into(),
@@ -256,13 +254,14 @@ fn refresh_gallery(run: &mut JobRun, restored: &[String], folders: &[SentFiles])
         outcome,
         warnings: vec![],
     });
-    all_whole
+    broken.into_iter().map(|f| f.path).collect()
 }
 
 /// The files that restores of this backup were writing: earlier ones that were cut short,
 /// and this one.
 struct WrittenFiles {
     log: RestoreLog,
+    backup_id: String,
     /// Journal entry and log file of each of those restores; this one is the last.
     entries: Vec<(u64, String)>,
     /// What the earlier ones were writing, by `storage_key`: ours to replace (spec §8.5).
@@ -293,27 +292,47 @@ impl WrittenFiles {
                 cut_short.len()
             ));
         }
-        let name = format!("restore-{}-{}.log", now_secs(), std::process::id());
-        let log = RestoreLog::create(&journal.log_path(&name))?;
-        let change = Change::RestoreFiles {
-            backup: backup_id,
-            log: name.clone(),
-        };
-        let id = journal.record(serial, change)?;
+        let (log, id, name) = start_log(journal, serial, &backup_id, "")?;
         entries.push((id, name));
         Ok(WrittenFiles {
             log,
+            backup_id,
             entries,
             cut_short,
         })
     }
 
-    /// Nothing is left cut short on the phone.
-    fn forget(self, journal: &Journal) -> Result<()> {
+    /// Nothing is left cut short on the phone but these files. The next restore replaces only
+    /// them: the user may have changed the others until then.
+    fn forget_all_but(self, journal: &Journal, dev: &dyn Device, broken: &[String]) -> Result<()> {
+        if !broken.is_empty() {
+            let serial = &dev.info().serial;
+            let (mut log, ..) = start_log(journal, serial, &self.backup_id, "-broken")?;
+            for path in broken {
+                log.append(path)?;
+            }
+        }
         for (id, log) in self.entries {
             let _ = std::fs::remove_file(journal.log_path(&log));
             journal.clear(id)?;
         }
         Ok(())
     }
+}
+
+/// A new log and its journal entry: the log, the number of the entry and the log's name.
+fn start_log(
+    journal: &Journal,
+    serial: &str,
+    backup_id: &str,
+    kind: &str,
+) -> Result<(RestoreLog, u64, String)> {
+    let name = format!("restore-{}-{}{kind}.log", now_secs(), std::process::id());
+    let log = RestoreLog::create(&journal.log_path(&name))?;
+    let change = Change::RestoreFiles {
+        backup: backup_id.to_string(),
+        log: name.clone(),
+    };
+    let id = journal.record(serial, change)?;
+    Ok((log, id, name))
 }

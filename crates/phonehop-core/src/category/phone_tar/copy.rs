@@ -56,15 +56,16 @@ fn sends_a_header_first(dev: &dyn Device) -> bool {
     dev.info().sdk < 30
 }
 
-/// The files that tar says it could not open.
-fn unopened(stderr: &str) -> Vec<String> {
-    stderr
-        .lines()
-        .filter_map(|line| {
-            let (_, rest) = line.split_once("can't open '")?;
-            rest.rsplit_once("': ").map(|(name, _)| name.to_string())
-        })
-        .collect()
+/// The files that tar says it could not open. None when it names one that cannot be told from
+/// the rest of the message, like a name with a line break.
+fn unopened(stderr: &str) -> Option<Vec<String>> {
+    const SAYS: &str = "can't open '";
+    let names = stderr.lines().filter_map(|line| {
+        let (_, rest) = line.split_once(SAYS)?;
+        rest.rsplit_once("': ").map(|(name, _)| name.to_string())
+    });
+    let names: Vec<String> = names.collect();
+    (names.len() == stderr.matches(SAYS).count()).then_some(names)
 }
 
 /// Runs `cmd`, a `tar -c`, on the phone and writes its entries into the backup. `accept`
@@ -123,14 +124,28 @@ pub fn copy(
     let finished = stream.finish();
     let unopened = match &finished {
         Ok(out) if out.code != 0 && sends_a_header_first(dev) => unopened(&out.stderr),
-        _ => Vec::new(),
+        _ => Some(Vec::new()),
+    };
+    let garbled = |files: &str| {
+        Error::Phone(format!(
+            "tar on Android 9 and 10 sends a broken archive when it cannot open a file, and it could not open {files}"
+        ))
     };
     let end = match (copied, finished) {
         (_, Err(e @ Error::DeviceGone(_))) => Err(e),
-        (_, Ok(_)) if !unopened.is_empty() && !not_written => Err(Error::Phone(format!(
-            "tar on Android 9 and 10 sends a broken archive when it cannot open a file, and it could not open {}",
-            unopened.join(", ")
-        ))),
+        (_, Ok(out)) if unopened.is_none() && !not_written => {
+            Err(garbled(&format!("one of them: {}", out.stderr.trim())))
+        }
+        (_, Ok(_)) if unopened.as_ref().is_some_and(|u| !u.is_empty()) && !not_written => {
+            Err(garbled(
+                &unopened
+                    .iter()
+                    .flatten()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ))
+        }
         // The stream went on: our own error, or something that is no archive.
         (Err(e), _) if !ended => Err(e),
         (_, Err(e)) => Err(e),
@@ -140,7 +155,7 @@ pub fn copy(
     };
     Copied {
         received,
-        unopened,
+        unopened: unopened.unwrap_or_default(),
         end,
     }
 }

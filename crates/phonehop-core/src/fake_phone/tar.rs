@@ -150,14 +150,24 @@ fn misread(understood: i64) -> bool {
     (1 - BLOCK as i64..-1).contains(&understood)
 }
 
-fn is_header(block: &[u8]) -> bool {
-    let sum: u32 = block
-        .iter()
-        .enumerate()
-        .map(|(i, b)| u32::from(if (148..156).contains(&i) { b' ' } else { *b }))
-        .sum();
-    block[257..].starts_with(b"ustar")
-        && u32::from_str_radix(name_in(&block[148..156]).trim(), 8) == Ok(sum)
+/// Would this phone's tar take the block for a header? The sum leaves out the last 12 bytes.
+/// Android 9 and 10 want "ustar" and a number in the 8 bytes for the sum. Later versions also
+/// take a header without a magic, and read the number with `sscanf("%8o")`: it does not count
+/// the blanks before the number, so that can go on into the next field.
+fn is_header(block: &[u8], old: bool) -> bool {
+    let summed = block[..148].iter().chain(&block[156..500]);
+    let sum = 8 * i64::from(b' ') + summed.map(|b| i64::from(*b)).sum::<i64>();
+    let magic = block[257..].starts_with(b"ustar");
+    if !(magic || !old && block[257] == 0) || !old && !b"0 ".contains(&block[148]) {
+        return false;
+    }
+    let field = if old { &block[148..156] } else { &block[148..] };
+    let blanks = field.iter().take_while(|b| b.is_ascii_whitespace()).count();
+    let plus = usize::from(field.get(blanks) == Some(&b'+'));
+    let number = field[blanks..].iter().take(8).skip(plus);
+    let number = number.take_while(|b| (b'0'..b'8').contains(*b));
+    let said = number.fold(0, |n, b| n * 8 + i64::from(b - b'0'));
+    said == sum && (old || said != 0)
 }
 
 /// The `path=` of a pax header: records of `LEN NAME=VALUE\n`.
@@ -229,7 +239,7 @@ impl Extract<'_> {
             self.skip(pad as u64)?;
             let first = self.at == 0;
             let block = self.take(BLOCK as u64).to_vec();
-            if first && !self.old() && (block.len() < BLOCK || !is_header(&block)) {
+            if first && !self.old() && (block.len() < BLOCK || !is_header(&block, false)) {
                 return Err("Not tar".into()); // an archive without entries, too
             }
             match block.len() {
@@ -246,7 +256,7 @@ impl Extract<'_> {
                 (blank, size) = (true, 0);
                 continue;
             }
-            if !is_header(&block) {
+            if !is_header(&block, self.old()) {
                 return Err(Stop::Error(if self.old() {
                     "invalid tar format"
                 } else {
@@ -755,6 +765,7 @@ impl SinkStream for FakeSink {
             out.stderr = "tar: had errors".into();
         }
         self.dev.empty_files(|faults| &mut faults.emptied);
+        self.dev.grow_files();
         if self.confirmed && out.code == 0 {
             out.stdout = format!("{CONFIRMATION}\n").into_bytes();
         }

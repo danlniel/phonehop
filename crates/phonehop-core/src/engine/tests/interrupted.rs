@@ -5,6 +5,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::Error;
+use crate::category::shared_storage::Conflict;
 use crate::device::{Device, STORAGE_ROOT as R};
 use crate::engine::{run_backup, run_restore};
 use crate::fake_phone::{FakeApp, FakeDevice};
@@ -407,6 +408,182 @@ fn the_last_file_is_named_when_the_phone_is_lost_without_a_word() {
     assert_eq!(report.exit_code(), 1);
     let w = &report.items[0].warnings;
     assert!(w.len() == 1 && w[0].contains("DCIM/Camera/b.mp4"), "{w:?}");
+}
+
+/// The old phone told the two names apart, this one does not.
+#[test]
+fn of_two_names_that_are_one_on_the_new_phone_only_the_first_is_restored() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = FakeDevice::android(29);
+    let (upper, lower) = (format!("{R}/DCIM/Ä.jpg"), format!("{R}/DCIM/ä.jpg"));
+    src.put_file(&upper, &[1; 3_000], 1);
+    src.put_file(&lower, &[2; 4_000], 2);
+    let backup = backup_of(&src, tmp.path(), None);
+    let check = |target: &FakeDevice, report: &Report| {
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        let w = &report.items[0].warnings;
+        assert!(w.len() == 1 && w[0].contains("DCIM/ä.jpg"), "{w:?}");
+        assert!(target.file(&upper) == Some((vec![1; 3_000], 1)));
+        assert!(!target.exists(&lower));
+    };
+    for cut in [None, Some(512 + 512 + 3_072 + 600)] {
+        let target = FakeDevice::android(34);
+        if let Some(cut) = cut {
+            target.cut_next_restore_after(cut);
+        }
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        check(&target, &report);
+        // The first one is already there now.
+        let mut again = restore_job(&target, &backup, None);
+        again.conflict = Conflict::Overwrite;
+        let report = run_restore(again, &mut |_: &Event| {}).unwrap();
+        check(&target, &report);
+    }
+}
+
+#[test]
+fn the_next_run_replaces_the_broken_file_and_no_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = camera_phone(&[("a.mp4", 20_000), ("b.mp4", 20_000)]);
+    let backup = backup_of(&src, tmp.path(), None);
+    let (a, b) = (
+        format!("{R}/DCIM/Camera/a.mp4"),
+        format!("{R}/DCIM/Camera/b.mp4"),
+    );
+    for by_refresh in [false, true] {
+        let target = FakeDevice::android(34).with_serial(&format!("S{by_refresh}"));
+        if by_refresh {
+            target.empty_at_gallery_refresh(&b);
+        } else {
+            target.empty_after_restore(&b);
+        }
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 2, "{report:?}");
+        assert_eq!(left_to_finish(&target, &backup), 1);
+        target.put_file(&a, b"my edit", 1_700_000_000);
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        assert!(target.file(&a).unwrap().0 == b"my edit", "{by_refresh}");
+        assert_eq!(target.file(&b).unwrap().0.len(), 20_000);
+        assert_eq!(left_to_finish(&target, &backup), 0);
+    }
+}
+
+/// An app may change a file as soon as it is there. That is no reason to replace it.
+#[test]
+fn a_file_that_grew_on_the_phone_is_not_called_broken() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = camera_phone(&[("a.mp4", 20_000), ("b.mp4", 20_000)]);
+    let backup = backup_of(&src, tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.grow_after_restore(&format!("{R}/DCIM/Camera/b.mp4"));
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    let w = &report.items[0].warnings;
+    assert!(w.len() == 1 && w[0].contains("DCIM/Camera/b.mp4"), "{w:?}");
+    assert_eq!(left_to_finish(&target, &backup), 0);
+}
+
+/// adb before 35.0.1 ends with 0 when it loses the phone, whatever it was doing: every
+/// stream of a backup, cut at any place, once or every time.
+#[test]
+fn a_backup_never_says_done_when_adb_lost_the_phone_without_a_word() {
+    let phone = || {
+        let d = app_phone();
+        d.put_file(&format!("{R}/DCIM/Camera/a.jpg"), &[1; 3_000], 1);
+        d
+    };
+    let contents = |dir: &Path| -> Vec<(String, u64)> {
+        let backup = BackupDir::open(dir, Some(Password::new("pw"))).unwrap();
+        let mut all = Vec::new();
+        for part in &backup.manifest().unwrap().parts {
+            let pw = Password::new("pw");
+            for e in open_part(dir, part, Some(&pw)).unwrap().entries().unwrap() {
+                let e = e.unwrap();
+                all.push((e.path().unwrap().display().to_string(), e.size()));
+            }
+        }
+        all.sort();
+        all
+    };
+    for category in [CategoryId::Photos, CategoryId::Apps, CategoryId::AppData] {
+        let run = |dev: &FakeDevice| {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut j = job(dev, tmp.path());
+            j.only = Some(vec![category]);
+            j.password = Some(Password::new("pw"));
+            j.work_factor = Some(10);
+            let (dir, report) = run_backup(j, &mut |_: &Event| {}).unwrap();
+            (contents(&dir), report)
+        };
+        let (whole, report) = run(&phone());
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        assert!(!whole.is_empty());
+        for after in [0, 512, 700, 1_024, 1_536, 2_000] {
+            let dev = phone();
+            dev.end_next_backup_after(after, 0);
+            let (got, report) = run(&dev);
+            assert_eq!(report.exit_code(), 0, "{category:?} {after}: {report:?}");
+            assert_eq!(got, whole, "{category:?} {after}");
+
+            let dev = phone();
+            for _ in 0..50 {
+                dev.end_next_backup_after(after, 0);
+            }
+            let (_, report) = run(&dev);
+            assert_eq!(report.exit_code(), 1, "{category:?} {after}: {report:?}");
+            let copied = report.items.iter().filter(|i| i.category == category);
+            let failed =
+                |i: &&crate::model::report::ItemReport| matches!(i.outcome, Outcome::Failed { .. });
+            assert!(copied.clone().any(|i| failed(&i)), "{category:?} {after}");
+            assert!(
+                copied
+                    .clone()
+                    .all(|i| !matches!(i.outcome, Outcome::Done { .. })),
+                "{category:?} {after}: {report:?}"
+            );
+        }
+    }
+}
+
+/// The same for a restore of photos and app data.
+#[test]
+fn a_restore_never_says_done_when_adb_lost_the_phone_without_a_word() {
+    let tmp = tempfile::tempdir().unwrap();
+    let photos = backup_of(&camera_phone(&[("a.mp4", 3_000)]), tmp.path(), None);
+    let apps = full_backup(&tmp.path().join("apps"));
+    for after in [0, 512, 700, 1_024, 2_000, 4_000] {
+        for times in [1, 50] {
+            let target = FakeDevice::android(34);
+            let rooted = rooted_target();
+            for _ in 0..times {
+                target.lose_next_restore_after(after);
+                rooted.lose_next_restore_after(after);
+            }
+            let exit = if times == 1 { 0 } else { 1 };
+            let report =
+                run_restore(restore_job(&target, &photos, None), &mut |_: &Event| {}).unwrap();
+            assert_eq!(report.exit_code(), exit, "{after}: {report:?}");
+            let whole = target
+                .file(&format!("{R}/DCIM/Camera/a.mp4"))
+                .is_some_and(|(data, _)| data.len() == 3_000);
+            assert_eq!(whole, times == 1, "{after}");
+            let done = matches!(report.items[0].outcome, Outcome::Done { .. });
+            assert_eq!(done, times == 1, "{after}: {report:?}");
+
+            let mut j = confirmed(&rooted, &apps);
+            j.only = Some(vec![CategoryId::Apps, CategoryId::AppData]);
+            let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+            assert_eq!(report.exit_code(), exit, "{after}: {report:?}");
+            let data = report
+                .items
+                .iter()
+                .find(|i| i.category == CategoryId::AppData)
+                .unwrap();
+            let done = matches!(data.outcome, Outcome::Done { .. });
+            assert_eq!(done, times == 1, "{after}: {report:?}");
+        }
+    }
 }
 
 #[test]

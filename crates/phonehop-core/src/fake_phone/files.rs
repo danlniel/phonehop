@@ -2,7 +2,7 @@
 
 use super::tree::{Last, NOT_FOUND, Node};
 use super::{FakeDevice, packages};
-use crate::category::shared_storage::READ_SIZES_SCRIPT;
+use crate::category::phone_tar::READ_SIZES_SCRIPT;
 use crate::device::{CmdOutput, STORAGE_ROOT};
 
 impl FakeDevice {

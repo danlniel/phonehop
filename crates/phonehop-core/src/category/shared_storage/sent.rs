@@ -4,17 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::find_files;
-use crate::device::cmd::Cmd;
+use crate::Result;
+use crate::category::phone_tar::{SizeCheck, check_sizes};
 use crate::device::{Device, STORAGE_ROOT};
-use crate::{Error, Result};
-
-/// Prints how many bytes each file really has, or `missing`. `wc` alone would only repeat
-/// the size that the listing showed.
-pub const READ_SIZES_SCRIPT: &str =
-    "for f; do if [ -f \"$f\" ]; then cat \"$f\" | wc -c; else echo missing; fi; done";
-
-/// Paths per `READ_SIZES_SCRIPT`: they all have to fit in one command.
-const FILES_PER_COMMAND: usize = 20;
 
 struct SentFile {
     path: String,
@@ -76,12 +68,12 @@ impl SentFiles {
         self.files.contains_key(key) && self.on_phone.get(key) == Some(&(size, mtime))
     }
 
-    /// A file that appeared since the job began, and that this job did not send.
+    /// A file that appeared since the job began and is not this job's: not sent, or larger
+    /// than what was sent, which may not have arrived at all.
     pub(super) fn new_on_phone(&self, key: &str) -> Option<(u64, u64)> {
-        if self.files.contains_key(key) {
-            return None;
-        }
-        self.on_phone.get(key).copied()
+        let there = self.on_phone.get(key).copied()?;
+        let ours = self.files.get(key).is_some_and(|f| there.0 <= f.size);
+        (!ours).then_some(there)
     }
 
     /// This file is sent next; the one before it was sent whole.
@@ -99,38 +91,17 @@ impl SentFiles {
         }
     }
 
-    /// The files that do not have their size on the phone, each with what is there. A file is
-    /// read before it is called broken: a listing can be old, and cannot show every name.
-    pub fn broken(&self, dev: &dyn Device) -> Result<Vec<String>> {
+    /// Does every file have its size on the phone?
+    pub fn check(&self, dev: &dyn Device) -> Result<SizeCheck> {
         let Some(on_phone) = self.listing(dev)? else {
-            return Ok(Vec::new());
+            return Ok(SizeCheck::default());
         };
-        let doubtful: Vec<&SentFile> = self
+        let doubtful: Vec<(&str, u64)> = self
             .files
             .iter()
             .filter(|(key, f)| on_phone.get(*key).map(|(size, _)| *size) != Some(f.size))
-            .map(|(_, f)| f)
+            .map(|(_, f)| (f.path.as_str(), f.size))
             .collect();
-        let mut broken = Vec::new();
-        for files in doubtful.chunks(FILES_PER_COMMAND) {
-            let paths = files.iter().map(|f| format!("{STORAGE_ROOT}/{}", f.path));
-            let cmd = Cmd::new("sh")
-                .args(["-c", READ_SIZES_SCRIPT, "sh"])
-                .args(paths);
-            let answer = dev.run(&cmd)?.text();
-            let mut sizes = answer.lines().map(str::trim);
-            for f in files {
-                // One line for each file, unless the phone was lost.
-                let there = sizes
-                    .next()
-                    .ok_or_else(|| Error::DeviceGone(dev.info().serial.clone()))?;
-                match there.parse::<u64>() {
-                    Ok(size) if size == f.size => {}
-                    Ok(size) => broken.push(format!("{} ({size} of {} bytes)", f.path, f.size)),
-                    Err(_) => broken.push(format!("{} ({there})", f.path)),
-                }
-            }
-        }
-        Ok(broken)
+        check_sizes(dev, STORAGE_ROOT, false, &doubtful)
     }
 }

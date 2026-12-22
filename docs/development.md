@@ -103,6 +103,7 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 | `tar_cannot_open("/storage/…/a.jpg")` | `tar -c` may not read this file, and answers as its Android version does |
 | `empty_after_restore("/storage/…/a.jpg")` | The next restore of this file leaves it empty, with the right date, and nobody says so |
 | `empty_at_gallery_refresh("/storage/…/a.jpg")` | The same, but only when the gallery is refreshed |
+| `grow_after_restore("/storage/…/a.jpg")` | An app adds to this file right after the next restore wrote it |
 | `list_old_size("/storage/…/a.jpg", 0)` | Listings show a size that the file no longer has |
 | `tar_miscounts_from(1024)` | 1 KiB stands for the 2 GiB that `tar` on Android 9 and 10 gets wrong, so the test needs no such file |
 
