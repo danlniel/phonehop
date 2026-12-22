@@ -3,11 +3,11 @@
 use std::time::Duration;
 
 use crate::device::Device;
-use crate::device::framework::{Usable, wait_until_usable};
+use crate::device::framework::wait_until_usable;
 use crate::journal::{self, Journal};
 use crate::model::category::CategoryId;
 use crate::model::event::{Event, EventSink, StepProgress};
-use crate::model::phone::DeviceInfo;
+use crate::model::phone::{DeviceInfo, RootMode};
 use crate::model::report::{ItemReport, Outcome, Report};
 use crate::time::{now_secs, utc_iso};
 use crate::{Error, Result};
@@ -37,6 +37,8 @@ pub(crate) struct JobRun<'a, 's> {
     stopped: Option<String>,
     reconnect_timeout: Duration,
     root: Root,
+    /// The phone was not ready when phonehop looked for root.
+    waited_at_start: bool,
     started_at: String,
 }
 
@@ -64,6 +66,7 @@ impl<'a, 's> JobRun<'a, 's> {
             stopped: None,
             reconnect_timeout,
             root: Root::NotNeeded,
+            waited_at_start: false,
             started_at: utc_iso(now_secs()),
         }
     }
@@ -89,9 +92,23 @@ impl<'a, 's> JobRun<'a, 's> {
         }
     }
 
-    /// Undoes what an earlier run left on this phone, and says so (spec §10).
+    /// Undoes what an earlier run left on this phone, and says so (spec §10). A phone that
+    /// is still starting or locked cannot put everything back.
     pub fn recover(&mut self, journal: &Journal) -> Result<()> {
-        for message in journal::recover(self.dev, journal)? {
+        let dev = self.dev;
+        if let Some(message) = journal::start_stopped_android(dev, journal)? {
+            self.notice(message);
+        }
+        if !journal.pending(&dev.info().serial)?.is_empty() {
+            self.wait_for_ready_phone(&[])?;
+        }
+        let mut undone = Vec::new();
+        let open = self.retry("", || journal::undo_pending(dev, journal, &mut undone));
+        // Also when the phone was lost meanwhile: no later run says it.
+        for message in undone {
+            self.notice(message);
+        }
+        for message in open? {
             self.notice(message);
         }
         Ok(())
@@ -190,9 +207,10 @@ impl<'a, 's> JobRun<'a, 's> {
     }
 
     /// Before the job does anything: a phone that is still starting or locked would look
-    /// like an empty one.
-    pub fn wait_for_ready_phone(&mut self) -> Result<()> {
-        self.wait_until_usable().map_err(|e| match e {
+    /// like an empty one. `left_out` may be so only because the phone's root app could not
+    /// answer before the unlock.
+    pub fn wait_for_ready_phone(&mut self, left_out: &[ItemReport]) -> Result<()> {
+        self.wait_and_look_for_root(left_out).map_err(|e| match e {
             Error::PhoneNotReady(why) => {
                 Error::PhoneNotReady(format!("{why}. Nothing was copied."))
             }
@@ -200,7 +218,26 @@ impl<'a, 's> JobRun<'a, 's> {
         })
     }
 
-    fn wait_until_usable(&mut self) -> Result<()> {
+    fn wait_and_look_for_root(&mut self, left_out: &[ItemReport]) -> Result<()> {
+        self.waited_at_start |= self.wait_until_usable()?;
+        let root_helps = left_out.iter().any(|i| self.needs_root(i.category));
+        if self.waited_at_start && root_helps && self.finds_root()? {
+            return Err(Error::PhoneNotReady(
+                "the phone gives root access only now that it is ready: run this again to use it"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Root that was not there when phonehop looked for it.
+    fn finds_root(&self) -> Result<bool> {
+        Ok(!self.dev.info().rooted()
+            && (self.dev.root_answers(RootMode::Adbd)? || self.dev.root_answers(RootMode::Su)?))
+    }
+
+    /// Ok(true): the phone was not ready at once.
+    fn wait_until_usable(&mut self) -> Result<bool> {
         let sink = &mut *self.sink;
         let usable = wait_until_usable(
             self.dev,
@@ -208,14 +245,14 @@ impl<'a, 's> JobRun<'a, 's> {
             self.reconnect_timeout,
             &mut |reason| sink.emit(&Event::Waiting { reason }),
         )?;
-        if usable == Usable::WithoutRoot {
+        if usable.lacks_root {
             self.root = Root::Gone;
             self.notice(
                 "The phone gives no root access any more. What needs it fails; the rest goes on."
                     .into(),
             );
         }
-        Ok(())
+        Ok(usable.waited)
     }
 
     /// This item (`appdata:com.example.chat`) cannot work, because root is gone.
@@ -244,7 +281,21 @@ impl<'a, 's> JobRun<'a, 's> {
     }
 
     /// `with_retry` for a step that may also wait for the user; said once, retries included.
+    /// Also a step whose failure is only a note stops the job when no later one could work.
     pub fn with_retry_steps<T>(
+        &mut self,
+        item: &str,
+        bytes_total: u64,
+        body: impl FnMut(&mut dyn FnMut(StepProgress)) -> Result<T>,
+    ) -> Result<T> {
+        let result = self.try_steps(item, bytes_total, body);
+        if let Some(e) = result.as_ref().err().filter(|e| e.ends_job()) {
+            self.stop(e.to_string());
+        }
+        result
+    }
+
+    fn try_steps<T>(
         &mut self,
         item: &str,
         bytes_total: u64,
@@ -296,7 +347,6 @@ impl<'a, 's> JobRun<'a, 's> {
                         "Phone {serial} disconnected. Plug it back in; waiting up to {} seconds. Then try {tries} of {MAX_TRIES_PER_ITEM}.",
                         self.reconnect_timeout.as_secs()
                     ));
-                    // Both fail only with an error that stops the job.
                     self.dev.wait_until_back(self.reconnect_timeout)?;
                     self.wait_until_usable()?;
                 }

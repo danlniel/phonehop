@@ -676,3 +676,61 @@ fn a_black_screen_is_explained_when_nobody_knows() {
         assert!(target.framework_running());
     }
 }
+
+/// The user saw a black screen and restarted the phone: `adb root` is over, and nobody can
+/// look into the file. The IDs are there.
+#[test]
+fn device_ids_nobody_can_look_at_are_not_called_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = full_backup(tmp.path());
+    let target = rooted_target();
+    target.install_app(FakeApp::new(CHAT, 7));
+    target.lose_the_answer_to(&swap_cmd(SSAID_NEW, SSAID_PATH).render());
+    target.come_back_locked();
+    let mut j = confirmed(&target, &backup);
+    j.only = Some(vec![CategoryId::DeviceId]);
+    let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+    let Outcome::Failed { error } = &report.items[0].outcome else {
+        panic!("{report:?}");
+    };
+    assert!(
+        error.contains("could not check") && error.contains("root"),
+        "{error}"
+    );
+    assert!(!error.contains("not there"), "{error}");
+}
+
+#[test]
+fn an_android_that_returns_late_has_its_device_ids() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = full_backup(tmp.path());
+    let target = rooted_target();
+    target.install_app(FakeApp::new(CHAT, 7));
+    target.settings_late_after_start(100_000);
+    let mut j = confirmed(&target, &backup);
+    j.only = Some(vec![CategoryId::DeviceId]);
+    j.framework_timeout = std::time::Duration::from_millis(100);
+    let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+    assert!(
+        matches!(&report.items[0].outcome, Outcome::Failed { error }
+            if error.contains("are in place") && error.contains("restart the phone")),
+        "{report:?}"
+    );
+}
+
+/// An adb before 35.0.1 ends with 0 when it loses the phone, so a list that never arrived
+/// looks like an empty phone.
+#[test]
+fn a_lost_list_of_folders_is_asked_for_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = source_phone();
+    dev.cut_next_answer_to("ls -1a", 0, 0);
+    let mut j = job(&dev, tmp.path());
+    j.only = Some(vec![CategoryId::Photos]);
+    let (_, report) = run_backup(j, &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 0);
+    assert!(
+        report.items.iter().any(|i| i.item == "photos:DCIM"),
+        "{report:?}"
+    );
+}

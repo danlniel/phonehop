@@ -53,7 +53,10 @@ pub fn undo(dev: &dyn Device, change: &Change) -> Result<Option<String>> {
         Change::FrameworkStopped => {
             run_root(dev, &["start"])?;
             run_root(dev, &["rm", "-f", framework::SSAID_NEW])?;
-            Ok(Some("started the phone's Android framework again".into()))
+            Ok(Some(
+                "made sure that Android runs on the phone, and removed a file with device IDs that was not in use yet"
+                    .into(),
+            ))
         }
         Change::RestoreFiles { .. } | Change::AppDataRestore { .. } => Ok(None),
     }
@@ -81,51 +84,63 @@ pub fn undo_now(dev: &dyn Device, journal: &Journal, id: u64) -> Result<()> {
     Ok(())
 }
 
-fn recover_entry(
-    dev: &dyn Device,
-    journal: &Journal,
-    e: &Entry,
-    notices: &mut Vec<String>,
-) -> Result<()> {
-    match undo(dev, &e.change) {
-        Ok(Some(done)) => {
-            journal.clear(e.id)?;
-            notices.push(format!("An earlier run was interrupted: {done}."));
-        }
-        Ok(None) => notices.push(still_open(&e.change)),
-        Err(Error::DeviceGone(s)) => return Err(Error::DeviceGone(s)),
-        Err(err) => notices.push(format!(
-            "could not undo an earlier change ({}): {err}",
-            e.change.kind()
-        )),
+/// First part of `recover`: starts an Android that an earlier run stopped, and waits for it.
+/// Nothing else works before, so also no wait for a phone that is ready. Its entry stays for
+/// `undo_pending`, because a locked phone may refuse root. Returns what to tell the user.
+pub fn start_stopped_android(dev: &dyn Device, journal: &Journal) -> Result<Option<String>> {
+    let pending = journal.pending(&dev.info().serial)?;
+    if !pending
+        .iter()
+        .any(|e| matches!(e.change, Change::FrameworkStopped))
+    {
+        return Ok(None);
     }
-    Ok(())
+    if let Err(e @ Error::DeviceGone(_)) = run_root(dev, &["start"]) {
+        return Err(e);
+    }
+    match framework::wait_for_framework(dev, framework::FRAMEWORK_TIMEOUT) {
+        Ok(()) => Ok(None),
+        Err(e @ Error::DeviceGone(_)) => Err(e),
+        Err(e) => Ok(Some(e.to_string())),
+    }
 }
 
-/// Start of every job (spec §10): undo what an earlier run left on this phone, before
-/// anything else. One notice per entry; an undo that fails keeps its entry and says so.
-/// A stopped framework is started first, and waited for: settings cannot be put back
-/// while it is down. Entries this version cannot read are left alone, with a notice.
-pub fn recover(dev: &dyn Device, journal: &Journal) -> Result<Vec<String>> {
-    let mut notices = Vec::new();
-    let (stopped, rest): (Vec<Entry>, Vec<Entry>) = journal
-        .pending(&dev.info().serial)?
-        .into_iter()
-        .partition(|e| matches!(e.change, Change::FrameworkStopped));
-    for e in &stopped {
-        recover_entry(dev, journal, e, &mut notices)?;
-    }
-    if !stopped.is_empty() {
-        match framework::wait_for_framework(dev, framework::FRAMEWORK_TIMEOUT) {
-            Ok(()) => {}
-            Err(Error::DeviceGone(s)) => return Err(Error::DeviceGone(s)),
-            Err(err) => notices.push(err.to_string()),
+/// Second part of `recover`. Can be run again after a lost phone: `undone` keeps one notice
+/// for each entry that is undone and forgotten. Returns the notices about the others: an undo
+/// that fails keeps its entry, and entries this version cannot read are left alone.
+pub fn undo_pending(
+    dev: &dyn Device,
+    journal: &Journal,
+    undone: &mut Vec<String>,
+) -> Result<Vec<String>> {
+    let serial = &dev.info().serial;
+    let mut entries: Vec<Entry> = journal.pending(serial)?;
+    entries.sort_by_key(|e| !matches!(e.change, Change::FrameworkStopped));
+    let mut open = Vec::new();
+    for e in &entries {
+        match undo(dev, &e.change) {
+            Ok(Some(done)) => {
+                journal.clear(e.id)?;
+                undone.push(format!("An earlier run was interrupted: {done}."));
+            }
+            Ok(None) => open.push(still_open(&e.change)),
+            Err(e @ Error::DeviceGone(_)) => return Err(e),
+            Err(err) => open.push(format!(
+                "could not undo an earlier change ({}): {err}",
+                e.change.kind()
+            )),
         }
     }
-    for e in &rest {
-        recover_entry(dev, journal, e, &mut notices)?;
-    }
-    notices.extend(journal.unknown_notices(&dev.info().serial)?);
+    open.extend(journal.unknown_notices(serial)?);
+    Ok(open)
+}
+
+/// Undoes what an earlier run left on this phone, before anything else (spec §10). A job
+/// runs the two parts itself, and waits in between until the phone is ready.
+pub fn recover(dev: &dyn Device, journal: &Journal) -> Result<Vec<String>> {
+    let mut notices: Vec<String> = start_stopped_android(dev, journal)?.into_iter().collect();
+    let open = undo_pending(dev, journal, &mut notices)?;
+    notices.extend(open);
     Ok(notices)
 }
 
@@ -186,6 +201,11 @@ mod tests {
 
         let notices = recover(&dev, &j).unwrap();
         assert_eq!(notices.len(), 3, "{notices:?}");
+        // It may have run all the time, and a file with device IDs may be gone now.
+        assert!(
+            notices[0].contains("Android runs") && notices[0].contains("device IDs"),
+            "{notices:?}"
+        );
         assert_eq!(dev.setting("global", KEY).as_deref(), Some("1"));
         assert!(!dev.exists(&format!("{PHONE_TEMP_ROOT}/job1/a.apk")));
         assert!(dev.framework_running());

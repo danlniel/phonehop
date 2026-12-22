@@ -216,13 +216,11 @@ pub fn put_in_place(
         Swap::Unknown => {
             start_after_a_lost_swap(dev, wait, reconnect, waiting)?;
             underway.android_may_be_stopped = false;
-            if has_ids(dev, &underway.ids) {
-                Ok(())
-            } else {
-                Err(Error::Phone(
+            has_ids(dev, &underway.ids).and_then(|in_place| {
+                in_place.then_some(()).ok_or_else(|| Error::Phone(
                     "the phone was disconnected while its device IDs were written, and they are not there: run the restore again".into(),
                 ))
-            }
+            })
         }
     };
     clean_up(dev, journal, underway);
@@ -233,7 +231,9 @@ pub fn put_in_place(
             "the phone was disconnected while its screen restarted; the device IDs are in place"
                 .into(),
         )),
-        Err(e) => Err(e),
+        Err(e) => Err(Error::Phone(format!(
+            "the device IDs are in place, but {e}"
+        ))),
     }
 }
 
@@ -259,11 +259,18 @@ fn start_after_a_lost_swap(
     wait_for_framework(dev, wait).map_err(|e| started.err().unwrap_or(e))
 }
 
-fn has_ids(dev: &dyn Device, ids: &[Ssaid]) -> bool {
+/// An error when nobody can look: `adb root` ends when the phone restarts.
+fn has_ids(dev: &dyn Device, ids: &[Ssaid]) -> Result<bool> {
     let packages: Vec<String> = ids.iter().map(|i| i.package.clone()).collect();
     let on_phone = root_shell::read_phone_xml(dev, SSAID_PATH)
-        .and_then(|(text, _)| parse_ssaids(&text, &packages));
-    on_phone.is_ok_and(|found| ids.iter().all(|i| found.contains(i)))
+        .and_then(|(text, _)| parse_ssaids(&text, &packages))
+        .map_err(|e| match e {
+            Error::DeviceGone(_) => e,
+            e => Error::Phone(format!(
+                "the phone was disconnected while its device IDs were written, and phonehop could not check whether they are in place ({e}): make sure that the phone gives root access, then run the restore again"
+            )),
+        })?;
+    Ok(ids.iter().all(|i| on_phone.contains(i)))
 }
 
 /// Removes a new file that is not needed any more. When the phone does not let us, the
@@ -280,7 +287,7 @@ mod tests {
     use super::*;
     use crate::device::cmd::Cmd;
     use crate::device::framework::swap_cmd;
-    use crate::fake_phone::{FakeApp, FakeDevice};
+    use crate::fake_phone::{FakeApp, FakeDevice, LostSwap};
     use crate::model::category::CategoryId;
     use crate::model::phone::RootMode;
     use crate::test_support::{fixture, part_spec};
@@ -541,9 +548,26 @@ mod tests {
             let result = restore(&dev, &journal, &ids);
             // What it says is what is on the phone.
             assert_eq!(result.is_ok(), switched, "{result:?}");
-            assert_eq!(has_ids(&dev, &ids), switched);
+            assert_eq!(has_ids(&dev, &ids).unwrap(), switched);
             assert!(dev.framework_running());
             assert!(!dev.exists(SSAID_NEW));
+            assert!(journal.pending(&dev.info().serial).unwrap().is_empty());
+        }
+    }
+
+    /// The phone may also stop halfway, or go on after it is plugged in again.
+    #[test]
+    fn a_phone_lost_in_the_middle_of_the_switch_is_started() {
+        for (how, switched) in [(LostSwap::Halfway, false), (LostSwap::DoneAfter(3), true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let journal = Journal::new(tmp.path());
+            let (dev, ids) = phone_without_the_id();
+            dev.lose_the_phone_in_the_swap(how);
+            let result = restore(&dev, &journal, &ids);
+            assert!(dev.framework_running(), "{how:?}");
+            assert_eq!(result.is_ok(), switched, "{how:?}: {result:?}");
+            assert_eq!(has_ids(&dev, &ids).unwrap(), switched, "{how:?}");
+            assert!(!dev.exists(SSAID_NEW), "{how:?}");
             assert!(journal.pending(&dev.info().serial).unwrap().is_empty());
         }
     }
@@ -561,7 +585,7 @@ mod tests {
         dev.cut_next_answer_to("sh -c", 0, 0);
         let journal = Journal::new(tmp.path());
         restore(&dev, &journal, &ids).unwrap();
-        assert!(has_ids(&dev, &ids) && dev.framework_running());
+        assert!(has_ids(&dev, &ids).unwrap() && dev.framework_running());
     }
 
     #[test]
@@ -600,6 +624,11 @@ mod tests {
                 let on_phone = dev.file(SSAID_PATH).unwrap().0;
                 let switched = String::from_utf8_lossy(&on_phone).contains(&ids[0].value);
                 assert_eq!(result.is_ok(), switched, "{root:?} {n}: {result:?}");
+                if let Err(e) = result {
+                    let e = e.to_string();
+                    assert!(e.contains("Permission denied"), "{root:?} {n}: {e}");
+                    assert!(!e.contains("system_server"), "{root:?} {n}: {e}");
+                }
                 worked += u32::from(switched);
                 // Without root the new file cannot be removed: the next run does it.
                 let noted = journal.pending(&dev.info().serial).unwrap().len() == 1;

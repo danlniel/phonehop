@@ -213,9 +213,6 @@ fn refresh_gallery(run: &mut JobRun, restored: &[String]) {
     let scanned = run.retry("media-scan", || {
         shared_storage::gallery::refresh(dev, restored)
     });
-    if let Some(e) = scanned.as_ref().err().filter(|e| e.ends_job()) {
-        run.stop(e.to_string());
-    }
     let outcome = match scanned {
         Ok(()) => Outcome::Done {
             detail: "gallery and file apps will show the restored files".into(),

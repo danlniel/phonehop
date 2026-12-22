@@ -117,11 +117,11 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
     run.recover(&job.journal)?;
     let states = backup_states(&info, job.password.is_some());
     let (selected, mut left_out) = select(&states, job.only.as_deref());
+    run.works_on(selected.iter().copied());
+    run.wait_for_ready_phone(&left_out)?;
     if selected.is_empty() {
         return Err(nothing_to_do("back up", &left_out));
     }
-    run.works_on(selected.iter().copied());
-    run.wait_for_ready_phone()?;
     let FolderPlan {
         folders,
         idle_rules,

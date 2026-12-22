@@ -26,7 +26,8 @@ pub struct TopFolder {
 
 pub fn list_top_folders(dev: &dyn Device) -> Result<Vec<TopFolder>> {
     let ls = Cmd::new("ls").args(["-1a", STORAGE_ROOT]);
-    let names = parse_ls(&dev.run(&ls)?.check(&ls)?.text());
+    let names = parse_ls(&dev.run(&ls)?.check(&ls)?.text())
+        .ok_or_else(|| Error::DeviceGone(dev.info().serial.clone()))?;
     let folders: Vec<(String, CategoryId)> = names
         .into_iter()
         .filter_map(|n| classify(&n).map(|c| (n, c)))
@@ -112,6 +113,16 @@ mod tests {
         d.put_file(&format!("{R}/notes.txt"), b"n", 1);
         d.put_file(&format!("{R}/Android/data/com.x/f"), b"f", 1);
         d
+    }
+
+    /// The phone was lost before it could answer, and its adb did not say so.
+    #[test]
+    fn a_lost_list_of_folders_is_not_an_empty_phone() {
+        let d = FakeDevice::android(34);
+        d.put_file(&format!("{R}/DCIM/a.jpg"), b"a", 1);
+        d.cut_next_answer_to("ls -1a", 0, 0);
+        assert!(list_top_folders(&d).is_err());
+        assert_eq!(list_top_folders(&d).unwrap().len(), 1);
     }
 
     #[test]

@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 
 use crate::device::Device;
 use crate::device::cmd::Cmd;
-use crate::device::parse::is_root_id;
 use crate::device::root_shell::run_root;
 use crate::model::phone::RootMode;
 use crate::{Error, Result};
@@ -29,15 +28,19 @@ enum Blocker {
     /// Nobody has entered the PIN since the restart, so photos and app data are encrypted. To
     /// adb the shared storage looks like an empty folder then.
     Locked,
+    /// The PIN was right, but the files are not there yet.
+    Unlocking,
     /// Root through adb ends with a restart.
     NoRoot,
 }
 
+/// A phone that can be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Usable {
-    Fully,
+pub struct Usable {
     /// Root was asked for, and did not come back.
-    WithoutRoot,
+    pub lacks_root: bool,
+    /// It was not ready at once.
+    pub waited: bool,
 }
 
 /// What Android says about the user of the phone. `ls` cannot tell a locked phone from an
@@ -55,10 +58,8 @@ fn blocker(dev: &dyn Device, with_root: bool) -> Result<Option<Blocker>> {
     let user = dev.run(&user_state())?;
     match user.text().trim() {
         "RUNNING_LOCKED" => return Ok(Some(Blocker::Locked)),
-        // UNLOCKING: the PIN is right, but the files are not there yet.
-        "BOOTING" | "RUNNING_UNLOCKING" | "STOPPING" | "SHUTDOWN" => {
-            return Ok(Some(Blocker::Starting));
-        }
+        "RUNNING_UNLOCKING" => return Ok(Some(Blocker::Unlocking)),
+        "BOOTING" | "STOPPING" | "SHUTDOWN" => return Ok(Some(Blocker::Starting)),
         text if text.starts_with("User is not started")
             || user.stderr.contains("Can't find service") =>
         {
@@ -67,13 +68,18 @@ fn blocker(dev: &dyn Device, with_root: bool) -> Result<Option<Blocker>> {
         // A phone that answers something else is not kept waiting for ever.
         _ => {}
     }
-    if with_root && !is_root_id(&dev.run(&Cmd::new("id").root())?.text()) {
+    if with_root && !dev.root_answers(dev.info().root)? {
         return Ok(Some(Blocker::NoRoot));
     }
     Ok(None)
 }
 
 impl Blocker {
+    /// A phone without a PIN is locked for a moment, too: no reason to bother its user.
+    fn may_pass_at_once(self) -> bool {
+        matches!(self, Blocker::Locked | Blocker::Unlocking)
+    }
+
     /// What to tell the user while phonehop waits.
     fn waiting(self, root: RootMode, timeout: Duration) -> String {
         let what = match self {
@@ -82,6 +88,7 @@ impl Blocker {
             Blocker::Locked => {
                 "The phone was restarted and is locked. Unlock it with its PIN, pattern or password: until then nobody can read its files."
             }
+            Blocker::Unlocking => "The phone is unlocked and gets its files ready.",
             Blocker::NoRoot if root == RootMode::Adbd => {
                 "The phone was restarted, and adb has no root access any more. Run `adb root`."
             }
@@ -92,23 +99,26 @@ impl Blocker {
         format!("{what} Waiting up to {} seconds.", timeout.as_secs())
     }
 
-    /// The time is up. Without root a job can still do a part of its work.
-    fn gave_up(self, serial: &str) -> Result<Usable> {
+    /// The error when the time is up. None: without root a job can still do a part of its work.
+    fn error(self, serial: &str) -> Option<Error> {
         let what = match self {
-            Blocker::Gone => return Err(Error::DeviceGone(serial.into())),
-            Blocker::NoRoot => return Ok(Usable::WithoutRoot),
+            Blocker::Gone => return Some(Error::DeviceGone(serial.into())),
+            Blocker::NoRoot => return None,
             Blocker::Starting => "the phone has not finished starting: wait until it has",
             Blocker::Locked => {
                 "the phone is locked since it was restarted, so its files cannot be read: unlock it"
             }
+            Blocker::Unlocking => {
+                "the phone was unlocked, but its files are not ready: wait a moment"
+            }
         };
-        Err(Error::PhoneNotReady(format!("{what}, then run this again")))
+        Some(Error::PhoneNotReady(format!("{what}, then run this again")))
     }
 }
 
 /// Waits until the phone has started, its user has unlocked it once and, if asked for, root
 /// answers. A phone that was only unplugged is ready at once. Every stage gets `timeout`;
-/// `waiting` is called once for each.
+/// `waiting` is called at most once for each.
 pub fn wait_until_usable(
     dev: &dyn Device,
     with_root: bool,
@@ -116,23 +126,50 @@ pub fn wait_until_usable(
     waiting: &mut dyn FnMut(String),
 ) -> Result<Usable> {
     let mut deadline = Instant::now() + timeout;
-    let mut said: Option<Blocker> = None;
+    // The furthest stage so far, and whether the user knows about it.
+    let mut stage: Option<(Blocker, bool)> = None;
     loop {
         let found = match blocker(dev, with_root) {
-            Ok(None) => return Ok(Usable::Fully),
+            Ok(None) => {
+                return Ok(Usable {
+                    lacks_root: false,
+                    waited: stage.is_some(),
+                });
+            }
             Ok(Some(found)) => found,
             Err(Error::DeviceGone(_)) => Blocker::Gone,
             Err(e) => return Err(e),
         };
-        if said.is_none_or(|before| found > before) {
-            said = Some(found);
+        let is_new = stage.is_none_or(|(before, _)| found > before);
+        if is_new {
+            stage = Some((found, false));
             deadline = Instant::now() + timeout;
+        }
+        if stage == Some((found, false)) && !(is_new && found.may_pass_at_once()) {
+            stage = Some((found, true));
             waiting(found.waiting(dev.info().root, timeout));
-        } else if Instant::now() >= deadline {
-            return found.gave_up(&dev.info().serial);
+        }
+        if !is_new && Instant::now() >= deadline {
+            return match found.error(&dev.info().serial) {
+                Some(e) => Err(e),
+                None => Ok(Usable {
+                    lacks_root: true,
+                    waited: true,
+                }),
+            };
         }
         let pause = (timeout / 100).clamp(Duration::from_millis(1), Duration::from_secs(1));
         std::thread::sleep(pause);
+    }
+}
+
+/// Whether the phone is locked since its restart, without a wait. One that is still starting
+/// cannot be looked at: an error.
+pub fn is_locked(dev: &dyn Device) -> Result<bool> {
+    match blocker(dev, false)? {
+        None => Ok(false),
+        Some(Blocker::Locked | Blocker::Unlocking) => Ok(true),
+        Some(other) => other.error(&dev.info().serial).map_or(Ok(false), Err),
     }
 }
 
@@ -198,7 +235,14 @@ pub fn swap_while_stopped(dev: &dyn Device, from: &str, to: &str) -> Swap {
     // Refused before it began, or finished. An older adb ends with 0 when it loses the phone.
     let refused = out.code > 0 && !text.contains("@stopping");
     if refused || text.contains("@started") {
-        return Swap::Finished(out.check(&cmd).map(|_| ()));
+        // The command is long, and says nothing to the user.
+        let why = out.stderr.lines().next().unwrap_or("no reason given");
+        return Swap::Finished(match out.code {
+            0 => Ok(()),
+            code => Err(Error::Phone(format!(
+                "the new file could not be put in place: {why} (exit code {code})"
+            ))),
+        });
     }
     Swap::Unknown
 }
@@ -248,5 +292,106 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("restart the phone"), "{err}");
+    }
+
+    fn waits(dev: &FakeDevice, timeout: Duration) -> (Result<Usable>, Vec<String>) {
+        let mut said = Vec::new();
+        let result = wait_until_usable(dev, false, timeout, &mut |w| said.push(w));
+        (result, said)
+    }
+
+    #[test]
+    fn a_phone_without_a_pin_is_not_called_locked() {
+        let dev = FakeDevice::android(34);
+        dev.unlocks_itself_after(1);
+        let (result, said) = waits(&dev, Duration::from_secs(5));
+        let ready = Usable {
+            lacks_root: false,
+            waited: true,
+        };
+        assert_eq!((result.unwrap(), said), (ready, vec![]));
+    }
+
+    /// The user enters the PIN near the end of the wait, and unlocking takes its time.
+    #[test]
+    fn a_pin_that_was_just_entered_is_waited_for() {
+        let dev = FakeDevice::android(34);
+        dev.lock();
+        dev.unlocks_slowly(60); // looks, 40 ms apart: 2.4 s
+        let user = dev.clone();
+        let user = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            user.unlock();
+        });
+        let (result, said) = waits(&dev, Duration::from_secs(4));
+        user.join().unwrap();
+        assert!(!result.unwrap().lacks_root, "{said:?}");
+    }
+
+    /// The script itself, with stand-ins for the phone's programs. Returns its exit code, what
+    /// it printed, and what it did.
+    #[cfg(unix)]
+    fn swap_with(stop: &str, pidof: &str, start: &str) -> (i32, String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().display();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for (name, body) in [
+            ("stop", stop),
+            ("pidof", pidof),
+            ("start", start),
+            ("sleep", ""),
+        ] {
+            let path = bin.join(name);
+            let log = format!("[ {name} = pidof ] || echo {name} >> '{dir}/log'");
+            std::fs::write(&path, format!("#!/bin/sh\n{log}\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(tmp.path().join("new"), "new").unwrap();
+        std::fs::write(tmp.path().join("old"), "old").unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", SWAP_SCRIPT, "sh", "new", "old"])
+            .current_dir(tmp.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        let mut did = std::fs::read_to_string(tmp.path().join("log")).unwrap();
+        did.push_str(&std::fs::read_to_string(tmp.path().join("old")).unwrap());
+        let said = String::from_utf8_lossy(&out.stdout).to_string();
+        (out.status.code().unwrap(), said, did.replace('\n', " "))
+    }
+
+    /// Whatever goes wrong, Android is started again, and the file is moved only while it is
+    /// stopped.
+    #[cfg(unix)]
+    #[test]
+    fn the_swap_script_always_starts_android_again() {
+        const BOTH: &str = "@stopping\n@started\n";
+        let gone = "exit 1";
+        // Stops after two looks.
+        let slow = "echo x >> looks; [ $(wc -l < looks) -le 2 ]";
+        for (stop, pidof, start, want) in [
+            ("", gone, "", (0, BOTH, "stop start new")),
+            ("", slow, "", (0, BOTH, "stop sleep sleep start new")),
+            ("exit 3", gone, "", (3, BOTH, "stop start old")),
+            ("rm new", gone, "", (1, BOTH, "stop start old")),
+            ("", gone, "exit 1", (0, "@stopping\n", "stop start new")),
+            // The cable is pulled: adb is gone, and its shell gets a hangup.
+            ("kill -HUP $PPID", gone, "", (0, BOTH, "stop start new")),
+        ] {
+            let (code, said, did) = swap_with(stop, pidof, start);
+            assert_eq!(
+                (code, said.as_str(), did.as_str()),
+                want,
+                "{stop} {pidof} {start}"
+            );
+        }
+        let (code, said, did) = swap_with("", "exit 0", "");
+        assert_eq!((code, said.as_str()), (75, BOTH), "{did}");
+        assert!(
+            did.ends_with("sleep start old"),
+            "never while Android runs: {did}"
+        );
     }
 }

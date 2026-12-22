@@ -1,6 +1,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,8 @@ use crate::{Error, Result};
 #[derive(Debug, Clone)]
 pub struct Adb {
     path: PathBuf,
+    /// See `hides_a_lost_phone`; asked once.
+    hides_a_lost_phone: Arc<OnceLock<bool>>,
 }
 
 pub fn shell_args(serial: &str, remote: &str) -> Vec<String> {
@@ -59,9 +62,28 @@ pub fn classify_failure(serial: &str, stderr: &str) -> Option<Error> {
 /// about it, but some of the command's own output may have arrived before.
 const LOST_CODE: i32 = 255;
 
+/// The first version that ends with `LOST_CODE`. An older one ends with 0.
+const TELLS_A_LOST_PHONE: [u32; 3] = [35, 0, 1];
+
+/// Reads `Version 35.0.1-11580240` in the output of `adb version`; zeros without such a line.
+fn parse_adb_version(text: &str) -> [u32; 3] {
+    let number = text.lines().find_map(|l| l.trim().strip_prefix("Version "));
+    let mut parts = number
+        .unwrap_or_default()
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|part| part.parse().unwrap_or(0));
+    std::array::from_fn(|_| parts.next().unwrap_or(0))
+}
+
+/// How long the phone's user has to allow root on the screen.
+const ROOT_QUESTION_LIMIT: Duration = Duration::from_secs(15);
+
 impl Adb {
     pub fn new(path: PathBuf) -> Self {
-        Adb { path }
+        Adb {
+            path,
+            hides_a_lost_phone: Arc::default(),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -74,6 +96,16 @@ impl Adb {
         let mut c = Command::new(&self.path);
         c.env_remove("PHONEHOP_PASSWORD");
         c
+    }
+
+    /// Does this adb end with 0 when the phone goes away while a command runs? One that does
+    /// not say its version counts as old.
+    fn hides_a_lost_phone(&self) -> bool {
+        *self.hides_a_lost_phone.get_or_init(|| {
+            let version = self.command().arg("version").output();
+            let text = version.map(|o| o.stdout).unwrap_or_default();
+            parse_adb_version(&String::from_utf8_lossy(&text)) < TELLS_A_LOST_PHONE
+        })
     }
 
     /// Is the phone there, and ready for commands?
@@ -161,6 +193,10 @@ impl Running {
                 return Err(e);
             }
         }
+        // A phone that is back by now is not noticed here: what must be complete says so itself.
+        if code == 0 && self.adb.hides_a_lost_phone() && !self.adb.lists(&self.serial) {
+            return Err(Error::DeviceGone(self.serial));
+        }
         if code == LOST_CODE {
             // What reads or writes a stream says why it fails. Without a word it was adb, also
             // when the phone is back by now. A short command may really answer this.
@@ -222,16 +258,20 @@ impl AdbDevice {
         run.finish(Kind::Short, out.join().unwrap_or_default())
     }
 
+    fn root_answers_within(&self, how: RootMode, limit: Duration) -> Result<bool> {
+        let id = match how {
+            RootMode::None => return Ok(false),
+            RootMode::Adbd => Cmd::new("id"),
+            RootMode::Su => Cmd::new("su").args(["-c", "id"]),
+        };
+        Ok(is_root_id(&self.run_with_timeout(&id, limit)?.text()))
+    }
+
     fn detect_root(&self) -> RootMode {
-        if let Ok(o) = self.run(&Cmd::new("id")) {
-            if is_root_id(&o.text()) {
-                return RootMode::Adbd;
-            }
-        }
-        match self.run_with_timeout(&Cmd::new("su").args(["-c", "id"]), Duration::from_secs(15)) {
-            Ok(o) if is_root_id(&o.text()) => RootMode::Su,
-            _ => RootMode::None,
-        }
+        [RootMode::Adbd, RootMode::Su]
+            .into_iter()
+            .find(|how| self.root_answers(*how).unwrap_or(false))
+            .unwrap_or(RootMode::None)
     }
 }
 
@@ -255,6 +295,10 @@ impl Device for AdbDevice {
         let stdin = run.child.stdin.take().unwrap();
         let stdout = drain(run.child.stdout.take().unwrap());
         Ok(Box::new(AdbSink { run, stdin, stdout }))
+    }
+
+    fn root_answers(&self, how: RootMode) -> Result<bool> {
+        self.root_answers_within(how, ROOT_QUESTION_LIMIT)
     }
 
     fn wait_until_back(&self, timeout: Duration) -> Result<()> {
@@ -475,6 +519,43 @@ mod tests {
         assert_eq!(source.finish().unwrap().code, 255);
     }
 
+    /// adb before 35.0.1 ends with 0 when it loses the phone, whatever had arrived.
+    #[cfg(unix)]
+    #[test]
+    fn an_old_adb_that_ends_with_0_is_asked_for_the_phone() {
+        let cmd = Cmd::new("pm");
+        for (version, asked) in [
+            ("Version 34.0.5-10900879", true),
+            ("Version 29.0.6-debian", true),
+            ("something else", true),
+            ("Version 35.0.1-11580240", false),
+            ("Version 37.0.0-14910828", false),
+        ] {
+            for listed in ["", "S1 device\\n"] {
+                let tmp = tempfile::tempdir().unwrap();
+                let body = format!(
+                    "if [ \"$1\" = version ]; then echo 'Android Debug Bridge version 1.0.41'; echo '{version}'; exit 0; fi\ncat >/dev/null; echo package:com.a"
+                );
+                let dev = scripted(tmp.path(), listed, &body);
+                let lost = asked && listed.is_empty();
+                let is_lost = |r: Result<CmdOutput>| match r {
+                    Err(Error::DeviceGone(_)) => true,
+                    Ok(out) => {
+                        assert_eq!(out.code, 0);
+                        false
+                    }
+                    Err(e) => panic!("{e}"),
+                };
+                assert_eq!(is_lost(dev.run(&cmd)), lost, "{version} {listed}");
+                let sink = dev.write_stream(&cmd).unwrap();
+                assert_eq!(is_lost(sink.finish()), lost, "{version} {listed}");
+                let mut source = dev.read_stream(&cmd).unwrap();
+                std::io::copy(&mut source, &mut std::io::sink()).unwrap();
+                assert_eq!(is_lost(source.finish()), lost, "{version} {listed}");
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn root_is_found_through_adb_and_through_su() {
@@ -510,6 +591,10 @@ mod tests {
             .run_with_timeout(&Cmd::new("su"), Duration::from_millis(200))
             .unwrap();
         assert_eq!((out.code, out.stderr.as_str()), (-1, "timed out"));
+        for how in [RootMode::Adbd, RootMode::Su] {
+            let root = dev.root_answers_within(how, Duration::from_millis(200));
+            assert!(!root.unwrap(), "{how:?}");
+        }
         assert!(start.elapsed() < Duration::from_secs(20));
     }
 

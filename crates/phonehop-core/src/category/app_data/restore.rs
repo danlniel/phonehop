@@ -22,15 +22,24 @@ use crate::{Error, Result};
 /// phone comes with, start here.
 const FIRST_APP_UID: u32 = 10_000;
 
-/// `stat -c '%u %g' <path>`; None when the path does not exist.
+/// `stat -c '%u %g' <path>`; None when the path does not exist. Every other failure is an
+/// error: a refused root must not look like an app that is not installed.
 fn owner_of(dev: &dyn Device, path: &str) -> Result<Option<(u32, u32)>> {
     let st = dev.run(&root_cmd("stat", &["-c", "%u %g", path]))?;
+    if st.code != 0 && st.stderr.contains("No such file or directory") {
+        return Ok(None);
+    }
     let text = st.text();
     let mut it = text.split_whitespace().map(str::parse::<u32>);
-    Ok(match (st.code, it.next(), it.next(), it.next()) {
-        (0, Some(Ok(u)), Some(Ok(g)), None) => Some((u, g)),
-        _ => None,
-    })
+    match (st.code, it.next(), it.next(), it.next()) {
+        (0, Some(Ok(u)), Some(Ok(g)), None) => Ok(Some((u, g))),
+        (0, None, ..) => Err(Error::DeviceGone(dev.info().serial.clone())), // a lost answer
+        _ => Err(Error::Phone(format!(
+            "the owner of {path} could not be read: {}{}",
+            text.trim(),
+            st.stderr.trim()
+        ))),
+    }
 }
 
 /// Takes a stream's place in a `tar::Builder` once the stream itself is finished.
@@ -357,6 +366,7 @@ mod tests {
     use crate::device::cmd::Cmd;
     use crate::fake_phone::{FakeApp, FakeDevice};
     use crate::format::PartInfo;
+    use crate::model::phone::RootMode;
     use std::path::Path;
 
     /// Restores the app's data from `parts` in `root`.
@@ -383,6 +393,15 @@ mod tests {
             w.append(&meta, &mut &data[..]).unwrap();
         }
         w.finish().unwrap()
+    }
+
+    #[test]
+    fn an_app_is_missing_only_when_the_phone_says_so() {
+        let dev = FakeDevice::android(34).with_root(RootMode::Su);
+        assert_eq!(owner_of(&dev, "/data/data/com.a.b").unwrap(), None);
+        dev.root_ends_after(0);
+        let err = owner_of(&dev, "/data/data/com.a.b").unwrap_err();
+        assert!(err.to_string().contains("Permission denied"), "{err}");
     }
 
     #[test]

@@ -199,7 +199,7 @@ part file → format/part_reader (checksum, decrypt, unpack) → category/phone_
 
 Some steps change the phone for a short time. Examples: an open install session, a paused Play Protect check, a stopped Android.
 
-The rule: **write the journal entry first, then change the phone, then undo, then remove the entry.** If phonehop is killed in between, the entry is still there, and the next backup or restore of that phone undoes it before anything else.
+The rule: **write the journal entry first, then change the phone, then undo, then remove the entry.** If phonehop is killed in between, the entry is still there, and the next backup or restore of that phone undoes it before anything else. It starts an Android that was left stopped, waits until the phone can be used, then undoes the rest: a phone that is still starting cannot change a setting.
 
 A new kind of change needs three things: an entry in `journal/mod.rs`, its undo in `journal/undo.rs`, and a test that stops the job in the middle.
 
@@ -213,6 +213,7 @@ All access to a phone goes through one trait in `device/mod.rs`:
 | `run` | A short command with its output |
 | `read_stream` | A command whose output is read while it runs |
 | `write_stream` | A command that is fed while it runs |
+| `root_answers` | Ask for root. A question that nobody answers on the phone counts as no after 15 seconds |
 | `wait_until_back` | Wait for the same phone after the cable was pulled |
 
 There are two phones behind it:

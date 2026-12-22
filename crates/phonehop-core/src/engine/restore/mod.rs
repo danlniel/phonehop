@@ -93,6 +93,14 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     )?;
     let mut left_out = plan.skipped.clone();
     left_out.extend(plan.rejected.iter().cloned());
+    // What the user did not agree to is skipped, so it needs no root.
+    let agreed = |c: &CategoryId| match c {
+        CategoryId::AppData => job.confirm_app_data,
+        CategoryId::DeviceId => job.confirm_device_id,
+        _ => true,
+    };
+    run.works_on(plan.items().into_iter().map(|(_, c)| c).filter(agreed));
+    run.wait_for_ready_phone(&plan.skipped)?;
     if plan.is_empty() {
         return Err(nothing_to_do("restore", &left_out));
     }
@@ -106,8 +114,6 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
             warnings: Vec::new(),
         });
     }
-    run.works_on(plan.items().into_iter().map(|(_, category)| category));
-    run.wait_for_ready_phone()?;
     let folders = run.retry("", || Folders::check(dev, &plan, job.space_reserve))?;
     let app_bytes: u64 = plan.apps.iter().map(|a| a.apk_bytes + a.data_bytes).sum();
     let items = plan.items().into_iter().map(|(item, _)| item).collect();

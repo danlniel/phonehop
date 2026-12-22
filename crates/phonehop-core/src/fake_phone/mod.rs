@@ -15,6 +15,7 @@ mod system;
 mod tar;
 mod tree;
 
+pub use faults::LostSwap;
 pub use packages::{FakeApp, apk_dir};
 pub use system::FakeWifi;
 pub use tar::PARTIAL_MTIME;
@@ -72,6 +73,7 @@ impl FakeDevice {
             })),
         };
         d.put_dir(STORAGE_ROOT, 0);
+        d.put_dir(&format!("{STORAGE_ROOT}/Android"), 0); // on every phone
         d
     }
 
@@ -226,6 +228,15 @@ impl Device for FakeDevice {
             return Ok(sink);
         }
         Ok(tar::write_stream(self, &a))
+    }
+
+    fn root_answers(&self, how: RootMode) -> Result<bool> {
+        if how != RootMode::None && how == self.info.root {
+            let id = self.run(&Cmd::new("id").root())?;
+            return Ok(id.text().starts_with("uid=0"));
+        }
+        let st = self.state.lock().unwrap();
+        Ok(how == RootMode::Su && st.faults.su_once_unlocked && !st.fs.locked)
     }
 
     fn wait_until_back(&self, _timeout: Duration) -> Result<()> {

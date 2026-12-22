@@ -6,12 +6,13 @@ use std::time::Duration;
 
 use crate::Error;
 use crate::category::permissions::GRANT_SCRIPT;
-use crate::device::STORAGE_ROOT as R;
 use crate::device::cmd::Cmd;
 use crate::device::framework::SSAID_NEW;
+use crate::device::{Device, STORAGE_ROOT as R};
 use crate::engine::{BackupJob, run_backup, run_restore};
 use crate::fake_phone::{FakeApp, FakeDevice};
 use crate::format::{BackupDir, Password, verify::verify};
+use crate::journal::Change;
 use crate::model::category::CategoryId;
 use crate::model::event::Event;
 use crate::model::phone::RootMode;
@@ -486,4 +487,142 @@ fn a_phone_that_stays_locked_gets_no_gallery_scan() {
     assert!(report.items.iter().all(|i| i.item != "media-scan"));
     let log = target.log();
     assert!(log.iter().all(|c| !c.starts_with("content ")), "{log:?}");
+}
+
+/// This step only makes a note when it fails. The phone is gone all the same.
+#[test]
+fn a_phone_lost_at_the_play_protect_step_stops_the_job() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = full_backup(tmp.path());
+    for (value, locked) in [(0, true), (1, true), (0, false), (1, false)] {
+        let target = rooted_target();
+        target.set_setting("global", "verifier_verify_adb_installs", "1");
+        let put = format!("settings put global verifier_verify_adb_installs {value}");
+        target.disconnect_on(&put, 1);
+        if locked {
+            target.come_back_locked();
+        } else {
+            target.stay_gone();
+        }
+        let mut j = confirmed(&target, &backup);
+        j.pause_play_protect = true;
+        let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 1, "{value} {locked}: {report:?}");
+        assert!(report.stopped.is_some(), "{value} {locked}: {report:?}");
+        for name in ["photos:DCIM", "wifi", "deviceid"] {
+            let i = item(&report, name);
+            assert!(matches!(i.outcome, Outcome::Skipped { .. }), "{i:?}");
+        }
+        assert_eq!(target.framework_stops(), 0);
+    }
+}
+
+/// On a locked phone the root app cannot ask its user, so phonehop found no root.
+#[test]
+fn root_that_answers_only_after_the_unlock_is_not_overlooked() {
+    let unlock = |dev: &FakeDevice, e: &Event| {
+        if matches!(e, Event::Waiting { .. }) {
+            dev.unlock();
+        }
+    };
+    for (only, stops) in [(None, true), (Some(vec![CategoryId::Photos]), false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = source_phone();
+        dev.lock();
+        dev.su_answers_once_unlocked();
+        let mut j = job(&dev, tmp.path());
+        j.only = only;
+        j.reconnect_timeout = Duration::from_secs(5);
+        let result = run_backup(j, &mut |e: &Event| unlock(&dev, e));
+        if stops {
+            let err = result.unwrap_err();
+            assert!(matches!(err, Error::PhoneNotReady(_)), "{err:?}");
+            let err = err.to_string();
+            assert!(
+                err.contains("root") && err.contains("run this again"),
+                "{err}"
+            );
+            assert_eq!(backups_in(tmp.path()), Vec::<PathBuf>::new());
+        } else {
+            assert_eq!(result.unwrap().1.exit_code(), 0);
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = full_backup(tmp.path());
+    let target = FakeDevice::android(34);
+    target.lock();
+    target.su_answers_once_unlocked();
+    let mut j = confirmed(&target, &backup);
+    j.reconnect_timeout = Duration::from_secs(5);
+    let err = run_restore(j, &mut |e: &Event| unlock(&target, e)).unwrap_err();
+    assert!(matches!(err, Error::PhoneNotReady(_)), "{err:?}");
+}
+
+/// Settings cannot be put back while Android starts.
+#[test]
+fn an_earlier_change_is_undone_when_the_phone_has_started() {
+    for cable_is_pulled in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = source_phone();
+        dev.set_setting("global", "verifier_verify_adb_installs", "0");
+        dev.is_starting(3);
+        let mut j = job(&dev, tmp.path());
+        j.reconnect_timeout = Duration::from_secs(5);
+        let change = Change::Setting {
+            namespace: "global".into(),
+            key: "verifier_verify_adb_installs".into(),
+            old: Some("1".into()),
+        };
+        let journal = j.journal.clone();
+        journal.record(&dev.info().serial, change).unwrap();
+        if cable_is_pulled {
+            dev.disconnect_on("settings put global verifier_verify_adb_installs 1", 1);
+        }
+        let mut said = Said::default();
+        let (_, report) = run_backup(j, &mut |e: &Event| said.note(e)).unwrap();
+        assert_eq!(report.exit_code(), 0);
+        let now = dev.setting("global", "verifier_verify_adb_installs");
+        assert_eq!(now.as_deref(), Some("1"), "{:?}", said.notices);
+        assert_eq!(journal.pending(&dev.info().serial).unwrap(), vec![]);
+        let undone = said.notices.iter().filter(|n| n.contains("set global"));
+        assert_eq!(undone.count(), 1, "{:?}", said.notices);
+    }
+}
+
+/// What the user did not agree to is skipped, so nobody has to run `adb root` for it.
+#[test]
+fn a_restore_waits_for_root_only_when_something_uses_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = full_backup(tmp.path());
+    for (agreed, asks) in [(true, 1), (false, 0)] {
+        let target = rooted_target();
+        target.end_adb_root();
+        let mut j = confirmed(&target, &backup);
+        (j.confirm_app_data, j.confirm_device_id) = (agreed, agreed);
+        let mut said = Said::default();
+        run_restore(j, &mut |e: &Event| said.note(e)).unwrap();
+        assert_eq!(said.waiting.len(), asks, "{agreed}: {:?}", said.waiting);
+    }
+}
+
+/// Its entry is forgotten by then, so no later run says it.
+#[test]
+fn what_was_undone_is_said_also_when_the_phone_is_lost_after_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = source_phone();
+    let j = job(&dev, tmp.path());
+    let journal = j.journal.clone();
+    let serial = &dev.info().serial;
+    let temp = |name: &str| Change::PhoneTemp {
+        path: format!("/data/local/tmp/phonehop/{name}"),
+    };
+    journal.record(serial, temp("one")).unwrap();
+    journal.record(serial, temp("two")).unwrap();
+    dev.disconnect_on("rm -rf /data/local/tmp/phonehop/two", 1);
+    dev.stay_gone();
+    let mut said = Said::default();
+    let err = run_backup(j, &mut |e: &Event| said.note(e)).unwrap_err();
+    assert!(matches!(err, Error::DeviceGone(_)), "{err:?}");
+    assert_eq!(said.notices.len(), 1, "{:?}", said.notices);
+    assert_eq!(journal.pending(serial).unwrap().len(), 1);
 }

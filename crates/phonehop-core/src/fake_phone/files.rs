@@ -153,7 +153,10 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
                 Err(why) => return Some(missing("ls", dir, why)),
             };
             let below = format!("{real}/");
-            let mut s = String::from(".\n..\n");
+            // Recorded: Android 9 shows both for the shared storage, 12 to 17 do not (since 11
+            // the storage is Android's own file system).
+            let dots = dev.info.sdk < 30 || !dir.starts_with(STORAGE_ROOT);
+            let mut s = String::from(if dots { ".\n..\n" } else { "" });
             for (p, _) in st.fs.under(&real) {
                 if let Some(name) = p.strip_prefix(&below).filter(|n| !n.contains('/')) {
                     s.push_str(name);
@@ -263,7 +266,10 @@ mod tests {
         );
         d.put_file(&format!("{R}/Download/b c.pdf"), b"pdf", 1_600_000_001);
         let ls = d.run(&Cmd::new("ls").args(["-1a", R])).unwrap().text();
-        assert_eq!(ls, ".\n..\nDCIM\nDownload\n");
+        assert_eq!(ls, "Android\nDCIM\nDownload\n");
+        let ls = Cmd::new("ls").args(["-1a", R]);
+        let old = FakeDevice::android(28).run(&ls).unwrap().text();
+        assert_eq!(old, ".\n..\nAndroid\n");
         let du = d
             .run(&Cmd::new("du").args(["-s", "-k", &format!("{R}/DCIM")]))
             .unwrap()
@@ -304,7 +310,7 @@ mod tests {
         assert_eq!(run("ls", &["-1a", &none]).code, 1);
         // The folder is found whatever its case; `ls` shows the names as they were written.
         let out = run("ls", &["-1a", &format!("{R}/dcim")]);
-        assert_eq!((out.code, out.text().as_str()), (0, ".\n..\na.jpg\n"));
+        assert_eq!((out.code, out.text().as_str()), (0, "a.jpg\n"));
         assert_eq!(run("mkdir", &["-p", &format!("{dcim}/A.jpg")]).code, 1);
         assert_eq!(run("mkdir", &["-p", &format!("{dcim}/b/c")]).code, 0);
         assert!(d.exists(&format!("{dcim}/b/c")));

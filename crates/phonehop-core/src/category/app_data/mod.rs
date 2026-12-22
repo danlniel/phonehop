@@ -109,7 +109,8 @@ fn need_root(dev: &dyn Device) -> Result<()> {
 fn list_folder(dev: &dyn Device, folder: &str) -> Result<Option<Vec<String>>> {
     let ls = dev.run(&root_cmd("ls", &["-1a", folder]))?;
     if ls.code == 0 {
-        return Ok(Some(parse_ls(&ls.text())));
+        let lost = || Error::DeviceGone(dev.info().serial.clone());
+        return parse_ls(&ls.text()).ok_or_else(lost).map(Some);
     }
     if ls.stderr.contains("No such file or directory") {
         return Ok(None);

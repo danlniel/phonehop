@@ -26,6 +26,15 @@ pub(super) struct Cut {
     pub(super) end: End,
 }
 
+/// The phone is lost while it puts a new file in place with Android stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LostSwap {
+    /// The command dies with the connection: Android stays stopped.
+    Halfway,
+    /// It goes on by itself, and is done after so many looks at the new file.
+    DoneAfter(u32),
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Faults {
     pub(super) gone_for: u32,
@@ -50,6 +59,9 @@ pub(super) struct Faults {
     pub(super) starting_for: u32,
     /// `adb root` is over: root commands run as the shell user.
     pub(super) adb_root_lost: bool,
+    /// See `FakeDevice::su_answers_once_unlocked`.
+    pub(super) su_once_unlocked: bool,
+    pub(super) swap: Option<LostSwap>,
     /// So many root commands still work, then no more.
     root_commands_left: Option<u32>,
     /// An old toybox: its tar does not know `--exclude`.
@@ -103,6 +115,40 @@ impl FakeDevice {
     /// The phone was restarted some time ago, and nobody has unlocked it.
     pub fn lock(&self) {
         self.state.lock().unwrap().fs.locked = true;
+    }
+
+    /// The phone was restarted just now: the first `looks` looks find Android still starting.
+    pub fn is_starting(&self, looks: u32) {
+        self.state.lock().unwrap().sys.starting_for = looks;
+    }
+
+    /// A phone without a PIN: for the first `looks` looks after its start it is locked.
+    pub fn unlocks_itself_after(&self, looks: u32) {
+        let mut st = self.state.lock().unwrap();
+        st.fs.locked = true;
+        st.sys.unlocks_itself_after = Some(looks);
+    }
+
+    /// After the PIN, so many looks find the phone still getting its files ready.
+    pub fn unlocks_slowly(&self, looks: u32) {
+        self.state.lock().unwrap().sys.unlocking_for = looks;
+    }
+
+    /// The root app of a phone without `adb root` cannot answer before the first unlock.
+    pub fn su_answers_once_unlocked(&self) {
+        self.state.lock().unwrap().faults.su_once_unlocked = true;
+    }
+
+    /// `adb root` ends, without a restart.
+    pub fn end_adb_root(&self) {
+        self.state.lock().unwrap().faults.adb_root_lost = true;
+    }
+
+    /// The phone is lost in the middle of the next swap (`framework::SWAP_SCRIPT`).
+    pub fn lose_the_phone_in_the_swap(&self, how: LostSwap) {
+        let faults = &mut self.state.lock().unwrap().faults;
+        faults.swap = Some(how);
+        faults.lost_answer = Some("sh -c 'trap ".into());
     }
 
     /// After the next restart, the first `looks` looks find Android still starting.
@@ -426,10 +472,10 @@ mod tests {
         let d = camera();
         d.put_file(&format!("{R}/DCIM/b.jpg"), b"b", 5);
         let ls = Cmd::new("ls").args(["-1a", &format!("{R}/DCIM")]);
-        d.cut_next_answer_to("ls ", 11, 255);
+        d.cut_next_answer_to("ls ", 6, 255);
         assert_eq!(d.run(&Cmd::new("id")).unwrap().code, 0);
         let out = d.run(&ls).unwrap();
-        assert_eq!((out.code, out.text().as_str()), (255, ".\n..\na.jpg\n"));
+        assert_eq!((out.code, out.text().as_str()), (255, "a.jpg\n"));
         d.fail_next("ls -1a", 1, "Permission denied");
         assert_eq!(d.run(&Cmd::new("id")).unwrap().code, 0);
         let out = d.run(&ls).unwrap();

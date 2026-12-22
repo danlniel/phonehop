@@ -84,6 +84,7 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 - From Android 13 on, `pm list packages` without `--user` is for every user.
 - A folder below `/data` answers only to root. On a phone rooted with `su`, that is a command built with `.root()`.
 - A locked phone shows an empty storage, and `ls` ends with 0.
+- `ls -1a` of shared storage shows no `.` and `..` from Android 11 on. So only an answer with nothing in it is a lost one.
 
 `faults.rs` is the way to test bad moments. Some examples:
 
@@ -96,6 +97,11 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 | `come_back_locked()` | The next time it is lost, the phone restarts: files and app data are not there until `unlock()`, and adb has no root until `adb_root_again()` |
 | `starts_slowly(3)` | After that restart, Android is still starting for three looks |
 | `lock()` | The phone was restarted earlier, and nobody has unlocked it |
+| `is_starting(3)` | The phone was restarted just now: Android is still starting for three looks |
+| `unlocks_itself_after(1)` | A phone without a PIN: locked for one look after its start |
+| `unlocks_slowly(5)` | After `unlock()`, the files are not there yet for five looks |
+| `su_answers_once_unlocked()` | The root app gives no root before the first unlock |
+| `lose_the_phone_in_the_swap(LostSwap::Halfway)` | The phone is lost while the device IDs are put in place, and Android stays stopped. `DoneAfter(3)`: it finishes by itself, seen at the third look |
 | `root_ends_after(4)` | Four more commands run as root, then root is refused |
 | `cut_next_backup_after(5000)` | The next `tar -c` breaks after 5000 bytes, and the phone is lost |
 | `end_next_backup_after(5000, 0)` | The same, but nobody says so: old versions of adb end with exit code 0 |
@@ -124,6 +130,7 @@ With the feature `fake`, the program takes a phone from environment variables:
 | `PHONEHOP_FAKE_APPS` | A JSON file with the installed apps |
 | `PHONEHOP_FAKE_FILES` | A JSON file with files outside the shared storage: `{"/data/data/com.a.b/files/x": "text"}` |
 | `PHONEHOP_FAKE_BROKEN_APP` | An installed app whose APK files cannot be read |
+| `PHONEHOP_FAKE_LOCKED=1` | The phone was restarted and nobody has entered the PIN |
 | `PHONEHOP_FAKE_STAYS_GONE=1` | The cable is pulled at the first copy, for good |
 | `PHONEHOP_FAKE_ANSWERS` | A text file with one answer per line. phonehop then asks as in a terminal |
 | `PHONEHOP_FAKE_DUMP`, `PHONEHOP_FAKE_DUMP_APPS`, `PHONEHOP_FAKE_DUMP_COMMANDS` | A folder and two files for what the phone holds afterwards, and which commands it was sent. The last file is there as soon as a command opens the phone |
