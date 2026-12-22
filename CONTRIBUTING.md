@@ -4,7 +4,7 @@ Thank you for helping. Reports of how phonehop works on your phone are as useful
 
 ## Reporting a bug
 
-Use the [bug report form](https://github.com/danlniel/phonehop/issues/new/choose). Running the failing command again with `--json` gives more detail:
+Use the [bug report form](https://github.com/danlniel/phonehop/issues/new/choose). Running `check` or `backup` again with `--json` gives more detail. Don't do that with `restore`: with `--json` it starts without asking.
 
 ```bash
 phonehop check --json > output.jsonl
@@ -14,7 +14,7 @@ Issues are public. Before you post any output, remove:
 
 - the phone's serial number (`serial`, and the text in brackets after the phone's name);
 - your user name in folder paths, such as `/Users/NAME/…` or `C:\Users\NAME\…`;
-- file names and app names you don't want to share.
+- names of files, apps and Wi-Fi networks you don't want to share.
 
 Never post a password, and never attach a backup.
 

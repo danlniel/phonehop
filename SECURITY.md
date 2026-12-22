@@ -19,7 +19,7 @@ Fixes go into the newest release only. phonehop is still in pre-release.
 
 Reports about these are especially useful:
 
-- a backup with a password that leaks its contents, or can be changed without `phonehop verify` or a restore noticing;
+- a backup with a password that leaks its contents, or can be changed without a restore, or `phonehop verify` with the password, noticing;
 - a crafted backup that writes outside the folders it should restore to, on the phone or on the computer;
 - file or app names that make phonehop run commands on the phone or the computer;
 - a phone setting, such as Play Protect, that phonehop changes and does not put back;

@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         Issues are public. **Before you post, remove personal data** from commands and output:
-        phone serial numbers, your user name in folder paths, private file names, and app names you don't want to share. Never post a password or attach a backup.
+        phone serial numbers, your user name in folder paths, and names of files, apps and Wi-Fi networks you don't want to share. Never post a password or attach a backup.
   - type: input
     id: phone
     attributes:
@@ -60,7 +60,7 @@ body:
     id: output
     attributes:
       label: Output
-      description: What phonehop printed, with serials and personal paths removed. Running the command with `--json` gives more detail.
+      description: What phonehop printed, with serials and personal paths removed. For `check` and `backup`, adding `--json` gives more detail. Don't add it to `restore`, which then starts without asking.
       render: text
     validations:
       required: true

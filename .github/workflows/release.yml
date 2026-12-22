@@ -1,5 +1,6 @@
 name: release
 # A pushed version tag builds every download and adds them to the tag's release.
+# If a build job finds no runner, use "Re-run failed jobs"; uploading again is safe.
 # A pull request that touches the build only proves that every target still builds.
 on:
   push:
@@ -45,7 +46,7 @@ jobs:
           targets: ${{ matrix.target }}
       - name: version
         run: |
-          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          version="$(tr -d '\r' < Cargo.toml | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)"
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "::error::tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
             exit 1

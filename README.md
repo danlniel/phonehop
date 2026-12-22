@@ -17,11 +17,11 @@ phonehop is one small command-line program for macOS, Linux and Windows. It copi
 - **Your backups stay yours.** They are encrypted with a password you choose, in standard formats you can open without phonehop.
 - **Copes with a pulled cable.** It waits for the phone to come back. A restore that was stopped carries on when you run it again.
 - **Careful with what is already there.** It never replaces files on the phone unless you ask.
-- **Complete apps.** Apps come back with their split files, original store and the permissions you had granted.
+- **Complete apps.** The apps you installed come back with their split files and the permissions you had granted, still linked to their original store if the phone has it.
 - **More on a rooted phone.** App data, Wi-Fi networks and device IDs too.
 
 > [!NOTE]
-> phonehop is in pre-release. Backup and restore without root have been tested on a real Android 16 phone from macOS. Root features and Windows have been tested only automatically, on Android 9 to 17 emulators and on Windows build machines. Please [report](https://github.com/danlniel/phonehop/issues/new/choose) how it works on your phone.
+> phonehop is in pre-release. Backup and restore without root have been tested on a real Android 16 phone from macOS. Root features, Linux and Windows have had only automated tests, with Android 9 to 17 emulators and simulated phones. Please [report](https://github.com/danlniel/phonehop/issues/new/choose) how it works on your phone.
 
 ## Quick start
 
@@ -37,7 +37,7 @@ Download the file for your computer from [Releases](https://github.com/danlniel/
 | Linux, ARM | `aarch64-unknown-linux-musl.tar.gz` |
 | Windows | `x86_64-pc-windows-msvc.zip` |
 
-The downloads are not signed, so your computer may warn you the first time. To check a download first, compare its SHA-256 checksum with the one in `SHA256SUMS` on the release page.
+The downloads are not signed, so your computer may warn you the first time. To check a download first, compare its SHA-256 checksum with the one in `SHA256SUMS` on the release page: `shasum -a 256 FILE` on macOS, `sha256sum FILE` on Linux, `Get-FileHash FILE` in Windows PowerShell.
 
 - **macOS** says it cannot check the program: run `xattr -d com.apple.quarantine phonehop` in the unpacked folder.
 - **Windows** SmartScreen says it protected your PC: choose **More info**, then **Run anyway**.
@@ -47,7 +47,7 @@ Open a terminal in the unpacked folder and start the program with `./phonehop` (
 Or build it with [Rust](https://rustup.rs) 1.85 or newer and a C compiler:
 
 ```bash
-cargo install --git https://github.com/danlniel/phonehop --tag v0.2.1 phonehop
+cargo install --git https://github.com/danlniel/phonehop --tag v0.2.1 --locked phonehop
 ```
 
 ### 2. Set up the phone (once)
@@ -106,7 +106,7 @@ Backup saved in: backups/phonehop_20261222-105936Z_sdk-gphone64-x86-64
 |---|---|---|
 | Photos and videos | Yes | Yes |
 | Files and downloads | Yes | Yes |
-| Apps, with their split files and original store | Yes | Yes |
+| Apps you installed, with their split files and original store | Yes | Yes |
 | App permissions | Yes | Yes |
 | App data (logins, chats, game saves), including `Android/data` and `Android/obb` | No, Android blocks it | Yes [^secret] |
 | Wi-Fi networks | No, reading the passwords needs root | Yes [^secret] [^wifi] |
@@ -126,8 +126,10 @@ Backup saved in: backups/phonehop_20261222-105936Z_sdk-gphone64-x86-64
 | `phonehop check` | Shows what can be backed up, with sizes and reasons; `--apps` lists every app |
 | `phonehop backup --to FOLDER` | Makes a new backup inside the folder |
 | `phonehop restore BACKUP` | Restores a backup to the connected phone |
-| `phonehop verify BACKUP` | Checks that a backup is complete and undamaged |
+| `phonehop verify BACKUP` | Checks that the files in a backup are undamaged |
 | `phonehop inspect BACKUP` | Shows what is inside a backup |
+
+**Before you wipe a phone,** make sure the backup finished: `phonehop backup` ended without "Stopped early", and its summary lists nothing as `FAILED` and nothing you need as `skipped`. `phonehop verify` finds damaged files, but it does not tell you that a backup was cut short.
 
 With more than one phone connected, choose one with `-d SERIAL`. phonehop runs one backup or restore per phone at a time; the same phone over USB and over Wi-Fi counts as two phones. `phonehop COMMAND --help` lists every option.
 
@@ -136,19 +138,21 @@ With more than one phone connected, choose one with `-d SERIAL`. phonehop runs o
 | Option | Works with | What it does |
 |---|---|---|
 | `--only photos,files` | backup, restore | Only these kinds: `photos`, `files`, `apps`, `permissions`, `appdata`, `wifi`, `deviceid` |
-| `--apps com.example.chat` | backup, restore | Only these apps, separated by commas |
+| `--apps com.example.chat` | backup, restore | Only these apps, separated by commas. Photos and files are still included unless you leave them out with `--only` |
 | `--exclude 'Download/*.iso'` | backup | Skips matching files; can be repeated |
 | `--overwrite` | restore | Replaces files the phone already has |
 
 ### Scripts
 
+Without a terminal to ask in, a restore starts right away, even without `--yes`.
+
 | Option | Works with | What it does |
 |---|---|---|
-| `--json` | every command | Prints one JSON object per line instead of text |
+| `--json` | every command | Prints JSON instead of text. **A restore then starts without asking**, also with `--overwrite` |
 | `--password-file FILE` | backup, restore, verify, inspect | Reads the password from the first line of a file; or set `PHONEHOP_PASSWORD` |
 | `--no-encrypt` | backup | Makes a backup without a password |
-| `--yes` | restore | Doesn't ask for confirmation |
-| `--pause-play-protect` | restore | Pauses Play Protect's check while apps install |
+| `--yes` | restore | Answers yes to the restore questions, including replacing app data and restoring device IDs. Without it, scripts skip those two |
+| `--pause-play-protect` | restore | Pauses Play Protect's check while apps install; `--yes` does not include this |
 | `--download-adb` | every command | Downloads adb without asking if it is missing |
 
 | Exit code | Meaning |
@@ -168,7 +172,7 @@ A backup keeps each app's APK files, its version and the store it came from. A r
 
 ## Your data stays readable without phonehop
 
-A backup is a folder of standard files: tar archives compressed with [zstd](https://facebook.github.io/zstd/), and encrypted with [age](https://age-encryption.org) when you set a password. `README.txt` inside every backup has the commands to unpack it by hand. To check a backup without its password, run `sha256sum -c checksums.sha256` in its folder.
+A backup is a folder of standard files: tar archives compressed with [zstd](https://facebook.github.io/zstd/), and encrypted with [age](https://age-encryption.org) when you set a password. `README.txt` inside every backup has the commands to unpack it by hand. To check the files without the password, run `phonehop verify`, or `sha256sum -c checksums.sha256` in the backup's folder.
 
 An encrypted backup cannot be opened without its password, and phonehop cannot recover a lost one. Keep the password somewhere safe.
 
@@ -192,8 +196,7 @@ Two other good open-source tools, as of December 2026:
 | Messages and call history | Planned | No | Saved to read, not restored |
 | Encrypted backups | Yes, with age | No | Yes, with 7-Zip |
 | Cloud or network storage | No | Yes: WebDAV, SMB, FTP, SFTP | Not documented |
-| Restore to another phone | Yes | Not documented | Not documented |
-| After the cable is pulled | Waits; a stopped restore carries on when run again | No cable needed | Not documented |
+| After the cable is pulled | Waits; a stopped restore carries on when run again | No cable needed | Can also work over Wi-Fi; resuming is not documented |
 
 Choose DataBackup if your phone is rooted and you want backups without a computer, or to a cloud. Choose Open Android Backup if you need your contacts today. Something wrong or out of date here? Please [open an issue](https://github.com/danlniel/phonehop/issues/new/choose).
 
@@ -209,7 +212,7 @@ Choose DataBackup if your phone is rooted and you want backups without a compute
 
 **Not enough space.** Free up space on the phone and run the same restore again; files that are already there are skipped. For a backup, use another drive with `--to`, or copy less with `--only` or `--exclude`.
 
-**The cable was pulled.** Plug it back in within 2 minutes and phonehop carries on. After that, run the same command again. A restore skips what is already on the phone and finishes the files it was writing. A backup starts again in a new folder, so you can delete the unfinished one.
+**The cable was pulled.** Plug it back in within 2 minutes and phonehop carries on. If it stops anyway, run the same command again. A restore skips what is already on the phone and finishes the files it was writing. A backup starts again in a new folder, so you can delete the unfinished one.
 
 ## Roadmap
 
