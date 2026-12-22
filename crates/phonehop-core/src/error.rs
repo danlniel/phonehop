@@ -23,6 +23,15 @@ pub enum Error {
     },
     Download(String),
     Usage(String),
+    /// The phone refused a step, in plain words (e.g. an app install).
+    Phone(String),
+}
+
+impl Error {
+    /// We could not write on: whoever read our stream stopped, and knows why.
+    pub fn is_broken_pipe(&self) -> bool {
+        matches!(self, Error::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe)
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -58,6 +67,7 @@ impl fmt::Display for Error {
             ),
             Error::Download(m) => write!(f, "download failed: {m}"),
             Error::Usage(m) => write!(f, "{m}"),
+            Error::Phone(m) => write!(f, "{m}"),
         }
     }
 }

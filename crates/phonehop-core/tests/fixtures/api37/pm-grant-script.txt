@@ -1,0 +1,4 @@
+@ok android.permission.CAMERA
+@ok android.permission.READ_CONTACTS
+@fail android.permission.NOT_A_PERMISSION java.lang.IllegalArgumentException: Unknown permission android.permission.NOT_A_PERMISSION
+@fail android.permission.INTERNET java.lang.SecurityException: Permission android.permission.INTERNET requested by package org.phonehop.e2e is not a changeable permission type

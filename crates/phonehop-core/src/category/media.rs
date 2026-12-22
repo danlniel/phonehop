@@ -115,9 +115,9 @@ pub struct SeriesStats {
     pub warnings: Vec<String>,
 }
 
-struct Counting<'a, R: Read> {
-    inner: R,
-    progress: &'a mut dyn FnMut(u64),
+pub(crate) struct Counting<'a, R: Read> {
+    pub(crate) inner: R,
+    pub(crate) progress: &'a mut dyn FnMut(u64),
 }
 
 impl<R: Read> Read for Counting<'_, R> {
@@ -281,6 +281,9 @@ pub struct RestoreRules<'a> {
     /// Bytes the files may take on the phone, each rounded up to 4 KiB. Before a file would
     /// go past it, the stream ends at that file's boundary and nothing more is sent.
     pub budget: u64,
+    /// Lower-case paths an interrupted earlier restore of this backup was writing: they are
+    /// phonehop's own, so a different version on the phone is replaced, not kept.
+    pub replace: &'a std::collections::HashSet<String>,
 }
 
 const BLOCK: u64 = 4096;
@@ -310,6 +313,7 @@ fn series_top(series: &str) -> Result<&str> {
         .ok_or_else(|| Error::UnsafePath(series.to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_parts<W: std::io::Write>(
     out: W,
     root: &Path,
@@ -318,6 +322,7 @@ fn send_parts<W: std::io::Write>(
     rules: &RestoreRules,
     stats: &mut RestoreStats,
     progress: &mut dyn FnMut(u64),
+    log: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<()> {
     // Shared storage ignores case: Report.pdf on the phone is the same file as report.pdf.
     let existing: HashMap<String, (u64, u64)> = rules
@@ -354,12 +359,13 @@ fn send_parts<W: std::io::Write>(
                 }
             };
             if let EntryKind::File { size } = kind {
-                if let Some(&(have_size, have_mtime)) = existing.get(&rel.to_lowercase()) {
+                let lower = rel.to_lowercase();
+                if let Some(&(have_size, have_mtime)) = existing.get(&lower) {
                     if have_size == size && have_mtime == mtime {
                         stats.identical += 1;
                         continue;
                     }
-                    if rules.conflict == Conflict::KeepPhone {
+                    if rules.conflict == Conflict::KeepPhone && !rules.replace.contains(&lower) {
                         stats.conflicts += 1;
                         // A file an interrupted restore cut short looks like this, too.
                         stats.warnings.push(format!(
@@ -384,6 +390,7 @@ fn send_parts<W: std::io::Write>(
             }
             let is_file = matches!(kind, EntryKind::File { .. });
             if is_file {
+                log(&rel)?;
                 stats.in_flight = Some(rel.clone());
             }
             let meta = EntryMeta {
@@ -408,6 +415,7 @@ fn send_parts<W: std::io::Write>(
 
 /// Streams one series into the phone's `tar -x`. `stats` is filled as it goes, so it also
 /// says what was sent when the series fails.
+#[allow(clippy::too_many_arguments)]
 pub fn restore_series(
     dev: &dyn Device,
     root: &Path,
@@ -416,23 +424,31 @@ pub fn restore_series(
     rules: &RestoreRules,
     stats: &mut RestoreStats,
     progress: &mut dyn FnMut(u64),
+    log: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<()> {
     for p in parts {
         verify_checksum(root, p)?;
     }
     let cmd = Cmd::new("tar").args(["-x", "-f", "-", "-C", STORAGE_ROOT]);
     let mut sink = dev.write_stream(&cmd)?;
-    let sent = send_parts(&mut *sink, root, parts, password, rules, stats, progress);
+    let sent = send_parts(
+        &mut *sink, root, parts, password, rules, stats, progress, log,
+    );
     let finished = sink.finish();
     match (sent, finished) {
         (_, Err(e @ Error::DeviceGone(_))) => Err(e),
+        // tar's own words (like a full disk), not our broken pipe.
+        (sent, Ok(out))
+            if out.code != 0 && sent.as_ref().err().is_none_or(Error::is_broken_pipe) =>
+        {
+            Err(Error::Command {
+                cmd: cmd.render(),
+                code: out.code,
+                stderr: out.stderr,
+            })
+        }
         (Err(e), _) => Err(e),
         (Ok(_), Err(e)) => Err(e),
-        (Ok(_), Ok(out)) if out.code != 0 => Err(Error::Command {
-            cmd: cmd.render(),
-            code: out.code,
-            stderr: out.stderr,
-        }),
         (Ok(()), Ok(_)) => Ok(()),
     }
 }
@@ -687,13 +703,85 @@ mod tests {
         existing: &HashMap<String, (u64, u64)>,
         conflict: Conflict,
     ) -> Result<RestoreStats> {
+        let none = std::collections::HashSet::new();
         let rules = RestoreRules {
             existing,
             conflict,
             budget: u64::MAX,
+            replace: &none,
         };
         let mut s = RestoreStats::default();
-        restore_series(dev, root, parts, pw, &rules, &mut s, &mut |_| {}).map(|()| s)
+        restore_series(
+            dev,
+            root,
+            parts,
+            pw,
+            &rules,
+            &mut s,
+            &mut |_| {},
+            &mut |_| Ok(()),
+        )
+        .map(|()| s)
+    }
+
+    #[test]
+    fn a_tar_that_gives_up_midway_is_quoted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = backup_of(&phone(), tmp.path(), "DCIM");
+        let target = FakeDevice::android(34);
+        target.cut_next_restore_after(600);
+        target.fail_next_restore_exit(1);
+        let err = restore(
+            &target,
+            tmp.path(),
+            &parts,
+            None,
+            &HashMap::new(),
+            Conflict::KeepPhone,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("tar: write error"), "{err}");
+    }
+
+    #[test]
+    fn files_the_journal_names_are_replaced_and_every_sent_file_is_logged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = phone();
+        let parts = backup_of(&src, tmp.path(), "DCIM");
+        let target = FakeDevice::android(34);
+        target.put_file(&format!("{R}/DCIM/Camera/a.jpg"), b"jp", 1_900_000_000);
+        let existing = existing_files(&target, &["DCIM".into()]).unwrap();
+        let replace: std::collections::HashSet<String> =
+            ["dcim/camera/a.jpg".to_string()].into_iter().collect();
+        let rules = RestoreRules {
+            existing: &existing,
+            conflict: Conflict::KeepPhone,
+            budget: u64::MAX,
+            replace: &replace,
+        };
+        let mut s = RestoreStats::default();
+        let mut logged = Vec::new();
+        restore_series(
+            &target,
+            tmp.path(),
+            &parts,
+            None,
+            &rules,
+            &mut s,
+            &mut |_| {},
+            &mut |p| {
+                logged.push(p.to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            target.file(&format!("{R}/DCIM/Camera/a.jpg")).unwrap().0,
+            b"jpeg-a"
+        );
+        assert_eq!(logged, vec!["DCIM/Camera/a.jpg".to_string()]);
+        assert_eq!(s.conflicts, 0);
     }
 
     #[test]

@@ -1,0 +1,72 @@
+Domain verification status:
+
+Key Set Manager:
+  [org.phonehop.e2e]
+      Signing KeySets: 64
+
+Packages:
+  Package [org.phonehop.e2e] (f9c61c9):
+    appId=10234
+    pccId=-1
+    pkg=Package{5d710ce org.phonehop.e2e}
+    codePath=/data/app/~~VxFwehn4gqeAcMxmX0i7GQ==/org.phonehop.e2e-28fKd_Fn9_0iKrv6c_GENQ==
+    resourcePath=/data/app/~~VxFwehn4gqeAcMxmX0i7GQ==/org.phonehop.e2e-28fKd_Fn9_0iKrv6c_GENQ==
+    legacyNativeLibraryDir=/data/app/~~VxFwehn4gqeAcMxmX0i7GQ==/org.phonehop.e2e-28fKd_Fn9_0iKrv6c_GENQ==/lib
+    extractNativeLibs=true
+    primaryCpuAbi=null
+    secondaryCpuAbi=null
+    cpuAbiOverride=null
+    versionCode=1 minSdk=28 targetSdk=34
+    minExtensionVersions=[]
+    versionName=1.1
+    hiddenApiEnforcementPolicy=2
+    usesNonSdkApi=false
+    splits=[base, config.de]
+    apkSigningVersion=3
+    flags=[ DEBUGGABLE ALLOW_CLEAR_USER_DATA ALLOW_BACKUP KILL_AFTER_RESTORE ]
+    privateFlags=[ PRIVATE_FLAG_ACTIVITIES_RESIZE_MODE_RESIZEABLE_VIA_SDK_VERSION ALLOW_AUDIO_PLAYBACK_CAPTURE PRIVATE_FLAG_ALLOW_NATIVE_HEAP_POINTER_TAGGING ]
+    forceQueryable=false
+    pageSizeCompat=0
+    scannedAsStoppedSystemApp=false
+    supportsScreens=[small, medium, large, xlarge, resizeable, anyDensity]
+    timeStamp=2026-12-21 14:56:07
+    lastUpdateTime=2026-12-21 14:56:07
+    installerPackageName=com.google.android.packageinstaller
+    installerPackageUid=10111
+    initiatingPackageName=com.android.shell
+    originatingPackageName=null
+    packageSource=1
+    appMetadataFilePath=null
+    appMetadataSource=0
+    signatures=PackageSignatures{1051bef version:3, signatures:[A52FBB1DB58CD8240572044E46F218FDABCF363F8FF3D7F2780EC60AA4BD4A33], past signatures:[]}
+    installPermissionsFixed=false
+    pkgFlags=[ DEBUGGABLE ALLOW_CLEAR_USER_DATA ALLOW_BACKUP KILL_AFTER_RESTORE ]
+    privatePkgFlags=[ PRIVATE_FLAG_ACTIVITIES_RESIZE_MODE_RESIZEABLE_VIA_SDK_VERSION ALLOW_AUDIO_PLAYBACK_CAPTURE PRIVATE_FLAG_ALLOW_NATIVE_HEAP_POINTER_TAGGING ]
+    apexModuleName=null
+    requested permissions:
+      android.permission.CAMERA
+    User 0: ceDataInode=567135 deDataInode=402107 pccCeDataInode=0 pccDeDataInode=0 installed=true hidden=false suspended=false appLockEnabled=false distractionFlags=0 stopped=true notLaunched=true enabled=0 instant=false virtual=false quarantined=false
+      installReason=0
+      dataDir=/data/user/0/org.phonehop.e2e
+      firstInstallTime=2026-12-21 14:56:07
+      uninstallReason=0
+      overlay paths:
+        /product/overlay/NavigationBarModeGestural/NavigationBarModeGesturalOverlay.apk
+        /data/resource-cache/android-dynamic_0-wFFX.frro
+      legacy overlay paths:
+        /product/overlay/NavigationBarModeGestural/NavigationBarModeGesturalOverlay.apk
+      lastDisabledCaller: com.google.android.packageinstaller
+      runtime permissions:
+        android.permission.CAMERA: granted=true, flags=[ USER_SENSITIVE_WHEN_GRANTED|USER_SENSITIVE_WHEN_DENIED]
+
+Queries:
+  system apps queryable: false
+  queries via forceQueryable:
+  queries via package name:
+  queries via component:
+  queryable via interaction:
+    User 0:
+  queryable via uses-library:
+
+Dexopt state:
+  [org.phonehop.e2e]

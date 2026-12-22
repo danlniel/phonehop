@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
@@ -117,6 +118,18 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Its own staging folder per download, so two first runs at once never delete each
+/// other's half-extracted files.
+fn staging_dir(state_dir: &Path) -> PathBuf {
+    let n = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    state_dir.join(format!(
+        "platform-tools.download-{}-{n}",
+        std::process::id()
+    ))
+}
+
 pub fn install(
     state_dir: &Path,
     pinned: &Pinned,
@@ -132,7 +145,7 @@ pub fn install(
     }
     // Extract next to the final folder and move it into place only when every file is
     // written: a half-extracted adb would otherwise be found and used on every later run.
-    let staging = state_dir.join("platform-tools.download");
+    let staging = staging_dir(state_dir);
     let _ = std::fs::remove_dir_all(&staging);
     let result = extract(&bytes, &staging).and_then(|()| {
         let fresh = staging.join("platform-tools");
@@ -142,10 +155,14 @@ pub fn install(
             ));
         }
         let dest = state_dir.join("platform-tools");
-        if dest.exists() {
-            std::fs::remove_dir_all(&dest)?;
+        // Another phonehop may be moving its own copy in at the same time: a failed
+        // removal or move is fine when a complete copy is in place afterwards.
+        let _ = std::fs::remove_dir_all(&dest);
+        if let Err(e) = std::fs::rename(&fresh, &dest) {
+            if !dest.join(adb_file_name()).is_file() {
+                return Err(e.into());
+            }
         }
-        std::fs::rename(&fresh, &dest)?;
         Ok(dest.join(adb_file_name()))
     });
     let _ = std::fs::remove_dir_all(&staging);
@@ -233,6 +250,66 @@ mod tests {
                 0o111
             );
         }
+    }
+
+    #[test]
+    fn every_download_stages_in_its_own_folder() {
+        let a = staging_dir(Path::new("/s"));
+        let b = staging_dir(Path::new("/s"));
+        assert_ne!(a, b);
+        let name = a.file_name().unwrap().to_string_lossy().to_string();
+        assert!(
+            name.starts_with("platform-tools.download-")
+                && name.contains(&std::process::id().to_string()),
+            "{name}"
+        );
+    }
+
+    /// Another phonehop downloading at the same time keeps its half-extracted files.
+    #[test]
+    fn another_downloads_staging_folder_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rival = tmp.path().join("platform-tools.download");
+        std::fs::create_dir_all(&rival).unwrap();
+        std::fs::write(rival.join("half"), b"x").unwrap();
+        let name = format!("platform-tools/{}", adb_file_name());
+        let z = zip_with(&[(&name, b"x")]);
+        let digest = sha(&z);
+        let pinned = Pinned {
+            url: "u",
+            sha256: &digest,
+        };
+        install(tmp.path(), &pinned, &|_| Ok(z.clone())).unwrap();
+        assert!(rival.join("half").is_file());
+        let left: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(left.len(), 2, "only ours is cleaned up: {left:?}");
+    }
+
+    /// When the finished folder cannot be replaced (here: read-only, as if another
+    /// phonehop had just moved its copy in), a complete copy already there is used.
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_copy_from_another_download_is_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("platform-tools");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join(adb_file_name()), b"rival").unwrap();
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let name = format!("platform-tools/{}", adb_file_name());
+        let z = zip_with(&[(&name, b"ours")]);
+        let digest = sha(&z);
+        let pinned = Pinned {
+            url: "u",
+            sha256: &digest,
+        };
+        let got = install(tmp.path(), &pinned, &|_| Ok(z.clone()));
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(got.unwrap(), dest.join(adb_file_name()));
+        assert!(dest.join(adb_file_name()).is_file());
     }
 
     #[test]

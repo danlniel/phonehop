@@ -1,0 +1,22 @@
+restorecon=0
+/data/data/org.phonehop.e2e:
+total 32
+drwxrws--x 2 10235 20235 u:object_r:app_data_file:s0:c235,c256,c512,c768  4096 2026-12-21 14:59 cache
+drwxrws--x 2 10235 20235 u:object_r:app_data_file:s0:c235,c256,c512,c768  4096 2026-12-21 14:59 code_cache
+drwxrwxrwx 2 10235 10235 u:object_r:app_data_file:s0:c235,c256,c512,c768  4096 2026-12-21 14:58 databases
+drwxrwxrwx 2 10235 10235 u:object_r:app_data_file:s0:c235,c256,c512,c768  4096 2026-12-21 14:59 files
+
+/data/data/org.phonehop.e2e/cache:
+total 0
+
+/data/data/org.phonehop.e2e/code_cache:
+total 0
+
+/data/data/org.phonehop.e2e/databases:
+total 8
+-rw-rw-rw- 1 10235 10235 u:object_r:app_data_file:s0:c235,c256,c512,c768  3 2026-12-21 14:58 x.db
+
+/data/data/org.phonehop.e2e/files:
+total 16
+-rw-rw-rw- 1 10235 10235 u:object_r:app_data_file:s0:c235,c256,c512,c768  11 2026-12-21 14:59 hello.txt
+-rw-rw-rw- 1 10235 10235 u:object_r:app_data_file:s0:c235,c256,c512,c768   4 2026-12-21 14:59 new.txt

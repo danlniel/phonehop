@@ -1,0 +1,36 @@
+== /data/data/org.phonehop.e2e
+total 60
+drwx------   6 10234 10234 u:object_r:app_data_file:s0:c234,c256,c512,c768   4096 2026-12-21 14:58 .
+drwxrwx--x 266 1000  1000  u:object_r:system_data_file:s0:c512,c768         16384 2026-12-21 14:56 ..
+drwxrws--x   2 10234 20234 u:object_r:app_data_file:s0:c234,c256,c512,c768   4096 2026-12-21 14:56 cache
+drwxrws--x   2 10234 20234 u:object_r:app_data_file:s0:c234,c256,c512,c768   4096 2026-12-21 14:56 code_cache
+drwxrwxrwx   2 10234 10234 u:object_r:app_data_file:s0:c234,c256,c512,c768   4096 2026-12-21 14:58 databases
+drwxrwxrwx   2 10234 10234 u:object_r:app_data_file:s0:c234,c256,c512,c768   4096 2026-12-21 14:58 files
+== /data/user_de/0/org.phonehop.e2e
+total 44
+drwx------   4 10234 10234 u:object_r:app_data_file:s0:c234,c256,c512,c768   4096 2026-12-21 14:56 .
+drwxrwx--x 267 1000  1000  u:object_r:system_data_file:s0                   16384 2026-12-21 14:56 ..
+drwxrws--x   2 10234 20234 u:object_r:app_data_file:s0:c234,c256,c512,c768   4096 2026-12-21 14:56 cache
+drwxrws--x   2 10234 20234 u:object_r:app_data_file:s0:c234,c256,c512,c768   4096 2026-12-21 14:56 code_cache
+== /data/media/0/Android/data/org.phonehop.e2e
+total 24
+drwxrws--- 3 2000 1078 u:object_r:media_rw_data_file:s0  4096 2026-12-21 14:58 .
+drwxrws--x 3 1023 1078 u:object_r:media_rw_data_file:s0  4096 2026-12-21 14:58 ..
+drwxrws--- 2 2000 1078 u:object_r:media_rw_data_file:s0  4096 2026-12-21 14:58 files
+== /data/media/0/Android/data/org.phonehop.e2e/files
+total 24
+drwxrws--- 2 2000 1078 u:object_r:media_rw_data_file:s0  4096 2026-12-21 14:58 .
+drwxrws--- 3 2000 1078 u:object_r:media_rw_data_file:s0  4096 2026-12-21 14:58 ..
+-rw-rw---- 1 2000 1078 u:object_r:media_rw_data_file:s0     4 2026-12-21 14:58 ext.txt
+== /data/media/obb
+total 16
+drwxrwx--- 2 1023 1023 u:object_r:media_rw_data_file:s0  4096 2026-12-21 14:54 .
+dr-xr-x--- 4 1023 1023 u:object_r:media_userdir_file:s0  4096 2026-12-21 14:55 ..
+== /data/media/obb/org.phonehop.e2e
+ls: /data/media/obb/org.phonehop.e2e: No such file or directory
+== /data/media/0/Android/obb
+total 28
+drwxrws--x 3 1023  1079 u:object_r:media_rw_data_file:s0                      4096 2026-12-21 14:58 .
+drwxrws--x 5 1023  1023 u:object_r:media_rw_data_file:s0                      4096 2026-12-21 14:55 ..
+-rw-rw---- 1 10214 1079 u:object_r:media_rw_data_file:s0:c214,c256,c512,c768     0 2026-12-21 14:55 .nomedia
+drwxrws--x 2 2000  1079 u:object_r:media_rw_data_file:s0                      4096 2026-12-21 14:58 org.phonehop.e2e

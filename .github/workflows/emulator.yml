@@ -9,7 +9,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        api: [28, 31, 34, 36]   # 36 is the newest level checked by the device-facts spike
+        # 37 has no plain "android-37" image; 37.2 is the newest (slice 1b spike)
+        api: [28, 31, 34, 36, '37.2']
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -26,4 +27,6 @@ jobs:
           arch: x86_64
           disable-animations: true
           emulator-options: -no-window -no-audio -no-snapshot -no-boot-anim -timezone Etc/UTC
-          script: tests/emulator/run.sh emulator-5554 ./target/release/phonehop
+          script: |
+            tests/emulator/run.sh emulator-5554 ./target/release/phonehop
+            tests/emulator/apps.sh emulator-5554 ./target/release/phonehop

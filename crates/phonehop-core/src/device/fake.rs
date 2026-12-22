@@ -9,6 +9,12 @@ use super::{CmdOutput, Device, DeviceInfo, STORAGE_ROOT, SinkStream, SourceStrea
 use crate::cmd::{Cmd, RootMode};
 use crate::{Error, Result};
 
+mod apps;
+mod system;
+
+pub use apps::{FakeApp, apk_dir};
+pub use system::FakeWifi;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Node {
     Dir { mtime: u64 },
@@ -23,10 +29,14 @@ struct State {
     free_kb: u64,
     gone_for: u32,
     stream_gone_for: u32,
+    /// (command line, how often the phone is gone when it is sent)
+    gone_on: Option<(String, u32)>,
     cut_restore_after: std::collections::VecDeque<usize>,
     restore_exit: Option<i32>,
     fail_next_run: Option<(i32, String)>,
     stays_gone: bool,
+    sys: system::SysState,
+    pkg: apps::PkgState,
 }
 
 #[derive(Debug, Clone)]
@@ -74,10 +84,13 @@ impl FakeDevice {
                 free_kb: 50_000_000,
                 gone_for: 0,
                 stream_gone_for: 0,
+                gone_on: None,
                 cut_restore_after: Default::default(),
                 restore_exit: None,
                 fail_next_run: None,
                 stays_gone: false,
+                sys: Default::default(),
+                pkg: Default::default(),
             })),
         };
         d.put_dir(STORAGE_ROOT, 0);
@@ -150,9 +163,22 @@ impl FakeDevice {
         self.state.lock().unwrap().stream_gone_for = streams;
     }
 
+    /// The phone is gone the next `times` times exactly this command is sent.
+    pub fn disconnect_on(&self, command: &str, times: u32) {
+        self.state.lock().unwrap().gone_on = Some((command.into(), times));
+    }
+
     /// After a disconnect the phone does not come back within the wait.
     pub fn stay_gone(&self) {
         self.state.lock().unwrap().stays_gone = true;
+    }
+
+    /// The phone is back (after `stay_gone` / a disconnect).
+    pub fn come_back(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.stays_gone = false;
+        st.gone_for = 0;
+        st.stream_gone_for = 0;
     }
 
     /// The next short command fails with this exit code and stderr, and prints nothing.
@@ -172,6 +198,8 @@ impl FakeDevice {
     }
 
     /// The next `tar -x` extracts everything, then exits with `code` (like a bad entry).
+    /// Together with `cut_next_restore_after`, tar stops at that byte (the file it was
+    /// writing stays cut short) and exits with `code`; the phone stays connected.
     pub fn fail_next_restore_exit(&self, code: i32) {
         self.state.lock().unwrap().restore_exit = Some(code);
     }
@@ -252,7 +280,14 @@ impl FakeDevice {
     /// Records the command and simulates a disconnect if one is pending.
     fn enter(&self, cmd: &Cmd) -> Result<()> {
         let mut st = self.state.lock().unwrap();
-        st.log.push(cmd.render_for(self.info.root));
+        let line = cmd.render_for(self.info.root);
+        st.log.push(line.clone());
+        if let Some((on, times)) = st.gone_on.as_mut() {
+            if *on == line && *times > 0 {
+                *times -= 1;
+                return Err(Error::DeviceGone(self.info.serial.clone()));
+            }
+        }
         if st.gone_for > 0 {
             st.gone_for -= 1;
             return Err(Error::DeviceGone(self.info.serial.clone()));
@@ -275,6 +310,15 @@ impl FakeDevice {
             .collect()
     }
 
+    /// `path` and every path below it.
+    pub(super) fn paths_under(&self, path: &str) -> Vec<String> {
+        let st = self.state.lock().unwrap();
+        Self::under(&st.fs, path)
+            .into_iter()
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+
     fn getprop(&self) -> String {
         let i = &self.info;
         format!(
@@ -283,47 +327,52 @@ impl FakeDevice {
         )
     }
 
-    /// Like toybox `tar -c -C root name`: entry names keep a leading `./` if `name` has one.
-    fn tar_subtree(&self, root: &str, name: &str) -> Option<Vec<u8>> {
-        let (dot, name) = match name.strip_prefix("./") {
-            Some(n) => ("./", n),
-            None => ("", name),
-        };
+    /// Like toybox `tar -c -C root names…`: entry names keep a leading `./` if the name has
+    /// one. Missing names are left out; the bool says whether one was missing.
+    fn tar_names(&self, root: &str, names: &[&str]) -> (Vec<u8>, bool) {
         let st = self.state.lock().unwrap();
-        let base = format!("{root}/{name}");
-        if !st.fs.contains_key(&base) {
-            return None;
-        }
         let mut b = tar::Builder::new(Vec::new());
-        for (path, node) in Self::under(&st.fs, &base) {
-            let rel = format!("{dot}{}", &path[root.len() + 1..]);
-            let rel = rel.as_str();
-            let mut h = tar::Header::new_gnu();
-            match node {
-                Node::Dir { mtime } => {
-                    h.set_entry_type(tar::EntryType::Directory);
-                    h.set_size(0);
-                    h.set_mode(0o771);
-                    h.set_mtime(*mtime);
-                    b.append_data(&mut h, rel, std::io::empty()).unwrap();
-                }
-                Node::File { data, mtime } => {
-                    h.set_entry_type(tar::EntryType::Regular);
-                    h.set_size(data.len() as u64);
-                    h.set_mode(0o660);
-                    h.set_mtime(*mtime);
-                    b.append_data(&mut h, rel, data.as_slice()).unwrap();
-                }
-                Node::Link { target, mtime } => {
-                    h.set_entry_type(tar::EntryType::Symlink);
-                    h.set_size(0);
-                    h.set_mode(0o777);
-                    h.set_mtime(*mtime);
-                    b.append_link(&mut h, rel, target).unwrap();
+        let mut missing = false;
+        for name in names {
+            let (dot, name) = match name.strip_prefix("./") {
+                Some(n) => ("./", n),
+                None => ("", *name),
+            };
+            let base = format!("{root}/{name}");
+            if !st.fs.contains_key(&base) {
+                missing = true;
+                continue;
+            }
+            for (path, node) in Self::under(&st.fs, &base) {
+                let rel = format!("{dot}{}", &path[root.len() + 1..]);
+                let rel = rel.as_str();
+                let mut h = tar::Header::new_gnu();
+                match node {
+                    Node::Dir { mtime } => {
+                        h.set_entry_type(tar::EntryType::Directory);
+                        h.set_size(0);
+                        h.set_mode(0o771);
+                        h.set_mtime(*mtime);
+                        b.append_data(&mut h, rel, std::io::empty()).unwrap();
+                    }
+                    Node::File { data, mtime } => {
+                        h.set_entry_type(tar::EntryType::Regular);
+                        h.set_size(data.len() as u64);
+                        h.set_mode(0o660);
+                        h.set_mtime(*mtime);
+                        b.append_data(&mut h, rel, data.as_slice()).unwrap();
+                    }
+                    Node::Link { target, mtime } => {
+                        h.set_entry_type(tar::EntryType::Symlink);
+                        h.set_size(0);
+                        h.set_mode(0o777);
+                        h.set_mtime(*mtime);
+                        b.append_link(&mut h, rel, target).unwrap();
+                    }
                 }
             }
         }
-        Some(b.into_inner().unwrap())
+        (b.into_inner().unwrap(), missing)
     }
 
     fn untar(&self, root: &str, bytes: Vec<u8>) -> CmdOutput {
@@ -461,6 +510,7 @@ impl Device for FakeDevice {
             }
             ["mkdir", "-p", dir] => {
                 self.put_dir(dir, 0);
+                apps::after_mkdir(self, dir);
                 Self::out(0, "", "")
             }
             // Spike 2026-12-21: API 28 throws for scan_volume but still exits 0; 29/30 untested.
@@ -473,7 +523,10 @@ impl Device for FakeDevice {
             ["content", "call", ..] | ["am", "broadcast", ..] | ["sh", "-c", _] => {
                 Self::out(0, "", "")
             }
-            _ => Self::out(127, "", "fake: unknown command"),
+            _ => match system::run(self, cmd, &a).or_else(|| apps::run(self, cmd, &a)) {
+                Some(o) => o,
+                None => Self::out(127, "", "fake: unknown command"),
+            },
         };
         Ok(out)
     }
@@ -483,11 +536,15 @@ impl Device for FakeDevice {
         let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
         let (bytes, code) = match a.as_slice() {
             // Real tar reads an operand starting with `-` as options and fails.
-            ["tar", "-c", "-f", "-", "-C", _, name] if name.starts_with('-') => (Vec::new(), 1),
-            ["tar", "-c", "-f", "-", "-C", root, name] => match self.tar_subtree(root, name) {
-                Some(b) => (b, 0),
-                None => (Vec::new(), 2),
-            },
+            ["tar", "-c", "-f", "-", "-C", _, names @ ..]
+                if names.iter().any(|n| n.starts_with('-')) =>
+            {
+                (Vec::new(), 1)
+            }
+            ["tar", "-c", "-f", "-", "-C", root, names @ ..] if !names.is_empty() => {
+                let (bytes, missing) = self.tar_names(root, names);
+                (bytes, if missing { 2 } else { 0 })
+            }
             _ => (Vec::new(), 127),
         };
         Ok(Box::new(FakeSource {
@@ -498,7 +555,18 @@ impl Device for FakeDevice {
 
     fn write_stream(&self, cmd: &Cmd) -> Result<Box<dyn SinkStream>> {
         self.enter_stream(cmd)?;
+        if cmd.is_root() && self.info.root == RootMode::None {
+            return Err(Error::Command {
+                cmd: cmd.render(),
+                code: 1,
+                stderr: "su: not found".into(),
+            });
+        }
         let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
+        if let Some(sink) = system::write_stream(self, &a).or_else(|| apps::write_stream(self, &a))
+        {
+            return Ok(sink);
+        }
         let root = match a.as_slice() {
             ["tar", "-x", "-f", "-", "-C", root] => Some(root.to_string()),
             _ => None,
@@ -580,8 +648,13 @@ impl Write for FakeSink {
 impl SinkStream for FakeSink {
     fn finish(self: Box<Self>) -> Result<CmdOutput> {
         if self.cut {
+            let exit = self.exit;
             if let Some(root) = &self.root {
                 self.dev.untar(root, self.buf);
+            }
+            // With `fail_next_restore_exit` too, tar itself gave up mid-file: the phone stays.
+            if let Some(code) = exit {
+                return Ok(FakeDevice::out(code, "", "tar: write error"));
             }
             return Err(Error::DeviceGone(self.dev.info.serial.clone()));
         }
@@ -615,6 +688,29 @@ mod tests {
         assert!(d.run(&Cmd::new("id")).unwrap().text().contains("uid=2000"));
         let d = FakeDevice::android(34).with_root(RootMode::Adbd);
         assert!(d.run(&Cmd::new("id")).unwrap().text().contains("uid=0"));
+    }
+
+    #[test]
+    fn a_cut_restore_with_an_exit_code_fails_and_the_phone_stays() {
+        let d = FakeDevice::android(34);
+        d.put_dir(&format!("{R}/DCIM"), 1);
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(2_000);
+        h.set_mode(0o660);
+        h.set_mtime(5);
+        tar.append_data(&mut h, "DCIM/a.jpg", [3u8; 2_000].as_slice())
+            .unwrap();
+        let bytes = tar.into_inner().unwrap();
+        d.cut_next_restore_after(512 + 1_000);
+        d.fail_next_restore_exit(2);
+        let cmd = Cmd::new("tar").args(["-x", "-f", "-", "-C", R]);
+        let mut s = d.write_stream(&cmd).unwrap();
+        assert!(s.write_all(&bytes).is_err());
+        let out = s.finish().unwrap();
+        assert_eq!(out.code, 2);
+        assert_eq!(d.file(&format!("{R}/DCIM/a.jpg")).unwrap().0.len(), 1_000);
+        assert!(d.run(&Cmd::new("id")).is_ok());
     }
 
     #[test]

@@ -290,6 +290,55 @@ pub fn append_entry<W: Write>(
     }
 }
 
+/// Writes one small JSON file as an entry (Wi-Fi networks, device IDs).
+pub fn append_json_entry<T: serde::Serialize>(
+    w: &mut PartSeriesWriter,
+    name: &str,
+    value: &T,
+) -> Result<()> {
+    let json = serde_json::to_vec_pretty(value)?;
+    let meta = EntryMeta {
+        path: name.to_string(),
+        mtime: crate::time::now_secs(),
+        mode: 0o600,
+        kind: EntryKind::File {
+            size: json.len() as u64,
+        },
+    };
+    w.append(&meta, &mut json.as_slice())
+}
+
+/// Largest JSON entry `read_json_entry` reads (a hand-made backup may claim anything).
+pub const MAX_JSON_ENTRY: u64 = 16 * 1024 * 1024;
+
+/// Reads the JSON entry `name` from a series (checksums first; at most 16 MiB).
+pub fn read_json_entry<T: serde::de::DeserializeOwned>(
+    root: &Path,
+    parts: &[PartInfo],
+    password: Option<&Password>,
+    name: &str,
+) -> Result<T> {
+    for p in parts {
+        verify_checksum(root, p)?;
+    }
+    for part in parts {
+        let mut ar = open_part(root, part, password)?;
+        for entry in ar.entries()? {
+            let mut e = entry?;
+            if e.path()?.to_string_lossy() != name {
+                continue;
+            }
+            if e.size() > MAX_JSON_ENTRY {
+                return Err(Error::Format(format!("{name} is too big")));
+            }
+            let mut buf = Vec::new();
+            e.read_to_end(&mut buf)?;
+            return Ok(serde_json::from_slice(&buf)?);
+        }
+    }
+    Err(Error::Format(format!("the backup part has no {name}")))
+}
+
 pub fn sha256_file(path: &Path) -> Result<String> {
     let mut f = BufReader::new(File::open(path)?);
     let mut h = Sha256::new();
@@ -343,7 +392,9 @@ pub fn open_part(
     } else {
         Box::new(f)
     };
-    let z: Box<dyn Read> = Box::new(zstd::stream::read::Decoder::new(plain)?);
+    let z: Box<dyn Read> = Box::new(super::targuard::TarGuard::new(
+        zstd::stream::read::Decoder::new(plain)?,
+    ));
     Ok(tar::Archive::new(z))
 }
 
@@ -544,6 +595,63 @@ mod tests {
             verify_checksum(tmp.path(), &parts[0]),
             Err(Error::Checksum(_))
         ));
+    }
+
+    #[test]
+    fn json_entries_round_trip_and_refuse_what_is_missing_or_too_big() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut w = PartSeriesWriter::new(spec(tmp.path(), DEFAULT_SPLIT_BYTES, Some("pw")));
+        append_json_entry(&mut w, "a.json", &vec!["x".to_string(), "y".to_string()]).unwrap();
+        let big = EntryMeta {
+            path: "big.json".into(),
+            mtime: 1,
+            mode: 0o600,
+            kind: EntryKind::File {
+                size: 16 * 1024 * 1024 + 1,
+            },
+        };
+        w.append(&big, &mut io::repeat(b' ').take(16 * 1024 * 1024 + 1))
+            .unwrap();
+        let parts = w.finish().unwrap();
+        let pw = Password::new("pw");
+        let got: Vec<String> = read_json_entry(tmp.path(), &parts, Some(&pw), "a.json").unwrap();
+        assert_eq!(got, ["x", "y"]);
+        let missing = read_json_entry::<Vec<String>>(tmp.path(), &parts, Some(&pw), "b.json");
+        assert!(matches!(missing, Err(Error::Format(_))), "{missing:?}");
+        let big = read_json_entry::<String>(tmp.path(), &parts, Some(&pw), "big.json");
+        assert!(
+            matches!(&big, Err(Error::Format(m)) if m.contains("too big")),
+            "{big:?}"
+        );
+    }
+
+    /// A hand-made part whose tar claims a 10 MiB file name: refused while reading, before
+    /// the tar crate would read the whole name into memory.
+    #[test]
+    fn a_hand_made_part_with_a_huge_header_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let raw = crate::format::targuard::tests::long_name_header(10 << 20);
+        let z = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+        std::fs::write(tmp.path().join("evil.tar.zst"), &z).unwrap();
+        let part = PartInfo {
+            path: "evil.tar.zst".into(),
+            series: "media/DCIM".into(),
+            category: CategoryId::Photos,
+            sha256: sha256_file(&tmp.path().join("evil.tar.zst")).unwrap(),
+            bytes: z.len() as u64,
+            entries: 1,
+            uncompressed_bytes: raw.len() as u64,
+        };
+        let mut ar = open_part(tmp.path(), &part, None).unwrap();
+        let err = ar
+            .entries()
+            .unwrap()
+            .next()
+            .unwrap()
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        assert!(err.to_string().contains("10485760"), "{err}");
     }
 
     #[test]

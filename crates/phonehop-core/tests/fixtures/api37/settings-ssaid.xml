@@ -1,0 +1,8 @@
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<settings version="-1">
+  <setting id="0" name="userkey" value="30599E9D7BAB3BBB705D91F90E4031E2A2A9873602ACCAAFA6579EFBC5E06A05" package="android" defaultValue="30599E9D7BAB3BBB705D91F90E4031E2A2A9873602ACCAAFA6579EFBC5E06A05" defaultSysSet="true" tag="null" />
+  <setting id="1" name="10149" value="7aa48a26d221c1ea" package="com.google.android.googlequicksearchbox" defaultValue="7aa48a26d221c1ea" defaultSysSet="false" tag="null" />
+  <setting id="2" name="10221" value="7aa48a26d221c1ea" package="com.google.android.gms" defaultValue="7aa48a26d221c1ea" defaultSysSet="false" tag="null" />
+<setting id="3" name="10238" value="0123456789abcdef" package="org.phonehop.e2e" defaultValue="0123456789abcdef" defaultSysSet="false" tag="null" />
+</settings>
+<namespaceHashes />

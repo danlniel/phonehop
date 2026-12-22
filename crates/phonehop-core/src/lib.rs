@@ -8,8 +8,10 @@ pub mod device;
 pub mod engine;
 pub mod error;
 pub mod format;
+pub mod journal;
 pub mod quote;
 pub mod time;
+pub mod xml;
 
 pub use error::{Error, Result};
 

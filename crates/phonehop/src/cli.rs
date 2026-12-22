@@ -31,6 +31,9 @@ pub enum Cmd {
         /// Phone serial (see `phonehop devices`)
         #[arg(short = 'd', long)]
         device: Option<String>,
+        /// Also list every app, with its version and sizes
+        #[arg(long)]
+        apps: bool,
     },
     /// Back up a phone; everything available unless --only is given
     Backup(BackupArgs),
@@ -60,6 +63,9 @@ pub struct BackupArgs {
     /// Comma-separated categories, e.g. photos,files
     #[arg(long)]
     pub only: Option<String>,
+    /// Only these apps (comma-separated package names), for apps, permissions and app data
+    #[arg(long)]
+    pub apps: Option<String>,
     /// Skip paths matching this pattern (repeatable), e.g. --exclude 'Download/*.iso'
     #[arg(long)]
     pub exclude: Vec<String>,
@@ -81,6 +87,12 @@ pub struct RestoreArgs {
     pub device: Option<String>,
     #[arg(long)]
     pub only: Option<String>,
+    /// Only these apps (comma-separated package names), for apps, permissions and app data
+    #[arg(long)]
+    pub apps: Option<String>,
+    /// Pause Play Protect's "Verify apps over USB" while apps install (switched back on after)
+    #[arg(long)]
+    pub pause_play_protect: bool,
     /// Replace files the phone already has with the backup's version
     #[arg(long)]
     pub overwrite: bool,

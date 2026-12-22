@@ -25,6 +25,12 @@ and encrypted with age (passphrase) when its name ends in .age:
   age -d media/DCIM.0001.tar.zst.age | zstd -d | tar -x     (encrypted)
   zstd -d < media/DCIM.0001.tar.zst | tar -x                 (not encrypted)
 
+Apps: apps/<package name>/apk.0001.tar.zst holds an app's base.apk and split
+APKs (encrypted backups: apps/<number>/apk.0001.tar.zst.age, and the manifest
+says which app each number is). Unpack them into an empty folder and install
+them together with:   adb install-multiple *.apk
+App data, Wi-Fi networks and device IDs are only in encrypted backups.
+
 Check integrity without the password:   sha256sum -c checksums.sha256
 
 header.json says whether the backup is encrypted. manifest.json(.age) lists
@@ -244,6 +250,23 @@ mod tests {
             BackupDir::create(tmp.path(), &info(), 1_577_934_245, None).is_err(),
             "never reuse a folder"
         );
+    }
+
+    /// Spec §7: a backup stays usable without phonehop, apps included.
+    #[test]
+    fn readme_tells_how_to_reinstall_apps_by_hand() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = BackupDir::create(tmp.path(), &info(), 1_577_934_245, None).unwrap();
+        let readme = std::fs::read_to_string(d.root().join("README.txt")).unwrap();
+        for want in [
+            "apps/<package name>/apk.0001.tar.zst",
+            "apps/<number>/apk.0001.tar.zst.age",
+            "adb install-multiple *.apk",
+            "only in encrypted backups",
+        ] {
+            assert!(readme.contains(want), "missing {want:?} in:\n{readme}");
+        }
+        assert!(readme.lines().all(|l| l.len() <= 80), "{readme}");
     }
 
     #[test]
