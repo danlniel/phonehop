@@ -248,19 +248,35 @@ pub fn print_error(json: bool, e: &Error) {
     if json {
         return print_error_event(&e.to_string());
     }
+    error_text(e).say();
+}
+
+fn error_text(e: &Error) -> Text {
     let message = format!("error: {e}");
     let mut s = Text::default();
     match e {
-        // Our own words, on several lines when they are instructions.
-        Error::Usage(_) => s.lines(&message),
+        // Our own words, on several lines when they are instructions, and those of adb.
+        Error::Usage(_) | Error::AdbFailed(_) => s.lines(&message),
         _ => s.line(message),
     }
-    s.say();
+    s
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_adb_says_keeps_its_lines() {
+        let said = "* daemon not running\r\nerror: cannot connect\u{1b}[2J\r\n";
+        assert_eq!(
+            error_text(&Error::AdbFailed(said.into())).to_string(),
+            "error: adb failed: * daemon not running\nerror: cannot connect\\u{1b}[2J\n"
+        );
+        // A name in another error cannot start a line of its own.
+        let e = Error::UnsafePath("a\nBackup is OK.".into());
+        assert_eq!(error_text(&e).to_string().lines().count(), 1);
+    }
 
     #[test]
     fn app_items_are_grouped_in_the_final_summary() {
