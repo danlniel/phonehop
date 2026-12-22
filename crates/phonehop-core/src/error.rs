@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::PathBuf;
 
 #[derive(Debug)]
 pub enum Error {
@@ -25,6 +26,8 @@ pub enum Error {
     Usage(String),
     /// The phone refused a step, in plain words (e.g. an app install).
     Phone(String),
+    /// The cleanup journal is not a JSON list; phonehop never deletes or moves it.
+    JournalDamaged(PathBuf),
 }
 
 impl Error {
@@ -68,6 +71,11 @@ impl fmt::Display for Error {
             Error::Download(m) => write!(f, "download failed: {m}"),
             Error::Usage(m) => write!(f, "{m}"),
             Error::Phone(m) => write!(f, "{m}"),
+            Error::JournalDamaged(p) => write!(
+                f,
+                "phonehop's cleanup journal {} is damaged, so changes an earlier run made to a phone cannot be undone; look at it, then move it away to continue",
+                p.display()
+            ),
         }
     }
 }

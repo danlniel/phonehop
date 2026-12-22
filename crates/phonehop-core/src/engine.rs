@@ -2245,6 +2245,32 @@ mod tests {
         assert_eq!(journal.pending("NEW01").unwrap().len(), 1);
     }
 
+    #[test]
+    fn a_damaged_journal_stops_a_job_before_any_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = full_backup(tmp.path());
+        let target = rooted_target();
+        let restore = confirmed(&target, &backup);
+        let path = restore.journal.dir().join("journal.json");
+        std::fs::create_dir_all(restore.journal.dir()).unwrap();
+        std::fs::write(&path, "[{").unwrap();
+        let mut b = job(&target, tmp.path());
+        b.journal = restore.journal.clone();
+        let before = target.log().len();
+        for err in [
+            run_restore(restore, &mut |_: &Event| {}).unwrap_err(),
+            run_backup(b, &mut |_: &Event| {}).unwrap_err(),
+        ] {
+            let err = err.to_string();
+            assert!(
+                err.contains(&path.display().to_string()) && err.contains("is damaged"),
+                "{err}"
+            );
+        }
+        assert_eq!(target.log().len(), before, "{:?}", target.log());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[{");
+    }
+
     /// The install fails (another signer), so the phone keeps its older app, and the data
     /// that app can still read.
     #[test]
