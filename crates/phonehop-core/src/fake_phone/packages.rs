@@ -445,6 +445,11 @@ fn dumpsys(dev: &FakeDevice, pkg: &str) -> CmdOutput {
         return FakeDevice::out(0, format!("Unable to find package: {pkg}\n"), "");
     };
     let splits: String = a.splits.iter().map(|s| format!(", {s}")).collect();
+    let id = if dev.info.sdk >= 34 {
+        "appId="
+    } else {
+        "userId="
+    };
     let shared = a.shared_user.as_ref().map(|name| {
         format!(
             "    sharedUser=SharedUserSetting{{f00d {name}/{uid}}}\n",
@@ -452,7 +457,7 @@ fn dumpsys(dev: &FakeDevice, pkg: &str) -> CmdOutput {
         )
     });
     let mut s = format!(
-        "Activity Resolver Table:\n  Non-Data Actions:\n\nPackages:\n  Package [{p}] (f00d):\n    userId={uid}\n{shared}    pkg=Package{{beef {p}}}\n    codePath={dir}\n    versionCode={vc} minSdk={min} targetSdk={target}\n    versionName={vn}\n    splits=[base{splits}]\n    installerPackageName={inst}\n    requested permissions:\n",
+        "Activity Resolver Table:\n  Non-Data Actions:\n\nPackages:\n  Package [{p}] (f00d):\n    {id}{uid}\n{shared}    pkg=Package{{beef {p}}}\n    codePath={dir}\n    versionCode={vc} minSdk={min} targetSdk={target}\n    versionName={vn}\n    splits=[base{splits}]\n    installerPackageName={inst}\n    requested permissions:\n",
         p = a.package,
         uid = a.uid,
         shared = shared.unwrap_or_default(),
@@ -480,14 +485,19 @@ fn dumpsys(dev: &FakeDevice, pkg: &str) -> CmdOutput {
     // Android prints the permissions of a shared user ID there, not with the app.
     if let Some(name) = &a.shared_user {
         s.push_str(&format!(
-            "\nShared users:\n  SharedUser [{name}] (f00d):\n    userId={}\n    Packages\n",
-            a.uid
+            "\nShared users:\n  SharedUser [{name}] (f00d):\n    {id}{}\n{}",
+            a.uid,
+            if dev.info.sdk >= 29 {
+                "    Packages\n"
+            } else {
+                ""
+            }
         ));
         let sharing: Vec<&FakeApp> = apps
             .iter()
             .filter(|other| other.shared_user == a.shared_user)
             .collect();
-        for app in &sharing {
+        for app in sharing.iter().filter(|_| dev.info.sdk >= 29) {
             s.push_str(&format!(
                 "      PackageSetting{{f00d {}/{}}}\n",
                 app.package, a.uid
@@ -1073,6 +1083,26 @@ mod tests {
         assert!(shared.contains(
             "    User 0: \n      runtime permissions:\n        android.permission.CAMERA: granted=true"
         ), "{shared}");
+    }
+
+    #[test]
+    fn android_14_calls_the_uid_of_an_app_app_id() {
+        for (sdk, id, lists_packages) in [
+            (28, "userId=", false),
+            (29, "userId=", true),
+            (33, "userId=", true),
+            (34, "appId=", true),
+        ] {
+            let d = FakeDevice::android(sdk);
+            let app = d.install_app(FakeApp::new("com.one", 1).sharing_user("com.shared"));
+            let dump = d
+                .run(&Cmd::new("dumpsys").args(["package", "com.one"]))
+                .unwrap()
+                .text();
+            let line = format!("    {id}{}\n", app.uid);
+            assert_eq!(dump.matches(&line).count(), 2, "{sdk}: {dump}");
+            assert_eq!(dump.contains("    Packages\n"), lists_packages, "{sdk}");
+        }
     }
 
     #[test]
