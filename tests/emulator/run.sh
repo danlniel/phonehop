@@ -217,7 +217,8 @@ heavy() { # heavy FILE SIZE ARGUMENTS…   (FILE: what to try with plain adb, or
 big_file_round_trip() {
   local D="$R/Download/ph e2e" B before after size=2202009604 code=0
   sh_phone "rm -rf '$D'; mkdir -p '$D'"
-  sh_phone "cd '$D' && echo start > big && echo '2 GiB' | dd of=big bs=1048576 seek=2048 conv=notrunc 2>/dev/null && echo end | dd of=big bs=1048576 seek=2100 conv=notrunc 2>/dev/null && echo small > small"
+  # Not with dd: the one of Android 9 has no conv=notrunc.
+  sh_phone "cd '$D' && echo start > big && truncate -s 2147483648 big && echo '2 GiB' >> big && truncate -s 2202009600 big && echo end >> big && echo small > small"
   before="$(sh_phone "cd '$D' && stat -c '%s %n' big small && sha256sum big small")"
   grep -q "^$size big" <<<"$before" || { echo "FAIL: could not make the big file: $before"; exit 1; }
   heavy "$D/big" "$size" backup -d "$S" --to "$OUT/big" --only files --no-encrypt || code=$?
