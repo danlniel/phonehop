@@ -229,8 +229,8 @@ mod with_fake_phone {
         let dest = tempfile::tempdir().unwrap();
         let backup = make_backup(dest.path(), None, false);
         let path = backup.join("report.json");
-        let mut r: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut r: serde_json::Value = serde_json::from_slice(&before).unwrap();
         let photos = r["items"]
             .as_array_mut()
             .unwrap()
@@ -240,7 +240,12 @@ mod with_fake_phone {
         *photos = serde_json::json!({
             "item": "photos:DCIM", "category": "photos", "outcome": "failed", "error": "tar broke"
         });
-        std::fs::write(&path, serde_json::to_vec(&r).unwrap()).unwrap();
+        let after = serde_json::to_vec(&r).unwrap();
+        std::fs::write(&path, &after).unwrap();
+        let sha256 = phonehop_core::checksum::sha256;
+        let list = backup.join("checksums.sha256");
+        let sums = std::fs::read_to_string(&list).unwrap();
+        std::fs::write(&list, sums.replace(&sha256(&before), &sha256(&after))).unwrap();
         let out = verify(&backup, &[], None);
         let t = text(&out);
         assert_eq!(out.status.code(), Some(2), "{t}");

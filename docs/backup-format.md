@@ -12,21 +12,26 @@ A backup is one folder, `phonehop_<date>-<time>Z_<model>`, for example `phonehop
 phonehop_20260102-030405Z_Pixel-7/
   header.json                               format, version, encrypted or not
   README.txt                                how to unpack by hand
-  media/<folder>.0001.tar.zst[.age]         photos and files, one series per top-level folder
+  media/<folder>.0001.tar.zst               photos and files, one series per top-level folder
+  media/<number>.0001.tar.zst.age           the same in an encrypted backup
   apps/<key>/apk.0001.tar.zst[.age]         the APK files of one app
   apps/<key>/data.0001.tar.zst.age          the data of one app
   wifi.0001.tar.zst.age                     Wi-Fi networks
   deviceid.0001.tar.zst.age                 device IDs
   manifest.json[.age]                       what the backup holds
-  checksums.sha256                          a checksum for every part
+  checksums.sha256                          a checksum for every part, the manifest and the report
   report.json[.age]                         the result of every item
 ```
+
+On macOS and Linux, only the owner of a new backup can open its folder (mode 700) and its files (600).
 
 `.age` is there only in an encrypted backup. App data, Wi-Fi networks and device IDs hold passwords and logins, so they are only ever written to an encrypted backup.
 
 The files are written in this order: `header.json`, `README.txt`, the parts, `manifest.json`, `checksums.sha256`, `report.json`. **A backup without a report was interrupted.**
 
-Every file except `README.txt` is first written under a name that ends in `.partial`, then synced to the disk, then renamed. A file with its final name is a whole file.
+Every file except `README.txt` is first written under a name that ends in `.partial`, then synced to the disk, then renamed. A file with its final name is a whole file. When a series cannot be finished, for example because the disk is full, all its parts are removed.
+
+While a backup runs, `reserve.partial` takes 16 MB of the disk. It is deleted before the manifest is written, so that the last files still fit when the parts have filled the disk. A backup that was killed may still have it, or another `.partial` file; no reader needs them.
 
 ## `header.json`
 
@@ -47,7 +52,7 @@ A reader refuses a `format` it does not know and a `version` higher than its own
 
 A **part** is one file: a tar archive, compressed with zstd, then encrypted with age if the backup has a password. Each part can be opened on its own.
 
-A **series** is all the parts that belong together. Its name is the path without the number and the endings: the series `media/DCIM` has the parts `media/DCIM.0001.tar.zst`, `media/DCIM.0002.tar.zst`, and so on.
+A **series** is all the parts that belong together. Its name is usually the path without the number and the endings: the series `media/DCIM` has the parts `media/DCIM.0001.tar.zst`, `media/DCIM.0002.tar.zst`, and so on. A reader must take both from the manifest (`series` and `path` of each part) and never work out one from the other.
 
 | Series | Holds | Paths inside the tar |
 |---|---|---|
@@ -58,8 +63,9 @@ A **series** is all the parts that belong together. Its name is the path without
 | `deviceid` | Device IDs | `ssaid.json` |
 
 - **Key.** `<key>` is the package name in a plain backup, and a number (`0001`, `0002`, …) in an encrypted one. The manifest says which app each number is.
+- **Folder names.** In an encrypted backup, the files of `media/DCIM` are not called `DCIM`: they have a number (`media/0001.0001.tar.zst.age`), because the names of folders tell which apps someone uses. The series keeps its name in the manifest. Backups made by 0.2.0 and older have the folder's name in both.
 - **Photos or files.** `DCIM`, `Pictures` and `Movies` belong to the category `photos`, every other folder to `files`. `Android` is never read.
-- **Splitting.** A new part starts when the current one already holds 2 GiB of tar data, counted as 512 bytes per entry plus the content rounded up to 512. One file is never split, so a part with a big video can be much larger.
+- **Splitting.** A new part starts when the current one already holds 2 GiB of tar data, counted as 512 bytes per entry plus the content rounded up to 512. It also starts when the next file would take the part to nearly 4 GiB, because FAT32 drives hold no larger file. One file is never split, so a part with a very big video can still be larger. On a FAT32 drive that folder fails, and the report names the file.
 - **File names.** Part names must also work on Windows. Characters that Windows refuses (`< > : " \ | ? *` and control characters) become `_`, and so does a dot or space at the end. If two folders then share a name, the second one gets `~2`. The real name is in the manifest, in `series`.
 
 ### Inside the tar
@@ -126,7 +132,7 @@ Wi-Fi passwords and device IDs are only in these parts, never in the manifest or
 | `permissions` | The permissions granted at backup time. Empty when permissions were not backed up |
 | `data_bytes` | Size of the app data. 0 when it was not backed up |
 
-**`reason` and `newer_reason`:** phonehop 0.1.0 cannot read a manifest with a reason it does not know. So `reason` only holds the five it knows (`needs_root_here`, `target_not_rooted`, `made_without_root`, `not_selected_at_backup`, `not_yet_supported`), and every later one goes into `newer_reason`.
+**`reason` and `newer_reason`:** phonehop 0.1.0 cannot read a manifest with a reason it does not know. So `reason` only holds the five it knows (`needs_root_here`, `target_not_rooted`, `made_without_root`, `not_selected_at_backup`, `not_yet_supported`), and every later one goes into `newer_reason`. A reader must expect values it does not know in both, and in `category`.
 
 ## `report.json`
 
@@ -151,13 +157,15 @@ The result of the backup, item by item.
 
 ## Checksums
 
-`checksums.sha256` has one line per part, in the format of `sha256sum`. The checksum is made over the file on disk, so anyone can check a backup without its password:
+`checksums.sha256` has one line per part, one for the manifest and one for the report, in the format of `sha256sum`. The checksum is made over the file on disk, so anyone can check a backup without its password:
 
 ```bash
 sha256sum -c checksums.sha256
 ```
 
-It lists the parts only. The manifest and the report are not in it.
+The report is listed before it has its final name. If the list names a report that is not there, the backup was interrupted at that moment; it is not damaged.
+
+phonehop 0.2.0 and older listed the parts only. For such a backup, `verify` without the password says that the manifest and the report were not checked.
 
 A restore does not use this file. It checks each part against the `sha256` in the manifest before it opens it. In an encrypted backup nobody can change the manifest without the password.
 
@@ -170,13 +178,11 @@ A restore does not use this file. It checks each part against the `sha256` in th
 **What an encrypted backup still shows** to someone without the password:
 
 - the phone's model and the date, in the folder's name;
-- **the names of the top-level folders** of the phone's shared storage, such as `media/DCIM` or `media/WhatsApp`, because the parts are named after them;
+- how many top-level folders the phone's shared storage has, but not their names (up to 0.2.0, the parts were named after them, such as `media/WhatsApp`);
 - how many apps there are, but not which: their folders are numbers;
 - whether there is app data, Wi-Fi or device IDs;
 - the number, the sizes and the checksums of the parts;
 - the phonehop version, in `header.json`.
-
-A later version will hide the folder names too.
 
 ## Reading a backup safely
 
@@ -198,5 +204,5 @@ For a change to the format this means:
 
 - Add optional fields with a default. Never rename a field, remove one or change what it means.
 - New data gets a new series name.
-- `category` and `reason` in the manifest only take values that 0.1.0 knows, or it cannot read the manifest at all.
+- `category` and `reason` in the manifest only take values that 0.1.0 knows, or it cannot read the manifest at all. 0.2.0 fails in the same way on a new value in `newer_reason`. From 0.2.1 on, a reader takes a value it does not know as "other": it skips that data with a warning and restores the rest.
 - Raise `version` only when an old reader would do something wrong with the new backup. It then refuses the backup and asks for an update.

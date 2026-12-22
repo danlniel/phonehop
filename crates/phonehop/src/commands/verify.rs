@@ -32,6 +32,11 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
         for p in &r.missing {
             out.line(format!("  missing: {p}"));
         }
+        for p in &r.unchecked {
+            out.line(format!(
+                "  not checked: {p} (there is no checksum for it, as in older backups; give the password to check it)"
+            ));
+        }
         for i in &r.not_done {
             if let Outcome::Failed { error } = &i.outcome {
                 out.line(format!("  not backed up: {}: {error}", i.item));

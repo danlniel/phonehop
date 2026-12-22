@@ -1,10 +1,10 @@
 //! One backup or restore per phone at a time.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::path::PathBuf;
 
 use crate::journal::Journal;
-use crate::{Error, Result};
+use crate::{Error, Result, private};
 
 pub(super) const PHONE_BUSY: &str = "another phonehop is working on this phone";
 
@@ -30,9 +30,9 @@ impl Journal {
         let named =
             |e: std::io::Error| std::io::Error::new(e.kind(), format!("{}: {e}", path.display()));
         if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).map_err(named)?;
+            private::create_dir_all(dir).map_err(named)?;
         }
-        let file = OpenOptions::new()
+        let file = private::file_options()
             .create(true)
             .truncate(false)
             .write(true)

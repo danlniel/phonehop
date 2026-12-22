@@ -63,6 +63,7 @@ pub fn source_phone() -> FakeDevice {
 pub fn job<'a>(dev: &'a FakeDevice, dest: &Path) -> BackupJob<'a> {
     let mut j = BackupJob::new(dev, dest.to_path_buf());
     j.free_space = |_| Ok(u64::MAX);
+    j.space_reserve = 64 * 1024;
     j.reconnect_timeout = Duration::from_millis(10);
     j.now = 1_577_934_245;
     j.journal = crate::journal::Journal::new(dest.join(".state"));

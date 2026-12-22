@@ -24,6 +24,10 @@ mod device_id;
 mod shared_storage;
 mod wifi;
 
+/// Room kept on the computer's disk for the manifest, the checksums and the report. An app
+/// takes about 4 KB there, a warning less than 1 KB.
+pub const BACKUP_RESERVE_BYTES: u64 = 16 * 1024 * 1024;
+
 pub fn disk_free(path: &Path) -> Result<u64> {
     Ok(fs4::available_space(path)?)
 }
@@ -42,6 +46,7 @@ pub struct BackupJob<'a> {
     pub now: u64,
     pub reconnect_timeout: Duration,
     pub free_space: fn(&Path) -> Result<u64>,
+    pub space_reserve: u64,
     pub journal: Journal,
 }
 
@@ -60,6 +65,7 @@ impl<'a> BackupJob<'a> {
             now: now_secs(),
             reconnect_timeout: RECONNECT_TIMEOUT,
             free_space: disk_free,
+            space_reserve: BACKUP_RESERVE_BYTES,
             journal: Journal::in_state_dir(),
         }
     }
@@ -74,8 +80,7 @@ struct BackupRun<'a, 's> {
 }
 
 impl BackupRun<'_, '_> {
-    /// Writes one part series, with the one retry. The parts of a failed attempt are removed,
-    /// except when only its last step, finishing the last part, fails.
+    /// Writes one part series, with the one retry. The parts of a failed attempt are removed.
     fn write_series<T>(
         &mut self,
         item: &str,
@@ -88,13 +93,8 @@ impl BackupRun<'_, '_> {
         let (value, parts) = self.run.with_retry(item, bytes_total, |progress| {
             let spec = dir.part_spec(series, category, job.level, job.split_bytes);
             let mut w = PartSeriesWriter::new(spec);
-            match body(&mut w, progress) {
-                Ok(v) => w.finish().map(|parts| (v, parts)),
-                Err(e) => {
-                    w.abort();
-                    Err(e)
-                }
-            }
+            let value = body(&mut w, progress)?;
+            Ok((value, w.finish()?))
         })?;
         self.parts.extend(parts);
         Ok(value)
@@ -127,17 +127,16 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
     let app_plan = apps::plan_backup(dev, &selected, job.apps.as_deref())?;
     let total: u64 = folders.iter().map(|(t, _)| t.bytes).sum::<u64>() + app_plan.bytes();
     std::fs::create_dir_all(&job.dest_parent)?;
-    let free = (job.free_space)(&job.dest_parent)?;
-    if free < total {
-        return Err(Error::NoSpace {
-            needed: total,
-            available: free,
-        });
+    let needed = total.saturating_add(job.space_reserve);
+    let available = (job.free_space)(&job.dest_parent)?;
+    if available < needed {
+        return Err(Error::NoSpace { needed, available });
     }
     let mut dir = BackupDir::create(&job.dest_parent, &info, job.now, job.password.clone())?;
     if let Some(wf) = job.work_factor {
         dir = dir.with_work_factor(wf);
     }
+    let reserve = dir.reserve_space(job.space_reserve)?;
     let items = folders
         .iter()
         .map(|(t, _)| t.category.item(&t.name))
@@ -182,17 +181,16 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
         tool_version: crate::VERSION.into(),
         source: info.clone(),
         categories,
-        parts: parts.clone(),
+        parts,
         options: BackupOptions {
             compression_level: job.level,
             excludes: job.excludes.clone(),
         },
         apps: records,
     };
-    dir.write_json("manifest.json", &manifest)?;
-    dir.write_checksums(&parts)?;
+    drop(reserve);
     let report = run.into_report();
-    dir.write_json("report.json", &report)?;
+    dir.finish(&manifest, &report)?;
     sink.emit(&Event::Finished {
         report: report.clone(),
         backup: Some(dir.root().display().to_string()),

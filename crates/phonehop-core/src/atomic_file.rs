@@ -1,10 +1,10 @@
 //! Files that are complete or not there: written as `<name>.partial`, then moved into place.
 
 use std::fs::{self, File};
-use std::io::BufWriter;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use crate::Result;
+use crate::{Result, private};
 
 /// Where `path` is written until it is complete.
 pub fn partial_path(path: &Path) -> PathBuf {
@@ -13,22 +13,294 @@ pub fn partial_path(path: &Path) -> PathBuf {
     partial.into()
 }
 
-/// Moves a finished `partial_path(path)` to `path`, once it is safely on the disk.
-pub fn commit(out: BufWriter<File>, path: &Path) -> Result<()> {
-    let file = out.into_inner().map_err(|e| e.into_error())?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(partial_path(path), path)?;
-    Ok(())
+/// Windows says "disk full" when a file on a FAT32 drive would pass 4 GiB. Its last cluster
+/// must fit too, so the error can come this much earlier.
+const FAT32_LARGEST: u64 = 4 * 1024 * 1024 * 1024 - 128 * 1024;
+
+/// A "disk full" at `size` bytes is about the size when that is more than the drive takes, and
+/// the drive would still have room.
+fn is_size_limit(size: u64, largest: u64, free: u64) -> bool {
+    size > largest && free > 1024 * 1024
+}
+
+/// A file that is still being written, as `partial_path(path)`. Unless it gets its name with
+/// `commit`, it is removed: a full disk must not stay full because of a file nobody can use.
+pub struct AtomicFile {
+    path: PathBuf,
+    /// None once it is closed: Windows neither renames nor removes an open file.
+    file: Option<File>,
+    written: u64,
+    committed: bool,
+}
+
+impl AtomicFile {
+    pub fn create(path: &Path) -> Result<AtomicFile> {
+        Ok(AtomicFile {
+            path: path.into(),
+            file: Some(
+                private::file_options()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(partial_path(path))?,
+            ),
+            written: 0,
+            committed: false,
+        })
+    }
+
+    /// Waits until everything written so far is on the disk.
+    pub fn sync(&mut self) -> Result<()> {
+        Ok(self.open()?.sync_all()?)
+    }
+
+    fn open(&mut self) -> io::Result<&mut File> {
+        self.file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("the file is closed"))
+    }
+
+    fn write_some(&mut self, buf: &[u8]) -> io::Result<usize> {
+        #[cfg(test)]
+        let buf = &buf[..small_disk::room_for(&self.path, buf.len())?];
+        self.open()?.write(buf)
+    }
+
+    /// Whether a "disk full" while writing `wanted` more bytes is about this file's size.
+    fn too_large_for_drive(&self, wanted: usize) -> bool {
+        let wanted = wanted as u64;
+        #[cfg(not(test))]
+        let (largest, free) = (FAT32_LARGEST, fs4::available_space(self.folder()));
+        #[cfg(test)]
+        let (largest, free) = small_disk::limits(self.folder(), FAT32_LARGEST);
+        let size = self.written.saturating_add(wanted);
+        free.is_ok_and(|free| is_size_limit(size, largest, free.saturating_sub(wanted)))
+    }
+
+    fn folder(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new("."))
+    }
+
+    /// Moves the file to its name, once it is safely on the disk.
+    fn commit(mut self) -> Result<()> {
+        self.sync()?;
+        self.file = None;
+        fs::rename(partial_path(&self.path), &self.path)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for AtomicFile {
+    fn drop(&mut self) {
+        self.file = None;
+        if !self.committed {
+            // Nothing more can be done here; a leftover `.partial` file is never read.
+            let _ = fs::remove_file(partial_path(&self.path));
+        }
+    }
+}
+
+impl Write for AtomicFile {
+    /// A file that is too large for the drive is `FileTooLarge`, on every system.
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self.write_some(buf) {
+            Ok(n) => {
+                self.written += n as u64;
+                Ok(n)
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::StorageFull
+                    && self.too_large_for_drive(buf.len()) =>
+            {
+                Err(io::Error::new(io::ErrorKind::FileTooLarge, e))
+            }
+            Err(e) => Err(e),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.open()?.flush()
+    }
+}
+
+/// Moves a finished file to its name, once it is safely on the disk.
+pub fn commit(out: BufWriter<AtomicFile>) -> Result<()> {
+    out.into_inner().map_err(|e| e.into_error())?.commit()
 }
 
 /// Writes the whole file with `write`, which gives the writer back when it is done.
 pub fn write(
     path: &Path,
-    write: impl FnOnce(BufWriter<File>) -> Result<BufWriter<File>>,
+    write: impl FnOnce(BufWriter<AtomicFile>) -> Result<BufWriter<AtomicFile>>,
 ) -> Result<()> {
-    commit(
-        write(BufWriter::new(File::create(partial_path(path))?))?,
-        path,
-    )
+    commit(write(BufWriter::new(AtomicFile::create(path)?))?)
+}
+
+/// Bytes that do not get smaller when they are compressed.
+pub fn noise(len: usize) -> Vec<u8> {
+    let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+    let words = std::iter::repeat_with(|| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x.to_le_bytes()
+    });
+    words.flatten().take(len).collect()
+}
+
+/// A computer disk that fills up, for tests.
+#[cfg(test)]
+pub(crate) mod small_disk {
+    use std::cell::RefCell;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use crate::atomic_file::partial_path;
+
+    thread_local! {
+        static DISK: RefCell<Option<Disk>> = const { RefCell::new(None) };
+    }
+
+    struct Disk {
+        folder: PathBuf,
+        bytes: u64,
+        largest_file: u64,
+        too_large: io::ErrorKind,
+    }
+
+    /// While this lives, the files below `folder` have room for `bytes` in all, as on a disk
+    /// of that size: what is deleted makes room again. Holds for `AtomicFile`s this thread
+    /// writes.
+    pub struct SmallDisk;
+
+    impl SmallDisk {
+        pub fn new(folder: &Path, bytes: u64) -> SmallDisk {
+            SmallDisk::with_both(folder, bytes, u64::MAX, io::ErrorKind::FileTooLarge)
+        }
+
+        /// A drive like FAT32, which refuses files over a certain size with the error
+        /// `too_large`: `FileTooLarge` on macOS and Linux, `StorageFull` on Windows.
+        pub fn with_largest_file(
+            folder: &Path,
+            largest_file: u64,
+            too_large: io::ErrorKind,
+        ) -> SmallDisk {
+            SmallDisk::with_both(folder, u64::MAX, largest_file, too_large)
+        }
+
+        pub fn with_both(
+            folder: &Path,
+            bytes: u64,
+            largest_file: u64,
+            too_large: io::ErrorKind,
+        ) -> SmallDisk {
+            DISK.set(Some(Disk {
+                folder: folder.into(),
+                bytes,
+                largest_file,
+                too_large,
+            }));
+            SmallDisk
+        }
+    }
+
+    impl Drop for SmallDisk {
+        fn drop(&mut self) {
+            DISK.set(None);
+        }
+    }
+
+    /// How many of `wanted` bytes still fit; the error of such a disk when none do.
+    pub(super) fn room_for(file: &Path, wanted: usize) -> io::Result<usize> {
+        DISK.with_borrow(|disk| match disk {
+            Some(d) if wanted > 0 && file.starts_with(&d.folder) => {
+                let written = std::fs::metadata(partial_path(file))?.len();
+                let in_file = d.largest_file.saturating_sub(written);
+                let on_disk = d.bytes.saturating_sub(used(&d.folder));
+                if in_file == 0 {
+                    return Err(d.too_large.into());
+                }
+                if on_disk == 0 {
+                    return Err(io::ErrorKind::StorageFull.into());
+                }
+                let room = usize::try_from(in_file.min(on_disk)).unwrap_or(usize::MAX);
+                Ok(wanted.min(room))
+            }
+            _ => Ok(wanted),
+        })
+    }
+
+    /// The largest file of this disk (`largest` when there is none) and its free space.
+    pub(super) fn limits(folder: &Path, largest: u64) -> (u64, io::Result<u64>) {
+        DISK.with_borrow(|disk| match disk {
+            Some(d) if folder.starts_with(&d.folder) => {
+                let free = d.bytes.saturating_sub(used(&d.folder));
+                (d.largest_file, Ok(free))
+            }
+            _ => (largest, fs4::available_space(folder)),
+        })
+    }
+
+    /// The bytes of every file below `folder`.
+    pub fn used(folder: &Path) -> u64 {
+        std::fs::read_dir(folder)
+            .unwrap()
+            .map(|e| {
+                let path = e.unwrap().path();
+                // Not the entry's own metadata: on Windows that has an old size while the
+                // file is open.
+                let meta = std::fs::metadata(&path).unwrap();
+                if meta.is_dir() {
+                    used(&path)
+                } else {
+                    meta.len()
+                }
+            })
+            .sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::atomic_file::small_disk::SmallDisk;
+
+    /// Windows gives the same error for both; only the second one ends a backup.
+    #[test]
+    fn a_file_too_large_for_the_drive_is_not_a_full_disk() {
+        use io::ErrorKind::{FileTooLarge, StorageFull};
+        const MIB: u64 = 1024 * 1024;
+        for (disk, expected) in [(100 * MIB, FileTooLarge), (10_000 + MIB / 2, StorageFull)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let _disk = SmallDisk::with_both(tmp.path(), disk, 10_000, StorageFull);
+            let mut file = AtomicFile::create(&tmp.path().join("part")).unwrap();
+            let err = file.write_all(&[1; 10_001]).unwrap_err();
+            assert_eq!(err.kind(), expected, "{disk}");
+        }
+        // A small file on a drive with room: a quota, for example.
+        assert!(!is_size_limit(10_000, FAT32_LARGEST, 100 * MIB));
+        assert!(is_size_limit(4096 * MIB, FAT32_LARGEST, 100 * MIB));
+        assert!(!is_size_limit(4096 * MIB, FAT32_LARGEST, 0));
+    }
+
+    #[test]
+    fn a_file_that_is_not_finished_is_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a.json");
+        let result = write(&path, |mut out| {
+            out.write_all(b"half")?;
+            out.flush()?;
+            assert!(partial_path(&path).is_file());
+            Err(crate::Error::Usage("stop".into()))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+        write(&path, |mut out| {
+            out.write_all(b"whole")?;
+            Ok(out)
+        })
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"whole");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
 }

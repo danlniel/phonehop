@@ -36,6 +36,7 @@ Every test keeps its state in a temporary folder of its own, so several checkout
 | Next to the code | One module | `cargo test -p phonehop-core --lib format::` |
 | `crates/phonehop-core/src/engine/tests/` | Whole jobs on the fake phone | `cargo test -p phonehop-core --lib engine::tests` |
 | `crates/phonehop/tests/` | The program. `cli.rs`: commands from start to end. `options.rs`: options and exit codes. `questions.rs`, `passwords.rs`, `output.rs`: what the names say | `cargo test -p phonehop --features fake --test cli` |
+| `crates/phonehop/tests/backup_checks.rs` | What the program says about old, newer and swapped backups | `cargo test -p phonehop --test backup_checks` |
 | `crates/phonehop-core/tests/compat.rs` | A backup made by 0.1.0 still opens | `cargo test -p phonehop-core --all-features --test compat` |
 | `crates/phonehop-core/tests/layers.rs` | The layer rules | `cargo test -p phonehop-core --test layers` |
 | `tests/emulator/` | The program with a real Android | see below |
@@ -76,7 +77,7 @@ It compares whole commands, word by word. A command it does not know fails with 
 | `fail_next_restore_exit(1)` | The next `tar -x` ends with an error |
 | `lose_next_install_commit()` | The cable is out while an app installs |
 
-`set_free_kb` in `files.rs` makes a phone nearly full.
+`set_free_kb` in `files.rs` makes a phone nearly full. For the computer's disk, tests in the library have `SmallDisk` in `atomic_file.rs`.
 
 ### By hand
 

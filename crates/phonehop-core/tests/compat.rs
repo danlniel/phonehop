@@ -74,6 +74,12 @@ fn v010_backups_verify() {
     assert!(r.ok() && r.deep, "{r:?}");
     let r = verify(&open("encrypted", None)).unwrap();
     assert!(r.intact() && !r.deep && r.complete.is_none(), "{r:?}");
+    // 0.1.0 wrote no checksum for these two.
+    assert_eq!(r.unchecked, ["manifest.json.age", "report.json.age"]);
+    for (name, pw) in [("plain", None), ("encrypted", Some(PASSWORD))] {
+        let r = verify(&open(name, pw)).unwrap();
+        assert_eq!(r.unchecked, Vec::<String>::new());
+    }
 }
 
 #[test]
