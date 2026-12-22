@@ -136,7 +136,7 @@ App data, Wi-Fi passwords and device IDs hold logins and secrets, so phonehop pu
 | `phonehop verify BACKUP` | Checks that a backup is undamaged and that it finished |
 | `phonehop inspect BACKUP` | Shows what is inside a backup |
 
-**Before you wipe a phone,** run `phonehop verify` on the backup, with the password if it has one. It says "Backup is OK" only when the backup is undamaged and finished; otherwise it names what is missing. Also read any warnings it lists, and check that the summary of `phonehop backup` shows nothing you need as `skipped`.
+**Before you wipe a phone,** run `phonehop verify` on the backup. If the backup has a password, phonehop asks for it; without it, only part of the check is possible. If you set a password and `verify` says "not encrypted", somebody has replaced the backup. It says "Backup is OK" only when the backup is undamaged and finished; otherwise it names what is missing. Also read any warnings it lists, and check that the summary of `phonehop backup` shows nothing you need as `skipped`.
 
 With more than one phone connected, choose one with `-d SERIAL`. phonehop runs one backup or restore per phone at a time; the same phone over USB and over Wi-Fi counts as two phones. `phonehop COMMAND --help` lists every option.
 
@@ -146,7 +146,7 @@ With more than one phone connected, choose one with `-d SERIAL`. phonehop runs o
 |---|---|---|
 | `--only photos,files` | backup, restore | Only these kinds: `photos`, `files`, `apps`, `permissions`, `appdata`, `wifi`, `deviceid` |
 | `--apps com.example.chat` | backup, restore | Only these apps, separated by commas. Photos and files are still included unless you leave them out with `--only` |
-| `--exclude 'Download/*.iso'` | backup | Skips matching files; can be repeated |
+| `--exclude 'Download/*.iso'` | backup | Skips matching files; can be repeated. phonehop tells you when a pattern left nothing out |
 | `--overwrite` | restore | Replaces files the phone already has. Without a terminal, or with `--json`, it also needs `--yes` |
 
 ### Scripts
@@ -155,8 +155,8 @@ Without a terminal to ask in, a restore starts right away, even without `--yes`;
 
 | Option | Works with | What it does |
 |---|---|---|
-| `--json` | every command | Prints JSON instead of text. A restore then starts without asking |
-| `--password-file FILE` | backup, restore, verify, inspect | Reads the password from the first line of a file; or set `PHONEHOP_PASSWORD` |
+| `--json` | every command | Prints JSON instead of text, and never asks anything. A restore then starts right away |
+| `--password-file FILE` | backup, restore, verify, inspect | Reads the password from the first line of a UTF-8 text file; or set `PHONEHOP_PASSWORD` |
 | `--no-encrypt` | backup | Makes a backup without a password |
 | `--yes` | restore | Answers yes to the restore questions, including replacing app data and restoring device IDs. Without it, scripts skip those two |
 | `--pause-play-protect` | restore | Pauses Play Protect's check while apps install; `--yes` does not include this |
@@ -169,6 +169,12 @@ Without a terminal to ask in, a restore starts right away, even without `--yes`;
 | 2 | Finished, but some items failed. For `verify`: undamaged, but the backup is incomplete, or the password is needed to tell |
 | 64 | The command was not used correctly |
 
+**Password files.** A new backup refuses a password that starts or ends with a space, because you would not see the space when you type the password later. For an existing backup, phonehop tries the line without the invisible byte order mark that some Windows programs add, then the line exactly as it is, then without spaces around it, then with a byte order mark. So backups that an older phonehop made from such a file still open. Keep the file as it is while you have such a backup.
+
+**A password for a backup that has none** is an error with `--password-file`, and a warning with `PHONEHOP_PASSWORD`. If you did make that backup with a password, somebody has replaced it, so do not restore it.
+
+If the program that reads phonehop's output stops early, as in `phonehop backup --json | head -1`, the backup or restore still runs to its end.
+
 ## Apps
 
 A backup keeps each app's APK files, its version and the store it came from. A restore installs the apps that the phone does not have or has in an older version. It never downgrades an app.
@@ -179,7 +185,7 @@ A backup keeps each app's APK files, its version and the store it came from. A r
 
 ## Your data stays readable without phonehop
 
-A backup is a folder of standard files: tar archives compressed with [zstd](https://facebook.github.io/zstd/), and encrypted with [age](https://age-encryption.org) when you set a password. `README.txt` inside every backup has the commands to unpack it by hand. To check the files for damage without the password, run `phonehop verify`, or `sha256sum -c checksums.sha256` in the backup's folder.
+A backup is a folder of standard files: tar archives compressed with [zstd](https://facebook.github.io/zstd/), and encrypted with [age](https://age-encryption.org) when you set a password. `README.txt` inside every backup has the commands to unpack it by hand. To check the files for damage without the password, run `phonehop verify` and press Enter when it asks for the password, or `sha256sum -c checksums.sha256` in the backup's folder.
 
 An encrypted backup cannot be opened without its password, and phonehop cannot recover a lost one. Keep the password somewhere safe.
 
@@ -210,6 +216,12 @@ Choose DataBackup if your phone is rooted and you want backups without a compute
 ## Troubleshooting
 
 **"No phone found", or the phone is "unauthorized".** Unlock the phone and tap **Allow** when it asks about USB debugging. If it doesn't ask, open Developer options, choose **Revoke USB debugging authorizations**, and plug the cable in again. Some cables only charge, so try another one.
+
+**Linux: the phone has "no permissions".** Your user may not open the phone's USB connection. Install the udev rules for Android phones (on Debian and Ubuntu: `sudo apt install android-sdk-platform-tools-common`), then plug the phone in again.
+
+**The phone is "offline", or in "recovery".** Offline: unplug the phone, plug it in again and unlock it. Recovery: restart the phone normally.
+
+**"Wrong password", but you are sure it is right.** If the backup was made with `--password-file`, use the same file again. Its first line may hold a space that you do not see.
 
 **Xiaomi, Redmi or POCO: apps don't install.** Turn on **Install via USB** in Developer options, and watch the phone during the restore, because it may ask about each app.
 

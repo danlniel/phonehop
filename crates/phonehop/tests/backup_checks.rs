@@ -55,9 +55,20 @@ fn inspect_shows_what_it_knows_of_a_newer_backup() {
     let (code, text) = run("inspect", tmp.path(), &[]);
     assert_eq!(code, Some(0), "{text}");
     assert!(text.contains("photos     DCIM"), "{text}");
+    // Below the list, after an empty line.
     assert!(
-        text.contains("also has data from a newer phonehop"),
+        text.contains(
+            "\n\nThis backup also has data from a newer phonehop. Update phonehop to restore it.\n"
+        ),
         "{text}"
+    );
+    assert!(
+        text.find("photos     DCIM") < text.find("This backup also"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("\\n"),
+        "a line break that is shown, not made: {text}"
     );
     let (_, text) = run("inspect", &v010("plain"), &[]);
     assert!(!text.contains("newer phonehop"), "{text}");

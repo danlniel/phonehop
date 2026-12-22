@@ -6,50 +6,52 @@ use phonehop_core::format::BackupDir;
 use phonehop_core::format::verify::{VerifyReport, verify};
 
 use crate::cli::Cli;
-use crate::password;
+use crate::output::{Text, print_json};
+use crate::password::{Missing, open_backup};
 
 pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32> {
-    let pw = password::from_file_or_env(password_file)?;
-    let dir = BackupDir::open(backup, pw)?;
-    let r = verify(&dir)?;
+    let read = |dir: &BackupDir| Ok((dir.header().encrypted, verify(dir)?));
+    let (encrypted, r) = open_backup(cli, backup, password_file, Missing::Go, read)?;
     if cli.json {
-        println!("{}", serde_json::to_string(&r)?);
+        print_json(&serde_json::to_string(&r)?)?;
     } else {
-        println!(
+        let mut out = Text::default();
+        out.line(format!(
             "{} parts checked, {} entries read{}",
             r.parts_checked,
             r.entries_checked,
-            if r.deep {
-                ""
-            } else {
-                " (encrypted: give --password-file to also check contents)"
+            match (encrypted, r.deep) {
+                (false, _) => " (not encrypted)",
+                (true, true) => "",
+                (true, false) => " (encrypted: give --password-file to also check contents)",
             }
-        );
+        ));
         for p in &r.damaged {
-            println!("  damaged: {p}");
+            out.line(format!("  damaged: {p}"));
         }
         for p in &r.missing {
-            println!("  missing: {p}");
+            out.line(format!("  missing: {p}"));
         }
         for p in &r.unchecked {
-            println!(
+            out.line(format!(
                 "  not checked: {p} (there is no checksum for it, as in older backups; give the password to check it)"
-            );
+            ));
         }
         for i in &r.not_done {
             if let Outcome::Failed { error } = &i.outcome {
-                println!("  not backed up: {}: {error}", i.item);
+                out.line(format!("  not backed up: {}: {error}", i.item));
             }
         }
         for i in &r.with_warnings {
             for w in &i.warnings {
-                println!("  warning: {}: {w}", i.item);
+                out.line(format!("  warning: {}: {w}", i.item));
             }
         }
         if let Some(why) = &r.stopped {
-            println!("  Stopped early: {why}");
+            out.line(format!("  Stopped early: {why}"));
         }
-        println!("{}", verdict(&r));
+        out.line(verdict(&r));
+        out.print()?;
     }
     Ok(r.exit_code())
 }

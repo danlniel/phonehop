@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::device::Device;
 use crate::engine::RECONNECT_TIMEOUT;
+use crate::engine::backup::shared_storage::FolderPlan;
 use crate::engine::job_run::JobRun;
 use crate::engine::selection::{nothing_to_do, select};
 use crate::format::header::FORMAT_VERSION;
@@ -119,7 +120,10 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
     if selected.is_empty() {
         return Err(nothing_to_do("back up", &left_out));
     }
-    let folders = shared_storage::plan_folders(dev, &selected, &job.excludes, &mut left_out)?;
+    let FolderPlan {
+        folders,
+        idle_rules,
+    } = shared_storage::plan_folders(dev, &selected, &job.excludes, &mut left_out)?;
     let app_plan = apps::plan_backup(dev, &selected, job.apps.as_deref())?;
     let total: u64 = folders.iter().map(|(t, _)| t.bytes).sum::<u64>() + app_plan.bytes();
     std::fs::create_dir_all(&job.dest_parent)?;
@@ -140,6 +144,9 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
         .chain(system_items(&selected))
         .collect();
     run.announce(items, total, left_out);
+    for rule in idle_rules {
+        run.notice(format!("the exclude rule `{rule}` left nothing out"));
+    }
 
     // Photos and files, then apps, Wi-Fi and device IDs (spec §8.1).
     let mut backup = BackupRun {

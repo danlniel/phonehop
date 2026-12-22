@@ -6,6 +6,7 @@ use phonehop_core::survey::survey;
 
 use crate::cli::Cli;
 use crate::fake_setup::save_fake_phone;
+use crate::output::{self, Text, print_json};
 use crate::phones::open_phone;
 use crate::render::{AppRow, app_table, category_lines, human_bytes};
 
@@ -82,35 +83,37 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
                 })
             })
             .collect();
-        println!(
-            "{}",
-            serde_json::json!({
+        print_json(
+            &serde_json::json!({
                 "device": info,
                 "categories": cats,
                 "apps": apps_json,
                 "notices": notices
             })
-        );
+            .to_string(),
+        )?;
     } else {
         for n in &notices {
-            eprintln!("note: {n}");
+            output::say(format!("note: {n}"));
         }
+        let mut out = Text::default();
         let root = if info.rooted() {
             "rooted"
         } else {
             "not rooted"
         };
-        println!(
-            "{} · Android {} · {} ({})\n",
+        out.line(format!(
+            "{} · Android {} · {} ({})",
             info.display_name(),
             info.android_release,
             root,
             info.serial
-        );
+        ));
+        out.line("");
         let rows: Vec<_> = phone_has.states.iter().map(|s| (*s, note(s))).collect();
-        print!("{}", category_lines(&rows));
+        out.add(category_lines(&rows));
         if show_apps && !apps.is_empty() {
-            println!();
+            out.line("");
             let rows: Vec<AppRow> = apps
                 .iter()
                 .map(|a| AppRow {
@@ -121,13 +124,15 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
                     note: String::new(),
                 })
                 .collect();
-            print!("{}", app_table(&rows));
+            out.add(app_table(&rows));
         }
         if needs_root_hint(&phone_has.states) {
-            println!(
-                "\nLocked items marked 'Needs a rooted phone' become available on a rooted phone."
+            out.line("");
+            out.line(
+                "Locked items marked 'Needs a rooted phone' become available on a rooted phone.",
             );
         }
+        out.print()?;
     }
     save_fake_phone(&phone)?;
     Ok(0)
