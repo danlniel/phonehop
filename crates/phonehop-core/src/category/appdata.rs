@@ -1,13 +1,13 @@
 //! App data (spec §8.6), root on both phones: an app's four folders, without caches.
 
-use std::collections::BTreeMap;
-use std::io::Read;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
 use std::path::Path;
 
 use crate::category::media::Counting;
 use crate::cmd::Cmd;
-use crate::device::parse::{parse_du_k, parse_ls};
-use crate::device::{Device, STORAGE_ROOT, SinkStream};
+use crate::device::parse::{parse_df_available_kb, parse_du_k, parse_ls};
+use crate::device::{CmdOutput, Device, STORAGE_ROOT, SinkStream};
 use crate::format::part::{
     EntryKind, EntryMeta, PartSeriesWriter, append_entry, open_part, verify_checksum,
 };
@@ -269,11 +269,77 @@ fn owner_of(dev: &dyn Device, path: &str) -> Result<Option<(u32, u32)>> {
     })
 }
 
+/// Takes a stream's place in a `tar::Builder` once the stream itself is finished.
+struct Closed;
+
+impl Write for Closed {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl SinkStream for Closed {
+    fn finish(self: Box<Self>) -> Result<CmdOutput> {
+        Err(Error::Format("the stream is closed".into()))
+    }
+}
+
 struct Target {
     loc: Location,
     folder: String,
     owner: String,
     tar: tar::Builder<Box<dyn SinkStream>>,
+    /// Links this restore sent: root's tar would follow them, so nothing goes below one.
+    links: BTreeSet<String>,
+}
+
+impl Target {
+    /// Shared storage (ext, obb) ignores case.
+    fn key(&self, path: &str) -> String {
+        match self.loc {
+            Location::Ce | Location::De => path.to_string(),
+            Location::Ext | Location::Obb => path.to_lowercase(),
+        }
+    }
+
+    /// `rel` is one of the links sent before, or lies below one.
+    fn through_link(&self, rel: &str) -> bool {
+        let key = self.key(rel);
+        let mut p = key.as_str();
+        loop {
+            if self.links.contains(p) {
+                return true;
+            }
+            match p.rsplit_once('/') {
+                Some((up, _)) => p = up,
+                None => return false,
+            }
+        }
+    }
+
+    /// Ends the stream. The phone's own answer says more than our failed write: a lost
+    /// phone or a full disk both reach us as a broken pipe first.
+    fn close(&mut self, sent: Result<()>) -> Result<()> {
+        let sent = sent.and_then(|()| Ok(self.tar.finish()?));
+        let out = std::mem::replace(self.tar.get_mut(), Box::new(Closed)).finish();
+        let broken_pipe =
+            matches!(&sent, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe);
+        match (sent, out) {
+            (_, Err(e @ Error::DeviceGone(_))) => Err(e),
+            (sent, Ok(out)) if out.code != 0 && (sent.is_ok() || broken_pipe) => {
+                Err(Error::Command {
+                    cmd: format!("tar -x -f - -C {}", self.folder),
+                    code: out.code,
+                    stderr: out.stderr,
+                })
+            }
+            (Err(e), _) | (Ok(()), Err(e)) => Err(e),
+            (Ok(()), Ok(_)) => Ok(()),
+        }
+    }
 }
 
 fn start_location(dev: &dyn Device, pkg: &str, app_uid: u32, loc: Location) -> Result<Target> {
@@ -304,21 +370,13 @@ fn start_location(dev: &dyn Device, pkg: &str, app_uid: u32, loc: Location) -> R
         folder,
         owner,
         tar: tar::Builder::new(sink),
+        links: BTreeSet::new(),
     })
 }
 
-fn finish_location(dev: &dyn Device, t: Target) -> Result<()> {
-    let Target {
-        folder, owner, tar, ..
-    } = t;
-    let out = tar.into_inner()?.finish()?;
-    if out.code != 0 {
-        return Err(Error::Command {
-            cmd: format!("tar -x -f - -C {folder}"),
-            code: out.code,
-            stderr: out.stderr,
-        });
-    }
+fn finish_location(dev: &dyn Device, mut t: Target) -> Result<()> {
+    t.close(Ok(()))?;
+    let Target { folder, owner, .. } = t;
     run_ok(dev, &root_cmd("chown", &[&owner, &folder]))?;
     run_ok(
         dev,
@@ -343,8 +401,34 @@ fn restore_locations(
 ) -> Result<DataStats> {
     force_stop(dev, pkg)?;
     let mut stats = DataStats::default();
-    let mut done: Vec<Location> = Vec::new();
     let mut open: Option<Target> = None;
+    let sent = send_entries(
+        dev, pkg, app_uid, root, parts, password, &mut open, &mut stats, progress,
+    );
+    match (sent, open.take()) {
+        (Ok(()), Some(t)) => finish_location(dev, t)?,
+        (Err(e), Some(mut t)) => t.close(Err(e))?,
+        (sent, None) => sent?,
+    }
+    force_stop(dev, pkg)?;
+    Ok(stats)
+}
+
+/// Streams the entries into the phone, one location after the other; the last one stays
+/// in `open`, also when an entry fails.
+#[allow(clippy::too_many_arguments)]
+fn send_entries(
+    dev: &dyn Device,
+    pkg: &str,
+    app_uid: u32,
+    root: &Path,
+    parts: &[PartInfo],
+    password: Option<&Password>,
+    open: &mut Option<Target>,
+    stats: &mut DataStats,
+    progress: &mut dyn FnMut(u64),
+) -> Result<()> {
+    let mut done: Vec<Location> = Vec::new();
     for part in parts {
         let mut ar = open_part(root, part, password)?;
         for entry in ar.entries()? {
@@ -355,6 +439,14 @@ fn restore_locations(
                 .ok_or_else(|| Error::UnsafePath(full.clone()))?;
             let loc =
                 Location::from_prefix(prefix).ok_or_else(|| Error::UnsafePath(full.clone()))?;
+            // Kept on the phone, and `lib` is a link out of the app's folder. No backup of
+            // ours holds them.
+            if KEEP.contains(&rel.split('/').next().unwrap_or(rel)) {
+                stats
+                    .warnings
+                    .push(format!("skipped {full}: not part of a backup"));
+                continue;
+            }
             if open.as_ref().map(|t| t.loc) != Some(loc) {
                 if let Some(t) = open.take() {
                     done.push(t.loc);
@@ -365,11 +457,22 @@ fn restore_locations(
                         "{pkg}: app data entries are out of order"
                     )));
                 }
-                open = Some(start_location(dev, pkg, app_uid, loc)?);
+                *open = Some(start_location(dev, pkg, app_uid, loc)?);
+            }
+            let t = open.as_mut().expect("opened above");
+            if t.through_link(rel) {
+                stats
+                    .warnings
+                    .push(format!("skipped {full}: it would go through a link"));
+                continue;
             }
             let Some(kind) = entry_kind(&e, rel, &mut stats.warnings)? else {
                 continue;
             };
+            if matches!(kind, EntryKind::Symlink { .. }) {
+                let key = t.key(rel);
+                t.links.insert(key);
+            }
             let size = match kind {
                 EntryKind::File { size } => Some(size),
                 _ => None,
@@ -380,7 +483,6 @@ fn restore_locations(
                 mode: e.header().mode().unwrap_or(0o600),
                 kind,
             };
-            let t = open.as_mut().expect("opened above");
             append_entry(
                 &mut t.tar,
                 &meta,
@@ -395,11 +497,30 @@ fn restore_locations(
             }
         }
     }
-    if let Some(t) = open.take() {
-        finish_location(dev, t)?;
+    Ok(())
+}
+
+/// The old data is deleted before the new data arrives, so it must fit: what is free plus
+/// what the app's data takes now. A phone that does not say how much is free is not held up.
+fn check_space(dev: &dyn Device, pkg: &str, parts: &[PartInfo]) -> Result<()> {
+    let df = dev.run(&Cmd::new("df").args(["-k", STORAGE_ROOT]))?;
+    let Ok(free_kb) = parse_df_available_kb(&df.text()) else {
+        return Ok(());
+    };
+    let now = data_sizes(dev, &[pkg.to_string()])?
+        .get(pkg)
+        .copied()
+        .unwrap_or(0);
+    let available = (free_kb * 1024).saturating_add(now);
+    let needed: u64 = parts.iter().map(|p| p.uncompressed_bytes).sum();
+    if needed > available {
+        return Err(Error::Phone(format!(
+            "not enough free space on the phone for this app's data (need {} MB, have {} MB); it was left as it is",
+            needed.div_ceil(1_048_576),
+            available / 1_048_576
+        )));
     }
-    force_stop(dev, pkg)?;
-    Ok(stats)
+    Ok(())
 }
 
 /// Replaces the app's data with the backup's (spec §8.6). Nothing is changed unless the
@@ -423,6 +544,7 @@ pub fn restore_data(
             "{pkg} is not installed on this phone, so its data was not restored"
         )));
     };
+    check_space(dev, pkg, parts)?;
     let serial = dev.info().serial.clone();
     journal.record(
         &serial,
@@ -698,6 +820,135 @@ mod tests {
         assert!(backup_data(&target, P, &mut w, &mut |_| {}).is_err());
         w.abort();
         assert!(target.log().is_empty(), "{:?}", target.log());
+    }
+
+    /// Parts as a hand-made backup could hold them: any path, any link.
+    fn hand_made(root: &Path, entries: &[(&str, EntryKind, &[u8])]) -> Vec<PartInfo> {
+        let mut w = writer(root, &format!("apps/{P}/data"));
+        for (path, kind, data) in entries {
+            let meta = EntryMeta {
+                path: path.to_string(),
+                mtime: 1,
+                mode: 0o600,
+                kind: kind.clone(),
+            };
+            w.append(&meta, &mut &data[..]).unwrap();
+        }
+        w.finish().unwrap()
+    }
+
+    /// `lib` stays on the phone as a link into /data/app: root's `tar -x` would follow it.
+    #[test]
+    fn a_hand_made_backup_never_writes_into_the_folders_left_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = EntryKind::File { size: 1 };
+        let parts = hand_made(
+            tmp.path(),
+            &[
+                ("ce/lib/evil.so", file.clone(), b"x"),
+                ("ce/cache/evil", file.clone(), b"x"),
+                (
+                    "ce/code_cache",
+                    EntryKind::Symlink {
+                        target: "files".into(),
+                    },
+                    b"",
+                ),
+                ("ce/files/lib/ok.txt", file, b"x"),
+            ],
+        );
+        let target = rooted(34);
+        target.install_app(FakeApp::new(P, 7));
+        let journal = Journal::new(tmp.path().join(".state"));
+        let st = restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {}).unwrap();
+        assert!(!target.exists(&format!("/data/data/{P}/lib/evil.so")));
+        assert!(!target.exists(&format!("/data/data/{P}/cache/evil")));
+        // Still the folder Android made, not the backup's link.
+        assert!(
+            target
+                .run(&Cmd::new("ls").args(["-1a", &format!("/data/data/{P}/code_cache")]))
+                .is_ok_and(|o| o.code == 0)
+        );
+        assert!(target.exists(&format!("/data/data/{P}/files/lib/ok.txt")));
+        assert_eq!((st.files, st.warnings.len()), (1, 3), "{:?}", st.warnings);
+    }
+
+    /// Each link alone stays inside, but `up/l/..` is the folder above the app's on a phone.
+    #[test]
+    fn a_hand_made_backup_never_writes_through_its_own_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let link = |t: &str| EntryKind::Symlink { target: t.into() };
+        let file = EntryKind::File { size: 1 };
+        let parts = hand_made(
+            tmp.path(),
+            &[
+                ("ce/up", EntryKind::Dir, b""),
+                ("ce/up/l", link(".."), b""),
+                ("ce/x", link("up/l/.."), b""),
+                ("ce/x/org.other.app/evil", file.clone(), b"x"),
+                ("ce/x", file.clone(), b"x"),
+                ("ce/xy", file, b"x"),
+            ],
+        );
+        let target = rooted(34);
+        target.install_app(FakeApp::new(P, 7));
+        let journal = Journal::new(tmp.path().join(".state"));
+        let st = restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {}).unwrap();
+        assert!(!target.exists(&format!("/data/data/{P}/x/org.other.app/evil")));
+        assert_eq!(target.file(&format!("/data/data/{P}/x")), None);
+        assert!(target.exists(&format!("/data/data/{P}/xy")));
+        assert_eq!((st.files, st.warnings.len()), (1, 2), "{:?}", st.warnings);
+    }
+
+    /// The write fails with a broken pipe first; what adb says afterwards tells that the
+    /// phone is gone, so the engine waits for it and tries again (spec §10).
+    #[test]
+    fn a_pulled_cable_is_reported_as_a_lost_phone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = backed_up(tmp.path());
+        let target = rooted(34);
+        target.install_app(FakeApp::new(P, 7));
+        target.cut_next_restore_after(600);
+        let journal = Journal::new(tmp.path().join(".state"));
+        let err =
+            restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {}).unwrap_err();
+        assert!(matches!(err, Error::DeviceGone(_)), "{err}");
+        restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {}).unwrap();
+        assert!(journal.pending(&target.info().serial).unwrap().is_empty());
+    }
+
+    /// tar's own message (like "No space left on device"), not "broken pipe".
+    #[test]
+    fn a_tar_that_gives_up_midway_is_quoted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = backed_up(tmp.path());
+        let target = rooted(34);
+        target.install_app(FakeApp::new(P, 7));
+        target.cut_next_restore_after(600);
+        target.fail_next_restore_exit(1);
+        let journal = Journal::new(tmp.path().join(".state"));
+        let err = restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tar: write error"), "{err}");
+    }
+
+    #[test]
+    fn a_full_phone_keeps_the_apps_old_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = backed_up(tmp.path());
+        let target = rooted(34);
+        target.install_app(FakeApp::new(P, 7));
+        let old = format!("/data/data/{P}/files/old.txt");
+        target.put_file(&old, b"old", 1);
+        target.set_free_kb(1);
+        let journal = Journal::new(tmp.path().join(".state"));
+        let err = restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not enough free space"), "{err}");
+        assert!(target.exists(&old));
+        assert!(journal.pending(&target.info().serial).unwrap().is_empty());
     }
 
     #[test]
