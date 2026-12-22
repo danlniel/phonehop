@@ -1,10 +1,14 @@
-use std::io::{IsTerminal, Write};
+//! What the output looks like: text for people, JSON lines for programs.
+
+use std::io::IsTerminal;
 use std::time::{Duration, Instant};
 
 use phonehop_core::Error;
 use phonehop_core::engine::{Event, EventSink, ItemReport, Outcome, Report};
 use phonehop_core::model::capability::{Availability, CategoryState};
 use phonehop_core::model::category::CategoryId;
+
+use crate::output::{self, Text};
 
 pub fn human_bytes(n: u64) -> String {
     const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -30,8 +34,8 @@ pub fn state_word(a: Availability) -> &'static str {
 }
 
 /// One line per category: label, state, then the reason or the note of a ready row.
-pub fn category_lines(states: &[(CategoryState, Option<String>)]) -> String {
-    let mut s = String::new();
+pub fn category_lines(states: &[(CategoryState, Option<String>)]) -> Text {
+    let mut s = Text::default();
     for (st, note) in states {
         let extra = match st.availability.reason() {
             Some(r) => r.message().to_string(),
@@ -43,8 +47,7 @@ pub fn category_lines(states: &[(CategoryState, Option<String>)]) -> String {
             state_word(st.availability),
             extra
         );
-        s.push_str(line.trim_end());
-        s.push('\n');
+        s.line(line.trim_end());
     }
     s
 }
@@ -57,62 +60,49 @@ pub struct AppRow {
     pub note: String,
 }
 
-pub fn app_table(rows: &[AppRow]) -> String {
-    let line = |a: &str, b: &str, c: &str, d: &str, e: &str| {
-        format!("  {a:<40} {b:<12} {c:>10} {d:>10}  {e}")
-            .trim_end()
-            .to_string()
-            + "\n"
+pub fn app_table(rows: &[AppRow]) -> Text {
+    let mut s = Text::default();
+    let mut line = |a: &str, b: &str, c: &str, d: &str, e: &str| {
+        s.line(format!("  {a:<40} {b:<12} {c:>10} {d:>10}  {e}").trim_end());
     };
-    let mut s = line("App", "Version", "APKs", "Data", "");
+    line("App", "Version", "APKs", "Data", "");
     for r in rows {
         let data = r.data_bytes.map(human_bytes).unwrap_or_else(|| "-".into());
-        s.push_str(&line(
+        line(
             &r.package,
             &r.version,
             &human_bytes(r.apk_bytes),
             &data,
             &r.note,
-        ));
+        );
     }
     s
 }
 
-fn item_lines(items: &[ItemReport]) -> String {
-    let mut s = String::new();
+fn item_lines<'a>(s: &mut Text, items: impl IntoIterator<Item = &'a ItemReport>) {
     for i in items {
         let (word, text) = match &i.outcome {
             Outcome::Done { detail } => ("done", detail.as_str()),
             Outcome::Skipped { reason } => ("skipped", reason.as_str()),
             Outcome::Failed { error } => ("FAILED", error.as_str()),
         };
-        s.push_str(&format!("  {word:<8} {:<28} {text}\n", i.item));
+        s.line(format!("  {word:<8} {:<28} {text}", i.item));
         for w in &i.warnings {
-            s.push_str(&format!("           warning: {w}\n"));
+            s.line(format!("           warning: {w}"));
         }
     }
-    s
-}
-
-pub fn summary(report: &Report) -> String {
-    let mut s = item_lines(&report.items);
-    if let Some(why) = &report.stopped {
-        s.push_str(&format!("\nStopped early: {why}\n"));
-    }
-    s
 }
 
 /// The end-of-job summary: per-app items are counted per category, and only the skipped,
 /// failed or warned ones are listed (a phone has hundreds of apps).
-pub fn final_summary(report: &Report) -> String {
+pub fn final_summary(report: &Report) -> Text {
     let per_app = |i: &ItemReport| i.category.per_app() && i.item.contains(':');
-    let mut s = String::new();
+    let mut s = Text::default();
     for c in CategoryId::ALL.into_iter().filter(|c| c.per_app()) {
-        let its: Vec<ItemReport> = report
+        let its: Vec<&ItemReport> = report
             .items
             .iter()
             .filter(|i| per_app(i) && i.category == c)
-            .cloned()
             .collect();
         if its.is_empty() {
             continue;
@@ -121,25 +111,19 @@ pub fn final_summary(report: &Report) -> String {
         let done = n(|o| matches!(o, Outcome::Done { .. }));
         let skipped = n(|o| matches!(o, Outcome::Skipped { .. }));
         let failed = n(|o| matches!(o, Outcome::Failed { .. }));
-        s.push_str(&format!(
-            "  {:<37} {done} done, {skipped} skipped, {failed} failed\n",
+        s.line(format!(
+            "  {:<37} {done} done, {skipped} skipped, {failed} failed",
             c.label()
         ));
-        let notable: Vec<ItemReport> = its
+        let notable = its
             .into_iter()
-            .filter(|i| !matches!(i.outcome, Outcome::Done { .. }) || !i.warnings.is_empty())
-            .collect();
-        s.push_str(&item_lines(&notable));
+            .filter(|i| !matches!(i.outcome, Outcome::Done { .. }) || !i.warnings.is_empty());
+        item_lines(&mut s, notable);
     }
-    let rest: Vec<ItemReport> = report
-        .items
-        .iter()
-        .filter(|i| !per_app(i))
-        .cloned()
-        .collect();
-    s.push_str(&item_lines(&rest));
+    item_lines(&mut s, report.items.iter().filter(|i| !per_app(i)));
     if let Some(why) = &report.stopped {
-        s.push_str(&format!("\nStopped early: {why}\n"));
+        s.line("");
+        s.line(format!("Stopped early: {why}"));
     }
     s
 }
@@ -171,94 +155,128 @@ impl Default for TextProgress {
 
 impl EventSink for TextProgress {
     fn emit(&mut self, e: &Event) {
-        let mut err = std::io::stderr();
+        let mut s = Text::default();
         match e {
             Event::Started {
                 job,
                 device,
                 total_bytes,
                 ..
-            } => {
-                let _ = writeln!(
-                    err,
-                    "Starting {job} of {device} ({})",
-                    human_bytes(*total_bytes)
-                );
-            }
+            } => s.line(format!(
+                "Starting {job} of {device} ({})",
+                human_bytes(*total_bytes)
+            )),
             Event::ItemStarted { item, bytes_total } => {
-                let _ = writeln!(err, "  {item} ({})", human_bytes(*bytes_total));
+                s.line(format!("  {item} ({})", human_bytes(*bytes_total)));
             }
             Event::Progress {
                 bytes_done,
                 bytes_total,
                 ..
-            } if self.tty => {
-                if self.last.elapsed() >= Duration::from_millis(100) {
+            } => {
+                if self.tty && self.last.elapsed() >= Duration::from_millis(100) {
                     self.last = Instant::now();
                     let pct = percent(*bytes_done, *bytes_total);
-                    let _ = write!(
-                        err,
-                        "\r    {pct:>3}%  {} of {}   ",
+                    output::say_in_place(&format!(
+                        "    {pct:>3}%  {} of {}   ",
                         human_bytes(*bytes_done),
                         human_bytes(*bytes_total)
-                    );
+                    ));
                 }
             }
-            Event::Progress { .. } => {}
-            Event::Notice { message } => {
-                let _ = writeln!(err, "  note: {message}");
-            }
+            Event::Notice { message } => s.line(format!("  note: {message}")),
             Event::Waiting { reason } => {
-                let _ = writeln!(err, "\n  {reason}");
+                s.line("");
+                s.line(format!("  {reason}"));
             }
             Event::ItemFinished { report } => {
                 if self.tty {
-                    let _ = write!(err, "\r{:60}\r", "");
+                    output::say_in_place(&" ".repeat(60));
+                    output::say_in_place("");
                 }
-                let r = Report {
-                    job: String::new(),
-                    device: String::new(),
-                    started_at: String::new(),
-                    finished_at: String::new(),
-                    stopped: None,
-                    items: vec![report.clone()],
-                };
-                let _ = write!(err, "{}", summary(&r));
+                item_lines(&mut s, [report]);
             }
             Event::Finished { report, backup } => {
-                let _ = writeln!(err, "\nSummary:\n{}", final_summary(report));
-                if let Some(b) = backup {
-                    let _ = writeln!(err, "Backup saved in: {b}");
+                s.line("");
+                s.line("Summary:");
+                s.add(final_summary(report));
+                s.line("");
+                if let Some(folder) = backup {
+                    let what = match &report.stopped {
+                        None => "Backup saved in",
+                        Some(_) => "Unfinished backup in",
+                    };
+                    s.line(format!("{what}: {folder}"));
                 }
             }
+        }
+        s.say();
+    }
+}
+
+/// Events as JSON lines. A job goes on when they cannot be written any more: ending it there
+/// would leave a backup that cannot be used, or a phone with a changed setting.
+#[derive(Default)]
+pub struct JsonEvents {
+    failed: bool,
+}
+
+impl EventSink for JsonEvents {
+    fn emit(&mut self, e: &Event) {
+        if self.failed {
+            return;
+        }
+        let line = serde_json::to_string(e).map_err(Error::from);
+        if let Err(why) = line.and_then(|l| output::print_json(&l)) {
+            self.failed = true;
+            output::say(format!(
+                "warning: the events cannot be written any more ({why}); the job goes on"
+            ));
         }
     }
 }
 
-pub struct JsonEvents;
-
-impl EventSink for JsonEvents {
-    fn emit(&mut self, e: &Event) {
-        if let Ok(s) = serde_json::to_string(e) {
-            println!("{s}");
-        }
+/// Why the command failed, for `--json`.
+pub fn print_error_event(message: &str) {
+    let event = serde_json::json!({ "event": "error", "message": message });
+    if let Err(why) = output::print_json(&event.to_string()) {
+        output::say(format!("error: {message} ({why})"));
     }
 }
 
 pub fn print_error(json: bool, e: &Error) {
     if json {
-        println!(
-            "{}",
-            serde_json::json!({ "event": "error", "message": e.to_string() })
-        );
-    } else {
-        eprintln!("error: {e}");
+        return print_error_event(&e.to_string());
     }
+    error_text(e).say();
+}
+
+fn error_text(e: &Error) -> Text {
+    let message = format!("error: {e}");
+    let mut s = Text::default();
+    match e {
+        // Our own words, on several lines when they are instructions, and those of adb.
+        Error::Usage(_) | Error::AdbFailed(_) => s.lines(&message),
+        _ => s.line(message),
+    }
+    s
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_adb_says_keeps_its_lines() {
+        let said = "* daemon not running\r\nerror: cannot connect\u{1b}[2J\r\n";
+        assert_eq!(
+            error_text(&Error::AdbFailed(said.into())).to_string(),
+            "error: adb failed: * daemon not running\nerror: cannot connect\\u{1b}[2J\n"
+        );
+        // A name in another error cannot start a line of its own.
+        let e = Error::UnsafePath("a\nBackup is OK.".into());
+        assert_eq!(error_text(&e).to_string().lines().count(), 1);
+    }
 
     #[test]
     fn app_items_are_grouped_in_the_final_summary() {
@@ -292,7 +310,7 @@ mod tests {
                 it("photos:DCIM", CategoryId::Photos, done()),
             ],
         };
-        let s = final_summary(&r);
+        let s = final_summary(&r).to_string();
         assert!(
             s.contains("Apps") && s.contains("1 done, 1 skipped, 0 failed"),
             "{s}"

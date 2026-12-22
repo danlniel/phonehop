@@ -35,13 +35,15 @@ Every test keeps its state in a temporary folder of its own, so several checkout
 |---|---|---|
 | Next to the code | One module | `cargo test -p phonehop-core --lib format::` |
 | `crates/phonehop-core/src/engine/tests/` | Whole jobs on the fake phone | `cargo test -p phonehop-core --lib engine::tests` |
-| `crates/phonehop/tests/cli.rs` | The program: options, texts, JSON, exit codes | `cargo test -p phonehop --features fake --test cli` |
+| `crates/phonehop/tests/` | The program. `cli.rs`: commands from start to end. `options.rs`: options and exit codes. `questions.rs`, `passwords.rs`, `output.rs`: what the names say | `cargo test -p phonehop --features fake --test cli` |
 | `crates/phonehop-core/tests/compat.rs` | A backup made by 0.1.0 still opens | `cargo test -p phonehop-core --all-features --test compat` |
 | `crates/phonehop-core/tests/layers.rs` | The layer rules | `cargo test -p phonehop-core --test layers` |
 | `tests/by-hand.sh` | An encrypted backup opens with `age`, `zstd` and `tar` alone | see below |
 | `tests/emulator/` | The program with a real Android | see below |
 
 `test_support.rs` has the data and builders that several tests share: a phone with photos, a phone with apps, a full backup, a restore that is ready to run. Look there before you write your own.
+
+The tests of the program share `crates/phonehop/tests/support/mod.rs`. `answering(&["y", "no"])` there starts the program as if somebody typed these answers in a terminal and then ended the input.
 
 `crates/phonehop-core/tests/fixtures/api28` to `api37` hold what Android really answered, recorded from emulators. The backup that `compat.rs` opens was made by 0.1.0. Never make it again with a newer version: that would remove the point of the test.
 
@@ -113,7 +115,11 @@ With the feature `fake`, the program takes a phone from environment variables:
 | `PHONEHOP_FAKE_SDK` | Android version as an API level (default 34) |
 | `PHONEHOP_FAKE_ROOT=adbd` | The phone has root |
 | `PHONEHOP_FAKE_APPS` | A JSON file with the installed apps |
-| `PHONEHOP_FAKE_DUMP`, `PHONEHOP_FAKE_DUMP_APPS` | A folder and a file for what the phone holds afterwards |
+| `PHONEHOP_FAKE_FILES` | A JSON file with files outside the shared storage: `{"/data/data/com.a.b/files/x": "text"}` |
+| `PHONEHOP_FAKE_BROKEN_APP` | An installed app whose APK files cannot be read |
+| `PHONEHOP_FAKE_STAYS_GONE=1` | The cable is pulled at the first copy, for good |
+| `PHONEHOP_FAKE_ANSWERS` | A text file with one answer per line. phonehop then asks as in a terminal |
+| `PHONEHOP_FAKE_DUMP`, `PHONEHOP_FAKE_DUMP_APPS`, `PHONEHOP_FAKE_DUMP_COMMANDS` | A folder and two files for what the phone holds afterwards, and which commands it was sent. The last file is there as soon as a command opens the phone |
 | `PHONEHOP_TEST_WORK_FACTOR=1` | Makes encryption fast, and weak. For tests only |
 
 Always set `PHONEHOP_STATE_DIR` as well. Otherwise phonehop uses your real state folder with its journal.

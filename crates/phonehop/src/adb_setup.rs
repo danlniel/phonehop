@@ -14,11 +14,8 @@ pub fn adb(cli: &Cli) -> Result<Adb> {
         return Ok(Adb::new(p));
     }
     let pinned = adb_program::pinned_for_host().ok_or(Error::AdbNotFound)?;
-    let ask = !cli.download_adb && prompt::can_ask();
-    if !cli.download_adb && !ask {
-        return Err(Error::AdbNotFound);
-    }
-    if ask && !prompt::download_adb(&state_dir())? {
+    let agreed = cli.download_adb || (prompt::can_ask(cli) && prompt::download_adb(&state_dir())?);
+    if !agreed {
         return Err(Error::AdbNotFound);
     }
     let path = adb_program::download(&state_dir(), &pinned, &adb_program::http_fetch)?;

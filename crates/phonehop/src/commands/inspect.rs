@@ -4,26 +4,26 @@ use phonehop_core::Result;
 use phonehop_core::format::BackupDir;
 
 use crate::cli::Cli;
-use crate::password;
+use crate::output::{Text, print_json};
+use crate::password::{Missing, open_backup};
 use crate::render::{AppRow, app_table, human_bytes};
 
 pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32> {
-    let header = BackupDir::open(backup, None)?.header().clone();
-    let pw = password::for_reading(header.encrypted, password_file)?;
-    let dir = BackupDir::open(backup, pw)?;
-    let m = dir.manifest()?;
+    let read = |dir: &BackupDir| Ok((dir.header().clone(), dir.manifest()?));
+    let (header, m) = open_backup(cli, backup, password_file, Missing::Stop, read)?;
     if cli.json {
-        println!("{}", serde_json::json!({ "header": header, "manifest": m }));
+        print_json(&serde_json::json!({ "header": header, "manifest": m }).to_string())?;
         return Ok(0);
     }
+    let mut out = Text::default();
     let s = &m.source;
-    println!(
+    out.line(format!(
         "Backup of {} · Android {} · {}",
         s.display_name(),
         s.android_release,
         if s.rooted() { "rooted" } else { "not rooted" }
-    );
-    println!(
+    ));
+    out.line(format!(
         "Made {} by phonehop {} · {}",
         m.created_at,
         m.tool_version,
@@ -32,25 +32,26 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
         } else {
             "not encrypted"
         }
-    );
-    println!();
+    ));
+    out.line("");
     for (series, parts) in m.series() {
         if !series.starts_with("media/") {
             continue;
         }
         let bytes: u64 = parts.iter().map(|p| p.uncompressed_bytes).sum();
         let entries: u64 = parts.iter().map(|p| p.entries).sum();
-        println!(
+        out.line(format!(
             "  {:<10} {:<28} {:>10}  {} entries, {} part(s)",
             parts[0].category.id(),
             series.trim_start_matches("media/"),
             human_bytes(bytes),
             entries,
             parts.len()
-        );
+        ));
     }
     if !m.apps.is_empty() {
-        println!("\nApps ({}):", m.apps.len());
+        out.line("");
+        out.line(format!("Apps ({}):", m.apps.len()));
         let rows: Vec<AppRow> = m
             .apps
             .iter()
@@ -66,7 +67,7 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
                 },
             })
             .collect();
-        print!("{}", app_table(&rows));
+        out.add(app_table(&rows));
     }
     let also: Vec<&str> = [("wifi", "Wi-Fi networks"), ("deviceid", "Device IDs")]
         .into_iter()
@@ -74,18 +75,21 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
         .map(|(_, label)| label)
         .collect();
     if !also.is_empty() {
-        println!("\nAlso: {}", also.join(", "));
+        out.line("");
+        out.line(format!("Also: {}", also.join(", ")));
     }
     let missing: Vec<_> = m.categories.iter().filter(|c| !c.included).collect();
     if !missing.is_empty() {
-        println!("\nNot included:");
+        out.line("");
+        out.line("Not included:");
         for c in missing {
-            println!(
+            out.line(format!(
                 "  {:<38} {}",
                 c.category.label(),
                 c.why().map(|r| r.message()).unwrap_or("not selected")
-            );
+            ));
         }
     }
+    out.print()?;
     Ok(0)
 }
