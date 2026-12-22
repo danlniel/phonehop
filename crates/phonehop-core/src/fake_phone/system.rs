@@ -21,7 +21,7 @@ pub(super) struct SysState {
     pub(super) starting_for: u32,
     pub(super) unlocks_itself_after: Option<u32>,
     pub(super) unlocking_for: u32,
-    pub(super) unclear: (u32, i32, String),
+    pub(super) unclear: (u32, Option<CmdOutput>),
     /// A swap that goes on without adb: from, to, looks until it is done.
     late_swap: Option<(String, String, u32)>,
     wifi: Vec<FakeWifi>,
@@ -184,7 +184,7 @@ pub(super) fn run(dev: &FakeDevice, cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> 
             let mut st = dev.state.lock().unwrap();
             if st.sys.unclear.0 > 0 {
                 st.sys.unclear.0 -= 1;
-                return Some(FakeDevice::out(st.sys.unclear.1, "", &st.sys.unclear.2));
+                return st.sys.unclear.1.clone();
             }
             if let Some(looks) = st.sys.unlocks_itself_after.as_mut() {
                 *looks = looks.saturating_sub(1);

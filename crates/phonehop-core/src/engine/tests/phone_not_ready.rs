@@ -627,28 +627,33 @@ fn what_was_undone_is_said_also_when_the_phone_is_lost_after_it() {
     assert_eq!(journal.pending(serial).unwrap().len(), 1);
 }
 
-/// What `am` can say on a locked phone besides RUNNING_LOCKED: its service is busy, the answer
-/// got lost, or it never came.
-const UNCLEAR: [(i32, &str); 3] = [
+/// What `am` can say besides the states we know: a maker's own word, its service is busy, the
+/// answer got lost, or it never came.
+const UNCLEAR: [(i32, &str, &str); 5] = [
+    (0, "RUNNING_MAKERS_WAY\n", ""),
     (
         224,
+        "",
         "cmd: Failure calling service activity: Failed transaction",
     ),
-    (0, ""),
-    (-1, "timed out"),
+    (127, "", "sh: am: not found"),
+    (0, "", ""),
+    (-1, "", "timed out"),
 ];
 
 #[test]
 fn an_unclear_answer_does_not_make_a_locked_phone_ready() {
-    for (code, stderr) in UNCLEAR {
+    for (code, stdout, stderr) in UNCLEAR {
         let tmp = tempfile::tempdir().unwrap();
         let dev = source_phone();
         dev.lock();
-        dev.is_unclear_about_its_user(1, code, stderr);
+        dev.is_unclear_about_its_user(1, code, stdout, stderr);
         let mut j = job(&dev, tmp.path());
         j.only = Some(vec![CategoryId::Photos]);
         j.reconnect_timeout = Duration::from_secs(5);
+        let mut said = Said::default();
         let (_, report) = run_backup(j, &mut |e: &Event| {
+            said.note(e);
             if matches!(e, Event::Waiting { .. }) {
                 dev.unlock();
             }
@@ -656,21 +661,66 @@ fn an_unclear_answer_does_not_make_a_locked_phone_ready() {
         .unwrap();
         let i = item(&report, "photos:DCIM");
         assert!(matches!(i.outcome, Outcome::Done { .. }), "{code}: {i:?}");
+        assert!(said.notices.is_empty(), "{:?}", said.notices);
     }
 }
 
 #[test]
-fn a_phone_that_never_says_that_it_is_unlocked_is_not_copied() {
-    for (code, stderr) in UNCLEAR {
+fn a_locked_phone_that_never_says_so_is_not_copied() {
+    for (code, stdout, stderr) in UNCLEAR {
+        for restarts_later in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dev = source_phone();
+            dev.is_unclear_about_its_user(u32::MAX, code, stdout, stderr);
+            if restarts_later {
+                dev.disconnect_next_stream(1);
+                dev.come_back_locked();
+            } else {
+                dev.lock();
+            }
+            let mut j = job(&dev, tmp.path());
+            j.only = Some(vec![CategoryId::Photos]);
+            j.reconnect_timeout = Duration::from_millis(50);
+            let result = run_backup(j, &mut |_: &Event| {});
+            if restarts_later {
+                let report = result.unwrap().1;
+                let stopped = report.stopped.as_deref().unwrap_or_default();
+                assert!(stopped.contains("unlock it"), "{code}: {report:?}");
+                assert_eq!(report.exit_code(), 1);
+            } else {
+                let err = result.unwrap_err();
+                assert!(matches!(err, Error::PhoneNotReady(_)), "{code}: {err:?}");
+                let err = err.to_string();
+                assert!(
+                    err.contains("unlock it") && err.contains("Nothing was copied"),
+                    "{err}"
+                );
+                assert_eq!(backups_in(tmp.path()), Vec::<PathBuf>::new());
+            }
+        }
+    }
+}
+
+/// A maker may have changed the command. The user's folders are there only after the unlock.
+#[test]
+fn a_phone_with_an_unknown_lock_state_goes_by_its_storage() {
+    for (code, stdout, stderr) in UNCLEAR {
         let tmp = tempfile::tempdir().unwrap();
         let dev = source_phone();
-        dev.is_unclear_about_its_user(u32::MAX, code, stderr);
+        dev.is_unclear_about_its_user(u32::MAX, code, stdout, stderr);
+        dev.disconnect_next_stream(1); // it is asked again after that, but told only once
         let mut j = job(&dev, tmp.path());
+        j.only = Some(vec![CategoryId::Photos]);
         j.reconnect_timeout = Duration::from_millis(50);
-        let err = run_backup(j, &mut |_: &Event| {}).unwrap_err();
-        assert!(matches!(err, Error::PhoneNotReady(_)), "{code}: {err:?}");
-        assert!(err.to_string().contains("Nothing was copied"), "{err}");
-        assert_eq!(backups_in(tmp.path()), Vec::<PathBuf>::new());
+        let mut said = Said::default();
+        let (_, report) = run_backup(j, &mut |e: &Event| said.note(e)).unwrap();
+        assert_eq!(report.exit_code(), 0, "{code}: {report:?}");
+        assert!(matches!(
+            item(&report, "photos:DCIM").outcome,
+            Outcome::Done { .. }
+        ));
+        assert_eq!(said.notices.len(), 1, "{:?}", said.notices);
+        assert!(said.notices[0].contains("lock state"), "{:?}", said.notices);
     }
 }
 

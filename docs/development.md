@@ -99,7 +99,7 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 | `lock()` | The phone was restarted earlier, and nobody has unlocked it |
 | `is_starting(3)` | The phone was restarted just now: Android is still starting for three looks |
 | `unlocks_itself_after(1)` | A phone without a PIN: locked for one look after its start |
-| `is_unclear_about_its_user(1, 224, "…")` | Asked once whether it is unlocked, the phone gives this error instead |
+| `is_unclear_about_its_user(1, 224, "", "…")` | Asked once whether it is unlocked, the phone gives this answer instead |
 | `unlocks_slowly(5)` | After `unlock()`, the files are not there yet for five looks |
 | `su_answers_once_unlocked()` | The root app gives no root before the first unlock |
 | `lose_the_phone_in_the_swap(LostSwap::Halfway)` | The phone is lost while the device IDs are put in place, and Android stays stopped. `DoneAfter(3)`: it finishes by itself, seen at the third look |

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use crate::device::Device;
-use crate::device::framework::wait_until_usable;
+use crate::device::framework::{LOCK_UNCLEAR, wait_until_usable};
 use crate::journal::{self, Journal};
 use crate::model::category::CategoryId;
 use crate::model::event::{Event, EventSink, StepProgress};
@@ -39,6 +39,7 @@ pub(crate) struct JobRun<'a, 's> {
     root: Root,
     /// The phone was not ready when phonehop looked for root.
     waited_at_start: bool,
+    said_lock_unclear: bool,
     started_at: String,
 }
 
@@ -67,6 +68,7 @@ impl<'a, 's> JobRun<'a, 's> {
             reconnect_timeout,
             root: Root::NotNeeded,
             waited_at_start: false,
+            said_lock_unclear: false,
             started_at: utc_iso(now_secs()),
         }
     }
@@ -245,6 +247,9 @@ impl<'a, 's> JobRun<'a, 's> {
             self.reconnect_timeout,
             &mut |reason| sink.emit(&Event::Waiting { reason }),
         )?;
+        if usable.lock_unclear && !std::mem::replace(&mut self.said_lock_unclear, true) {
+            self.notice(format!("{LOCK_UNCLEAR}."));
+        }
         if usable.lacks_root {
             self.root = Root::Gone;
             self.notice(

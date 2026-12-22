@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use crate::Result;
 use crate::category::app_data;
 use crate::category::shared_storage::{self, TopFolder};
+use crate::device::Device;
+use crate::device::framework::{LockState, lock_state};
 use crate::device::packages::{PhoneApp, list_apps};
-use crate::device::{Device, framework};
 use crate::model::capability::{CategoryState, backup_states};
 use crate::model::category::CategoryId;
 
@@ -17,15 +18,16 @@ pub struct Survey {
     pub apps: Vec<PhoneApp>,
     /// Bytes of data per package; empty without root.
     pub app_data: BTreeMap<String, u64>,
-    /// Nobody can read the user's files before the first unlock: their sizes are not known.
-    pub locked: bool,
+    /// Nobody can read the user's files while it is locked: their sizes are not known.
+    pub lock: LockState,
     folders: Vec<TopFolder>,
 }
 
 /// Does not wait for a phone that is locked or still starting. The second is an error.
 pub fn survey(dev: &dyn Device) -> Result<Survey> {
     let states = backup_states(dev.info(), true);
-    let locked = framework::is_locked(dev)?;
+    let lock = lock_state(dev)?;
+    let locked = lock == LockState::Locked;
     let folders = if locked {
         Vec::new()
     } else {
@@ -35,7 +37,7 @@ pub fn survey(dev: &dyn Device) -> Result<Survey> {
         states,
         apps: Vec::new(),
         app_data: BTreeMap::new(),
-        locked,
+        lock,
         folders,
     };
     let of_apps = [
@@ -68,7 +70,11 @@ impl Survey {
     /// None when phonehop does not know the size before a backup.
     pub fn bytes(&self, category: CategoryId) -> Option<u64> {
         match category {
-            CategoryId::Photos | CategoryId::Files | CategoryId::AppData if self.locked => None,
+            CategoryId::Photos | CategoryId::Files | CategoryId::AppData
+                if self.lock == LockState::Locked =>
+            {
+                None
+            }
             CategoryId::Photos | CategoryId::Files => {
                 let folders = self.folders.iter().filter(|f| f.category == category);
                 Some(folders.map(|f| f.bytes).sum())
@@ -101,11 +107,11 @@ mod tests {
         let user = [CategoryId::Photos, CategoryId::Files, CategoryId::AppData];
         let dev = phone();
         let open = survey(&dev).unwrap();
-        assert!(!open.locked && user.iter().all(|c| open.bytes(*c).is_some()));
+        assert!(open.lock == LockState::Unlocked && user.iter().all(|c| open.bytes(*c).is_some()));
         assert!(open.bytes(CategoryId::Photos).unwrap() > 0);
         dev.lock();
         let locked = survey(&dev).unwrap();
-        assert!(locked.locked && locked.app_data.is_empty());
+        assert!(locked.lock == LockState::Locked && locked.app_data.is_empty());
         for c in user {
             assert_eq!(locked.bytes(c), None, "{c:?}");
         }
@@ -117,5 +123,20 @@ mod tests {
         let dev = phone();
         dev.is_starting(5);
         assert!(matches!(survey(&dev), Err(Error::PhoneNotReady(_))));
+    }
+
+    /// It goes by the storage at once: `check` does not wait.
+    #[test]
+    fn an_unknown_lock_state_is_read_from_the_storage() {
+        for (locked, want) in [(false, LockState::Unclear), (true, LockState::Locked)] {
+            let dev = phone();
+            dev.is_unclear_about_its_user(u32::MAX, 0, "RUNNING_MAKERS_WAY\n", "");
+            if locked {
+                dev.lock();
+            }
+            let found = survey(&dev).unwrap();
+            assert_eq!(found.lock, want);
+            assert_eq!(found.bytes(CategoryId::Photos).is_none(), locked);
+        }
     }
 }

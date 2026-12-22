@@ -3,9 +3,10 @@
 
 use std::time::{Duration, Instant};
 
-use crate::device::Device;
 use crate::device::cmd::Cmd;
+use crate::device::parse::parse_ls;
 use crate::device::root_shell::run_root;
+use crate::device::{Device, STORAGE_ROOT};
 use crate::model::phone::RootMode;
 use crate::{Error, Result};
 
@@ -44,7 +45,12 @@ pub struct Usable {
     pub lacks_root: bool,
     /// It was not ready at once.
     pub waited: bool,
+    /// It never said whether it is locked, but its storage shows the user's folders.
+    pub lock_unclear: bool,
 }
+
+/// What to tell the user about such a phone.
+pub const LOCK_UNCLEAR: &str = "phonehop could not read the phone's lock state, so it goes by the phone's storage: the user's folders are there, so the phone is unlocked";
 
 /// What Android says about the user of the phone. `ls` cannot tell a locked phone from an
 /// empty one (Android 17 emulator, 2026-12-23: exit 0 and no names until the PIN is entered;
@@ -53,7 +59,16 @@ fn user_state() -> Cmd {
     Cmd::new("am").args(["get-started-user-state", "0"])
 }
 
-fn blocker(dev: &dyn Device, with_root: bool) -> Result<Option<Blocker>> {
+/// Whether the shared storage shows the user's folders, as only an unlocked phone does.
+/// Android makes `Android` itself, so there is always one more.
+fn shows_user_folders(dev: &dyn Device) -> Result<bool> {
+    let ls = dev.run(&Cmd::new("ls").args(["-1a", STORAGE_ROOT]))?;
+    let names = parse_ls(&ls.text()).unwrap_or_default();
+    Ok(ls.code == 0 && names.len() > 1 && names.iter().any(|n| n == "Android"))
+}
+
+/// `by_storage`: when the phone does not say whether it is locked, its storage does.
+fn blocker(dev: &dyn Device, with_root: bool, by_storage: bool) -> Result<Option<Blocker>> {
     let boot = dev.run(&Cmd::new("getprop").arg("sys.boot_completed"))?;
     if boot.text().trim() != "1" {
         return Ok(Some(Blocker::Starting));
@@ -69,7 +84,9 @@ fn blocker(dev: &dyn Device, with_root: bool) -> Result<Option<Blocker>> {
             return Ok(Some(Blocker::Starting));
         }
         "RUNNING_UNLOCKED" => {}
-        // Its service was busy, the answer was lost, or it never came: ask again.
+        _ if by_storage && shows_user_folders(dev)? => {}
+        // Its service was busy, the answer was lost or never came, or the maker of the phone
+        // changed it: ask again.
         _ => return Ok(Some(Blocker::Unclear)),
     }
     if with_root && !dev.root_answers(dev.info().root)? {
@@ -142,12 +159,16 @@ pub fn wait_until_usable(
     let mut deadline = Instant::now() + timeout;
     // The furthest stage so far, and whether the user knows about it.
     let mut stage: Option<(Blocker, bool)> = None;
+    // Only after the phone had its time to say it. Looked at again each time: while phonehop
+    // waits for root, the phone may restart.
+    let mut by_storage = false;
     loop {
-        let found = match blocker(dev, with_root) {
+        let found = match blocker(dev, with_root, by_storage) {
             Ok(None) => {
                 return Ok(Usable {
                     lacks_root: false,
                     waited: stage.is_some(),
+                    lock_unclear: by_storage,
                 });
             }
             Ok(Some(found)) => found,
@@ -164,11 +185,16 @@ pub fn wait_until_usable(
             waiting(found.waiting(dev.info().root, timeout));
         }
         if !is_new && Instant::now() >= deadline {
+            if found == Blocker::Unclear && !by_storage {
+                by_storage = true;
+                continue;
+            }
             return match found.error(&dev.info().serial) {
                 Some(e) => Err(e),
                 None => Ok(Usable {
                     lacks_root: true,
                     waited: true,
+                    lock_unclear: by_storage,
                 }),
             };
         }
@@ -177,13 +203,26 @@ pub fn wait_until_usable(
     }
 }
 
-/// Whether the phone is locked since its restart, without a wait. One that is still starting
-/// cannot be looked at: an error.
-pub fn is_locked(dev: &dyn Device) -> Result<bool> {
-    match blocker(dev, false)? {
-        None => Ok(false),
-        Some(Blocker::Locked | Blocker::Unlocking) => Ok(true),
-        Some(other) => other.error(&dev.info().serial).map_or(Ok(false), Err),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockState {
+    Unlocked,
+    /// Locked since its restart, or its storage is as empty as if it was.
+    Locked,
+    /// The phone does not say it. Its storage shows the user's folders (`LOCK_UNCLEAR`).
+    Unclear,
+}
+
+/// The lock state right now, without a wait. A phone that is still starting cannot be looked
+/// at: an error.
+pub fn lock_state(dev: &dyn Device) -> Result<LockState> {
+    match blocker(dev, false, false)? {
+        None => Ok(LockState::Unlocked),
+        Some(Blocker::Unclear) if shows_user_folders(dev)? => Ok(LockState::Unclear),
+        Some(Blocker::Unclear | Blocker::Locked | Blocker::Unlocking) => Ok(LockState::Locked),
+        Some(other) => {
+            let error = other.error(&dev.info().serial);
+            error.map_or(Ok(LockState::Unlocked), Err)
+        }
     }
 }
 
@@ -323,6 +362,7 @@ mod tests {
         let ready = Usable {
             lacks_root: false,
             waited: true,
+            lock_unclear: false,
         };
         assert_eq!((result.unwrap(), said), (ready, vec![]));
     }
@@ -341,6 +381,22 @@ mod tests {
         let (result, said) = waits(&dev, Duration::from_secs(4));
         user.join().unwrap();
         assert!(!result.unwrap().lacks_root, "{said:?}");
+    }
+
+    /// Its storage showed the user's folders once. While phonehop waits for root, it restarts.
+    #[test]
+    fn a_storage_that_showed_folders_is_looked_at_again() {
+        let dev = FakeDevice::android(34).with_root(RootMode::Adbd);
+        dev.put_file(&format!("{STORAGE_ROOT}/DCIM/a.jpg"), b"a", 1);
+        dev.is_unclear_about_its_user(u32::MAX, 0, "", "");
+        dev.end_adb_root();
+        let result = wait_until_usable(&dev, true, Duration::from_millis(100), &mut |w| {
+            if w.contains("adb root") {
+                dev.lock();
+                dev.adb_root_again();
+            }
+        });
+        assert!(matches!(result, Err(Error::PhoneNotReady(_))), "{result:?}");
     }
 
     /// The script itself, with stand-ins for the phone's programs. Returns its exit code, what

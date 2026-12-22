@@ -130,8 +130,9 @@ impl FakeDevice {
     }
 
     /// Asked for the state of its user, the phone gives this answer instead, so many times.
-    pub fn is_unclear_about_its_user(&self, times: u32, code: i32, stderr: &str) {
-        self.state.lock().unwrap().sys.unclear = (times, code, stderr.into());
+    pub fn is_unclear_about_its_user(&self, times: u32, code: i32, stdout: &str, stderr: &str) {
+        let answer = Self::out(code, stdout, stderr);
+        self.state.lock().unwrap().sys.unclear = (times, Some(answer));
     }
 
     /// After the PIN, so many looks find the phone still getting its files ready.
