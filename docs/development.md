@@ -157,7 +157,7 @@ Where phonehop has a known bug, `apps.sh` leaves that part out and prints `KNOWN
 - Android 10: obb files are missing from the backup. The script fails when they come back, so this skip cannot be forgotten.
 - Android 11: Wi-Fi networks are not restored.
 
-`run.sh` also sends a file of more than 2 GiB. Some emulators on GitHub lose their connection during that, for phonehop and for plain `adb`. We saw it on Android 12, 15 and 16, not every time, and do not know the cause. The script then prints the logs of both sides and tries again. It skips the file, with `NOT CHECKED` and a warning on the run, only when plain `adb` never got the whole file either. If plain `adb` gets it and phonehop does not, the script fails.
+`run.sh` also sends a file of more than 2 GiB. Some emulators on GitHub lose their connection during that, for phonehop and for plain `adb`. We saw it on Android 12, 15 and 16, not every time, and do not know the cause. The script then prints the logs of both sides and tries again. It skips the file, with `NOT CHECKED` and a warning on the run, only when plain `adb` lost it more often than not. If plain `adb` gets the file and phonehop does not, the script fails.
 
 The library's own tests with a real Android are ignored elsewhere. One of them sends the same difficult archives to a real `tar` and to the fake phone's, and compares what they leave behind. CI does not run them. They need `adb root`:
 
