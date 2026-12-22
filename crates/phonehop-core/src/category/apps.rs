@@ -6,11 +6,13 @@ pub const APK_PATHS_SCRIPT: &str = "for p in \"$@\"; do echo \"@pkg $p\"; pm pat
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use crate::category::media::Counting;
 use crate::cmd::Cmd;
-use crate::device::Device;
 use crate::device::parse::{FileStat, parse_stat_listing};
+use crate::device::{CmdOutput, Device};
 use crate::format::part::{EntryKind, EntryMeta, PartSeriesWriter, open_part, verify_checksum};
 use crate::format::{AppRecord, PartInfo, Password, valid_package};
 use crate::journal::{Change, Journal, get_setting, put_setting, undo_now};
@@ -505,6 +507,37 @@ fn parse_session(text: &str) -> Option<u32> {
     s.split_once(']')?.0.trim().parse().ok()
 }
 
+/// What an install tells its caller while it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallStep {
+    /// So many more bytes were sent.
+    Bytes(u64),
+    /// The phone has everything and is taking its time; the text says what to do.
+    Waiting(String),
+}
+
+/// `dev.run`, calling `on_slow` once if there is no answer after `slow_after`. It waits on.
+fn run_noticing(
+    dev: &dyn Device,
+    cmd: &Cmd,
+    slow_after: Duration,
+    on_slow: impl FnOnce(),
+) -> Result<CmdOutput> {
+    std::thread::scope(|s| {
+        let (tx, rx) = mpsc::channel::<()>();
+        let run = s.spawn(move || {
+            let _tx = tx; // dropped with the answer, which ends the wait below
+            dev.run(cmd)
+        });
+        if rx.recv_timeout(slow_after) == Err(mpsc::RecvTimeoutError::Timeout) {
+            on_slow();
+        }
+        run.join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_and_commit(
     dev: &dyn Device,
     session: u32,
@@ -512,7 +545,8 @@ fn write_and_commit(
     parts: &[PartInfo],
     password: Option<&Password>,
     rec: &AppRecord,
-    progress: &mut dyn FnMut(u64),
+    notice_after: Duration,
+    step: &mut dyn FnMut(InstallStep),
 ) -> Result<()> {
     let mut written = 0usize;
     for part in parts {
@@ -534,7 +568,7 @@ fn write_and_commit(
             let copied = std::io::copy(
                 &mut Counting {
                     inner: &mut e,
-                    progress: &mut *progress,
+                    progress: &mut |n| step(InstallStep::Bytes(n)),
                 },
                 &mut *sink,
             );
@@ -561,7 +595,12 @@ fn write_and_commit(
         )));
     }
     let commit = Cmd::new("pm").args(["install-commit".to_string(), session.to_string()]);
-    let out = dev.run(&commit)?;
+    let out = run_noticing(dev, &commit, notice_after, || {
+        step(InstallStep::Waiting(format!(
+            "Waiting for the phone: {} is not installed yet; if the phone asks about it (Play Protect), answer there",
+            rec.package
+        )));
+    })?;
     let text = format!("{}{}", out.text(), out.stderr);
     if out.code == 0 && text.contains("Success") {
         Ok(())
@@ -570,8 +609,28 @@ fn write_and_commit(
     }
 }
 
+/// How long `pm install-commit` may take before the user is told to look at the phone:
+/// Play Protect can wait there for a tap for minutes.
+pub const INSTALL_NOTICE_AFTER: Duration = Duration::from_secs(10);
+
+/// Abandons the sessions an attempt cut off by a lost phone left open, and forgets them.
+/// Only this job installs apps on this phone (`Journal::lock_phone_for_job`).
+fn close_earlier_sessions(dev: &dyn Device, journal: &Journal) -> Result<()> {
+    for e in journal.pending(&dev.info().serial)? {
+        if matches!(e.change, Change::InstallSession { .. }) {
+            // On another error the entry stays for the next run; this install does not
+            // depend on it.
+            if let Err(gone @ Error::DeviceGone(_)) = undo_now(dev, journal, e.id) {
+                return Err(gone);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Installs one app from its APK series in one session (spec §8.6 steps 3–6). The session
-/// is journaled; on any failure it is abandoned, after a lost phone the next run does it.
+/// is journaled; on any failure it is abandoned, after a lost phone the retry or the next
+/// run does it.
 #[allow(clippy::too_many_arguments)]
 pub fn install(
     dev: &dyn Device,
@@ -581,8 +640,10 @@ pub fn install(
     password: Option<&Password>,
     rec: &AppRecord,
     with_installer: bool,
-    progress: &mut dyn FnMut(u64),
+    notice_after: Duration,
+    step: &mut dyn FnMut(InstallStep),
 ) -> Result<()> {
+    close_earlier_sessions(dev, journal)?;
     for p in parts {
         verify_checksum(root, p)?;
     }
@@ -604,15 +665,17 @@ pub fn install(
         stderr: format!("{}{}", out.text(), out.stderr),
     })?;
     let id = journal.record(&dev.info().serial, Change::InstallSession { session })?;
-    let result = write_and_commit(dev, session, root, parts, password, rec, progress);
+    let result = write_and_commit(dev, session, root, parts, password, rec, notice_after, step);
     if matches!(result, Err(Error::DeviceGone(_))) {
-        return result; // the journal entry stays: the next run abandons the session
+        return result; // the journal entry stays: the retry or the next run abandons it
     }
     if result.is_err() {
         // A failed commit already removed the session (the phone then answers 255): fine.
-        let _ = dev.run(&Cmd::new("pm").args(["install-abandon".to_string(), session.to_string()]));
+        // If the phone does not hear it, the entry stays for the next run.
+        let _ = undo_now(dev, journal, id);
+    } else {
+        journal.clear(id)?;
     }
-    journal.clear(id)?;
     result
 }
 
@@ -897,7 +960,12 @@ mod tests {
             None,
             &rec,
             true,
-            &mut |n| sent += n,
+            INSTALL_NOTICE_AFTER,
+            &mut |s| {
+                if let InstallStep::Bytes(n) = s {
+                    sent += n;
+                }
+            },
         )
         .unwrap();
         let got = target.app("com.example.chat").unwrap();
@@ -921,6 +989,7 @@ mod tests {
             None,
             &rec,
             false,
+            INSTALL_NOTICE_AFTER,
             &mut |_| {},
         )
         .unwrap();
@@ -944,6 +1013,7 @@ mod tests {
             None,
             &rec,
             false,
+            INSTALL_NOTICE_AFTER,
             &mut |_| {},
         )
         .unwrap_err();
@@ -970,6 +1040,7 @@ mod tests {
             None,
             &rec,
             false,
+            INSTALL_NOTICE_AFTER,
             &mut |_| {},
         )
         .unwrap_err()
@@ -992,9 +1063,68 @@ mod tests {
             None,
             &rec,
             false,
+            INSTALL_NOTICE_AFTER,
             &mut |_| {},
         );
         assert!(matches!(r, Err(Error::DeviceGone(_))), "{r:?}");
+        assert_eq!(journal.pending(&target.info().serial).unwrap().len(), 1);
+        crate::journal::recover(&target, &journal).unwrap();
+        assert_eq!(target.open_sessions(), 0);
+    }
+
+    #[test]
+    fn a_session_the_phone_could_not_abandon_stays_in_the_journal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rec, parts) = backed_up(tmp.path());
+        let target = FakeDevice::android(34);
+        let journal = Journal::new(tmp.path().join(".state"));
+        let run = || {
+            install(
+                &target,
+                &journal,
+                tmp.path(),
+                &parts,
+                None,
+                &rec,
+                false,
+                INSTALL_NOTICE_AFTER,
+                &mut |_| {},
+            )
+        };
+        target.disconnect_next_stream(1);
+        assert!(matches!(run(), Err(Error::DeviceGone(_))));
+        // Right after a restart the package service is not up yet.
+        target.fail_next_run(20, "cmd: Can't find service: package");
+        run().unwrap();
+        assert_eq!(journal.pending(&target.info().serial).unwrap().len(), 1);
+        assert_eq!(target.open_sessions(), 1);
+        crate::journal::recover(&target, &journal).unwrap();
+        assert_eq!(target.open_sessions(), 0);
+        assert!(journal.pending(&target.info().serial).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_phone_lost_while_a_failed_install_is_abandoned_keeps_the_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rec, parts) = backed_up(tmp.path());
+        let target = FakeDevice::android(34);
+        target.stop_next_install_write("Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]");
+        target.disconnect_on("pm install-abandon 101", 1);
+        let journal = Journal::new(tmp.path().join(".state"));
+        let err = install(
+            &target,
+            &journal,
+            tmp.path(),
+            &parts,
+            None,
+            &rec,
+            false,
+            INSTALL_NOTICE_AFTER,
+            &mut |_| {},
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("the phone is full"), "{err}");
         assert_eq!(journal.pending(&target.info().serial).unwrap().len(), 1);
         crate::journal::recover(&target, &journal).unwrap();
         assert_eq!(target.open_sessions(), 0);

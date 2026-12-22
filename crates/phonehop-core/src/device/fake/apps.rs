@@ -132,6 +132,8 @@ pub(super) struct PkgState {
     /// See `FakeDevice::grants_written_after`.
     grant_write_delay: Option<std::time::Duration>,
     write_stops: Option<String>,
+    commit_takes: std::time::Duration,
+    commit_lost: bool,
     recent_grants: Vec<(String, String, std::time::Instant)>,
 }
 
@@ -165,6 +167,29 @@ impl FakeDevice {
     /// a few seconds after `pm grant` left the app with no granted permission).
     pub fn grants_written_after(&self, delay: std::time::Duration) {
         self.state.lock().unwrap().pkg.grant_write_delay = Some(delay);
+    }
+
+    /// Every `install-commit` answers only after `time`, like a phone that asks its user.
+    pub fn install_commits_take(&self, time: std::time::Duration) {
+        self.state.lock().unwrap().pkg.commit_takes = time;
+    }
+
+    /// The phone is lost while the next `install-commit` runs, after its time.
+    pub fn lose_next_install_commit(&self) {
+        self.state.lock().unwrap().pkg.commit_lost = true;
+    }
+
+    /// The wait of an `install-commit`, without holding the state's lock.
+    pub(super) fn commit_wait(&self) -> Result<()> {
+        let (takes, lost) = {
+            let mut st = self.state.lock().unwrap();
+            (st.pkg.commit_takes, std::mem::take(&mut st.pkg.commit_lost))
+        };
+        std::thread::sleep(takes);
+        if lost {
+            return Err(crate::Error::DeviceGone(self.info.serial.clone()));
+        }
+        Ok(())
     }
 
     /// The next `install-write` stops reading at once and answers this.

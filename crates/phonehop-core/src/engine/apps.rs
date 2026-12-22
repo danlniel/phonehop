@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{BackupJob, Ctx, RestoreJob, RestorePlan, SeriesSpec, mb, with_retry, write_series};
+use super::{
+    BackupJob, Ctx, RestoreJob, RestorePlan, SeriesSpec, mb, with_retry, with_retry_steps,
+    write_series,
+};
 use crate::Error;
 use crate::Result;
 use crate::capability::{CategoryId, Reason, app_restore_state};
@@ -309,7 +312,7 @@ pub(crate) fn restore_apps(
                         .as_ref()
                         .is_some_and(|i| installed.contains_key(i));
                     ctx.started(&item, rec.apk_bytes);
-                    let result = with_retry(ctx, &item, rec.apk_bytes, |p| {
+                    let result = with_retry_steps(ctx, &item, rec.apk_bytes, |step| {
                         apps::install(
                             dev,
                             &job.journal,
@@ -318,7 +321,8 @@ pub(crate) fn restore_apps(
                             dir.password(),
                             rec,
                             with_installer,
-                            p,
+                            job.install_notice_after,
+                            step,
                         )
                     });
                     match result {
