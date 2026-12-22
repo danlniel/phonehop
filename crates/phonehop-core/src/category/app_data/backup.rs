@@ -5,8 +5,8 @@ use crate::category::app_data::{
     DataFolder, DataStats, NEVER_TOUCHED, cannot_list, force_stop, list_folder, need_root,
 };
 use crate::category::phone_tar;
-use crate::device::Device;
 use crate::device::cmd::Cmd;
+use crate::device::{Device, STORAGE_ROOT};
 use crate::format::part_writer::PartSeriesWriter;
 use crate::format::safe_path::safe_rel_path;
 use crate::format::tar_entry::EntryMeta;
@@ -31,6 +31,15 @@ pub fn backup(
             }
             continue;
         };
+        // In shared storage `lib` is no link to the app's code: it may hold the user's files.
+        if let Some(view) = loc.view(pkg).filter(|_| names.iter().any(|n| n == "lib")) {
+            let shown = view
+                .trim_start_matches(STORAGE_ROOT)
+                .trim_start_matches('/');
+            stats.warnings.push(format!(
+                "left out {shown}/lib: phonehop never touches lib, cache and code_cache folders"
+            ));
+        }
         let names: Vec<String> = names
             .into_iter()
             .filter(|n| !NEVER_TOUCHED.contains(&n.as_str()))
@@ -105,6 +114,36 @@ mod tests {
                 .iter()
                 .any(|p| n.starts_with(p))
         }));
+    }
+
+    /// In the app's private folder `lib` is the link to its code. In shared storage it is a
+    /// folder like any other. Caches are left out without a word.
+    #[test]
+    fn a_lib_folder_in_shared_storage_is_not_left_out_in_silence() {
+        for (place, prefix) in [("data", "ext"), ("obb", "obb")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = rooted(34);
+            seed(&d);
+            let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
+            let stats = backup(&d, P, &mut w, &mut |_| {}).unwrap();
+            assert_eq!(stats.warnings, Vec::<String>::new());
+            d.put_file(&format!("/data/media/0/Android/{place}/{P}/lib/a"), b"a", 1);
+            let mut w = writer(tmp.path(), &format!("apps/{P}/more"));
+            let stats = backup(&d, P, &mut w, &mut |_| {}).unwrap();
+            let left_out = format!("left out Android/{place}/{P}/lib: ");
+            assert_eq!(stats.warnings.len(), 1, "{:?}", stats.warnings);
+            assert!(
+                stats.warnings[0].starts_with(&left_out),
+                "{:?}",
+                stats.warnings
+            );
+            let names = names(tmp.path(), &w.finish().unwrap());
+            assert!(
+                names
+                    .iter()
+                    .all(|n| !n.starts_with(&format!("{prefix}/lib")))
+            );
+        }
     }
 
     /// Every app has a `ce` folder. When it cannot be listed (not unlocked since the restart,
