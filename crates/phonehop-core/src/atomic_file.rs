@@ -180,10 +180,12 @@ pub(crate) mod small_disk {
         std::fs::read_dir(folder)
             .unwrap()
             .map(|e| {
-                let e = e.unwrap();
-                let meta = e.metadata().unwrap();
+                let path = e.unwrap().path();
+                // Not the entry's own metadata: on Windows that has an old size while the
+                // file is open.
+                let meta = std::fs::metadata(&path).unwrap();
                 if meta.is_dir() {
-                    used(&e.path())
+                    used(&path)
                 } else {
                     meta.len()
                 }
