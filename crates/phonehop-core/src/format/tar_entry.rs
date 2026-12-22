@@ -65,7 +65,8 @@ fn append_with<W: Write>(
     data: &mut dyn Read,
 ) -> io::Result<u64> {
     h.set_mtime(entry.mtime);
-    h.set_mode(entry.mode);
+    // Only permissions: Android 9 and 10 would take the kind of the entry from the other bits.
+    h.set_mode(entry.mode & 0o7777);
     h.set_uid(0);
     h.set_gid(0);
     match &entry.kind {
@@ -86,6 +87,29 @@ fn append_with<W: Write>(
             h.set_size(0);
             b.append_link(&mut h, &entry.path, target)?;
             Ok(0)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// tar on Android 9 and 10 takes the kind of an entry from these bits, too.
+    #[test]
+    fn a_mode_holds_only_permissions() {
+        let mut b = tar::Builder::new(Vec::new());
+        let entry = EntryMeta {
+            path: "f".into(),
+            mtime: 1,
+            mode: 0o120_754,
+            kind: EntryKind::File { size: 1 },
+        };
+        append_entry(&mut b, &entry, &mut &b"1"[..]).unwrap();
+        append_ustar_entry(&mut b, &entry, &mut &b"1"[..]).unwrap();
+        let archive = b.into_inner().unwrap();
+        for e in tar::Archive::new(archive.as_slice()).entries().unwrap() {
+            assert_eq!(e.unwrap().header().mode().unwrap(), 0o754);
         }
     }
 }
