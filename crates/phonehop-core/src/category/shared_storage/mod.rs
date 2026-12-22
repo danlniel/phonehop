@@ -1,0 +1,202 @@
+//! Photos & videos and Files & downloads: everything under /storage/emulated/0 except Android/.
+
+use std::collections::HashMap;
+
+use crate::device::cmd::Cmd;
+use crate::device::parse::{parse_du_k, parse_ls, parse_stat_listing};
+use crate::device::{Device, STORAGE_ROOT};
+use crate::model::category::{CategoryId, classify};
+use crate::{Error, Result};
+
+mod backup;
+mod exclude;
+pub mod gallery;
+mod restore;
+
+pub use backup::backup;
+pub use exclude::{PhoneSkips, excludes_all_below, plan_excludes};
+pub use restore::{Conflict, RestoreRules, RestoreStats, restore};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopFolder {
+    pub name: String,
+    pub category: CategoryId,
+    pub bytes: u64,
+}
+
+pub fn list_top_folders(dev: &dyn Device) -> Result<Vec<TopFolder>> {
+    let ls = Cmd::new("ls").args(["-1a", STORAGE_ROOT]);
+    let names = parse_ls(&dev.run(&ls)?.check(&ls)?.text());
+    let folders: Vec<(String, CategoryId)> = names
+        .into_iter()
+        .filter_map(|n| classify(&n).map(|c| (n, c)))
+        .collect();
+    if folders.is_empty() {
+        return Ok(Vec::new());
+    }
+    let du = Cmd::new("du")
+        .args(["-s", "-k"])
+        .args(folders.iter().map(|(n, _)| format!("{STORAGE_ROOT}/{n}")));
+    // du exits non-zero when a subfolder is unreadable but still prints totals.
+    let sizes = parse_du_k(&dev.run(&du)?.text());
+    Ok(folders
+        .into_iter()
+        .map(|(name, category)| {
+            let path = format!("{STORAGE_ROOT}/{name}");
+            let kb = sizes
+                .iter()
+                .find(|(p, _)| *p == path)
+                .map(|(_, k)| *k)
+                .unwrap_or(0);
+            TopFolder {
+                name,
+                category,
+                bytes: kb * 1024,
+            }
+        })
+        .collect())
+}
+
+pub fn list_files(dev: &dyn Device, folders: &[String]) -> Result<HashMap<String, (u64, u64)>> {
+    let mut out = HashMap::new();
+    let prefix = format!("{STORAGE_ROOT}/");
+    for top in folders {
+        let cmd = Cmd::new("find")
+            .arg(format!("{STORAGE_ROOT}/{top}"))
+            .args(["-type", "f", "-exec", "stat", "-c", "%s %Y %n", "{}", "+"]);
+        let o = dev.run(&cmd)?;
+        if o.code != 0 && o.stdout.is_empty() {
+            if o.stderr.contains("No such file or directory") {
+                continue; // folder does not exist on this phone
+            }
+            // Anything else (timeout, permission): an empty list would let the restore
+            // overwrite files the phone already has.
+            return Err(Error::Command {
+                cmd: cmd.render(),
+                code: o.code,
+                stderr: o.stderr,
+            });
+        }
+        for s in parse_stat_listing(&o.text()) {
+            if let Some(rel) = s.path.strip_prefix(&prefix) {
+                out.insert(rel.to_string(), (s.size, s.mtime));
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::category::shared_storage::backup::BackupStats;
+    use crate::fake_phone::FakeDevice;
+    use crate::format::PartInfo;
+    use crate::format::part_reader::open_part;
+    use crate::format::part_writer::{PartSeriesWriter, PartSeriesWriter as Writer};
+    use crate::test_support::part_spec;
+    use std::path::Path;
+
+    pub(super) const R: &str = STORAGE_ROOT;
+
+    pub(super) fn phone() -> FakeDevice {
+        let d = FakeDevice::android(34);
+        d.put_file(&format!("{R}/DCIM/Camera/a.jpg"), b"jpeg-a", 1_600_000_000);
+        d.put_file(&format!("{R}/DCIM/.thumbnails/t.jpg"), b"t", 1);
+        d.put_file(&format!("{R}/DCIM/x/.trashed-1700000000-b.jpg"), b"b", 1);
+        d.put_file(
+            &format!("{R}/Download/doc.pdf"),
+            &[7u8; 3000],
+            1_600_000_001,
+        );
+        d.put_file(&format!("{R}/notes.txt"), b"n", 1);
+        d.put_file(&format!("{R}/Android/data/com.x/f"), b"f", 1);
+        d
+    }
+
+    #[test]
+    fn scan_lists_top_folders_with_sizes() {
+        let folders = list_top_folders(&phone()).unwrap();
+        let names: Vec<(&str, CategoryId, u64)> = folders
+            .iter()
+            .map(|t| (t.name.as_str(), t.category, t.bytes))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("DCIM", CategoryId::Photos, 1024),
+                ("Download", CategoryId::Files, 3 * 1024),
+                ("notes.txt", CategoryId::Files, 1024),
+            ]
+        );
+    }
+
+    /// Backs up one top folder the way a job does; returns its stats, the paths of the files
+    /// in the backup, the planned size and the tar commands sent to the phone.
+    pub(super) fn back_up(
+        dev: &FakeDevice,
+        top: &str,
+        excludes: &[&str],
+    ) -> (BackupStats, Vec<String>, u64, Vec<String>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let excludes: Vec<String> = excludes.iter().map(|s| s.to_string()).collect();
+        let top = TopFolder {
+            name: top.into(),
+            category: CategoryId::Files,
+            bytes: 999,
+        };
+        let (bytes, skips) = plan_excludes(dev, &top, &excludes).unwrap();
+        let mut w = PartSeriesWriter::new(part_spec(
+            tmp.path(),
+            &format!("media/{}", top.name),
+            CategoryId::Files,
+        ));
+        let stats = backup(dev, &top, &mut w, &excludes, &skips, &mut |_| {}).unwrap();
+        let mut files = Vec::new();
+        for p in w.finish().unwrap() {
+            let mut ar = open_part(tmp.path(), &p, None).unwrap();
+            for e in ar.entries().unwrap() {
+                let e = e.unwrap();
+                if e.header().entry_type().is_file() {
+                    files.push(e.path().unwrap().to_string_lossy().to_string());
+                }
+            }
+        }
+        files.sort();
+        let tars = dev
+            .log()
+            .into_iter()
+            .filter(|c| c.starts_with("tar "))
+            .collect();
+        (stats, files, bytes, tars)
+    }
+
+    pub(super) fn with_files(paths: &[&str]) -> FakeDevice {
+        let d = FakeDevice::android(34);
+        for p in paths {
+            d.put_file(&format!("{R}/{p}"), b"12345", 1);
+        }
+        d
+    }
+
+    pub(super) fn backup_of(dev: &FakeDevice, root: &Path, name: &str) -> Vec<PartInfo> {
+        let spec = part_spec(root, &format!("media/{name}"), CategoryId::Photos);
+        let mut w = Writer::new(spec);
+        let top = TopFolder {
+            name: name.into(),
+            category: CategoryId::Photos,
+            bytes: 0,
+        };
+        backup(dev, &top, &mut w, &[], &PhoneSkips::default(), &mut |_| {}).unwrap();
+        w.finish().unwrap()
+    }
+
+    #[test]
+    fn a_failed_listing_is_an_error_not_an_empty_folder() {
+        let target = FakeDevice::android(34);
+        target.put_file(&format!("{R}/DCIM/Camera/mine.jpg"), b"mine", 1);
+        // What AdbDevice::run returns when `find` outlives its timeout.
+        target.fail_next_run(-1, "timed out");
+        assert!(list_files(&target, &["DCIM".into()]).is_err());
+    }
+}

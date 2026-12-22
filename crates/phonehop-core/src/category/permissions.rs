@@ -4,9 +4,9 @@
 use std::collections::BTreeSet;
 
 use crate::Result;
-use crate::category::apps::PackageDetails;
-use crate::cmd::Cmd;
 use crate::device::Device;
+use crate::device::cmd::Cmd;
+use crate::device::packages::PackageDetails;
 
 /// One adb call per app. Arguments: the package, then the permissions. Prints
 /// `@ok <perm>` or `@fail <perm> <first useful line of pm's answer>`: on an error `pm`
@@ -101,23 +101,16 @@ pub fn grant_all(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::category::apps::package_details;
-    use crate::device::fake::{FakeApp, FakeDevice};
+    use crate::device::packages::package_details;
+    use crate::fake_phone::{FakeApp, FakeDevice};
+    use crate::test_support::{CAMERA, fixture};
 
-    const CAMERA: &str = "android.permission.CAMERA";
     const FINE: &str = "android.permission.ACCESS_FINE_LOCATION";
     const BACKGROUND: &str = "android.permission.ACCESS_BACKGROUND_LOCATION";
     const SMS: &str = "android.permission.READ_SMS";
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
-    }
-
-    fn fixture(name: &str) -> String {
-        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/api37")
-            .join(name);
-        std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
     }
 
     #[test]

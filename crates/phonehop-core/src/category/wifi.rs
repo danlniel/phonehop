@@ -3,15 +3,14 @@
 //! password is ever in a command line on the computer.
 
 use std::io::Write;
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::cmd::Cmd;
-use crate::device::Device;
+use crate::device::cmd::Cmd;
+use crate::device::{Device, root_shell};
 use crate::format::crypto::Hidden;
-use crate::format::part::{PartSeriesWriter, append_json_entry, read_json_entry};
-use crate::format::{PartInfo, Password};
+use crate::format::part_reader::SeriesReader;
+use crate::format::part_writer::{PartSeriesWriter, append_json_entry};
 use crate::xml::{self, Element};
 use crate::{Error, Result};
 
@@ -34,7 +33,7 @@ pub enum Security {
 
 impl Security {
     /// The type argument of `cmd wifi add-network`.
-    pub fn arg(self) -> &'static str {
+    pub fn add_network_arg(self) -> &'static str {
         match self {
             Security::Open => "open",
             Security::Owe => "owe",
@@ -44,7 +43,7 @@ impl Security {
     }
 
     /// The type column of `cmd wifi list-networks`.
-    pub fn listed(self) -> &'static str {
+    pub fn list_networks_label(self) -> &'static str {
         match self {
             Security::Open => "open",
             Security::Owe => "owe",
@@ -151,18 +150,14 @@ pub fn parse_store(text: &str) -> Result<WifiBackup> {
 
 /// Root: reads the store and writes `wifi.json` into the series.
 pub fn backup(dev: &dyn Device, writer: &mut PartSeriesWriter) -> Result<WifiBackup> {
-    let (text, _) = xml::read_phone_xml(dev, store_path(dev.info().sdk))?;
+    let (text, _) = root_shell::read_phone_xml(dev, store_path(dev.info().sdk))?;
     let b = parse_store(&text)?;
     append_json_entry(writer, ENTRY, &b)?;
     Ok(b)
 }
 
-pub fn read_backup(
-    root: &Path,
-    parts: &[PartInfo],
-    password: Option<&Password>,
-) -> Result<WifiBackup> {
-    read_json_entry(root, parts, password, ENTRY)
+pub fn read_backup(series: SeriesReader) -> Result<WifiBackup> {
+    series.read_json_entry(ENTRY)
 }
 
 /// Marks the start of `cmd wifi list-networks` in the restore output.
@@ -177,7 +172,7 @@ pub fn restore_script(networks: &[Network]) -> String {
         let mut cmd = Cmd::new("cmd")
             .args(["wifi", "add-network"])
             .arg(n.ssid.as_str())
-            .arg(n.security.arg());
+            .arg(n.security.add_network_arg());
         if let Some(p) = &n.passphrase {
             cmd = cmd.arg(p.as_str());
         }
@@ -259,7 +254,7 @@ pub fn parse_restore_output(out: &str, networks: &[Network]) -> WifiRestoreStats
             (Some(Ok(())), Some(rows))
                 if rows
                     .iter()
-                    .any(|(s, t)| s == n.ssid.trim() && t == n.security.listed()) =>
+                    .any(|(s, t)| s == n.ssid.trim() && t == n.security.list_networks_label()) =>
             {
                 st.added += 1;
                 continue;
@@ -289,21 +284,10 @@ pub fn restore(dev: &dyn Device, networks: &[Network]) -> Result<WifiRestoreStat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capability::CategoryId;
-    use crate::cmd::RootMode;
-    use crate::device::fake::FakeDevice;
-    use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSpec};
-
-    fn api37(name: &str) -> String {
-        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/api37")
-            .join(name);
-        std::fs::read_to_string(p).unwrap()
-    }
-
-    fn fixture() -> String {
-        api37("wifi-config-store.xml")
-    }
+    use crate::fake_phone::FakeDevice;
+    use crate::model::category::CategoryId;
+    use crate::model::phone::RootMode;
+    use crate::test_support::{fixture, part_spec};
 
     fn net(ssid: &str, security: Security, pass: Option<&str>, hidden: bool) -> Network {
         Network {
@@ -314,23 +298,11 @@ mod tests {
         }
     }
 
-    fn spec(root: &Path) -> PartSpec {
-        PartSpec {
-            root: root.into(),
-            series: "wifi".into(),
-            category: CategoryId::Wifi,
-            level: 3,
-            split_bytes: DEFAULT_SPLIT_BYTES,
-            password: None,
-            work_factor: None,
-        }
-    }
-
     const REFUSED: &str = "the phone refused this network (check its password)";
 
     #[test]
     fn reads_the_emulators_store() {
-        let b = parse_store(&fixture()).unwrap();
+        let b = parse_store(&fixture("wifi-config-store.xml")).unwrap();
         let find = |s: &str| b.networks.iter().find(|n| n.ssid == s).cloned();
         assert_eq!(
             find("e2e-wpa2"),
@@ -391,13 +363,17 @@ mod tests {
     fn backup_and_read_back_through_a_part() {
         let tmp = tempfile::tempdir().unwrap();
         let dev = FakeDevice::android(34).with_root(RootMode::Adbd);
-        dev.put_file(STORE_NEW, fixture().as_bytes(), 1);
-        let mut w = PartSeriesWriter::new(spec(tmp.path()));
+        dev.put_file(STORE_NEW, fixture("wifi-config-store.xml").as_bytes(), 1);
+        let mut w = PartSeriesWriter::new(part_spec(tmp.path(), "wifi", CategoryId::Wifi));
         let b = backup(&dev, &mut w).unwrap();
         let parts = w.finish().unwrap();
         assert_eq!(parts[0].path, "wifi.0001.tar.zst");
-        assert_eq!(read_backup(tmp.path(), &parts, None).unwrap(), b);
-        let mut w = PartSeriesWriter::new(spec(&tmp.path().join("x")));
+        assert_eq!(
+            read_backup(SeriesReader::new(tmp.path(), &parts, None)).unwrap(),
+            b
+        );
+        let mut w =
+            PartSeriesWriter::new(part_spec(&tmp.path().join("x"), "wifi", CategoryId::Wifi));
         assert!(
             backup(&FakeDevice::android(34), &mut w).is_err(),
             "needs root"
@@ -464,8 +440,8 @@ mod tests {
     fn counts_only_networks_the_phone_lists() {
         let out = format!(
             "{}@list\n{}",
-            api37("wifi-restore-script-output.txt"),
-            api37("cmd-wifi-list-networks.txt")
+            fixture("wifi-restore-script-output.txt"),
+            fixture("cmd-wifi-list-networks.txt")
         );
         let nets = vec![
             net(
@@ -493,7 +469,7 @@ mod tests {
         let st = parse_restore_output(
             &format!(
                 "@net 0\n@rc 0\n@list\n{}",
-                api37("cmd-wifi-list-networks.txt")
+                fixture("cmd-wifi-list-networks.txt")
             ),
             &wpa3,
         );

@@ -1,12 +1,12 @@
-use std::collections::BTreeMap;
-
 use phonehop_core::Result;
-use phonehop_core::capability::{Availability, CategoryId, CategoryState, Reason, backup_states};
-use phonehop_core::category::{appdata, apps, media};
 use phonehop_core::journal::{self, Journal};
+use phonehop_core::model::capability::{Availability, CategoryState, Reason};
+use phonehop_core::model::category::CategoryId;
+use phonehop_core::survey::survey;
 
 use crate::cli::Cli;
-use crate::connect::{finish_phone, open_phone};
+use crate::fake_setup::save_fake_phone;
+use crate::phones::open_phone;
 use crate::render::{AppRow, app_table, category_lines, human_bytes};
 
 /// The "needs a rooted phone" hint only helps when some row is locked for that reason.
@@ -29,42 +29,8 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
     let dev = phone.device();
     let info = dev.info();
     let notices = journal::recover_unless_busy(dev, &Journal::in_state_dir())?;
-    // A password is the default (phonehop asks for one); the note says which rows need it.
-    let states = backup_states(info, true);
-    let ready = |c: CategoryId| {
-        states
-            .iter()
-            .any(|s| s.category == c && s.availability.is_available())
-    };
-    let tops = media::scan(dev)?;
-    let app_list = if ready(CategoryId::Apps)
-        || ready(CategoryId::Permissions)
-        || ready(CategoryId::AppData)
-    {
-        apps::list_apps(dev)?
-    } else {
-        Vec::new()
-    };
-    let data: BTreeMap<String, u64> = if ready(CategoryId::AppData) {
-        let names: Vec<String> = app_list.iter().map(|a| a.package().to_string()).collect();
-        appdata::data_sizes(dev, &names)?
-    } else {
-        BTreeMap::new()
-    };
-    let apk_total: u64 = app_list.iter().map(apps::PhoneApp::apk_bytes).sum();
-    let bytes = |c: CategoryId| -> Option<u64> {
-        match c {
-            CategoryId::Photos | CategoryId::Files => Some(
-                tops.iter()
-                    .filter(|t| t.category == c)
-                    .map(|t| t.bytes)
-                    .sum(),
-            ),
-            CategoryId::Apps => Some(apk_total),
-            CategoryId::AppData if ready(CategoryId::AppData) => Some(data.values().sum()),
-            _ => None,
-        }
-    };
+    let phone_has = survey(dev)?;
+    let apps = &phone_has.apps;
     let note = |s: &CategoryState| -> Option<String> {
         if !s.availability.is_available() {
             return None;
@@ -73,11 +39,11 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
         match s.category {
             CategoryId::Apps => parts.push(format!(
                 "{}, {}",
-                apps_word(app_list.len()),
-                human_bytes(apk_total)
+                apps_word(apps.len()),
+                human_bytes(phone_has.apk_bytes())
             )),
-            CategoryId::Permissions => parts.push(format!("for {}", apps_word(app_list.len()))),
-            c => parts.extend(bytes(c).map(human_bytes)),
+            CategoryId::Permissions => parts.push(format!("for {}", apps_word(apps.len()))),
+            c => parts.extend(phone_has.bytes(c).map(human_bytes)),
         }
         if s.category.holds_secrets() {
             parts.push("needs a backup password".into());
@@ -88,7 +54,8 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
         Some(parts.join(" · "))
     };
     if cli.json {
-        let cats: Vec<_> = states
+        let cats: Vec<_> = phone_has
+            .states
             .iter()
             .map(|s| {
                 serde_json::json!({
@@ -96,13 +63,13 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
                     "label": s.category.label(),
                     "availability": s.availability,
                     "message": s.availability.reason().map(|r| r.message()),
-                    "bytes": bytes(s.category),
+                    "bytes": phone_has.bytes(s.category),
                     "needs_password": s.category.holds_secrets() && s.availability.is_available(),
                     "default_selected": s.category.default_selected(),
                 })
             })
             .collect();
-        let apps_json: Vec<_> = app_list
+        let apps_json: Vec<_> = apps
             .iter()
             .map(|a| {
                 serde_json::json!({
@@ -110,7 +77,7 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
                     "version_code": a.listed.version_code,
                     "installer": a.listed.installer,
                     "apk_bytes": a.apk_bytes(),
-                    "data_bytes": data.get(a.package()),
+                    "data_bytes": phone_has.app_data.get(a.package()),
                     "availability": Availability::Available,
                 })
             })
@@ -140,36 +107,36 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
             root,
             info.serial
         );
-        let rows: Vec<_> = states.iter().map(|s| (*s, note(s))).collect();
+        let rows: Vec<_> = phone_has.states.iter().map(|s| (*s, note(s))).collect();
         print!("{}", category_lines(&rows));
-        if show_apps && !app_list.is_empty() {
+        if show_apps && !apps.is_empty() {
             println!();
-            let rows: Vec<AppRow> = app_list
+            let rows: Vec<AppRow> = apps
                 .iter()
                 .map(|a| AppRow {
                     package: a.package().to_string(),
                     version: a.listed.version_code.to_string(),
                     apk_bytes: a.apk_bytes(),
-                    data_bytes: data.get(a.package()).copied(),
+                    data_bytes: phone_has.app_data.get(a.package()).copied(),
                     note: String::new(),
                 })
                 .collect();
             print!("{}", app_table(&rows));
         }
-        if needs_root_hint(&states) {
+        if needs_root_hint(&phone_has.states) {
             println!(
                 "\nLocked items marked 'Needs a rooted phone' become available on a rooted phone."
             );
         }
     }
-    finish_phone(&phone)?;
+    save_fake_phone(&phone)?;
     Ok(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use phonehop_core::capability::Availability;
+    use phonehop_core::model::capability::Availability;
 
     fn row(category: CategoryId, availability: Availability) -> CategoryState {
         CategoryState {

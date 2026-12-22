@@ -1,0 +1,139 @@
+//! Installs the backup's apps (spec §8.2 step 1, §8.6).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::category::apps::{self, InstallDecision};
+use crate::device::packages;
+use crate::engine::job_run::JobRun;
+use crate::engine::{RestoreJob, RestorePlan};
+use crate::format::{AppRecord, BackupDir};
+use crate::model::capability::{Reason, app_restore_state};
+use crate::model::category::CategoryId;
+
+/// The apps on the phone, by version code. None when no app, permission or app data is to be
+/// restored, or when the phone does not say: then each of those items has failed.
+pub(crate) fn installed_apps(
+    run: &mut JobRun,
+    plan: &RestorePlan,
+) -> Option<BTreeMap<String, u64>> {
+    if plan.installs() == 0 && plan.permission_apps() == 0 && plan.data_apps() == 0 {
+        return None;
+    }
+    match packages::installed_versions(run.dev) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            for (item, category) in plan.items() {
+                if category.per_app() {
+                    run.fail(&item, category, &e);
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Installs the apps, with Play Protect paused around them when asked, and adds them to
+/// `installed`. Returns the packages whose install failed.
+pub(crate) fn restore_apps(
+    run: &mut JobRun,
+    dir: &BackupDir,
+    job: &RestoreJob<'_>,
+    plan: &RestorePlan,
+    installed: &mut BTreeMap<String, u64>,
+) -> BTreeSet<String> {
+    let mut failed_installs: BTreeSet<String> = BTreeSet::new();
+    if !plan.wants(CategoryId::Apps) {
+        return failed_installs;
+    }
+    let dev = run.dev;
+    let sdk = dev.info().sdk;
+    let todo: Vec<&AppRecord> = plan
+        .apps
+        .iter()
+        .filter(|a| plan.app_parts.contains_key(&a.apk_series()))
+        .collect();
+    let installs = todo
+        .iter()
+        .filter(|a| {
+            apps::decide(a, installed.get(&a.package).copied(), sdk) == InstallDecision::Install
+        })
+        .count();
+    let mut paused = None;
+    if job.pause_play_protect && installs > 0 {
+        match apps::pause_play_protect(dev, &job.journal) {
+            Ok(id) => paused = id,
+            Err(e) => run.notice(format!("Play Protect could not be paused: {e}")),
+        }
+    }
+    for rec in todo {
+        let item = CategoryId::Apps.item(&rec.package);
+        if run.stopped_before(&item, CategoryId::Apps) {
+            continue;
+        }
+        let parts = &plan.app_parts[&rec.apk_series()];
+        match apps::decide(rec, installed.get(&rec.package).copied(), sdk) {
+            InstallDecision::NeedsNewerAndroid => {
+                let s = app_restore_state(CategoryId::Apps, &rec.package, rec.min_sdk, dev.info());
+                let reason = format!(
+                    "{}: {}",
+                    Reason::NeedsNewerAndroid.message(),
+                    s.detail.unwrap_or_default()
+                );
+                run.skipped(&item, CategoryId::Apps, reason);
+            }
+            InstallDecision::SameInstalled => run.skipped(
+                &item,
+                CategoryId::Apps,
+                format!("the phone already has version {}", rec.version_name),
+            ),
+            InstallDecision::NewerInstalled(v) => run.skipped(
+                &item,
+                CategoryId::Apps,
+                format!("the phone has a newer version (version code {v})"),
+            ),
+            InstallDecision::Install => {
+                let with_installer = rec
+                    .installer
+                    .as_ref()
+                    .is_some_and(|i| installed.contains_key(i));
+                run.started(&item, rec.apk_bytes);
+                let result = run.with_retry_steps(&item, rec.apk_bytes, |step| {
+                    apps::install(
+                        dev,
+                        &job.journal,
+                        dir.series(parts),
+                        rec,
+                        with_installer,
+                        job.install_notice_after,
+                        step,
+                    )
+                });
+                match result {
+                    Ok(()) => {
+                        installed.insert(rec.package.clone(), rec.version_code);
+                        let mut warnings = Vec::new();
+                        if let (Some(i), false) = (&rec.installer, with_installer) {
+                            warnings.push(format!(
+                                "installed without its store: {i} is not on this phone"
+                            ));
+                        }
+                        let detail = format!("{} installed", rec.version_name);
+                        run.done(&item, CategoryId::Apps, detail, warnings);
+                    }
+                    Err(e) => {
+                        failed_installs.insert(rec.package.clone());
+                        run.fail(&item, CategoryId::Apps, &e);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(id) = paused {
+        if let Err(e) = apps::resume_play_protect(dev, &job.journal, id) {
+            run.notice(format!(
+                "Play Protect could not be switched back on: {e}; the next phonehop run does it"
+            ));
+        }
+    }
+    failed_installs
+}

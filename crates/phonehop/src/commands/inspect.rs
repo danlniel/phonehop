@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use phonehop_core::Result;
-use phonehop_core::format::{BackupDir, Manifest};
+use phonehop_core::format::BackupDir;
 
 use crate::cli::Cli;
 use crate::password;
@@ -11,7 +11,7 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
     let header = BackupDir::open(backup, None)?.header().clone();
     let pw = password::for_reading(header.encrypted, password_file)?;
     let dir = BackupDir::open(backup, pw)?;
-    let m: Manifest = dir.read_json("manifest.json")?;
+    let m = dir.manifest()?;
     if cli.json {
         println!("{}", serde_json::json!({ "header": header, "manifest": m }));
         return Ok(0);

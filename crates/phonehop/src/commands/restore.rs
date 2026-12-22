@@ -1,49 +1,27 @@
-use std::io::IsTerminal;
-
-use phonehop_core::capability::parse_only;
-use phonehop_core::category::apps::parse_app_list;
-use phonehop_core::category::media::Conflict;
-use phonehop_core::engine::{RestoreJob, plan_restore, run_restore};
-use phonehop_core::format::{BackupDir, Manifest};
+use phonehop_core::engine::{Conflict, RestoreJob, plan_restore, run_restore};
+use phonehop_core::format::BackupDir;
 use phonehop_core::{Error, Result};
 
-use crate::cli::{Cli, RestoreArgs};
-use crate::connect::{finish_phone, open_phone};
+use crate::cli::{Cli, RestoreArgs, parse_categories, parse_packages};
+use crate::fake_setup::save_fake_phone;
 use crate::password;
+use crate::phones::open_phone;
+use crate::prompt::{self, ask};
 use crate::render::{JsonEvents, TextProgress};
 
-/// A `[Y/n]` / `[y/N]` answer; anything unclear takes the default.
-pub fn answer(line: &str, default_yes: bool) -> bool {
-    match line.trim().to_ascii_lowercase().as_str() {
-        "y" | "yes" => true,
-        "n" | "no" => false,
-        _ => default_yes,
-    }
-}
-
-fn ask(question: &str, default_yes: bool) -> Result<bool> {
-    eprint!(
-        "{question} {} ",
-        if default_yes { "[Y/n]" } else { "[y/N]" }
-    );
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(answer(&line, default_yes))
-}
-
 pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
-    let interactive = !cli.json && std::io::stdin().is_terminal();
+    let interactive = !cli.json && prompt::can_ask();
     if a.overwrite && !a.yes && !interactive {
         return Err(Error::Usage(
             "--overwrite replaces files on the phone; add --yes to do that without a terminal"
                 .into(),
         ));
     }
-    let only = a.only.as_deref().map(parse_only).transpose()?;
-    let apps = a.apps.as_deref().map(parse_app_list).transpose()?;
+    let only = a.only.as_deref().map(parse_categories).transpose()?;
+    let apps = a.apps.as_deref().map(parse_packages).transpose()?;
     let encrypted = BackupDir::open(&a.backup, None)?.header().encrypted;
     let pw = password::for_reading(encrypted, a.password_file.as_deref())?;
-    let manifest: Manifest = BackupDir::open(&a.backup, pw.clone())?.read_json("manifest.json")?;
+    let manifest = BackupDir::open(&a.backup, pw.clone())?.manifest()?;
     let phone = open_phone(cli, a.device.as_deref())?;
     let dev = phone.device();
     let plan = plan_restore(
@@ -103,21 +81,6 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
     } else {
         run_restore(job, &mut TextProgress::new())
     };
-    finish_phone(&phone)?;
+    save_fake_phone(&phone)?;
     Ok(result?.exit_code())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::answer;
-
-    #[test]
-    fn answers_and_defaults() {
-        assert!(answer("\n", true));
-        assert!(!answer("", false));
-        assert!(answer("Y\n", false));
-        assert!(answer("yes", false));
-        assert!(!answer("n", true));
-        assert!(!answer("maybe", false));
-    }
 }

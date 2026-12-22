@@ -1,0 +1,208 @@
+//! What a restore takes from a backup, worked out before anything changes.
+
+use std::collections::BTreeMap;
+
+use crate::engine::selection::select;
+use crate::format::{AppRecord, Manifest, PartInfo, SeriesKind};
+use crate::model::capability::{CategoryState, restore_states};
+use crate::model::category::CategoryId;
+use crate::model::package_name::valid_package;
+use crate::model::phone::DeviceInfo;
+use crate::model::report::{ItemReport, Outcome};
+use crate::{Error, Result};
+
+/// What a restore will do, worked out before anything changes; the CLI shows it and asks.
+#[derive(Debug, Clone)]
+pub struct RestorePlan {
+    pub states: Vec<CategoryState>,
+    pub selected: Vec<CategoryId>,
+    pub skipped: Vec<ItemReport>,
+    /// App records in scope (every app, or those named with --apps).
+    pub apps: Vec<AppRecord>,
+    pub media: Vec<(String, Vec<PartInfo>)>,
+    pub wifi: Vec<PartInfo>,
+    pub deviceid: Vec<PartInfo>,
+    /// Parts of the selected app series (APK and data), by series name.
+    pub app_parts: BTreeMap<String, Vec<PartInfo>>,
+    /// Series this phonehop does not know (made by a newer one).
+    pub unknown: Vec<(String, CategoryId)>,
+    /// Failed items of a damaged or hand-made backup: app records whose package or installer
+    /// is not a valid package name, series whose parts name the wrong category. Nothing of
+    /// them reaches the phone.
+    pub rejected: Vec<ItemReport>,
+}
+
+impl RestorePlan {
+    pub fn wants(&self, c: CategoryId) -> bool {
+        self.selected.contains(&c)
+    }
+
+    pub fn installs(&self) -> usize {
+        self.apps_with(CategoryId::Apps).count()
+    }
+
+    pub fn permission_apps(&self) -> usize {
+        self.apps_with(CategoryId::Permissions).count()
+    }
+
+    pub fn data_apps(&self) -> usize {
+        self.apps_with(CategoryId::AppData).count()
+    }
+
+    /// The apps this restore has something to do for in `c`.
+    fn apps_with(&self, c: CategoryId) -> impl Iterator<Item = &AppRecord> {
+        let wanted = self.wants(c);
+        self.apps.iter().filter(move |a| {
+            wanted
+                && match c {
+                    CategoryId::Apps => self.app_parts.contains_key(&a.apk_series()),
+                    CategoryId::Permissions => !a.permissions.is_empty(),
+                    CategoryId::AppData => self.app_parts.contains_key(&a.data_series()),
+                    _ => false,
+                }
+        })
+    }
+
+    /// Everything the restore will do, in that order: item names and categories.
+    pub fn items(&self) -> Vec<(String, CategoryId)> {
+        let mut items = Vec::new();
+        for c in [
+            CategoryId::Apps,
+            CategoryId::Permissions,
+            CategoryId::AppData,
+        ] {
+            items.extend(self.apps_with(c).map(|a| (c.item(&a.package), c)));
+        }
+        for (series, parts) in &self.media {
+            let folder = series.strip_prefix("media/").unwrap_or(series);
+            items.push((parts[0].category.item(folder), parts[0].category));
+        }
+        for (c, parts) in [
+            (CategoryId::Wifi, &self.wifi),
+            (CategoryId::DeviceId, &self.deviceid),
+        ] {
+            if !parts.is_empty() {
+                items.push((c.id().to_string(), c));
+            }
+        }
+        items
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.media.is_empty()
+            && self.installs() == 0
+            && self.permission_apps() == 0
+            && self.data_apps() == 0
+            && self.wifi.is_empty()
+            && self.deviceid.is_empty()
+    }
+}
+
+pub fn plan_restore(
+    target: &DeviceInfo,
+    manifest: &Manifest,
+    encrypted: bool,
+    only: Option<&[CategoryId]>,
+    apps: Option<&[String]>,
+) -> Result<RestorePlan> {
+    let states = restore_states(&manifest.facts(encrypted), target);
+    let (selected, skipped) = select(&states, only);
+    // A backup is untrusted input: its package and installer names go into phone commands
+    // and root paths, so only valid ones are used.
+    let (mut records, mut invalid): (Vec<AppRecord>, Vec<AppRecord>) = manifest
+        .apps
+        .iter()
+        .cloned()
+        .partition(|a| invalid_app_reason(a).is_none());
+    if let Some(names) = apps {
+        invalid.retain(|a| names.contains(&a.package));
+        if let Some(n) = names
+            .iter()
+            .find(|n| !records.iter().any(|a| &a.package == *n))
+        {
+            return Err(Error::Usage(format!(
+                "app {n} is not in this backup (see `phonehop inspect`)"
+            )));
+        }
+        records.retain(|a| names.contains(&a.package));
+    }
+    let mut plan = RestorePlan {
+        states,
+        selected,
+        skipped,
+        apps: records,
+        media: Vec::new(),
+        wifi: Vec::new(),
+        deviceid: Vec::new(),
+        app_parts: BTreeMap::new(),
+        unknown: Vec::new(),
+        rejected: Vec::new(),
+    };
+    for (series, parts) in manifest.series() {
+        let category = parts[0].category;
+        let wanted = plan.selected.contains(&category);
+        let kind = SeriesKind::parse(&series);
+        // The category decides what was picked and what is locked, so it must be the true one.
+        if !parts.iter().all(|p| kind.allows(p.category)) {
+            plan.rejected.push(ItemReport {
+                item: series.escape_debug().to_string(),
+                category,
+                outcome: Outcome::Failed {
+                    error: "its parts name the wrong category, so nothing of it was sent to the phone (the backup is damaged or was edited)".into(),
+                },
+                warnings: Vec::new(),
+            });
+            continue;
+        }
+        match kind {
+            SeriesKind::Unknown => plan.unknown.push((series, category)),
+            _ if !wanted => {}
+            SeriesKind::Media { .. } => plan.media.push((series, parts)),
+            SeriesKind::AppApk { .. } | SeriesKind::AppData { .. } => {
+                plan.app_parts.insert(series, parts);
+            }
+            SeriesKind::Wifi => plan.wifi = parts,
+            SeriesKind::DeviceId => plan.deviceid = parts,
+        }
+    }
+    for rec in &invalid {
+        let error = invalid_app_reason(rec).unwrap_or_default();
+        for (c, has) in [
+            (
+                CategoryId::Apps,
+                plan.app_parts.contains_key(&rec.apk_series()),
+            ),
+            (CategoryId::Permissions, !rec.permissions.is_empty()),
+            (
+                CategoryId::AppData,
+                plan.app_parts.contains_key(&rec.data_series()),
+            ),
+        ] {
+            if has && plan.wants(c) {
+                plan.rejected.push(ItemReport {
+                    item: c.item(&rec.package.escape_debug().to_string()),
+                    category: c,
+                    outcome: Outcome::Failed {
+                        error: error.clone(),
+                    },
+                    warnings: Vec::new(),
+                });
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// Why an app record from a backup cannot be used, if it cannot.
+fn invalid_app_reason(rec: &AppRecord) -> Option<String> {
+    const WHY: &str = "is not a valid Android package name, so nothing of this app was sent to the phone (the backup is damaged or was edited)";
+    if !valid_package(&rec.package) {
+        return Some(format!("\"{}\" {WHY}", rec.package.escape_debug()));
+    }
+    match &rec.installer {
+        Some(i) if !valid_package(i) => {
+            Some(format!("its installer \"{}\" {WHY}", i.escape_debug()))
+        }
+        _ => None,
+    }
+}

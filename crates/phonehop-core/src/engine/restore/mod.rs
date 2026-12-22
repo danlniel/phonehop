@@ -1,0 +1,136 @@
+//! A restore, from a backup folder to a phone (spec §8.2).
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::Result;
+use crate::category::shared_storage::Conflict;
+use crate::device::Device;
+use crate::device::storage::RESTORE_RESERVE_BYTES;
+use crate::engine::RECONNECT_TIMEOUT;
+use crate::engine::job_run::JobRun;
+use crate::engine::restore::plan::plan_restore;
+use crate::engine::restore::shared_storage::Folders;
+use crate::engine::selection::nothing_to_do;
+use crate::format::{BackupDir, Password};
+use crate::journal::Journal;
+use crate::model::category::CategoryId;
+use crate::model::event::{Event, EventSink};
+use crate::model::report::{ItemReport, Outcome, Report};
+
+mod app_data;
+mod apps;
+mod device_id;
+mod permissions;
+pub(super) mod plan;
+mod shared_storage;
+mod wifi;
+
+pub struct RestoreJob<'a> {
+    pub device: &'a dyn Device,
+    pub backup: PathBuf,
+    pub password: Option<Password>,
+    pub only: Option<Vec<CategoryId>>,
+    pub conflict: Conflict,
+    pub reconnect_timeout: Duration,
+    pub space_reserve: u64,
+    pub journal: Journal,
+    /// Packages to restore (None: every app in the backup).
+    pub apps: Option<Vec<String>>,
+    /// The user agreed to pause Play Protect's USB checks while apps are installed.
+    pub pause_play_protect: bool,
+    /// The user agreed to replace the data of apps already on the phone.
+    pub confirm_app_data: bool,
+    /// The user agreed to restart the phone's screen (Android framework) for device IDs.
+    pub confirm_device_id: bool,
+    /// How long the framework may take to come back after a device ID restore.
+    pub framework_timeout: Duration,
+    /// How long the phone settles before a device ID restore stops its framework, so the
+    /// installs and grants just made are on disk (`framework::SETTLE_BEFORE_STOP`).
+    pub framework_settle: Duration,
+    /// How long the phone may take to finish an install before the user is told to look at
+    /// it (`apps::INSTALL_NOTICE_AFTER`).
+    pub install_notice_after: Duration,
+}
+
+impl<'a> RestoreJob<'a> {
+    pub fn new(device: &'a dyn Device, backup: PathBuf) -> Self {
+        RestoreJob {
+            device,
+            backup,
+            password: None,
+            only: None,
+            conflict: Conflict::KeepPhone,
+            reconnect_timeout: RECONNECT_TIMEOUT,
+            space_reserve: RESTORE_RESERVE_BYTES,
+            journal: Journal::in_state_dir(),
+            apps: None,
+            pause_play_protect: false,
+            confirm_app_data: false,
+            confirm_device_id: false,
+            framework_timeout: crate::device::framework::FRAMEWORK_TIMEOUT,
+            framework_settle: crate::device::framework::SETTLE_BEFORE_STOP,
+            install_notice_after: crate::category::apps::INSTALL_NOTICE_AFTER,
+        }
+    }
+}
+
+pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Report> {
+    let dev = job.device;
+    let info = dev.info().clone();
+    let mut run = JobRun::new("restore", dev, &mut *sink, job.reconnect_timeout);
+    let _phone = job.journal.lock_phone_for_job(&info.serial)?;
+    run.recover(&job.journal)?;
+    let dir = BackupDir::open(&job.backup, job.password.clone())?;
+    let manifest = dir.manifest()?;
+    let plan = plan_restore(
+        &info,
+        &manifest,
+        dir.header().encrypted,
+        job.only.as_deref(),
+        job.apps.as_deref(),
+    )?;
+    let mut left_out = plan.skipped.clone();
+    left_out.extend(plan.rejected.iter().cloned());
+    if plan.is_empty() {
+        return Err(nothing_to_do("restore", &left_out));
+    }
+    for (series, category) in &plan.unknown {
+        left_out.push(ItemReport {
+            item: series.clone(),
+            category: *category,
+            outcome: Outcome::Skipped {
+                reason: "made by a newer phonehop; update phonehop to restore it".into(),
+            },
+            warnings: Vec::new(),
+        });
+    }
+    let folders = Folders::check(dev, &plan, job.space_reserve)?;
+    let app_bytes: u64 = plan.apps.iter().map(|a| a.apk_bytes + a.data_bytes).sum();
+    let items = plan.items().into_iter().map(|(item, _)| item).collect();
+    run.announce(items, folders.bytes() + app_bytes, left_out);
+
+    // Apps first: permissions and app data need them, and their size decides how much room
+    // photos and files have. Device IDs last: they restart the Android framework (spec §8.2).
+    // An older app that stays on the phone because its update failed may be someone else's.
+    let mut failed_installs: BTreeSet<String> = BTreeSet::new();
+    if let Some(mut installed) = apps::installed_apps(&mut run, &plan) {
+        failed_installs = apps::restore_apps(&mut run, &dir, &job, &plan, &mut installed);
+        permissions::restore_permissions(&mut run, &plan, &installed, &failed_installs);
+        app_data::restore_app_data(&mut run, &dir, &job, &plan, &installed);
+    }
+    if !folders.is_empty() {
+        let backup_id = format!("{}|{}", manifest.created_at, manifest.source.serial);
+        folders.restore(&mut run, &dir, &job, plan.installs() > 0, backup_id)?;
+    }
+    wifi::restore_wifi(&mut run, &dir, &plan);
+    device_id::restore_device_ids(&mut run, &dir, &job, &plan, &failed_installs);
+
+    let report = run.into_report();
+    sink.emit(&Event::Finished {
+        report: report.clone(),
+        backup: None,
+    });
+    Ok(report)
+}

@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-use crate::capability::{BackupFacts, CategoryId, Reason};
-use crate::device::DeviceInfo;
+use crate::format::SeriesKind;
+use crate::model::capability::{BackupFacts, Reason};
+use crate::model::category::CategoryId;
+use crate::model::phone::DeviceInfo;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -88,103 +90,6 @@ impl AppRecord {
     }
 }
 
-/// What a part series holds, read from its name (spec §7).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SeriesKind {
-    Media {
-        top: String,
-    },
-    AppApk {
-        key: String,
-    },
-    AppData {
-        key: String,
-    },
-    Wifi,
-    DeviceId,
-    /// From a newer phonehop, or damaged: skipped with a warning.
-    Unknown,
-}
-
-impl SeriesKind {
-    pub fn parse(series: &str) -> SeriesKind {
-        if let Some(top) = series.strip_prefix("media/") {
-            return if top.is_empty() || top.contains('/') {
-                SeriesKind::Unknown
-            } else {
-                SeriesKind::Media { top: top.into() }
-            };
-        }
-        if let Some(rest) = series.strip_prefix("apps/") {
-            if let Some((key, what)) = rest.split_once('/') {
-                if valid_key(key) {
-                    match what {
-                        "apk" => return SeriesKind::AppApk { key: key.into() },
-                        "data" => return SeriesKind::AppData { key: key.into() },
-                        _ => {}
-                    }
-                }
-            }
-            return SeriesKind::Unknown;
-        }
-        match series {
-            "wifi" => SeriesKind::Wifi,
-            "deviceid" => SeriesKind::DeviceId,
-            _ => SeriesKind::Unknown,
-        }
-    }
-
-    /// Parts of this series may say they belong to `c` (any, for a series only a newer
-    /// phonehop knows).
-    pub fn allows(&self, c: CategoryId) -> bool {
-        match self {
-            SeriesKind::Media { top } => crate::category::media::classify(top) == Some(c),
-            SeriesKind::AppApk { .. } => c == CategoryId::Apps,
-            SeriesKind::AppData { .. } => c == CategoryId::AppData,
-            SeriesKind::Wifi => c == CategoryId::Wifi,
-            SeriesKind::DeviceId => c == CategoryId::DeviceId,
-            SeriesKind::Unknown => true,
-        }
-    }
-
-    pub fn series(&self) -> String {
-        match self {
-            SeriesKind::Media { top } => format!("media/{top}"),
-            SeriesKind::AppApk { key } => format!("apps/{key}/apk"),
-            SeriesKind::AppData { key } => format!("apps/{key}/data"),
-            SeriesKind::Wifi => "wifi".into(),
-            SeriesKind::DeviceId => "deviceid".into(),
-            SeriesKind::Unknown => String::new(),
-        }
-    }
-}
-
-/// An Android package name: dot-separated segments, each a letter then letters, digits or `_`.
-pub fn valid_package(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 255
-        && s.contains('.')
-        && s.split('.').all(|seg| {
-            let mut c = seg.chars();
-            matches!(c.next(), Some(ch) if ch.is_ascii_alphabetic())
-                && c.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-        })
-}
-
-fn valid_key(k: &str) -> bool {
-    valid_package(k) || (k.len() >= 4 && k.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// The `apps/<key>/` folder of the `index`-th app: its package name, or a number when the
-/// backup is encrypted (part names must not leak which apps someone has).
-pub fn app_key(package: &str, index: usize, encrypted: bool) -> String {
-    if encrypted {
-        format!("{:04}", index + 1)
-    } else {
-        package.to_string()
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartInfo {
     pub path: String,
@@ -251,23 +156,15 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::RootMode;
     use crate::format::header::Header;
+    use crate::test_support::device_info;
 
     pub(crate) fn sample() -> Manifest {
         Manifest {
             format_version: 1,
             created_at: "2026-12-21T14:30:00Z".into(),
             tool_version: "0.1.0".into(),
-            source: DeviceInfo {
-                serial: "S".into(),
-                model: "Pixel 7".into(),
-                manufacturer: "Google".into(),
-                android_release: "14".into(),
-                sdk: 34,
-                abi: "arm64-v8a".into(),
-                root: RootMode::None,
-            },
+            source: device_info("Pixel 7"),
             categories: vec![
                 CategoryRecord::new(CategoryId::Photos, true, None),
                 CategoryRecord::new(CategoryId::AppData, false, Some(Reason::NeedsRootHere)),
@@ -359,21 +256,6 @@ mod tests {
     }
 
     #[test]
-    fn package_names_and_keys() {
-        for ok in ["com.example.chat", "org.phonehop.e2e", "a.b_c.D9"] {
-            assert!(valid_package(ok), "{ok}");
-        }
-        for bad in [
-            "", "chat", "../x.y", "com.x/y", "1com.x", "com..x", "com.x y", "com.é.x",
-        ] {
-            assert!(!valid_package(bad), "{bad}");
-        }
-        assert_eq!(app_key("com.example.chat", 0, false), "com.example.chat");
-        assert_eq!(app_key("com.example.chat", 0, true), "0001");
-        assert_eq!(app_key("com.example.chat", 41, true), "0042");
-    }
-
-    #[test]
     fn new_reasons_stay_out_of_the_1a_field() {
         let r = CategoryRecord::new(CategoryId::Wifi, false, Some(Reason::NeedsPassword));
         assert_eq!(
@@ -403,9 +285,9 @@ mod tests {
     /// a 1b manifest, so 0.1.0 can restore the media of a 1b backup.
     #[allow(dead_code)]
     mod v010 {
-        use crate::capability::CategoryId;
-        use crate::device::DeviceInfo;
         use crate::format::manifest::{BackupOptions, PartInfo};
+        use crate::model::category::CategoryId;
+        use crate::model::phone::DeviceInfo;
         use serde::Deserialize;
 
         #[derive(Debug, Deserialize)]

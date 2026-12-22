@@ -7,22 +7,22 @@ pub mod verify;
 
 use phonehop_core::Result;
 
-use crate::cli::{Cli, Cmd};
+use crate::cli::{Cli, Command};
 
 /// Returns the process exit code.
 pub fn dispatch(cli: &Cli) -> Result<i32> {
     match &cli.command {
-        Cmd::Devices => devices::run(cli),
-        Cmd::Check { device, apps } => check::run(cli, device.as_deref(), *apps),
-        Cmd::Inspect {
+        Command::Devices => devices::run(cli),
+        Command::Check { device, apps } => check::run(cli, device.as_deref(), *apps),
+        Command::Inspect {
             backup,
             password_file,
         } => inspect::run(cli, backup, password_file.as_deref()),
-        Cmd::Verify {
+        Command::Verify {
             backup,
             password_file,
         } => verify::run(cli, backup, password_file.as_deref()),
-        Cmd::Backup(a) => backup::run(cli, a),
-        Cmd::Restore(a) => restore::run(cli, a),
+        Command::Backup(a) => backup::run(cli, a),
+        Command::Restore(a) => restore::run(cli, a),
     }
 }

@@ -1,7 +1,10 @@
+mod adb_setup;
 mod cli;
 mod commands;
-mod connect;
+mod fake_setup;
 mod password;
+mod phones;
+mod prompt;
 mod render;
 
 use clap::Parser;

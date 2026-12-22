@@ -1,0 +1,194 @@
+//! A backup, from the phone to a folder on the computer (spec §8.1).
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::device::Device;
+use crate::engine::RECONNECT_TIMEOUT;
+use crate::engine::job_run::JobRun;
+use crate::engine::selection::{nothing_to_do, select};
+use crate::format::header::FORMAT_VERSION;
+use crate::format::part_writer::{DEFAULT_SPLIT_BYTES, PartSeriesWriter};
+use crate::format::{BackupDir, BackupOptions, CategoryRecord, Manifest, PartInfo, Password};
+use crate::journal::Journal;
+use crate::model::capability::backup_states;
+use crate::model::category::CategoryId;
+use crate::model::event::{Event, EventSink};
+use crate::model::report::Report;
+use crate::time::{now_secs, utc_iso};
+use crate::{Error, Result};
+
+mod apps;
+mod device_id;
+mod shared_storage;
+mod wifi;
+
+pub fn disk_free(path: &Path) -> Result<u64> {
+    Ok(fs4::available_space(path)?)
+}
+
+pub struct BackupJob<'a> {
+    pub device: &'a dyn Device,
+    pub dest_parent: PathBuf,
+    pub only: Option<Vec<CategoryId>>,
+    /// Packages to back up (None: every third-party app).
+    pub apps: Option<Vec<String>>,
+    pub excludes: Vec<String>,
+    pub level: i32,
+    pub password: Option<Password>,
+    pub split_bytes: u64,
+    pub work_factor: Option<u8>,
+    pub now: u64,
+    pub reconnect_timeout: Duration,
+    pub free_space: fn(&Path) -> Result<u64>,
+    pub journal: Journal,
+}
+
+impl<'a> BackupJob<'a> {
+    pub fn new(device: &'a dyn Device, dest_parent: PathBuf) -> Self {
+        BackupJob {
+            device,
+            dest_parent,
+            only: None,
+            apps: None,
+            excludes: Vec::new(),
+            level: 3,
+            password: None,
+            split_bytes: DEFAULT_SPLIT_BYTES,
+            work_factor: None,
+            now: now_secs(),
+            reconnect_timeout: RECONNECT_TIMEOUT,
+            free_space: disk_free,
+            journal: Journal::in_state_dir(),
+        }
+    }
+}
+
+/// A running backup: the job, its folder and the parts written so far.
+struct BackupRun<'a, 's> {
+    run: JobRun<'a, 's>,
+    job: &'a BackupJob<'a>,
+    dir: &'a BackupDir,
+    parts: Vec<PartInfo>,
+}
+
+impl BackupRun<'_, '_> {
+    /// Writes one part series, with the one retry. The parts of a failed attempt are removed,
+    /// except when only its last step, finishing the last part, fails.
+    fn write_series<T>(
+        &mut self,
+        item: &str,
+        series: &str,
+        category: CategoryId,
+        bytes_total: u64,
+        mut body: impl FnMut(&mut PartSeriesWriter, &mut dyn FnMut(u64)) -> Result<T>,
+    ) -> Result<T> {
+        let (dir, job) = (self.dir, self.job);
+        let (value, parts) = self.run.with_retry(item, bytes_total, |progress| {
+            let spec = dir.part_spec(series, category, job.level, job.split_bytes);
+            let mut w = PartSeriesWriter::new(spec);
+            match body(&mut w, progress) {
+                Ok(v) => w.finish().map(|parts| (v, parts)),
+                Err(e) => {
+                    w.abort();
+                    Err(e)
+                }
+            }
+        })?;
+        self.parts.extend(parts);
+        Ok(value)
+    }
+}
+
+fn system_items(selected: &[CategoryId]) -> Vec<String> {
+    [CategoryId::Wifi, CategoryId::DeviceId]
+        .into_iter()
+        .filter(|c| selected.contains(c))
+        .map(|c| c.id().to_string())
+        .collect()
+}
+
+pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathBuf, Report)> {
+    let dev = job.device;
+    let info = dev.info().clone();
+    let mut run = JobRun::new("backup", dev, &mut *sink, job.reconnect_timeout);
+    let _phone = job.journal.lock_phone_for_job(&info.serial)?;
+    run.recover(&job.journal)?;
+    let states = backup_states(&info, job.password.is_some());
+    let (selected, mut left_out) = select(&states, job.only.as_deref());
+    if selected.is_empty() {
+        return Err(nothing_to_do("back up", &left_out));
+    }
+    let folders = shared_storage::plan_folders(dev, &selected, &job.excludes, &mut left_out)?;
+    let app_plan = apps::plan_backup(dev, &selected, job.apps.as_deref())?;
+    let total: u64 = folders.iter().map(|(t, _)| t.bytes).sum::<u64>() + app_plan.bytes();
+    std::fs::create_dir_all(&job.dest_parent)?;
+    let free = (job.free_space)(&job.dest_parent)?;
+    if free < total {
+        return Err(Error::NoSpace {
+            needed: total,
+            available: free,
+        });
+    }
+    let mut dir = BackupDir::create(&job.dest_parent, &info, job.now, job.password.clone())?;
+    if let Some(wf) = job.work_factor {
+        dir = dir.with_work_factor(wf);
+    }
+    let items = folders
+        .iter()
+        .map(|(t, _)| t.category.item(&t.name))
+        .chain(app_plan.items().into_iter().map(|(item, _)| item))
+        .chain(system_items(&selected))
+        .collect();
+    run.announce(items, total, left_out);
+
+    // Photos and files, then apps, Wi-Fi and device IDs (spec §8.1).
+    let mut backup = BackupRun {
+        run,
+        job: &job,
+        dir: &dir,
+        parts: Vec::new(),
+    };
+    shared_storage::backup_folders(&mut backup, &folders);
+    let records = apps::backup_apps(&mut backup, &app_plan);
+    if selected.contains(&CategoryId::Wifi) {
+        wifi::backup_wifi(&mut backup);
+    }
+    if selected.contains(&CategoryId::DeviceId) {
+        device_id::backup_device_ids(&mut backup, &app_plan);
+    }
+    let BackupRun { run, parts, .. } = backup;
+
+    let categories = states
+        .iter()
+        .map(|s| {
+            CategoryRecord::new(
+                s.category,
+                selected.contains(&s.category),
+                s.availability.reason(),
+            )
+        })
+        .collect();
+    let manifest = Manifest {
+        format_version: FORMAT_VERSION,
+        created_at: utc_iso(job.now),
+        tool_version: crate::VERSION.into(),
+        source: info.clone(),
+        categories,
+        parts: parts.clone(),
+        options: BackupOptions {
+            compression_level: job.level,
+            excludes: job.excludes.clone(),
+        },
+        apps: records,
+    };
+    dir.write_json("manifest.json", &manifest)?;
+    dir.write_checksums(&parts)?;
+    let report = run.into_report();
+    dir.write_json("report.json", &report)?;
+    sink.emit(&Event::Finished {
+        report: report.clone(),
+        backup: Some(dir.root().display().to_string()),
+    });
+    Ok((dir.root().to_path_buf(), report))
+}

@@ -1,11 +1,13 @@
 use serde::Serialize;
 
 use super::backup_dir::BackupDir;
-use super::manifest::{Manifest, PartInfo};
-use super::part::{open_part, part_file, sha256_file, verify_checksum};
-use super::safety::safe_rel_path;
-use crate::capability::CategoryId;
-use crate::engine::{ItemReport, Outcome, Report};
+use super::manifest::PartInfo;
+use super::safe_path::safe_rel_path;
+use crate::checksum::sha256_file;
+use crate::format::part_reader::{open_part, verify_checksum};
+use crate::format::safe_path::part_file;
+use crate::model::category::CategoryId;
+use crate::model::report::{ItemReport, Outcome, Report};
 use crate::{Error, Result};
 
 /// A category with chosen items that are not in the backup.
@@ -126,8 +128,8 @@ pub fn verify(dir: &BackupDir) -> Result<VerifyReport> {
     };
     r.has_report = dir.has_json("report.json");
     let has_manifest = dir.has_json("manifest.json");
-    let report = (r.deep && r.has_report).then(|| dir.read_json::<Report>("report.json"));
-    let manifest = (r.deep && has_manifest).then(|| dir.read_json::<Manifest>("manifest.json"));
+    let report = (r.deep && r.has_report).then(|| dir.report());
+    let manifest = (r.deep && has_manifest).then(|| dir.manifest());
     let password_ok = matches!(report, Some(Ok(_))) || matches!(manifest, Some(Ok(_)));
     if let Some(report) = r.take(dir, "report.json", report, password_ok)? {
         r.read_outcome(report);
@@ -204,12 +206,12 @@ pub fn verify(dir: &BackupDir) -> Result<VerifyReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capability::CategoryId;
-    use crate::cmd::RootMode;
-    use crate::device::DeviceInfo;
     use crate::format::Password;
     use crate::format::manifest::{BackupOptions, Manifest};
-    use crate::format::part::{DEFAULT_SPLIT_BYTES, EntryKind, EntryMeta, PartSeriesWriter};
+    use crate::format::part_writer::{DEFAULT_SPLIT_BYTES, PartSeriesWriter};
+    use crate::format::tar_entry::{EntryKind, EntryMeta};
+    use crate::model::category::CategoryId;
+    use crate::test_support::device_info;
 
     fn item(name: &str, outcome: Outcome) -> ItemReport {
         ItemReport {
@@ -243,15 +245,7 @@ mod tests {
 
     fn make(pw: Option<&str>) -> (tempfile::TempDir, BackupDir) {
         let tmp = tempfile::tempdir().unwrap();
-        let info = DeviceInfo {
-            serial: "S".into(),
-            model: "M".into(),
-            manufacturer: "X".into(),
-            android_release: "14".into(),
-            sdk: 34,
-            abi: "arm64-v8a".into(),
-            root: RootMode::None,
-        };
+        let info = device_info("M");
         let d = BackupDir::create(tmp.path(), &info, 1, pw.map(Password::new))
             .unwrap()
             .with_work_factor(10);

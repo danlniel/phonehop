@@ -1,16 +1,15 @@
 use phonehop_core::Result;
-use phonehop_core::capability::parse_only;
-use phonehop_core::category::apps::parse_app_list;
 use phonehop_core::engine::{BackupJob, run_backup};
 
-use crate::cli::{BackupArgs, Cli};
-use crate::connect::{finish_phone, open_phone};
+use crate::cli::{BackupArgs, Cli, parse_categories, parse_packages};
+use crate::fake_setup::save_fake_phone;
 use crate::password;
+use crate::phones::open_phone;
 use crate::render::{JsonEvents, TextProgress};
 
 pub fn run(cli: &Cli, a: &BackupArgs) -> Result<i32> {
-    let only = a.only.as_deref().map(parse_only).transpose()?;
-    let apps = a.apps.as_deref().map(parse_app_list).transpose()?;
+    let only = a.only.as_deref().map(parse_categories).transpose()?;
+    let apps = a.apps.as_deref().map(parse_packages).transpose()?;
     let phone = open_phone(cli, a.device.as_deref())?;
     let pw = password::for_backup(a.no_encrypt, a.password_file.as_deref())?;
     let mut job = BackupJob::new(phone.device(), a.to.clone());
@@ -28,7 +27,7 @@ pub fn run(cli: &Cli, a: &BackupArgs) -> Result<i32> {
     } else {
         run_backup(job, &mut TextProgress::new())
     };
-    finish_phone(&phone)?;
+    save_fake_phone(&phone)?;
     let (_dir, report) = result?;
     Ok(report.exit_code())
 }
