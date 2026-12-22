@@ -92,7 +92,7 @@ pub fn copy(
         }
     };
     let mut incoming = Incoming {
-        stream: &mut *stream,
+        stream: &mut stream,
         received: 0,
         ended: false,
     };
