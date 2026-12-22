@@ -20,12 +20,25 @@ phonehop is one small command-line program for macOS, Linux and Windows. It copi
 - **Complete apps.** The apps you installed come back with their split files and the permissions you had granted, still linked to their original store if the phone has it.
 - **More on a rooted phone.** App data, Wi-Fi networks and device IDs too.
 
-> [!NOTE]
-> phonehop is in pre-release. Backup and restore without root have been tested on a real Android 16 phone from macOS. Root features, Linux and Windows have had only automated tests, with Android 9 to 17 emulators and simulated phones. Please [report](https://github.com/danlniel/phonehop/issues/new/choose) how it works on your phone.
+> [!WARNING]
+> **phonehop is in pre-release. Do not use it as your only backup yet.** An audit of the code found problems that are being fixed before the next release. For example:
+>
+> - Files under `Android/media` are not backed up yet. On Android 11 and newer, that is where WhatsApp keeps its photos and voice notes.
+> - If the phone restarts during a backup, folders can be left out without a clear error.
+>
+> Backup and restore without root have been tested on a real Android 16 phone from macOS. Root features, Linux and Windows have had only automated tests, with Android 9 to 17 emulators and simulated phones. Please [report](https://github.com/danlniel/phonehop/issues/new/choose) how it works on your phone.
 
 ## Quick start
 
 ### 1. Get phonehop
+
+Ready-made downloads come with the next release, on the [Releases](https://github.com/danlniel/phonehop/releases) page. Until then, build phonehop from source with [Rust](https://rustup.rs) 1.85 or newer and a C compiler:
+
+```bash
+cargo install --git https://github.com/danlniel/phonehop --locked phonehop
+```
+
+#### Ready-made downloads (from the next release)
 
 Download the file for your computer from [Releases](https://github.com/danlniel/phonehop/releases) and unpack it:
 
@@ -43,12 +56,6 @@ The downloads are not signed, so your computer may warn you the first time. To c
 - **Windows** SmartScreen says it protected your PC: choose **More info**, then **Run anyway**.
 
 Open a terminal in the unpacked folder and start the program with `./phonehop` (`.\phonehop.exe` on Windows), or move it to a folder on your `PATH`. The examples below just say `phonehop`.
-
-Or build it with [Rust](https://rustup.rs) 1.85 or newer and a C compiler:
-
-```bash
-cargo install --git https://github.com/danlniel/phonehop --tag v0.2.1 --locked phonehop
-```
 
 ### 2. Set up the phone (once)
 
@@ -106,6 +113,7 @@ Backup saved in: backups/phonehop_20261222-105936Z_sdk-gphone64-x86-64
 |---|---|---|
 | Photos and videos | Yes | Yes |
 | Files and downloads | Yes | Yes |
+| App media (`Android/media`, e.g. WhatsApp photos and voice notes) | Not yet | Not yet |
 | Apps you installed, with their split files and original store | Yes | Yes |
 | App permissions | Yes | Yes |
 | App data (logins, chats, game saves), including `Android/data` and `Android/obb` | No, Android blocks it | Yes, in backups with a password |
@@ -218,7 +226,7 @@ Choose DataBackup if your phone is rooted and you want backups without a compute
 | Version | What it adds | Status |
 |---|---|---|
 | 0.1 | Photos, videos and files, encrypted backups | Done |
-| 0.2 | Apps and permissions; with root also app data, Wi-Fi networks and device IDs; ready-made downloads | Pre-release |
+| 0.2 | Apps and permissions; with root also app data, Wi-Fi networks and device IDs; ready-made downloads (with the next release) | Pre-release |
 | 0.3 | Moving straight from one phone to another, and a terminal interface with an easy and an advanced mode | Next |
 | 0.4 | Contacts, messages, call history and calendar | Planned |
 | 0.5 | A graphical interface in your browser | Planned |
