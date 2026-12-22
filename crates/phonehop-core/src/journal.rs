@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::category::deviceid;
 use crate::cmd::Cmd;
 use crate::device::Device;
 use crate::time::{now_secs, utc_iso};
@@ -290,23 +291,49 @@ pub fn undo_now(dev: &dyn Device, journal: &Journal, id: u64) -> Result<()> {
     Ok(())
 }
 
+fn recover_entry(
+    dev: &dyn Device,
+    journal: &Journal,
+    e: &Entry,
+    notices: &mut Vec<String>,
+) -> Result<()> {
+    match undo(dev, &e.change) {
+        Ok(Some(done)) => {
+            journal.clear(e.id)?;
+            notices.push(format!("An earlier run was interrupted: {done}."));
+        }
+        Ok(None) => notices.push(still_open(&e.change)),
+        Err(Error::DeviceGone(s)) => return Err(Error::DeviceGone(s)),
+        Err(err) => notices.push(format!(
+            "could not undo an earlier change ({}): {err}",
+            e.change.kind()
+        )),
+    }
+    Ok(())
+}
+
 /// Start of every job (spec §10): undo what an earlier run left on this phone, before
 /// anything else. One notice per entry; an undo that fails keeps its entry and says so.
+/// A stopped framework is started first, and waited for: settings cannot be put back
+/// while it is down.
 pub fn recover(dev: &dyn Device, journal: &Journal) -> Result<Vec<String>> {
     let mut notices = Vec::new();
-    for e in journal.pending(&dev.info().serial)? {
-        match undo(dev, &e.change) {
-            Ok(Some(done)) => {
-                journal.clear(e.id)?;
-                notices.push(format!("An earlier run was interrupted: {done}."));
-            }
-            Ok(None) => notices.push(still_open(&e.change)),
+    let (stopped, rest): (Vec<Entry>, Vec<Entry>) = journal
+        .pending(&dev.info().serial)?
+        .into_iter()
+        .partition(|e| matches!(e.change, Change::FrameworkStopped));
+    for e in &stopped {
+        recover_entry(dev, journal, e, &mut notices)?;
+    }
+    if !stopped.is_empty() {
+        match deviceid::wait_for_framework(dev, deviceid::FRAMEWORK_TIMEOUT) {
+            Ok(()) => {}
             Err(Error::DeviceGone(s)) => return Err(Error::DeviceGone(s)),
-            Err(err) => notices.push(format!(
-                "could not undo an earlier change ({}): {err}",
-                e.change.kind()
-            )),
+            Err(err) => notices.push(err.to_string()),
         }
+    }
+    for e in &rest {
+        recover_entry(dev, journal, e, &mut notices)?;
     }
     Ok(notices)
 }
@@ -415,6 +442,33 @@ mod tests {
             j.pending("OTHER").unwrap().len(),
             1,
             "other phones keep theirs"
+        );
+    }
+
+    /// Settings come back a moment after the framework (see `deviceid::wait_for_framework`):
+    /// the setting is put back only once they answer, not lost with a "could not undo".
+    #[test]
+    fn recover_waits_for_settings_after_starting_the_framework() {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::new(tmp.path());
+        let dev = FakeDevice::android(34).with_root(RootMode::Adbd);
+        let s = dev.info().serial.clone();
+        dev.set_setting("global", KEY, "0");
+        j.record(&s, setting_change(Some("1"))).unwrap();
+        dev.run(&Cmd::new("stop").root()).unwrap();
+        j.record(&s, Change::FrameworkStopped).unwrap();
+        dev.settings_late_after_start(3);
+
+        let notices = recover(&dev, &j).unwrap();
+        assert_eq!(
+            dev.setting("global", KEY).as_deref(),
+            Some("1"),
+            "{notices:?}"
+        );
+        assert!(j.pending(&s).unwrap().is_empty(), "{notices:?}");
+        assert!(
+            notices.iter().all(|n| !n.contains("could not")),
+            "{notices:?}"
         );
     }
 

@@ -147,17 +147,27 @@ fn write_file(dev: &dyn Device, path: &str, data: &[u8]) -> Result<()> {
     out.check(&cmd).map(|_| ())
 }
 
-/// Waits until `sys.boot_completed` is 1 and the package manager answers (after `stop`
-/// the property stays 1, so the package manager is what tells).
+/// How long the Android framework may take to come back after `start` (real phones are
+/// much slower than emulators).
+pub const FRAMEWORK_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Waits until `sys.boot_completed` is 1, the package manager answers and the settings
+/// provider is installed (after `stop` the property stays 1, so the services are what
+/// tell). The package manager answers a moment before settings do; until then
+/// `dumpsys package` prints only an exception and settings cannot be put back.
 pub fn wait_for_framework(dev: &dyn Device, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
+    let settings = Cmd::new("settings").args(["get", "global", "device_provisioned"]);
     loop {
         let booted = dev
             .run(&Cmd::new("getprop").arg("sys.boot_completed"))?
             .text()
             .trim()
             == "1";
-        if booted && dev.run(&Cmd::new("pm").args(["path", "android"]))?.code == 0 {
+        if booted
+            && dev.run(&Cmd::new("pm").args(["path", "android"]))?.code == 0
+            && dev.run(&settings)?.code == 0
+        {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -439,6 +449,20 @@ mod tests {
             (0, vec!["com.not.here".to_string()])
         );
         assert!(!dev.log().iter().any(|c| c == "stop"));
+    }
+
+    /// After `start` the package manager answers a moment before the settings provider is
+    /// installed; until then `dumpsys package` prints only an exception and settings
+    /// cannot be read or put back (API 37 emulator, 2026-12-22; much longer on CI).
+    #[test]
+    fn the_framework_is_back_only_when_settings_answer_too() {
+        let dev = FakeDevice::android(34).with_root(RootMode::Adbd);
+        dev.settings_late_after_start(3);
+        dev.run(&Cmd::new("stop").root()).unwrap();
+        dev.run(&Cmd::new("start").root()).unwrap();
+        wait_for_framework(&dev, Duration::from_secs(5)).unwrap();
+        let get = Cmd::new("settings").args(["get", "global", "device_provisioned"]);
+        assert_eq!(dev.run(&get).unwrap().code, 0, "{:?}", dev.log());
     }
 
     #[test]

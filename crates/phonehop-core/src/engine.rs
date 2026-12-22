@@ -677,7 +677,7 @@ impl<'a> RestoreJob<'a> {
             pause_play_protect: false,
             confirm_app_data: false,
             confirm_device_id: false,
-            framework_timeout: Duration::from_secs(180),
+            framework_timeout: crate::category::deviceid::FRAMEWORK_TIMEOUT,
         }
     }
 }

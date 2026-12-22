@@ -14,6 +14,9 @@ pub type FakeWifi = (String, String, Option<String>, bool);
 pub(super) struct SysState {
     settings: BTreeMap<String, String>,
     framework_running: bool,
+    /// After the next `start`, this many `settings` calls find no settings service yet.
+    settings_late: u32,
+    settings_down: u32,
     wifi: Vec<FakeWifi>,
     fail_xml2abx: bool,
 }
@@ -23,6 +26,8 @@ impl Default for SysState {
         SysState {
             settings: BTreeMap::new(),
             framework_running: true,
+            settings_late: 0,
+            settings_down: 0,
             wifi: Vec::new(),
             fail_xml2abx: false,
         }
@@ -63,6 +68,27 @@ impl FakeDevice {
         self.state.lock().unwrap().sys.framework_running
     }
 
+    /// After the next `start`, the package manager answers before the settings provider is
+    /// installed: the first `calls` settings commands find no settings service (API 37
+    /// emulator, 2026-12-22: `pm path android` worked while `settings` said "Can't find
+    /// service: settings" and `dumpsys package` printed only an exception).
+    pub fn settings_late_after_start(&self, calls: u32) {
+        self.state.lock().unwrap().sys.settings_late = calls;
+    }
+
+    /// No settings service: the framework is stopped, or just started (see above).
+    fn settings_missing(&self) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if !st.sys.framework_running {
+            return true;
+        }
+        if st.sys.settings_down > 0 {
+            st.sys.settings_down -= 1;
+            return true;
+        }
+        false
+    }
+
     /// Removes `path` and everything under it.
     pub(super) fn remove_tree(&self, path: &str) {
         let prefix = format!("{path}/");
@@ -76,6 +102,9 @@ impl FakeDevice {
 
 pub(super) fn run(dev: &FakeDevice, cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> {
     let out = match a {
+        ["settings", ..] if dev.settings_missing() => {
+            FakeDevice::out(20, "", "cmd: Can't find service: settings")
+        }
         ["settings", "get", ns, key] => {
             let v = dev.setting(ns, key).unwrap_or_else(|| "null".into());
             FakeDevice::out(0, format!("{v}\n"), "")
@@ -104,7 +133,10 @@ pub(super) fn run(dev: &FakeDevice, cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> 
             FakeDevice::out(0, "", "")
         }
         ["start"] if cmd.is_root() => {
-            dev.state.lock().unwrap().sys.framework_running = true;
+            let mut st = dev.state.lock().unwrap();
+            st.sys.framework_running = true;
+            st.sys.settings_down = std::mem::take(&mut st.sys.settings_late);
+            drop(st);
             FakeDevice::out(0, "", "")
         }
         ["getprop", "sys.boot_completed"] => {
