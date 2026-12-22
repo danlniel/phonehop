@@ -61,7 +61,9 @@ probe() {
   local nonce="n$RANDOM$RANDOM" i out=""
   for i in $(seq 0 44); do
     if [ $((i % 15)) = 0 ]; then
-      sh_phone "am start -W -n $PKG/.Probe --es nonce $nonce${1:+ --es mode $1}" >/dev/null || true
+      # No -W: it waits for the launch to finish, and an activity that ends in onCreate
+      # without drawing may never report that (the report file is what this waits for).
+      sh_phone "am start -n $PKG/.Probe --es nonce $nonce${1:+ --es mode $1}" >/dev/null || true
     fi
     out=$(sh_phone "run-as $PKG cat files/probe.txt 2>/dev/null" || true)
     if grep -qx "nonce=$nonce" <<<"$out"; then
@@ -153,9 +155,14 @@ grep -q "already has version" "$OUT/again.txt" || { cat "$OUT/again.txt"; fail "
 echo "apps non-root OK"
 
 # Root: app data in all four places, device ID, Wi-Fi (Android 11+). Secrets need a password.
+echo "root round trip: restarting adbd as root"
 "$ADB" -s "$S" root >/dev/null
-sleep 3
-"$ADB" -s "$S" wait-for-device
+for i in $(seq 0 60); do   # not wait-for-device: it has no time limit
+  [ "$(sh_phone "id -u" 2>/dev/null)" = 0 ] && break
+  [ "$i" = 60 ] && fail "adbd did not come back as root within 60 s"
+  sleep 1
+done
+echo "root round trip: starting the test app"
 CE=/data/data/$PKG
 DE=/data/user_de/0/$PKG
 EXT=/data/media/0/Android/data/$PKG
@@ -173,6 +180,7 @@ done
 OLD_ID=0123456789abcdef
 [ "$OWN_ID" != "$OLD_ID" ] || OLD_ID=fedcba9876543210
 still_granted "adb root and starting the app"
+echo "root round trip: giving the app a device ID of its own"
 set_device_id "$OLD_ID"
 still_granted "restarting the framework"
 [ "$(field android_id "$(probe)")" = "$OLD_ID" ] || fail "the test app does not see the device ID written into $SSAID_FILE"
