@@ -1,13 +1,13 @@
 use std::process::Command;
 
-/// Each test has its own state folder: they all use the same fake phone, and phonehop runs
-/// one job per phone at a time.
+thread_local! {
+    /// Each test runs in its own thread and has its own state folder, removed at its end:
+    /// they all use the same fake phone, and phonehop runs one job per phone at a time.
+    static STATE: tempfile::TempDir = tempfile::tempdir().unwrap();
+}
+
 fn state_dir() -> std::path::PathBuf {
-    let test = std::thread::current()
-        .name()
-        .unwrap_or("main")
-        .replace("::", "-");
-    std::env::temp_dir().join("phonehop-test-state").join(test)
+    STATE.with(|d| d.path().to_path_buf())
 }
 
 fn bin() -> Command {
