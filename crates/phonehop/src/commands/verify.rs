@@ -33,7 +33,7 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
         }
         for p in &r.unchecked {
             println!(
-                "  not checked: {p} (an older backup without a checksum for it; give the password to check it)"
+                "  not checked: {p} (there is no checksum for it, as in older backups; give the password to check it)"
             );
         }
         for i in &r.not_done {

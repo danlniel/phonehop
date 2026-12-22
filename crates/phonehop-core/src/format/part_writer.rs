@@ -9,7 +9,7 @@ use crate::checksum::HashWriter;
 use crate::format::SeriesKind;
 use crate::format::tar_entry::{EntryKind, EntryMeta, append_entry};
 use crate::model::category::CategoryId;
-use crate::{Error, Result};
+use crate::{Error, Result, private};
 
 pub const DEFAULT_SPLIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -154,7 +154,7 @@ impl PartSeriesWriter {
         let rel = format!("{stem}.{:04}.tar.zst{suffix}", self.next_index);
         let fin = self.spec.root.join(&rel);
         if let Some(parent) = fin.parent() {
-            fs::create_dir_all(parent)?;
+            private::create_dir_all(parent)?;
         }
         let hw = HashWriter::new(BufWriter::new(AtomicFile::create(&fin)?));
         let sealed = match &self.spec.password {

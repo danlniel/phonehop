@@ -85,7 +85,10 @@ impl BackupDir {
             w.write_all(&json)?;
             Ok(w)
         })?;
-        fs::write(root.join("README.txt"), README_TXT)?;
+        atomic_file::write(&root.join("README.txt"), |mut w| {
+            w.write_all(README_TXT.as_bytes())?;
+            Ok(w)
+        })?;
         Ok(BackupDir {
             root,
             header,
@@ -181,9 +184,13 @@ impl BackupDir {
     /// manifest and of the report, and the report. The report gets its name last: a backup
     /// without one was interrupted.
     pub fn finish(&self, manifest: &Manifest, report: &Report) -> Result<()> {
+        // Both are ready before one gets its name: with a password that takes a moment, and a
+        // stop in it would leave a manifest without a checksum.
         let (manifest_file, manifest_sha) = self.prepare_json("manifest.json", manifest)?;
+        let report = self.prepare_json("report.json", report);
+        // Also without a report: the manifest is all a restore needs.
         atomic_file::commit(manifest_file)?;
-        let (report_file, report_sha) = self.prepare_json("report.json", report)?;
+        let (report_file, report_sha) = report?;
         let parts = manifest.parts.iter();
         let mut listed: Vec<(String, String)> =
             parts.map(|p| (p.sha256.clone(), p.path.clone())).collect();
@@ -198,7 +205,8 @@ impl BackupDir {
         atomic_file::commit(self.prepare_json(name, v)?.0)
     }
 
-    /// Writes a JSON file that only needs its name (`atomic_file::commit`), and its SHA-256.
+    /// Writes a JSON file, whole and on the disk, that only needs its name
+    /// (`atomic_file::commit`). Also gives its SHA-256.
     fn prepare_json<T: Serialize>(
         &self,
         name: &str,
@@ -214,7 +222,9 @@ impl BackupDir {
         } else {
             out.write_all(&bytes)?;
         }
-        let (file, sha256, _) = out.finish();
+        let (mut file, sha256, _) = out.finish();
+        file.flush()?;
+        file.get_mut().sync()?;
         Ok((file, sha256))
     }
 
@@ -288,6 +298,7 @@ impl BackupDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::atomic_file::small_disk::SmallDisk;
     use crate::test_support::device_info;
 
     pub(crate) fn info() -> DeviceInfo {
@@ -312,6 +323,62 @@ mod tests {
         );
     }
 
+    fn manifest_and_report() -> (Manifest, Report) {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/backup-v0.1.0/plain");
+        let old = BackupDir::open(&dir, None).unwrap();
+        (old.manifest().unwrap(), old.report().unwrap())
+    }
+
+    /// A backup without a report was interrupted, so the report must wait for the list.
+    #[test]
+    fn without_a_checksum_list_there_is_no_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = BackupDir::create(tmp.path(), &info(), 1, None).unwrap();
+        std::fs::create_dir(d.root().join("checksums.sha256")).unwrap();
+        let (manifest, report) = manifest_and_report();
+        assert!(d.finish(&manifest, &report).is_err());
+        assert!(!d.has_json("report.json"));
+        assert_eq!(d.manifest().unwrap(), manifest);
+    }
+
+    /// Until the manifest has a checksum, a stop looks like damage.
+    #[test]
+    #[cfg(unix)] // on Windows, looking at a file can get in the way of its new name
+    fn the_report_is_ready_before_the_manifest_gets_its_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = BackupDir::create(tmp.path(), &info(), 1, Some(Password::new("pw"))).unwrap();
+        let d = d.with_work_factor(15);
+        let (manifest, report) = manifest_and_report();
+        let named = d.sealed("report.json");
+        let size = |path: &Path| fs::metadata(path).map_or(0, |m| m.len());
+        std::thread::scope(|s| {
+            let ready = s.spawn(|| {
+                let start = std::time::Instant::now();
+                while !d.has_json("manifest.json") {
+                    assert!(start.elapsed().as_secs() < 60, "no manifest");
+                    std::thread::yield_now();
+                }
+                size(&atomic_file::partial_path(&named)).max(size(&named))
+            });
+            d.finish(&manifest, &report).unwrap();
+            assert_eq!(ready.join().unwrap(), size(&named));
+        });
+    }
+
+    /// A restore needs the manifest only, so a report that does not fit must not cost it.
+    #[test]
+    fn a_report_that_does_not_fit_does_not_cost_the_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = BackupDir::create(tmp.path(), &info(), 1, None).unwrap();
+        let (manifest, mut report) = manifest_and_report();
+        report.items[0].warnings = vec!["a file the phone could not read".into(); 2000];
+        let _disk = SmallDisk::new(tmp.path(), 20_000);
+        let err = d.finish(&manifest, &report).unwrap_err();
+        assert!(err.ends_job(), "{err}");
+        assert!(!d.has_json("report.json"));
+        assert_eq!(d.manifest().unwrap(), manifest);
+    }
+
     /// Moved out of its folder, a file is still for its owner only.
     #[cfg(unix)]
     #[test]
@@ -320,7 +387,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let d = BackupDir::create(tmp.path(), &info(), 1, None).unwrap();
         d.write_json("manifest.json", &1).unwrap();
-        for name in ["header.json", "manifest.json"] {
+        for name in ["header.json", "README.txt", "manifest.json"] {
             let meta = std::fs::metadata(d.root().join(name)).unwrap();
             assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{name}");
         }

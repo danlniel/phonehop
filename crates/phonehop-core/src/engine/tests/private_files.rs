@@ -24,14 +24,16 @@ fn open_to_others(path: &Path) -> Vec<String> {
 fn only_the_owner_can_open_a_backup_and_the_state_folder() {
     let tmp = tempfile::tempdir().unwrap();
     let dev = source_phone();
+    // The folder the user picked is the user's: whoever can open it still can.
     let dest = tmp.path().join("backups");
+    std::fs::create_dir(&dest).unwrap();
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut j = job(&dev, &dest);
     j.journal = crate::journal::Journal::new(tmp.path().join("new/state"));
     let (dir, _) = run_backup(j, &mut |_: &Event| {}).unwrap();
     assert_eq!(open_to_others(&dir), Vec::<String>::new());
     let state = tmp.path().join("new/state");
     assert_eq!(open_to_others(&state), Vec::<String>::new());
-    // The folder the user picked is the user's.
     assert_ne!(open_to_others(&dest), Vec::<String>::new());
 }
 
