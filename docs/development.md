@@ -100,6 +100,10 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 | `cut_next_answer_to("pm list", 100, 0)` | Only 100 bytes of the answer to this command arrive |
 | `fail_next("du ", 1, "…")` | The next command that starts like this fails |
 | `lose_next_install_commit()` | The cable is out while an app installs |
+| `tar_cannot_open("/storage/…/a.jpg")` | `tar -c` may not read this file, and answers as its Android version does |
+| `empty_after_restore("/storage/…/a.jpg")` | The next restore of this file leaves it empty, with the right date, and nobody says so |
+| `empty_at_gallery_refresh("/storage/…/a.jpg")` | The same, but only when the gallery is refreshed |
+| `list_old_size("/storage/…/a.jpg", 0)` | Listings show a size that the file no longer has |
 | `tar_miscounts_from(1024)` | 1 KiB stands for the 2 GiB that `tar` on Android 9 and 10 gets wrong, so the test needs no such file |
 
 The calls for streams queue up: call one twice to break the retry too.
@@ -158,7 +162,9 @@ Where phonehop has a known bug, `apps.sh` leaves that part out and prints `KNOWN
 - Android 10: obb files are missing from the backup. The script fails when they come back, so this skip cannot be forgotten.
 - Android 11: Wi-Fi networks are not restored.
 
-`run.sh` also sends a file of more than 2 GiB. Some emulators on GitHub lose their connection during that, for phonehop and for plain `adb`. The script then prints the logs of both sides and tries again. It skips the file, with `NOT CHECKED` and a warning on the run, only when plain `adb` lost it more often than not. If plain `adb` gets the file and phonehop does not, the script fails.
+`run.sh` compares size, date and SHA-256 of each file before the backup and after the restore. If they differ, or the restore fails, it prints what `ls` says and how many bytes can be read, in the shared storage and in `/data/media/0` below it, twice with 5 seconds between.
+
+It also sends a file of more than 2 GiB, on Android 9 and 10 too, whose `tar` cannot unpack one: phonehop writes such a file with a command of its own. Some emulators on GitHub lose their connection during that, for phonehop and for plain `adb`. The script then prints the logs of both sides and tries again. It skips the file, with `NOT CHECKED` and a warning on the run, only when plain `adb` lost it more often than not. If plain `adb` gets the file and phonehop does not, the script fails.
 
 **Android 15 is not in CI for that reason.** On GitHub we read files with plain `adb`, without phonehop, in December 2026. This many reads broke off:
 
