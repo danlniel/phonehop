@@ -2,6 +2,7 @@
 
 use super::tree::{Last, NOT_FOUND, Node};
 use super::{FakeDevice, packages};
+use crate::category::app_data::READ_LINKS_SCRIPT;
 use crate::category::phone_tar::READ_SIZES_SCRIPT;
 use crate::device::{CmdOutput, STORAGE_ROOT};
 
@@ -23,7 +24,7 @@ impl FakeDevice {
             path,
             Node::Link {
                 target: target.into(),
-                mtime: 0,
+                mtime: 1_500_000_000,
             },
         );
     }
@@ -216,6 +217,37 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
                 }
             }
             FakeDevice::out(0, s, "")
+        }
+        [
+            "find",
+            dir,
+            "-type",
+            "l",
+            "-size",
+            "+99c",
+            "-exec",
+            "sh",
+            "-c",
+            script,
+            "sh",
+            "{}",
+            "+",
+        ] if *script == READ_LINKS_SCRIPT => {
+            let st = dev.state.lock().unwrap();
+            let real = match st.fs.look(dir) {
+                Ok((real, _)) => real,
+                Err(why) => return Some(missing("find", dir, why)),
+            };
+            let mut links = String::new();
+            for (path, node) in st.fs.under(&real) {
+                if let Node::Link { target, mtime } = node {
+                    if target.len() > 99 {
+                        let below = &path[real.len()..];
+                        links.push_str(&format!("{mtime}\0{dir}{below}\0{target}\0"));
+                    }
+                }
+            }
+            FakeDevice::out(0, links, "")
         }
         ["find", dir, "-type", "d"] => {
             let st = dev.state.lock().unwrap();

@@ -9,9 +9,11 @@ use crate::device::{Device, STORAGE_ROOT};
 use crate::{Error, Result};
 
 mod backup;
+mod long_links;
 mod restore;
 
 pub use backup::backup;
+pub use long_links::READ_LINKS_SCRIPT;
 pub use restore::restore;
 
 /// Never backed up, never replaced: caches, and the link to the app's native code.

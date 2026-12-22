@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::device::cmd::Cmd;
+use crate::device::cmd::{CONFIRMATION, Cmd};
 use crate::device::{CmdOutput, Device, STORAGE_ROOT, SinkStream, SourceStream};
 use crate::model::phone::{DeviceInfo, RootMode};
 use crate::{Error, Result};
@@ -158,7 +158,7 @@ impl Device for FakeDevice {
         if a.starts_with(&["pm", "install-commit"]) {
             self.commit_wait()?;
         }
-        let out = match a.as_slice() {
+        let mut out = match a.as_slice() {
             ["getprop"] => Self::out(0, self.getprop(), ""),
             ["id"] if self.adb_is_root() => Self::out(0, "uid=0(root) gid=0(root)\n", ""),
             ["id"] => Self::out(0, "uid=2000(shell) gid=2000(shell)\n", ""),
@@ -181,6 +181,10 @@ impl Device for FakeDevice {
                 None => Self::out(127, "", "fake: unknown command"),
             },
         };
+        if cmd.wants_confirmation() && out.code == 0 {
+            out.stdout
+                .extend_from_slice(format!("{CONFIRMATION}\n").as_bytes());
+        }
         Ok(self.cut_answer(&line, out))
     }
 

@@ -3,10 +3,10 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::Result;
+use crate::category::phone_tar::{MAX_PATTERN_BYTES, pattern_bytes, tar_pattern};
 use crate::category::shared_storage::TopFolder;
 use crate::device::cmd::Cmd;
 use crate::device::parse::parse_stat_listing;
-use crate::device::quote::sh_quote;
 use crate::device::{Device, STORAGE_ROOT};
 
 /// `*` matches any run of characters (including `/`), `?` matches one character.
@@ -84,24 +84,6 @@ fn excludes_all_inside(dir: &str, user: &[String]) -> bool {
     let inside = format!("{dir}/");
     user.iter()
         .any(|g| g.ends_with('*') && glob_match(g, &inside))
-}
-
-/// The tar pattern for exactly this path. None for names whose escaping no phone was
-/// checked with; Android's shared storage allows none of them, apart from the line break.
-pub(super) fn tar_pattern(rel: &str) -> Option<String> {
-    if rel.contains(['*', '?', '\\', '\n', char::REPLACEMENT_CHARACTER]) {
-        return None;
-    }
-    Some(format!("./{}", rel.replace('[', "\\[").replace(']', "\\]")))
-}
-
-/// Room for `--exclude` patterns in one phone command. It is also an argument of adb on the
-/// computer, and Windows takes 32,767 characters for a whole command line.
-pub(super) const MAX_PATTERN_BYTES: usize = 24_000;
-
-/// What this pattern takes in a phone command.
-pub(super) fn pattern_bytes(pattern: &str) -> usize {
-    " --exclude ".len() + sh_quote(pattern).len()
 }
 
 /// Works out what the exclude rules leave of `top`: its size without the excluded files,

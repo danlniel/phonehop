@@ -1,6 +1,7 @@
 //! Copies an app's data folders into the backup.
 
 use crate::Result;
+use crate::category::app_data::long_links::LongLinks;
 use crate::category::app_data::{DataFolder, DataStats, force_stop, need_root};
 use crate::category::phone_tar;
 use crate::device::Device;
@@ -36,8 +37,11 @@ pub fn backup(
         if names.is_empty() {
             continue;
         }
+        let long_links = LongLinks::find(dev, loc, &folder)?;
+        let excluded = long_links.patterns.iter();
         let cmd = Cmd::new("tar")
             .args(["-c", "-f", "-", "-C", folder.as_str()])
+            .args(excluded.flat_map(|p| ["--exclude", p.as_str()]))
             .args(names)
             .root();
         let own = loc.targets_of_links(pkg);
@@ -67,6 +71,7 @@ pub fn backup(
             }))
         });
         let out = copied.end?;
+        long_links.store(writer, loc, &own, &mut stats.warnings)?;
         if out.code != 0 {
             stats.warnings.push(format!(
                 "some {} files could not be read (tar exit {}): {}",
@@ -82,9 +87,11 @@ pub fn backup(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Error;
     use crate::category::app_data::tests::{
         P, backed_up, backup_of, names, rooted, seed, seeded, writer,
     };
+    use crate::format::part_reader::open_part;
 
     #[test]
     fn backs_up_four_locations_without_caches_or_lib() {
@@ -133,24 +140,108 @@ mod tests {
         );
     }
 
-    /// The files after the link would be missing.
+    /// tar on Android 9 and 10 stops at a link to a name of 100 bytes or more.
     #[test]
-    fn a_link_too_long_for_android_10_is_an_error_that_says_so() {
-        for (sdk, length) in [(28, 100), (29, 100), (29, 99), (30, 100), (34, 300)] {
+    fn long_links_are_backed_up_from_every_android_version() {
+        let app = format!("/data/data/{P}");
+        let long = "t".repeat(300);
+        let links = [
+            ("files/link", long.clone()),
+            ("files/a [1] link", format!("../{long}")),
+            ("files/99", "t".repeat(99)),
+            ("files/100", "t".repeat(100)),
+            ("files/own", format!("{app}/{long}")),
+            ("files/outside", format!("/data/app/{long}")),
+            ("files/up", format!("../../{long}")),
+            ("top", long.clone()),
+            ("cache/link", long.clone()),
+        ];
+        let stored = |sdk: u32| {
             let dev = rooted(sdk);
             seed(&dev);
-            let target = "t".repeat(length);
-            dev.put_link(&format!("/data/data/{P}/files/link"), &target);
+            for (path, target) in &links {
+                dev.put_link(&format!("{app}/{path}"), target);
+            }
+            dev.put_link(&format!("/data/user_de/0/{P}/files/link"), &long);
+            dev.put_file(&format!("{app}/files/z.txt"), b"after the links", 1);
+            let tmp = tempfile::tempdir().unwrap();
+            let (stats, parts) = backup_of(&dev, tmp.path());
+            let mut entries = Vec::new();
+            for part in &parts {
+                let mut archive = open_part(tmp.path(), part, None).unwrap();
+                for e in archive.entries().unwrap() {
+                    let e = e.unwrap();
+                    let path = e.path().unwrap().to_string_lossy().to_string();
+                    let target = e
+                        .link_name()
+                        .unwrap()
+                        .map(|t| t.to_string_lossy().to_string());
+                    let h = e.header();
+                    entries.push((path, target, h.mtime().unwrap(), h.mode().unwrap()));
+                }
+            }
+            entries.sort();
+            let mut warnings = stats.warnings;
+            warnings.sort();
+            (entries, warnings, stats.files)
+        };
+        let right = stored(30);
+        let has = |path: &str| right.0.iter().any(|(p, ..)| p == path);
+        for path in ["ce/files/link", "ce/files/own", "ce/top", "de/files/link"] {
+            assert!(has(path), "{path}");
+        }
+        assert!(has("ce/files/z.txt") && !has("ce/cache/link") && !has("ce/files/up"));
+        assert_eq!(right.1.len(), 2, "{:?}", right.1);
+        for sdk in [28, 29] {
+            assert_eq!(stored(sdk), right, "{sdk}");
+        }
+    }
+
+    /// Nothing else may be left out with it, so the app fails, and says why.
+    #[test]
+    fn a_long_link_that_tar_cannot_leave_out_is_an_error_that_says_so() {
+        let target = "t".repeat(100);
+        let too_many = (0..400).map(|i| format!("{i}{}", "n".repeat(80)));
+        for links in [vec!["li*nk".to_string()], too_many.collect()] {
+            let dev = rooted(29);
+            seed(&dev);
+            for link in links {
+                dev.put_link(&format!("/data/data/{P}/files/{link}"), &target);
+            }
             let tmp = tempfile::tempdir().unwrap();
             let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
-            let result = backup(&dev, P, &mut w, &mut |_| {});
-            if sdk >= 30 || length < 100 {
-                assert!(result.unwrap().warnings.is_empty(), "{sdk} {length}");
-                continue;
-            }
-            let error = result.unwrap_err().to_string();
+            let error = backup(&dev, P, &mut w, &mut |_| {}).unwrap_err();
+            let error = error.to_string();
             assert!(error.contains("cannot store a link"), "{error}");
             assert!(error.contains(&target), "{error}");
+        }
+    }
+
+    /// adb before 35.0.1 ends with 0 when it loses the phone.
+    #[test]
+    fn a_phone_that_is_lost_while_it_lists_long_links_is_an_error() {
+        for bytes in [0, 1, 40, 200] {
+            let dev = rooted(29);
+            seed(&dev);
+            dev.put_link(&format!("/data/data/{P}/files/link"), &"t".repeat(300));
+            dev.cut_next_answer_to("find", bytes, 0);
+            let tmp = tempfile::tempdir().unwrap();
+            let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
+            let r = backup(&dev, P, &mut w, &mut |_| {});
+            assert!(matches!(r, Err(Error::DeviceGone(_))), "{bytes}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn long_links_cost_newer_phones_no_command() {
+        for (sdk, finds) in [(28, 2), (29, 2), (30, 0), (34, 0)] {
+            let dev = rooted(sdk);
+            seed(&dev);
+            let tmp = tempfile::tempdir().unwrap();
+            backup_of(&dev, tmp.path());
+            let log = dev.log();
+            let sent = log.iter().filter(|c| c.starts_with("find ")).count();
+            assert_eq!(sent, finds, "{sdk}: {log:?}");
         }
     }
 

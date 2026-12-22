@@ -10,10 +10,12 @@ use crate::format::tar_entry::EntryKind;
 
 mod check;
 mod copy;
+mod pattern;
 mod send;
 
 pub use check::{BrokenFile, READ_SIZES_SCRIPT, SizeCheck, check_sizes, name_broken};
 pub use copy::{Copied, copy, unopened};
+pub use pattern::{MAX_PATTERN_BYTES, pattern_bytes, tar_pattern};
 pub use send::{MAKE_FOLDER_SCRIPT, MAKE_LINK_SCRIPT, Sender, Target, WRITE_ONE_SCRIPT};
 
 /// Bytes that are no text are shown as `\xe4`.
@@ -42,6 +44,29 @@ pub fn changed_name(path: &[u8], folder: &str, rel: &str) -> Option<String> {
     ))
 }
 
+/// The same as `entry_kind` for a link to `target`.
+pub fn link_kind(
+    rel: &str,
+    target: &[u8],
+    own_folders: &[String],
+    warnings: &mut Vec<String>,
+) -> Option<EntryKind> {
+    let shown = String::from_utf8_lossy(target).to_string();
+    if check_link_target(rel, &shown, own_folders).is_err() {
+        warnings.push(format!(
+            "skipped link that may point outside its folder: {rel} -> {shown}"
+        ));
+        return None;
+    }
+    if std::str::from_utf8(target).is_err() {
+        warnings.push(format!(
+            "{rel} points to {}, which is not valid text, so a restore will let it point to {shown}",
+            escaped(target)
+        ));
+    }
+    Some(EntryKind::Symlink { target: shown })
+}
+
 /// What an entry from the phone is stored as. None, with a warning, for what no backup holds:
 /// links out of their folder and the app's `own_folders`, and special files.
 pub fn entry_kind<R: Read>(
@@ -56,22 +81,8 @@ pub fn entry_kind<R: Read>(
             Some(EntryKind::File { size: e.size() })
         }
         tar::EntryType::Symlink => {
-            let bytes = e.link_name_bytes().unwrap_or_default();
-            let target = String::from_utf8_lossy(&bytes).to_string();
-            if check_link_target(rel, &target, own_folders).is_err() {
-                warnings.push(format!(
-                    "skipped link that may point outside its folder: {rel} -> {target}"
-                ));
-                None
-            } else {
-                if std::str::from_utf8(&bytes).is_err() {
-                    warnings.push(format!(
-                        "{rel} points to {}, which is not valid text, so a restore will let it point to {target}",
-                        escaped(&bytes)
-                    ));
-                }
-                Some(EntryKind::Symlink { target })
-            }
+            let target = e.link_name_bytes().unwrap_or_default();
+            link_kind(rel, &target, own_folders, warnings)
         }
         other => {
             warnings.push(format!("skipped special file {rel} ({other:?})"));

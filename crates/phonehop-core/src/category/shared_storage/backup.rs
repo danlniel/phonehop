@@ -1,10 +1,8 @@
 //! Copies the folders of shared storage into the backup.
 
-use crate::category::phone_tar::{self, Copied};
+use crate::category::phone_tar::{self, Copied, MAX_PATTERN_BYTES, pattern_bytes, tar_pattern};
 use crate::category::shared_storage::TopFolder;
-use crate::category::shared_storage::exclude::{
-    MAX_PATTERN_BYTES, PhoneSkips, is_excluded, pattern_bytes, tar_pattern,
-};
+use crate::category::shared_storage::exclude::{PhoneSkips, is_excluded};
 use crate::device::cmd::Cmd;
 use crate::device::{CmdOutput, Device, STORAGE_ROOT};
 use crate::format::part_writer::PartSeriesWriter;
