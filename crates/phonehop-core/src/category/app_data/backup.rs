@@ -40,13 +40,14 @@ pub fn backup(
             .args(["-c", "-f", "-", "-C", folder.as_str()])
             .args(names)
             .root();
+        let own = loc.targets_of_links(pkg);
         let copied = phone_tar::copy(dev, &cmd, writer, progress, |entry| {
             let raw = entry.path()?.to_string_lossy().to_string();
             let Ok(rel) = safe_rel_path(&raw) else {
                 stats.warnings.push(format!("skipped unsafe path {raw}"));
                 return Ok(None);
             };
-            let Some(kind) = phone_tar::entry_kind(entry, &rel, &mut stats.warnings)? else {
+            let Some(kind) = phone_tar::entry_kind(entry, &rel, &own, &mut stats.warnings)? else {
                 return Ok(None);
             };
             if let Some(size) = kind.file_size() {

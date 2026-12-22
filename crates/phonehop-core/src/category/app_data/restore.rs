@@ -163,16 +163,16 @@ fn send_entries<'a>(
                 stats.warnings.push(format!("skipped {full}: {why}"));
                 continue;
             }
-            let Some(kind) = phone_tar::entry_kind(&e, rel, &mut stats.warnings)? else {
+            let own = loc.targets_of_links(pkg);
+            let Some(kind) = phone_tar::entry_kind(&e, rel, &own, &mut stats.warnings)? else {
                 continue;
             };
-            if matches!(kind, EntryKind::Symlink { .. }) {
-                if matches!(loc, DataFolder::Ext | DataFolder::Obb) {
-                    stats
-                        .warnings
-                        .push(format!("skipped {full}: shared storage holds no links"));
-                    continue;
-                }
+            let in_shared_storage = matches!(loc, DataFolder::Ext | DataFolder::Obb);
+            if in_shared_storage && matches!(kind, EntryKind::Symlink { .. }) {
+                stats
+                    .warnings
+                    .push(format!("skipped {full}: shared storage holds no links"));
+                continue;
             }
             let size = kind.file_size();
             let meta = EntryMeta {
@@ -503,7 +503,7 @@ mod tests {
         assert_eq!((st.files, st.warnings.len()), (1, 3), "{:?}", st.warnings);
     }
 
-    /// Each link alone stays inside, but `up/l/..` is the folder above the app's on a phone.
+    /// `up/l/..` looks like `up`, but on a phone it is the folder above the app's.
     #[test]
     fn a_hand_made_backup_never_writes_through_its_own_links() {
         let tmp = tempfile::tempdir().unwrap();
@@ -515,19 +515,23 @@ mod tests {
                 ("ce/up", EntryKind::Dir, b""),
                 ("ce/up/l", link(".."), b""),
                 ("ce/x", link("up/l/.."), b""),
-                ("ce/x/org.other.app/evil", file.clone(), b"x"),
-                ("ce/x", file.clone(), b"x"),
+                ("ce/up/l/evil", file.clone(), b"x"),
+                ("ce/up/l", file.clone(), b"x"),
                 ("ce/xy", file, b"x"),
             ],
         );
-        let target = rooted(34);
-        target.install_app(FakeApp::new(P, 7));
-        let journal = Journal::new(tmp.path().join(".state"));
-        let st = restored(&target, &journal, tmp.path(), &parts).unwrap();
-        assert!(!target.exists(&format!("/data/data/{P}/x/org.other.app/evil")));
-        assert_eq!(target.file(&format!("/data/data/{P}/x")), None);
-        assert!(target.exists(&format!("/data/data/{P}/xy")));
-        assert_eq!((st.files, st.warnings.len()), (1, 2), "{:?}", st.warnings);
+        for sdk in [28, 34] {
+            let target = rooted(sdk);
+            target.install_app(FakeApp::new(P, 7));
+            let journal = Journal::new(tmp.path().join(".state"));
+            let st = restored(&target, &journal, tmp.path(), &parts).unwrap();
+            let app = format!("/data/data/{P}");
+            assert_eq!(target.link(&format!("{app}/up/l")).as_deref(), Some(".."));
+            assert!(!target.exists(&format!("{app}/x")));
+            assert!(!target.exists(&format!("{app}/evil")));
+            assert!(target.exists(&format!("{app}/xy")));
+            assert_eq!((st.files, st.warnings.len()), (1, 3), "{:?}", st.warnings);
+        }
     }
 
     /// The write fails with a broken pipe first; what adb says afterwards tells that the
@@ -624,6 +628,49 @@ mod tests {
         let first = restored(&target, &journal, tmp.path(), &parts);
         assert!(matches!(first, Err(Error::DeviceGone(_))), "{first:?}");
         restored(&target, &journal, tmp.path(), &parts).unwrap();
+    }
+
+    /// Termux, for example, is full of them.
+    #[test]
+    fn links_to_the_apps_own_folders_come_back() {
+        let links = [
+            (
+                "/data/data/{P}/files/usr/bin/sh",
+                "/data/data/{P}/files/usr/bin/dash",
+            ),
+            ("/data/data/{P}/files/user", "/data/user/0/{P}/files/usr"),
+            ("/data/user_de/0/{P}/files/ce", "/data/data/{P}/files"),
+            ("/data/data/{P}/files/usr/rel", "../usr/bin"),
+        ]
+        .map(|(l, t)| (l.replace("{P}", P), t.replace("{P}", P)));
+        let refused = [
+            ("/data/data/{P}/files/other", "/data/data/com.other/files"),
+            ("/data/data/{P}/files/up", "usr/../../../com.other"),
+        ]
+        .map(|(l, t)| (l.replace("{P}", P), t.to_string()));
+        for sdk in [28, 34] {
+            let src = rooted(sdk);
+            seed(&src);
+            src.put_file(&format!("/data/data/{P}/files/usr/bin/dash"), b"#", 1);
+            for (link, target) in links.iter().chain(&refused) {
+                src.put_link(link, target);
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let (stats, parts) = backup_of(&src, tmp.path());
+            assert_eq!(stats.warnings.len(), 2, "{stats:?}");
+            for (i, (link, _)) in refused.iter().enumerate() {
+                let rel = link.rsplit_once(P).unwrap().1.trim_start_matches('/');
+                assert!(stats.warnings[i].contains(rel), "{stats:?}");
+            }
+            let dst = rooted(sdk);
+            seed(&dst);
+            let journal = Journal::new(tmp.path().join(".state"));
+            let stats = restored(&dst, &journal, tmp.path(), &parts).unwrap();
+            assert_eq!(stats.warnings, Vec::<String>::new());
+            for (link, target) in &links {
+                assert_eq!(dst.link(link).as_ref(), Some(target), "{sdk} {link}");
+            }
+        }
     }
 
     /// Shared storage holds no links, and it folds names in ways we cannot copy exactly.

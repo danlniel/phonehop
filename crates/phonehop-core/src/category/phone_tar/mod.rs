@@ -15,10 +15,11 @@ pub use copy::{Copied, copy};
 pub use send::{Sender, Target, WRITE_ONE_SCRIPT};
 
 /// What an entry from the phone is stored as. None, with a warning, for what no backup holds:
-/// links out of their folder, and special files.
+/// links out of their folder and the app's `own_folders`, and special files.
 pub fn entry_kind<R: Read>(
     e: &tar::Entry<'_, R>,
     rel: &str,
+    own_folders: &[String],
     warnings: &mut Vec<String>,
 ) -> Result<Option<EntryKind>> {
     Ok(match e.header().entry_type() {
@@ -31,8 +32,10 @@ pub fn entry_kind<R: Read>(
                 .link_name()?
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default();
-            if check_link_target(rel, &target).is_err() {
-                warnings.push(format!("skipped link pointing outside: {rel} -> {target}"));
+            if check_link_target(rel, &target, own_folders).is_err() {
+                warnings.push(format!(
+                    "skipped link that may point outside its folder: {rel} -> {target}"
+                ));
                 None
             } else {
                 Some(EntryKind::Symlink { target })

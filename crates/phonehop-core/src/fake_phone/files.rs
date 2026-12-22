@@ -34,6 +34,13 @@ impl FakeDevice {
             _ => None,
         }
     }
+    /// Where the link with exactly this name leads.
+    pub fn link(&self, path: &str) -> Option<String> {
+        match self.state.lock().unwrap().fs.get(path) {
+            Some(Node::Link { target, .. }) => Some(target.clone()),
+            _ => None,
+        }
+    }
     /// Is there something with exactly this name?
     pub fn exists(&self, path: &str) -> bool {
         self.state.lock().unwrap().fs.get(path).is_some()

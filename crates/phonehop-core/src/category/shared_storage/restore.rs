@@ -272,7 +272,7 @@ mod tests {
 
     /// A photo with this name was taken while phonehop waited for the phone.
     #[test]
-    fn a_later_try_keeps_a_file_that_is_new_on_the_phone() {
+    fn a_later_try_replaces_only_what_an_earlier_one_sent() {
         let src = FakeDevice::android(34);
         src.put_file(&format!("{R}/DCIM/a.jpg"), &[1; 3_000], 1);
         src.put_file(&format!("{R}/DCIM/b.jpg"), &[2; 3_000], 1);
@@ -303,6 +303,8 @@ mod tests {
         };
         assert!(matches!(one_try(), Err(Error::DeviceGone(_))));
         dev.wait_until_back(std::time::Duration::ZERO).unwrap();
+        // This one was cut after its last byte: tar had no time to set its date.
+        dev.put_file(&format!("{R}/DCIM/a.jpg"), &[9; 3_000], 77);
         dev.put_file(&format!("{R}/DCIM/b.jpg"), b"new", 9);
         let stats = one_try().unwrap();
         assert_eq!((stats.files, stats.conflicts), (1, 1), "{stats:?}");

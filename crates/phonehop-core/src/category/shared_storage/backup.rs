@@ -128,7 +128,7 @@ fn stream_top(
             }
             return Ok(None);
         }
-        let Some(kind) = phone_tar::entry_kind(entry, &rel, &mut stats.warnings)? else {
+        let Some(kind) = phone_tar::entry_kind(entry, &rel, &[], &mut stats.warnings)? else {
             return Ok(None);
         };
         if let Some(size) = kind.file_size() {

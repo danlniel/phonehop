@@ -59,6 +59,17 @@ impl DataFolder {
         }
     }
 
+    /// The app's own folders, by every name an absolute link to them may use. None for ext
+    /// and obb: shared storage holds no links.
+    fn targets_of_links(self, pkg: &str) -> Vec<String> {
+        match self {
+            DataFolder::Ce | DataFolder::De => ["/data/data", "/data/user/0", "/data/user_de/0"]
+                .map(|folder| format!("{folder}/{pkg}"))
+                .to_vec(),
+            DataFolder::Ext | DataFolder::Obb => Vec::new(),
+        }
+    }
+
     /// The storage view of ext/obb: creating the folder there lets Android set it up.
     pub fn view(self, pkg: &str) -> Option<String> {
         match self {

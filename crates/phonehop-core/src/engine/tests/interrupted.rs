@@ -272,9 +272,15 @@ fn a_retry_sends_only_what_is_missing() {
     let tmp = tempfile::tempdir().unwrap();
     let src = camera_phone(&[("a.mp4", 20_000), ("b.mp4", 20_000), ("c.mp4", 20_000)]);
     let backup = backup_of(&src, tmp.path(), None);
-    for lost_silently in [false, true] {
-        let target = FakeDevice::android(34).with_serial(&format!("S{lost_silently}"));
-        let in_b = 3 * 512 + 20_480 + 512 + 8_000;
+    // The second place is right after the last byte of b.mp4.
+    for (lost_silently, of_b) in [
+        (false, 8_000),
+        (true, 8_000),
+        (false, 20_000),
+        (true, 20_000),
+    ] {
+        let target = FakeDevice::android(34).with_serial(&format!("S{lost_silently}{of_b}"));
+        let in_b = 3 * 512 + 20_480 + 512 + of_b;
         if lost_silently {
             target.lose_next_restore_after(in_b);
         } else {
