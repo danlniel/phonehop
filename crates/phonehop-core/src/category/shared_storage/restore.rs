@@ -231,8 +231,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let parts = backup_of(&phone(), tmp.path(), "DCIM");
         let target = FakeDevice::android(34);
-        target.cut_next_restore_after(600);
-        target.fail_next_restore_exit(1);
+        target.end_next_restore_after(600, 1);
         let err = restore(
             &target,
             tmp.path(),

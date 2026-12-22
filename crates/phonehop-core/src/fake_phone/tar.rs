@@ -6,6 +6,7 @@
 use std::io::{Cursor, Read, Write};
 
 use super::FakeDevice;
+use super::faults::{Cut, End};
 use super::tree::{Last, Node, Tree};
 use crate::device::{CmdOutput, SinkStream, SourceStream};
 use crate::{Error, Result};
@@ -352,6 +353,7 @@ impl Extract<'_> {
 
 fn extract(dev: &FakeDevice, root: &str, input: &[u8]) -> CmdOutput {
     let mut st = dev.state.lock().unwrap();
+    let int_limit = st.faults.tar_int_limit.unwrap_or(INT_LIMIT);
     let root = match st.fs.look(root) {
         Ok((real, Node::Dir { .. })) => real,
         other => {
@@ -362,7 +364,7 @@ fn extract(dev: &FakeDevice, root: &str, input: &[u8]) -> CmdOutput {
     let mut tar = Extract {
         fs: &mut st.fs,
         sdk: dev.info.sdk,
-        int_limit: INT_LIMIT,
+        int_limit,
         root,
         input,
         at: 0,
@@ -378,8 +380,9 @@ fn extract(dev: &FakeDevice, root: &str, input: &[u8]) -> CmdOutput {
 /// `tar -c`.
 pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream> {
     let (a, skips) = take_excludes(a);
-    let st = dev.state.lock().unwrap();
-    let (bytes, code) = match a.as_slice() {
+    let mut st = dev.state.lock().unwrap();
+    let cut = st.faults.backup_cuts.pop_front();
+    let (mut bytes, mut code) = match a.as_slice() {
         _ if !skips.is_empty() && st.faults.no_tar_exclude => (Vec::new(), 1),
         // Real tar reads an operand starting with `-` as options and fails.
         ["tar", "-c", "-f", "-", "-C", _, names @ ..]
@@ -397,9 +400,18 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream>
         }
         _ => (Vec::new(), 127),
     };
+    let mut lost = None;
+    if let Some(cut) = cut {
+        bytes.truncate(cut.after);
+        match cut.end {
+            End::Exit(with) => code = with,
+            End::Gone | End::Unnoticed => lost = Some(dev.info.serial.clone()),
+        }
+    }
     Box::new(FakeSource {
         data: Cursor::new(bytes),
         code,
+        lost,
     })
 }
 
@@ -409,20 +421,14 @@ pub(super) fn write_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SinkStream> 
         ["tar", "-x", "-f", "-", "-C", root] => Some(root.to_string()),
         _ => None,
     };
-    let (cut_at, exit) = {
-        let mut st = dev.state.lock().unwrap();
-        (
-            st.faults.cut_restore_after.pop_front(),
-            st.faults.restore_exit.take(),
-        )
-    };
+    let faults = &mut dev.state.lock().unwrap().faults;
     Box::new(FakeSink {
         dev: dev.clone(),
         root,
         buf: Vec::new(),
-        cut_at,
-        cut: false,
-        exit,
+        cut: faults.restore_cuts.pop_front(),
+        broken: false,
+        exit: faults.restore_exit.take(),
     })
 }
 
@@ -456,6 +462,8 @@ fn take_excludes<'a>(argv: &[&'a str]) -> (Vec<&'a str>, Vec<String>) {
 struct FakeSource {
     data: Cursor<Vec<u8>>,
     code: i32,
+    /// The serial of the phone, if it went away.
+    lost: Option<String>,
 }
 
 impl Read for FakeSource {
@@ -466,6 +474,9 @@ impl Read for FakeSource {
 
 impl SourceStream for FakeSource {
     fn finish(self: Box<Self>) -> Result<CmdOutput> {
+        if let Some(serial) = self.lost {
+            return Err(Error::DeviceGone(serial));
+        }
         Ok(FakeDevice::out(
             self.code,
             "",
@@ -477,26 +488,29 @@ impl SourceStream for FakeSource {
 struct FakeSink {
     dev: FakeDevice,
     root: Option<String>,
+    /// What reached the phone.
     buf: Vec<u8>,
-    cut_at: Option<usize>,
-    cut: bool,
+    cut: Option<Cut>,
+    /// The cut was reached, and the writer was told.
+    broken: bool,
     exit: Option<i32>,
 }
 
 impl Write for FakeSink {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        if let Some(limit) = self.cut_at {
-            let room = limit.saturating_sub(self.buf.len());
-            if room == 0 {
-                self.cut = true;
-                return Err(std::io::ErrorKind::BrokenPipe.into());
-            }
-            let n = room.min(b.len());
-            self.buf.extend_from_slice(&b[..n]);
-            return Ok(n);
+        let room = self
+            .cut
+            .map_or(b.len(), |cut| cut.after.saturating_sub(self.buf.len()));
+        let n = room.min(b.len());
+        self.buf.extend_from_slice(&b[..n]);
+        if self.cut.is_some_and(|cut| cut.end == End::Unnoticed) {
+            return Ok(b.len());
         }
-        self.buf.extend_from_slice(b);
-        Ok(b.len())
+        if n == 0 && !b.is_empty() {
+            self.broken = true;
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        Ok(n)
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
@@ -505,28 +519,25 @@ impl Write for FakeSink {
 
 impl SinkStream for FakeSink {
     fn finish(self: Box<Self>) -> Result<CmdOutput> {
-        if self.cut {
-            let exit = self.exit;
-            if let Some(root) = &self.root {
-                extract(&self.dev, root, &self.buf);
+        let Some(root) = &self.root else {
+            return Ok(FakeDevice::out(127, "", "fake: unknown command"));
+        };
+        let mut out = extract(&self.dev, root, &self.buf);
+        match self.cut.map(|cut| cut.end) {
+            Some(End::Gone) if self.broken => {
+                return Err(Error::DeviceGone(self.dev.info.serial.clone()));
             }
-            // With `fail_next_restore_exit` too, tar itself gave up mid-file: the phone stays.
-            if let Some(code) = exit {
+            Some(End::Exit(code)) if self.broken => {
                 return Ok(FakeDevice::out(code, "", "tar: write error"));
             }
-            return Err(Error::DeviceGone(self.dev.info.serial.clone()));
+            Some(End::Unnoticed) => return Ok(FakeDevice::out(0, "", "")),
+            _ => {}
         }
-        match &self.root {
-            Some(root) => {
-                let mut out = extract(&self.dev, root, &self.buf);
-                if let Some(code) = self.exit {
-                    out.code = code;
-                    out.stderr = "tar: had errors".into();
-                }
-                Ok(out)
-            }
-            None => Ok(FakeDevice::out(127, "", "fake: unknown command")),
+        if let Some(code) = self.exit {
+            out.code = code;
+            out.stderr = "tar: had errors".into();
         }
+        Ok(out)
     }
 }
 

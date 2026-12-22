@@ -112,8 +112,9 @@ impl Device for FakeDevice {
 
     fn run(&self, cmd: &Cmd) -> Result<CmdOutput> {
         self.enter(cmd)?;
-        if let Some((code, stderr)) = self.state.lock().unwrap().faults.fail_next_run.take() {
-            return Ok(Self::out(code, "", &stderr));
+        let line = cmd.render_for(self.info.root);
+        if let Some(out) = self.answer_of_fault(&line) {
+            return Ok(out);
         }
         if cmd.is_root() && self.info.root == RootMode::None {
             return Ok(Self::out(1, "", "su: not found"));
@@ -146,7 +147,7 @@ impl Device for FakeDevice {
                 None => Self::out(127, "", "fake: unknown command"),
             },
         };
-        Ok(out)
+        Ok(self.cut_answer(&line, out))
     }
 
     fn read_stream(&self, cmd: &Cmd) -> Result<Box<dyn SourceStream>> {

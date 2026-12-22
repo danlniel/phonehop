@@ -599,8 +599,7 @@ mod tests {
         let parts = backed_up(tmp.path());
         let target = rooted(34);
         target.install_app(FakeApp::new(P, 7));
-        target.cut_next_restore_after(600);
-        target.fail_next_restore_exit(1);
+        target.end_next_restore_after(600, 1);
         let journal = Journal::new(tmp.path().join(".state"));
         let err = restored(&target, &journal, tmp.path(), &parts)
             .unwrap_err()
