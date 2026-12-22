@@ -37,6 +37,8 @@ struct State {
     stays_gone: bool,
     /// An old toybox: its tar does not know `--exclude`.
     no_tar_exclude: bool,
+    /// Exit code of every `tar -c` that finds its folder.
+    tar_exit: i32,
     sys: system::SysState,
     pkg: apps::PkgState,
 }
@@ -92,6 +94,7 @@ impl FakeDevice {
                 fail_next_run: None,
                 stays_gone: false,
                 no_tar_exclude: false,
+                tar_exit: 0,
                 sys: Default::default(),
                 pkg: Default::default(),
             })),
@@ -158,6 +161,9 @@ impl FakeDevice {
     /// Behaves like a phone whose tar has no `--exclude`.
     pub fn no_tar_exclude(&self) {
         self.state.lock().unwrap().no_tar_exclude = true;
+    }
+    pub fn set_tar_exit(&self, code: i32) {
+        self.state.lock().unwrap().tar_exit = code;
     }
     pub fn set_free_kb(&self, kb: u64) {
         self.state.lock().unwrap().free_kb = kb;
@@ -353,10 +359,10 @@ impl FakeDevice {
             for (path, node) in Self::under(&st.fs, &base) {
                 let rel = format!("{dot}{}", &path[root.len() + 1..]);
                 let rel = rel.as_str();
-                if skips
-                    .iter()
-                    .any(|s| rel == s || rel.starts_with(&format!("{s}/")))
-                {
+                if skips.iter().any(|s| match s.strip_suffix("/*") {
+                    Some(dir) => rel.starts_with(&format!("{dir}/")),
+                    None => rel == s || rel.starts_with(&format!("{s}/")),
+                }) {
                     continue;
                 }
                 let mut h = tar::Header::new_gnu();
@@ -554,6 +560,7 @@ impl Device for FakeDevice {
                 code: 1,
             }));
         }
+        let tar_exit = self.state.lock().unwrap().tar_exit;
         let (bytes, code) = match a.as_slice() {
             // Real tar reads an operand starting with `-` as options and fails.
             ["tar", "-c", "-f", "-", "-C", _, names @ ..]
@@ -563,7 +570,7 @@ impl Device for FakeDevice {
             }
             ["tar", "-c", "-f", "-", "-C", root, names @ ..] if !names.is_empty() => {
                 let (bytes, missing) = self.tar_names(root, names, &skips);
-                (bytes, if missing { 2 } else { 0 })
+                (bytes, if missing { 2 } else { tar_exit })
             }
             _ => (Vec::new(), 127),
         };
@@ -630,6 +637,8 @@ fn take_excludes<'a>(argv: &[&'a str]) -> (Vec<&'a str>, Vec<String>) {
         let mut chars = it.next().expect("--exclude needs a pattern").chars();
         while let Some(c) = chars.next() {
             match c {
+                // A closing `/*` is everything below the folder, dot files too, not the folder.
+                '*' if literal.ends_with('/') && chars.as_str().is_empty() => literal.push(c),
                 '\\' => literal.extend(chars.next()),
                 '*' | '?' | '[' => panic!("a wildcard was sent to the phone's tar: {argv:?}"),
                 c => literal.push(c),

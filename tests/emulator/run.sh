@@ -115,6 +115,11 @@ exclude_round_trip() {
   local D="$R/Download/ph e2e" B
   sh_phone "rm -rf '$D'; mkdir -p '$D/b [xy]' '$D/b x' '$D/b [xy] 2' '$D/it'\\''s'"
   sh_phone "for d in 'b [xy]' 'b x' 'b [xy] 2' 'it'\\''s'; do echo 1 > \"$D/\$d/f.txt\"; done; echo 1 > '$D/no.iso'; echo 1 > '$D/yes.txt'"
+  if sh_phone "tar -c -f - --exclude ./x -C '$D' ./yes.txt" > "$OUT/probe.tar" && tar -tf "$OUT/probe.tar" | grep -q yes.txt; then
+    echo "this phone's tar knows --exclude"
+  else
+    echo "this phone's tar has no --exclude: the computer filters"
+  fi
   "$PH" backup -d "$S" --to "$OUT/exclude" --only files --no-encrypt \
     --exclude 'Download/ph e2e/b [xy]' --exclude "Download/ph e2e/it's" --exclude '*.iso'
   B="$(ls -d "$OUT/exclude"/phonehop_*)"
