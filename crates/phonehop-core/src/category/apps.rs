@@ -570,8 +570,20 @@ fn write_and_commit(
     }
 }
 
+/// Abandons the sessions an attempt cut off by a lost phone left open, and forgets them.
+/// Only this job installs apps on this phone (`Journal::lock_phone_for_job`).
+fn close_earlier_sessions(dev: &dyn Device, journal: &Journal) -> Result<()> {
+    for e in journal.pending(&dev.info().serial)? {
+        if matches!(e.change, Change::InstallSession { .. }) {
+            undo_now(dev, journal, e.id)?;
+        }
+    }
+    Ok(())
+}
+
 /// Installs one app from its APK series in one session (spec §8.6 steps 3–6). The session
-/// is journaled; on any failure it is abandoned, after a lost phone the next run does it.
+/// is journaled; on any failure it is abandoned, after a lost phone the retry or the next
+/// run does it.
 #[allow(clippy::too_many_arguments)]
 pub fn install(
     dev: &dyn Device,
@@ -583,6 +595,7 @@ pub fn install(
     with_installer: bool,
     progress: &mut dyn FnMut(u64),
 ) -> Result<()> {
+    close_earlier_sessions(dev, journal)?;
     for p in parts {
         verify_checksum(root, p)?;
     }
@@ -606,7 +619,7 @@ pub fn install(
     let id = journal.record(&dev.info().serial, Change::InstallSession { session })?;
     let result = write_and_commit(dev, session, root, parts, password, rec, progress);
     if matches!(result, Err(Error::DeviceGone(_))) {
-        return result; // the journal entry stays: the next run abandons the session
+        return result; // the journal entry stays: the retry or the next run abandons it
     }
     if result.is_err() {
         // A failed commit already removed the session (the phone then answers 255): fine.

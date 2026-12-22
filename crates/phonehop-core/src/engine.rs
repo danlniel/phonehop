@@ -2144,6 +2144,62 @@ mod tests {
         j
     }
 
+    /// A backup of chat's APKs in `dir`, and the restore of it to `target`.
+    fn apps_restore<'a>(dir: &Path, target: &'a FakeDevice) -> RestoreJob<'a> {
+        let dev = app_phone();
+        let mut j = job(&dev, dir);
+        j.only = Some(vec![CategoryId::Apps]);
+        let backup = run_backup(j, &mut |_: &Event| {}).unwrap().0;
+        let mut j = restore_job(target, &backup, None);
+        j.only = Some(vec![CategoryId::Apps]);
+        j
+    }
+
+    #[test]
+    fn a_retried_install_leaves_no_session_behind() {
+        for cut_at_commit in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let target = FakeDevice::android(35).with_serial("NEW01");
+            if cut_at_commit {
+                target.disconnect_on("pm install-commit 101", 1);
+            } else {
+                target.disconnect_next_stream(1);
+            }
+            let j = apps_restore(tmp.path(), &target);
+            let journal = j.journal.clone();
+            let mut waited = 0;
+            let report = run_restore(j, &mut |e: &Event| {
+                waited += usize::from(matches!(e, Event::Waiting { .. }));
+            })
+            .unwrap();
+            assert_eq!((report.exit_code(), waited), (0, 1), "{report:?}");
+            assert!(target.app(CHAT).is_some());
+            assert_eq!(target.open_sessions(), 0);
+            assert_eq!(journal.pending("NEW01").unwrap(), vec![]);
+            let notes = crate::journal::recover(&target, &journal).unwrap();
+            assert_eq!(notes, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn a_session_of_a_phone_that_stays_away_is_kept_for_the_next_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = FakeDevice::android(35).with_serial("NEW01");
+        target.disconnect_next_stream(1);
+        target.stay_gone();
+        let j = apps_restore(tmp.path(), &target);
+        let journal = j.journal.clone();
+        let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+        assert_ne!(report.exit_code(), 0);
+        assert_eq!(journal.pending("NEW01").unwrap().len(), 1);
+        target.come_back();
+        assert_eq!(
+            crate::journal::recover(&target, &journal).unwrap(),
+            vec!["An earlier run was interrupted: cancelled an unfinished app install."]
+        );
+        assert_eq!(target.open_sessions(), 0);
+    }
+
     #[test]
     fn a_root_restore_runs_in_the_spec_order() {
         let tmp = tempfile::tempdir().unwrap();
