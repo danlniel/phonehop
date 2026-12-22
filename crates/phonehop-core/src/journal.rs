@@ -341,8 +341,18 @@ pub fn undo(dev: &dyn Device, change: &Change) -> Result<Option<String>> {
             ))
         }
         Change::InstallSession { session } => {
-            // The session may be gone already (committed, or the phone restarted): fine.
-            dev.run(&Cmd::new("pm").args(["install-abandon".to_string(), session.to_string()]))?;
+            let cmd = Cmd::new("pm").args(["install-abandon".to_string(), session.to_string()]);
+            let out = dev.run(&cmd)?;
+            // The session may be gone already (committed, or failed): fine. But a phone that
+            // has just restarted may not have its package service yet, or never answer (-1).
+            let unheard = |text: &str| text.contains("Can't find service");
+            if out.code == -1 || unheard(&out.stderr) || unheard(&out.text()) {
+                return Err(Error::Command {
+                    cmd: cmd.render(),
+                    code: out.code,
+                    stderr: format!("{}{}", out.text(), out.stderr),
+                });
+            }
             Ok(Some("cancelled an unfinished app install".into()))
         }
         Change::FrameworkStopped => {

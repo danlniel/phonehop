@@ -618,7 +618,11 @@ pub const INSTALL_NOTICE_AFTER: Duration = Duration::from_secs(10);
 fn close_earlier_sessions(dev: &dyn Device, journal: &Journal) -> Result<()> {
     for e in journal.pending(&dev.info().serial)? {
         if matches!(e.change, Change::InstallSession { .. }) {
-            undo_now(dev, journal, e.id)?;
+            // On another error the entry stays for the next run; this install does not
+            // depend on it.
+            if let Err(gone @ Error::DeviceGone(_)) = undo_now(dev, journal, e.id) {
+                return Err(gone);
+            }
         }
     }
     Ok(())
@@ -667,9 +671,11 @@ pub fn install(
     }
     if result.is_err() {
         // A failed commit already removed the session (the phone then answers 255): fine.
-        let _ = dev.run(&Cmd::new("pm").args(["install-abandon".to_string(), session.to_string()]));
+        // If the phone does not hear it, the entry stays for the next run.
+        let _ = undo_now(dev, journal, id);
+    } else {
+        journal.clear(id)?;
     }
-    journal.clear(id)?;
     result
 }
 
@@ -1061,6 +1067,64 @@ mod tests {
             &mut |_| {},
         );
         assert!(matches!(r, Err(Error::DeviceGone(_))), "{r:?}");
+        assert_eq!(journal.pending(&target.info().serial).unwrap().len(), 1);
+        crate::journal::recover(&target, &journal).unwrap();
+        assert_eq!(target.open_sessions(), 0);
+    }
+
+    #[test]
+    fn a_session_the_phone_could_not_abandon_stays_in_the_journal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rec, parts) = backed_up(tmp.path());
+        let target = FakeDevice::android(34);
+        let journal = Journal::new(tmp.path().join(".state"));
+        let run = || {
+            install(
+                &target,
+                &journal,
+                tmp.path(),
+                &parts,
+                None,
+                &rec,
+                false,
+                INSTALL_NOTICE_AFTER,
+                &mut |_| {},
+            )
+        };
+        target.disconnect_next_stream(1);
+        assert!(matches!(run(), Err(Error::DeviceGone(_))));
+        // Right after a restart the package service is not up yet.
+        target.fail_next_run(20, "cmd: Can't find service: package");
+        run().unwrap();
+        assert_eq!(journal.pending(&target.info().serial).unwrap().len(), 1);
+        assert_eq!(target.open_sessions(), 1);
+        crate::journal::recover(&target, &journal).unwrap();
+        assert_eq!(target.open_sessions(), 0);
+        assert!(journal.pending(&target.info().serial).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_phone_lost_while_a_failed_install_is_abandoned_keeps_the_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (rec, parts) = backed_up(tmp.path());
+        let target = FakeDevice::android(34);
+        target.stop_next_install_write("Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]");
+        target.disconnect_on("pm install-abandon 101", 1);
+        let journal = Journal::new(tmp.path().join(".state"));
+        let err = install(
+            &target,
+            &journal,
+            tmp.path(),
+            &parts,
+            None,
+            &rec,
+            false,
+            INSTALL_NOTICE_AFTER,
+            &mut |_| {},
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("the phone is full"), "{err}");
         assert_eq!(journal.pending(&target.info().serial).unwrap().len(), 1);
         crate::journal::recover(&target, &journal).unwrap();
         assert_eq!(target.open_sessions(), 0);

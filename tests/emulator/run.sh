@@ -125,6 +125,10 @@ exclude_round_trip() {
   B="$(ls -d "$OUT/exclude"/phonehop_*)"
   zstd -dc "$B"/media/Download.0001.tar.zst | tar -tf - | grep -E 'ph e2e/.*[^/]$' | grep -E '\.(txt|iso)$' | sort > "$OUT/kept.txt"
   printf '%s\n' 'Download/ph e2e/b [xy] 2/f.txt' 'Download/ph e2e/b x/f.txt' 'Download/ph e2e/yes.txt' | sort | diff - "$OUT/kept.txt"
+  # A file the phone's tar was told to skip but sent anyway would be counted twice.
+  grep -q '[^0-9]3 skipped by exclude rules' "$B/report.json" || {
+    echo "FAIL: 3 files should be counted as skipped"; cat "$B/report.json"; exit 1
+  }
   sh_phone "rm -rf '$D'"
   echo "exclude round trip OK"
 }

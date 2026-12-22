@@ -2228,7 +2228,7 @@ mod tests {
         );
         let tmp = tempfile::tempdir().unwrap();
         let target = FakeDevice::android(35).with_serial("NEW01");
-        target.install_commits_take(Duration::from_millis(100));
+        target.install_commits_take(Duration::from_millis(500));
         let mut j = apps_restore(tmp.path(), &target);
         j.install_notice_after = Duration::from_millis(5);
         assert_eq!(waits(j), vec![message.clone()]);
@@ -2236,7 +2236,7 @@ mod tests {
         // The phone is lost while it asks: the retry does not say it again.
         let tmp = tempfile::tempdir().unwrap();
         let target = FakeDevice::android(35).with_serial("NEW01");
-        target.install_commits_take(Duration::from_millis(100));
+        target.install_commits_take(Duration::from_millis(500));
         target.lose_next_install_commit();
         let mut j = apps_restore(tmp.path(), &target);
         j.install_notice_after = Duration::from_millis(5);

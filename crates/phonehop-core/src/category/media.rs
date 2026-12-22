@@ -219,7 +219,7 @@ pub fn plan_excludes(
         }
         let len = " --exclude ".len() + sh_quote(&pattern).len();
         if len > room {
-            break;
+            continue; // a shorter one may still fit
         }
         room -= len;
         skips.patterns.push(pattern);
