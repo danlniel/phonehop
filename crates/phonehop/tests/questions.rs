@@ -162,3 +162,39 @@ fn adb_is_downloaded_after_yes_or_an_empty_line_only() {
         );
     }
 }
+
+/// The one line that `--json` prints when a command cannot start.
+fn error_event(o: &Output) -> String {
+    let lines = events(o);
+    assert_eq!(lines.len(), 1, "{}", text(o));
+    assert_eq!(lines[0]["event"], "error", "{}", text(o));
+    lines[0]["message"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn json_never_asks() {
+    let phone = phone_dir();
+    let dest = tempfile::tempdir().unwrap();
+    let secret = make_backup(&dest.path().join("secret"), Some("pw"), false);
+    let new = dest.path().join("new");
+
+    let out = without_adb(answering(&["y"]).args(["devices", "--json"]));
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(error_event(&out).contains("--download-adb"));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+
+    let answers = ["pw", "pw", "y", "y", "y"];
+    for args in [&["backup", "--to"][..], &["restore"], &["inspect"]] {
+        let path = if args[0] == "backup" { &new } else { &secret };
+        let out = within_time(
+            fake(&mut answering(&answers), phone.path())
+                .arg("--json")
+                .args(args)
+                .arg(path),
+        );
+        assert_eq!(out.status.code(), Some(64), "{args:?}: {}", text(&out));
+        assert!(error_event(&out).contains("--password-file"), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{args:?}");
+    }
+    assert!(!new.exists());
+}

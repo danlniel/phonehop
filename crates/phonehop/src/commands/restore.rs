@@ -10,7 +10,7 @@ use crate::prompt::{self, ask};
 use crate::render::{JsonEvents, TextProgress};
 
 pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
-    let interactive = !cli.json && prompt::can_ask();
+    let interactive = prompt::can_ask(cli);
     if a.overwrite && !a.yes && !interactive {
         return Err(Error::Usage(
             "--overwrite replaces files on the phone; add --yes to do that without a terminal"
@@ -20,7 +20,7 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
     let only = a.only.as_deref().map(parse_categories).transpose()?;
     let apps = a.apps.as_deref().map(parse_packages).transpose()?;
     let encrypted = BackupDir::open(&a.backup, None)?.header().encrypted;
-    let pw = password::for_reading(encrypted, a.password_file.as_deref())?;
+    let pw = password::for_reading(cli, encrypted, a.password_file.as_deref())?;
     let manifest = BackupDir::open(&a.backup, pw.clone())?.manifest()?;
     let phone = open_phone(cli, a.device.as_deref())?;
     let dev = phone.device();

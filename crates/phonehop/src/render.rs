@@ -245,12 +245,17 @@ impl EventSink for JsonEvents {
     }
 }
 
+/// Why the command failed, for `--json`.
+pub fn print_error_event(message: &str) {
+    println!(
+        "{}",
+        serde_json::json!({ "event": "error", "message": message })
+    );
+}
+
 pub fn print_error(json: bool, e: &Error) {
     if json {
-        println!(
-            "{}",
-            serde_json::json!({ "event": "error", "message": e.to_string() })
-        );
+        print_error_event(&e.to_string());
     } else {
         eprintln!("error: {e}");
     }

@@ -7,19 +7,35 @@ mod phones;
 mod prompt;
 mod render;
 
+use std::ffi::OsString;
+
 use clap::Parser;
 
 fn main() {
     std::process::exit(run());
 }
 
+/// `--json` on a command line that could not be parsed.
+fn wants_json(args: impl Iterator<Item = OsString>) -> bool {
+    args.take_while(|a| a != "--").any(|a| a == "--json")
+}
+
 fn run() -> i32 {
     let cli = match cli::Cli::try_parse() {
         Ok(c) => c,
-        Err(e) => {
-            let code = if e.use_stderr() { 64 } else { 0 };
-            let _ = e.print();
-            return code;
+        Err(e) if e.use_stderr() => {
+            if wants_json(std::env::args_os()) {
+                let message = e.to_string();
+                let message = message.strip_prefix("error: ").unwrap_or(&message);
+                render::print_error_event(message.trim_end());
+            } else {
+                let _ = e.print();
+            }
+            return 64;
+        }
+        Err(help_or_version) => {
+            let _ = help_or_version.print();
+            return 0;
         }
     };
     match commands::dispatch(&cli) {

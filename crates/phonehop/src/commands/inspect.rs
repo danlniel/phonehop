@@ -9,7 +9,7 @@ use crate::render::{AppRow, app_table, human_bytes};
 
 pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32> {
     let header = BackupDir::open(backup, None)?.header().clone();
-    let pw = password::for_reading(header.encrypted, password_file)?;
+    let pw = password::for_reading(cli, header.encrypted, password_file)?;
     let dir = BackupDir::open(backup, pw)?;
     let m = dir.manifest()?;
     if cli.json {

@@ -7,11 +7,12 @@ use phonehop_core::Result;
 use phonehop_core::device::adb_program;
 use phonehop_core::format::Password;
 
+use crate::cli::Cli;
 use crate::fake_setup::{fake_answer, has_fake_answers};
 
-/// Somebody can answer.
-pub fn can_ask() -> bool {
-    has_fake_answers() || std::io::stdin().is_terminal()
+/// Somebody can answer. Never with `--json`: a program reads the output then.
+pub fn can_ask(cli: &Cli) -> bool {
+    !cli.json && (has_fake_answers() || std::io::stdin().is_terminal())
 }
 
 /// One typed line; `None` at the end of the input (Ctrl-D).

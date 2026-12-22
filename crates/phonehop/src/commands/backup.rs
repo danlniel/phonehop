@@ -11,7 +11,7 @@ pub fn run(cli: &Cli, a: &BackupArgs) -> Result<i32> {
     let only = a.only.as_deref().map(parse_categories).transpose()?;
     let apps = a.apps.as_deref().map(parse_packages).transpose()?;
     let phone = open_phone(cli, a.device.as_deref())?;
-    let pw = password::for_backup(a.no_encrypt, a.password_file.as_deref())?;
+    let pw = password::for_backup(cli, a.no_encrypt, a.password_file.as_deref())?;
     let mut job = BackupJob::new(phone.device(), a.to.clone());
     job.only = only;
     job.excludes = a.exclude.clone();

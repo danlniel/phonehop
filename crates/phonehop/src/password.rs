@@ -5,6 +5,7 @@ use std::path::Path;
 use phonehop_core::format::Password;
 use phonehop_core::{Error, Result};
 
+use crate::cli::Cli;
 use crate::prompt::{self, NewPassword};
 
 pub fn read_file(path: &Path) -> Result<Password> {
@@ -31,15 +32,15 @@ pub fn from_file_or_env(file: Option<&Path>) -> Result<Option<Password>> {
     }
 }
 
-/// For reading an existing backup: file, env, then prompt in a terminal.
-pub fn for_reading(encrypted: bool, file: Option<&Path>) -> Result<Option<Password>> {
+/// For reading an existing backup: file, env, then a question if somebody can answer.
+pub fn for_reading(cli: &Cli, encrypted: bool, file: Option<&Path>) -> Result<Option<Password>> {
     if !encrypted {
         return Ok(None);
     }
     if let Some(p) = from_file_or_env(file)? {
         return Ok(Some(p));
     }
-    if prompt::can_ask() {
+    if prompt::can_ask(cli) {
         if let Some(p) = prompt::backup_password()? {
             return Ok(Some(p));
         }
@@ -86,9 +87,9 @@ fn no_password() -> Error {
     )
 }
 
-pub fn for_backup(no_encrypt: bool, file: Option<&Path>) -> Result<Option<Password>> {
+pub fn for_backup(cli: &Cli, no_encrypt: bool, file: Option<&Path>) -> Result<Option<Password>> {
     let env = std::env::var("PHONEHOP_PASSWORD").ok();
-    match decide_backup(no_encrypt, file, env, prompt::can_ask())? {
+    match decide_backup(no_encrypt, file, env, prompt::can_ask(cli))? {
         BackupPassword::Plain => Ok(None),
         BackupPassword::Use(p) => Ok(Some(p)),
         BackupPassword::Prompt => match prompt::new_password()? {
