@@ -36,6 +36,11 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
                 println!("  not backed up: {}: {error}", i.item);
             }
         }
+        for i in &r.with_warnings {
+            for w in &i.warnings {
+                println!("  warning: {}: {w}", i.item);
+            }
+        }
         if let Some(why) = &r.stopped {
             println!("  Stopped early: {why}");
         }
@@ -62,7 +67,11 @@ fn gaps(r: &VerifyReport) -> String {
 
 fn verdict(r: &VerifyReport) -> String {
     if r.ok() {
-        return "Backup is OK.".into();
+        return match r.with_warnings.iter().map(|i| i.warnings.len()).sum() {
+            0 => "Backup is OK.".into(),
+            1 => "Backup is OK, but it was made with 1 warning (above).".into(),
+            n => format!("Backup is OK, but it was made with {n} warnings (above)."),
+        };
     }
     let killed = r.missing.iter().any(|m| m.starts_with("manifest.json"));
     if !r.has_report && killed {

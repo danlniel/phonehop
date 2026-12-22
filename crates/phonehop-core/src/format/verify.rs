@@ -33,6 +33,8 @@ pub struct VerifyReport {
     pub stopped: Option<String>,
     pub not_done: Vec<ItemReport>,
     pub gaps: Vec<Gap>,
+    /// Items that were backed up with warnings, e.g. files the phone could not read.
+    pub with_warnings: Vec<ItemReport>,
 }
 
 impl VerifyReport {
@@ -57,23 +59,28 @@ impl VerifyReport {
         }
     }
 
-    fn read_report(&mut self, dir: &BackupDir) -> Result<()> {
-        self.has_report = dir.has_json("report.json");
-        if !self.has_report {
-            self.complete = Some(false);
-            return Ok(());
-        }
-        if !self.deep {
-            return Ok(());
-        }
-        let report: Report = match dir.read_json("report.json") {
-            Ok(r) => r,
-            Err(e) if is_damage(&e) => {
-                self.damaged.push(dir.json_name("report.json"));
-                return Ok(());
+    /// A JSON file's content, or `None` when it is absent (the caller says what that means) or
+    /// damaged. `password_ok`: the password opened another file of this backup, so if it does
+    /// not open this one, this one is damaged.
+    fn take<T>(
+        &mut self,
+        dir: &BackupDir,
+        name: &str,
+        read: Option<Result<T>>,
+        password_ok: bool,
+    ) -> Result<Option<T>> {
+        match read {
+            None => Ok(None),
+            Some(Ok(v)) => Ok(Some(v)),
+            Some(Err(e)) if is_damage(&e) || (password_ok && matches!(e, Error::WrongPassword)) => {
+                self.damaged.push(dir.json_name(name));
+                Ok(None)
             }
-            Err(e) => return Err(e),
-        };
+            Some(Err(e)) => Err(e),
+        }
+    }
+
+    fn read_outcome(&mut self, report: Report) {
         self.not_done = report.not_done().cloned().collect();
         for c in CategoryId::ALL {
             let of = |i: &&ItemReport| i.category == c;
@@ -94,7 +101,11 @@ impl VerifyReport {
         }
         self.complete = Some(report.stopped.is_none() && self.not_done.is_empty());
         self.stopped = report.stopped;
-        Ok(())
+        self.with_warnings = report
+            .items
+            .into_iter()
+            .filter(|i| matches!(i.outcome, Outcome::Done { .. }) && !i.warnings.is_empty())
+            .collect();
     }
 }
 
@@ -113,19 +124,30 @@ pub fn verify(dir: &BackupDir) -> Result<VerifyReport> {
         deep: !dir.header().encrypted || dir.password().is_some(),
         ..VerifyReport::default()
     };
-    r.read_report(dir)?;
+    r.has_report = dir.has_json("report.json");
     let has_manifest = dir.has_json("manifest.json");
+    let report = (r.deep && r.has_report).then(|| dir.read_json::<Report>("report.json"));
+    let manifest = (r.deep && has_manifest).then(|| dir.read_json::<Manifest>("manifest.json"));
+    let password_ok = matches!(report, Some(Ok(_))) || matches!(manifest, Some(Ok(_)));
+    if let Some(report) = r.take(dir, "report.json", report, password_ok)? {
+        r.read_outcome(report);
+    } else if !r.has_report {
+        r.complete = Some(false);
+    }
+    let manifest = r.take(dir, "manifest.json", manifest, password_ok)?;
     if !has_manifest {
         r.missing.push(dir.json_name("manifest.json"));
     }
-    let listed = match dir.read_checksums() {
-        Ok(l) => l,
+    let checksums = match dir.read_checksums() {
+        Ok(l) => Some(l),
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             r.missing.push("checksums.sha256".into());
-            Vec::new()
+            None
         }
         Err(e) => return Err(e),
     };
+    let has_checksums = checksums.is_some();
+    let listed = checksums.unwrap_or_default();
     for (sha, path) in &listed {
         r.parts_checked += 1;
         let Ok(full) = part_file(dir.root(), path) else {
@@ -138,12 +160,18 @@ pub fn verify(dir: &BackupDir) -> Result<VerifyReport> {
             r.damaged.push(path.clone());
         }
     }
-    if !r.deep || !has_manifest {
+    let Some(manifest) = manifest else {
         return Ok(r);
-    }
-    let manifest: Manifest = dir.read_json("manifest.json")?;
+    };
     for part in &manifest.parts {
-        if !listed.iter().any(|(_, p)| p == &part.path) && !r.missing.contains(&part.path) {
+        let absent = if has_checksums {
+            !listed.iter().any(|(_, p)| p == &part.path)
+        } else {
+            // Checked against the manifest alone.
+            r.parts_checked += 1;
+            part_file(dir.root(), &part.path).is_ok_and(|f| !f.is_file())
+        };
+        if absent && !r.missing.contains(&part.path) {
             r.missing.push(part.path.clone());
         }
         if r.missing.contains(&part.path) || r.damaged.contains(&part.path) {
@@ -332,6 +360,50 @@ mod tests {
             assert_eq!(r.damaged, vec![d.json_name("report.json")], "{r:?}");
             assert_eq!((r.complete, r.exit_code()), (None, 1));
         }
+    }
+
+    #[test]
+    fn a_damaged_manifest_is_damage() {
+        for pw in [None, Some("pw")] {
+            let (_t, d) = make(pw);
+            let p = d.root().join(d.json_name("manifest.json"));
+            let len = std::fs::metadata(&p).unwrap().len();
+            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_len(len - 5).unwrap();
+            let r = verify(&d).unwrap();
+            assert_eq!(r.damaged, vec![d.json_name("manifest.json")], "{r:?}");
+            assert_eq!((r.parts_checked, r.exit_code()), (1, 1));
+        }
+    }
+
+    /// Damage in an age header looks like a wrong password; the other file tells them apart.
+    #[test]
+    fn a_file_the_right_password_does_not_open_is_damage() {
+        for name in ["report.json", "manifest.json"] {
+            let (_t, d) = make(Some("pw"));
+            let other = BackupDir::open(d.root(), Some(Password::new("nope")))
+                .unwrap()
+                .with_work_factor(10);
+            other.write_json(name, &"x").unwrap();
+            let r = verify(&d).unwrap();
+            assert_eq!(r.damaged, vec![d.json_name(name)], "{r:?}");
+            assert_eq!(r.exit_code(), 1);
+        }
+    }
+
+    #[test]
+    fn without_checksums_the_parts_are_checked_against_the_manifest() {
+        let (_t, d) = make(None);
+        std::fs::remove_file(d.root().join("checksums.sha256")).unwrap();
+        let r = verify(&d).unwrap();
+        assert_eq!(r.missing, vec!["checksums.sha256"]);
+        assert_eq!((r.damaged.len(), r.entries_checked), (0, 1));
+        std::fs::remove_file(d.root().join("media/DCIM.0001.tar.zst")).unwrap();
+        let r = verify(&d).unwrap();
+        assert_eq!(
+            r.missing,
+            vec!["checksums.sha256", "media/DCIM.0001.tar.zst"]
+        );
     }
 
     #[test]

@@ -340,6 +340,33 @@ mod with_fake_phone {
         }
     }
 
+    /// The phone's tar could not read some files: the item is done, with a warning.
+    #[test]
+    fn verify_shows_the_warnings_of_the_backup() {
+        use phonehop_core::engine::{BackupJob, Event, run_backup};
+        let dest = tempfile::tempdir().unwrap();
+        let p = phone_dir();
+        let dev = phonehop_core::device::fake::FakeDevice::from_dir(p.path(), 34).unwrap();
+        dev.set_tar_exit(1);
+        let mut job = BackupJob::new(&dev, dest.path().to_path_buf());
+        job.free_space = |_| Ok(u64::MAX);
+        job.journal = phonehop_core::journal::Journal::new(dest.path().join(".state"));
+        let (backup, _) = run_backup(job, &mut |_: &Event| {}).unwrap();
+        let out = verify(&backup, &[], None);
+        let t = text(&out);
+        assert_eq!(out.status.code(), Some(0), "{t}");
+        assert!(t.contains("warning: photos:DCIM: "), "{t}");
+        assert!(t.contains("could not be read"), "{t}");
+        assert!(!t.contains("Backup is OK."), "{t}");
+        assert!(
+            t.contains("Backup is OK, but it was made with 2 warnings"),
+            "{t}"
+        );
+        let v = json(&verify(&backup, &["--json"], None));
+        assert_eq!(v["complete"], true, "{v}");
+        assert_eq!(v["with_warnings"][0]["item"], "photos:DCIM", "{v}");
+    }
+
     /// phonehop was killed while it copied: no manifest, no checksums, no report.
     #[test]
     fn verify_of_a_backup_killed_part_way_says_it_cannot_be_restored() {
@@ -406,6 +433,14 @@ mod with_fake_phone {
                 "{args:?}: {t}"
             );
             assert_eq!(std::fs::read_dir(dump.path()).unwrap().count(), 0);
+            // Nothing else is looked at first: not the phone, and not even the backup.
+            let missing = dest.path().join("not-there");
+            let out = restore(&missing, dump.path(), args);
+            assert!(
+                text(&out).contains("--overwrite replaces files"),
+                "{args:?}: {}",
+                text(&out)
+            );
         }
     }
 

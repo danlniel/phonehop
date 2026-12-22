@@ -5,7 +5,8 @@ Run on at least one non-rooted and one rooted phone, on macOS and Windows.
 - [ ] `phonehop devices` lists the phone; with two phones, `backup` without `-d` stops and lists both serials
 - [ ] `phonehop check` sizes roughly match Settings > Storage
 - [ ] `phonehop backup` with a password; pull the cable mid-way, plug back within 2 minutes: the backup continues
-- [ ] `phonehop verify` OK, also without the password (checksums only)
+- [ ] `phonehop verify` with the password says OK; without it, it says the parts are intact and asks for the password (exit 2)
+- [ ] `phonehop backup`, pull the cable and leave it out until the backup stops: `phonehop verify` names what is missing (exit 2)
 - [ ] Unpack one part by hand with `age -d | zstd -d | tar -x`
 - [ ] Restore to a second phone (or after deleting a test folder): photos show in the gallery right away with their original dates
 - [ ] Restore twice: second run reports files "already there", nothing duplicated
