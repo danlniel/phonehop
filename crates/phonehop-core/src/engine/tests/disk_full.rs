@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use crate::Error;
 use crate::atomic_file::noise;
 use crate::atomic_file::small_disk::{SmallDisk, used};
 use crate::device::STORAGE_ROOT as R;
@@ -79,7 +80,13 @@ fn a_full_disk_never_costs_the_folders_that_were_done() {
 /// part is closed, the file is named, and the other folders are backed up.
 #[test]
 fn a_file_too_large_for_the_drive_is_named_and_the_other_folders_go_on() {
-    for size in [300_000, 10_100] {
+    use std::io::ErrorKind::{FileTooLarge, StorageFull};
+    for (size, answer) in [
+        (300_000, FileTooLarge),
+        (10_100, FileTooLarge),
+        (300_000, StorageFull),
+        (10_100, StorageFull),
+    ] {
         let dev = FakeDevice::android(34);
         dev.put_file(&format!("{R}/DCIM/a.jpg"), &noise(3000), 1);
         dev.put_file(&format!("{R}/DCIM/big.mp4"), &noise(size), 1);
@@ -88,7 +95,7 @@ fn a_file_too_large_for_the_drive_is_named_and_the_other_folders_go_on() {
         let mut job = job(&dev, tmp.path());
         job.split_bytes = 5000;
         job.space_reserve = 0;
-        let disk = SmallDisk::with_largest_file(tmp.path(), 10_000);
+        let disk = SmallDisk::with_largest_file(tmp.path(), 10_000, answer);
         let (dir, report) = run_backup(job, &mut |_: &Event| {}).unwrap();
         drop(disk);
         assert_eq!((report.stopped.as_ref(), report.exit_code()), (None, 2));
@@ -104,4 +111,15 @@ fn a_file_too_large_for_the_drive_is_named_and_the_other_folders_go_on() {
         assert_eq!(partial_files(&dir), Vec::<String>::new());
         assert!(!dir.join("media/DCIM.0001.tar.zst").exists());
     }
+}
+
+#[test]
+fn the_room_for_the_last_files_counts_as_needed() {
+    let dev = phone();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut job = job(&dev, tmp.path());
+    assert_eq!(job.space_reserve, 64 * 1024);
+    job.free_space = |_| Ok(100_000); // enough for the 40 000 bytes of files alone
+    let result = run_backup(job, &mut |_: &Event| {});
+    assert!(matches!(result, Err(Error::NoSpace { .. })), "{result:?}");
 }
