@@ -165,7 +165,7 @@ why_lost() { # why_lost FILE SIZE   (FILE may be "")
 }
 
 # Runs phonehop with a lot of data. Some emulators on GitHub lose their connection then, for
-# phonehop and for plain adb: seen on Android 12, 15 and 16, not every time, cause unknown.
+# phonehop and for plain adb: see "Emulator tests" in docs/development.md. Cause unknown.
 # So it may try again. What phonehop does with a lost phone is tested elsewhere.
 # Returns 75 when phonehop lost the phone every time, and plain adb lost it more often than not.
 heavy() { # heavy FILE SIZE ARGUMENTS…   (FILE: what to try with plain adb, or "")

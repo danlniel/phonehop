@@ -158,7 +158,19 @@ Where phonehop has a known bug, `apps.sh` leaves that part out and prints `KNOWN
 - Android 10: obb files are missing from the backup. The script fails when they come back, so this skip cannot be forgotten.
 - Android 11: Wi-Fi networks are not restored.
 
-`run.sh` also sends a file of more than 2 GiB. Some emulators on GitHub lose their connection during that, for phonehop and for plain `adb`. We saw it on Android 12, 15 and 16, not every time, and do not know the cause. The script then prints the logs of both sides and tries again. It skips the file, with `NOT CHECKED` and a warning on the run, only when plain `adb` lost it more often than not. If plain `adb` gets the file and phonehop does not, the script fails.
+`run.sh` also sends a file of more than 2 GiB. Some emulators on GitHub lose their connection during that, for phonehop and for plain `adb`. The script then prints the logs of both sides and tries again. It skips the file, with `NOT CHECKED` and a warning on the run, only when plain `adb` lost it more often than not. If plain `adb` gets the file and phonehop does not, the script fails.
+
+**Android 15 is not in CI for that reason.** On GitHub we read files with plain `adb`, without phonehop, in December 2026. This many reads broke off:
+
+| Emulator | File of 2.2 GB | File of 3 MB |
+|---|---|---|
+| Android 15, emulator 37.3.10 | 23 of 30 | 3 of 160 |
+| Android 15, five other versions of the emulator (35.6 to 37.4) | 77 of 95 | 15 of 760 |
+| Android 15, the images `default`, `aosp_atd` and `google_atd` | 47 of 60 | 5 of 480 |
+| Android 16 | 10 of 10 | 1 of 80 |
+| Android 11, 12, 13, 14 and 17 | 0 of 50 | 0 of 400 |
+
+The older connection of the emulator (`-feature -VirtioVsockPipe`) does not help: Android 15, 16 and 17 never connect with it. We do not know the cause. Android 16 stays in CI because it depends on the machine there: most runs lose nothing. If its job fails with "was disconnected", run it again.
 
 The library's own tests with a real Android are ignored elsewhere. One of them sends the same difficult archives to a real `tar` and to the fake phone's, and compares what they leave behind. CI does not run them. They need `adb root`:
 
@@ -176,7 +188,7 @@ PHONEHOP_TEST_SERIAL=emulator-5554 cargo test -p phonehop-core --lib real_device
 |---|---|---|
 | `ci.yml` | Every pull request, and every push to `main` | The three checks and a release build on Linux, Windows and macOS, the tests with Rust 1.85, and `tests/by-hand.sh` |
 | `advisories.yml` | Every Monday, and a pull request that changes `Cargo.lock` | Known security problems in the crates phonehop uses |
-| `emulator.yml` | Every pull request | Both emulator scripts on Android 9 to 17 (all but 12L), with a program built like the Linux download |
+| `emulator.yml` | Every pull request | Both emulator scripts on Android 9 to 17 (all but 12L and 15), with a program built like the Linux download |
 | `release.yml` | A version tag, or a pull request that changes the build | Builds every download; a tag also adds them to its release |
 
 A push to a branch without a pull request runs nothing. Open a draft pull request to see the checks early. If a macOS job finds no runner, run it again.
