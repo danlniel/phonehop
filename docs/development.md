@@ -48,7 +48,7 @@ The tests of the program share `crates/phonehop/tests/support/mod.rs`. `answerin
 
 `crates/phonehop-core/tests/fixtures/api28` to `api37` hold what Android really answered, recorded from emulators. The backup that `compat.rs` opens was made by 0.1.0. Never make it again with a newer version: that would remove the point of the test.
 
-Some tests are ignored on purpose. `work_factor_22_opens` needs about 4 GB of memory; run it by hand after a change to the encryption. `make_v010_fixtures` made the 0.1.0 backup. The tests named `real_device_…` need an emulator, [see below](#emulator-tests).
+Some tests are ignored on purpose. `work_factor_22_opens` needs about 4 GB of memory; run it by hand after a change to the encryption. `make_v010_fixtures` made the 0.1.0 backup. `the_pinned_downloads_are_still_there` downloads adb for all three systems; CI runs it once a week. The tests named `real_device_…` need an emulator, [see below](#emulator-tests).
 
 A backup must open without phonehop. After a change to the format or the encryption, open one with the standard tools. You need `age`, `zstd` and Python 3:
 
@@ -167,7 +167,7 @@ Where phonehop has a known bug, `apps.sh` leaves that part out and prints `KNOWN
 | Android 16 | 10 of 10 | 1 of 80 |
 | Android 11, 12, 13, 14 and 17 | 0 of 50 | 0 of 400 |
 
-The older connection of the emulator (`-feature -VirtioVsockPipe`) does not help: Android 15, 16 and 17 never connect with it. We do not know the cause. Android 16 stays in CI because it depends on the machine there: most runs lose nothing. If its job fails with "was disconnected", run it again.
+The older connection of the emulator (`-feature -VirtioVsockPipe`) does not help: Android 15, 16 and 17 never connect with it. We do not know the cause. Android 16 stays in CI because it depends on the machine there: most runs lose nothing. The same goes for Android 12: none of these reads broke, but CI has seen its emulator lose the connection. If one of these jobs fails with "was disconnected", run it again.
 
 The library's own tests with a real Android are ignored elsewhere. One of them sends the same difficult archives to a real `tar` and to the fake phone's, and compares what they leave behind. CI does not run them. They need `adb root`:
 
@@ -184,7 +184,7 @@ PHONEHOP_TEST_SERIAL=emulator-5554 cargo test -p phonehop-core --lib real_device
 | Workflow | When | What |
 |---|---|---|
 | `ci.yml` | Every pull request, and every push to `main` | The three checks and a release build on Linux, Windows and macOS, the tests with Rust 1.85, and `tests/by-hand.sh` |
-| `advisories.yml` | Every Monday, and a pull request that changes `Cargo.lock` | Known security problems in the crates phonehop uses |
+| `advisories.yml` | Every Monday, and a pull request that changes `Cargo.lock` | Known security problems in the crates phonehop uses. Whether Google still has the pinned downloads of adb |
 | `emulator.yml` | Every pull request | Both emulator scripts on Android 9 to 17 (all but 12L and 15), with a program built like the Linux download |
 | `release.yml` | A version tag, or a pull request that changes the build | Builds every download; a tag also adds them to its release |
 
