@@ -1,6 +1,6 @@
 //! The engine's app steps (spec §8.1, §8.2, §8.6): per app its APKs, permissions and data.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     BackupJob, Ctx, RestoreJob, RestorePlan, SeriesSpec, failed, is_fatal, mb, with_retry,
@@ -258,6 +258,8 @@ pub(crate) fn restore_apps(
         }
     };
 
+    // An older app that stays on the phone because its update failed may be someone else's.
+    let mut not_updated: BTreeSet<&str> = BTreeSet::new();
     if plan.wants(CategoryId::Apps) {
         let todo: Vec<&AppRecord> = plan
             .apps
@@ -334,7 +336,10 @@ pub(crate) fn restore_apps(
                             let detail = format!("{} installed", rec.version_name);
                             ctx.done(&item, CategoryId::Apps, detail, warnings);
                         }
-                        Err(e) => ctx.fail(&item, CategoryId::Apps, &e),
+                        Err(e) => {
+                            not_updated.insert(&rec.package);
+                            ctx.fail(&item, CategoryId::Apps, &e);
+                        }
                     }
                 }
             }
@@ -359,6 +364,14 @@ pub(crate) fn restore_apps(
                     &item,
                     CategoryId::Permissions,
                     "the app is not installed".into(),
+                );
+                continue;
+            }
+            if not_updated.contains(rec.package.as_str()) {
+                ctx.skipped(
+                    &item,
+                    CategoryId::Permissions,
+                    "the backup's version of the app could not be installed".into(),
                 );
                 continue;
             }

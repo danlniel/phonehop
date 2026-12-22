@@ -1,5 +1,6 @@
-//! A guard for tar streams read from a backup (spec §10): a long-name or extended header
-//! that claims more than MAX_META bytes is refused, because the tar crate reads such a
+//! A guard for tar streams read from a backup (spec §10): extended and sparse headers, which
+//! phonehop never writes, and a long-name header that claims more than MAX_META bytes are
+//! refused, because the tar crate reads such a
 //! header's data into memory whole, and a hand-made backup could claim gigabytes.
 
 use std::io::{self, Read};
@@ -52,7 +53,15 @@ impl<R: Read> TarGuard<R> {
         }
         let size = header_size(&h[124..136])
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad tar size field"))?;
-        if matches!(h[156], b'L' | b'K' | b'x' | b'g') && size > MAX_META {
+        // Extended headers can override the next entry's size, and sparse entries carry more
+        // header blocks: the tar crate would then read on at another place than this guard.
+        if matches!(h[156], b'x' | b'g' | b'S') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a kind of tar entry phonehop never writes (extended or sparse)",
+            ));
+        }
+        if matches!(h[156], b'L' | b'K') && size > MAX_META {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -168,6 +177,26 @@ pub(crate) mod tests {
             std::io::copy(&mut TarGuard::new(raw.as_slice()), &mut std::io::sink()).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("10485760"), "{err}");
+    }
+
+    /// An extended header can give the next entry another size than its own header says,
+    /// and a sparse one is followed by more header blocks: both would put the guard out of
+    /// step with the tar crate. phonehop writes neither.
+    #[test]
+    fn headers_that_could_mislead_the_guard_are_refused() {
+        for kind in [
+            tar::EntryType::XHeader,
+            tar::EntryType::XGlobalHeader,
+            tar::EntryType::GNUSparse,
+        ] {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(kind);
+            h.set_size(16);
+            h.set_cksum();
+            let err = std::io::copy(&mut TarGuard::new(&h.as_bytes()[..]), &mut std::io::sink())
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{kind:?}");
+        }
     }
 
     #[test]

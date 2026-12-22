@@ -19,6 +19,10 @@ use crate::{Error, Result};
 /// Never backed up, never replaced: caches, and the link to the app's native code.
 pub const KEEP: [&str; 3] = ["cache", "code_cache", "lib"];
 
+/// Lower uids belong to Android itself (settings, phone, SMS database). Apps, also those a
+/// phone comes with, start here.
+const FIRST_APP_UID: u32 = 10_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Location {
     Ce,
@@ -544,6 +548,11 @@ pub fn restore_data(
             "{pkg} is not installed on this phone, so its data was not restored"
         )));
     };
+    if app_uid < FIRST_APP_UID {
+        return Err(Error::Phone(format!(
+            "{pkg} is part of Android on this phone; its data was left as it is"
+        )));
+    }
     check_space(dev, pkg, parts)?;
     let serial = dev.info().serial.clone();
     journal.record(
@@ -947,6 +956,27 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("not enough free space"), "{err}");
+        assert!(target.exists(&old));
+        assert!(journal.pending(&target.info().serial).unwrap().is_empty());
+    }
+
+    /// Android's own parts (settings, SMS database) run under uids below 10000.
+    #[test]
+    fn a_hand_made_backup_cannot_replace_androids_own_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = backed_up(tmp.path());
+        let target = rooted(34);
+        let mut app = FakeApp::new(P, 7);
+        app.uid = 1001;
+        app.system = true;
+        target.install_app(app);
+        let old = format!("/data/data/{P}/databases/mmssms.db");
+        target.put_file(&old, b"sms", 1);
+        let journal = Journal::new(tmp.path().join(".state"));
+        let err = restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("part of Android"), "{err}");
         assert!(target.exists(&old));
         assert!(journal.pending(&target.info().serial).unwrap().is_empty());
     }

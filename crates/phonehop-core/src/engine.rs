@@ -702,8 +702,9 @@ pub struct RestorePlan {
     pub app_parts: BTreeMap<String, Vec<PartInfo>>,
     /// Series this phonehop does not know (made by a newer one).
     pub unknown: Vec<(String, CategoryId)>,
-    /// Failed items of app records whose package or installer is not a valid package name
-    /// (a damaged or hand-made backup): nothing of them reaches the phone.
+    /// Failed items of a damaged or hand-made backup: app records whose package or installer
+    /// is not a valid package name, series whose parts name the wrong category. Nothing of
+    /// them reaches the phone.
     pub rejected: Vec<ItemReport>,
 }
 
@@ -795,7 +796,20 @@ pub fn plan_restore(
     for (series, parts) in manifest.series() {
         let category = parts[0].category;
         let wanted = plan.selected.contains(&category);
-        match SeriesKind::parse(&series) {
+        let kind = SeriesKind::parse(&series);
+        // The category decides what was picked and what is locked, so it must be the true one.
+        if !parts.iter().all(|p| kind.allows(p.category)) {
+            plan.rejected.push(ItemReport {
+                item: series.escape_debug().to_string(),
+                category,
+                outcome: Outcome::Failed {
+                    error: "its parts name the wrong category, so nothing of it was sent to the phone (the backup is damaged or was edited)".into(),
+                },
+                warnings: Vec::new(),
+            });
+            continue;
+        }
+        match kind {
             SeriesKind::Unknown => plan.unknown.push((series, category)),
             _ if !wanted => {}
             SeriesKind::Media { .. } => plan.media.push((series, parts)),
@@ -2271,6 +2285,71 @@ mod tests {
                 .any(|w| w.contains("clear the app's data")),
             "{i:?}"
         );
+    }
+
+    /// A series is what its name says: a wrong category must not get Wi-Fi or device IDs
+    /// past `--only photos`.
+    #[test]
+    fn parts_with_the_wrong_category_are_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = full_backup(tmp.path());
+        let dir = BackupDir::open(&backup, Some(Password::new("pw"))).unwrap();
+        let mut m: Manifest = dir.read_json("manifest.json").unwrap();
+        for p in m.parts.iter_mut() {
+            if p.series == "wifi" || p.series == "deviceid" {
+                p.category = CategoryId::Photos;
+            }
+        }
+        let target = rooted_target();
+        let p = plan_restore(target.info(), &m, true, Some(&[CategoryId::Photos]), None).unwrap();
+        assert!(p.wifi.is_empty() && p.deviceid.is_empty(), "{p:?}");
+        assert_eq!(p.media.len(), 1);
+        let names: Vec<&str> = p.rejected.iter().map(|i| i.item.as_str()).collect();
+        assert_eq!(names, ["wifi", "deviceid"]);
+    }
+
+    #[test]
+    fn picked_apps_limit_the_device_ids_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = app_phone();
+        dev.install_app(FakeApp::new("org.example.notes", 1));
+        let mut j = job(&dev, tmp.path());
+        j.password = Some(Password::new("pw"));
+        j.work_factor = Some(10);
+        j.only = Some(EVERYTHING.to_vec());
+        let backup = run_backup(j, &mut |_: &Event| {}).unwrap().0;
+        let target = rooted_target();
+        target.install_app(FakeApp::new(CHAT, 7));
+        let mut j = confirmed(&target, &backup);
+        j.only = Some(vec![CategoryId::Apps, CategoryId::DeviceId]);
+        j.apps = Some(vec!["org.example.notes".into()]);
+        run_restore(j, &mut |_: &Event| {}).unwrap();
+        let ssaid = String::from_utf8(target.file(SSAID_PATH).unwrap().0).unwrap();
+        assert!(!ssaid.contains(CHAT), "{ssaid}");
+    }
+
+    /// The update failed, so the app on the phone may be someone else's.
+    #[test]
+    fn an_app_whose_install_failed_gets_no_permissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = full_backup(tmp.path());
+        let target = rooted_target();
+        target.install_app(
+            FakeApp::new(CHAT, 5)
+                .signed_by("someone-else")
+                .requesting(&[CAMERA]),
+        );
+        let report = run_restore(confirmed(&target, &backup), &mut |_: &Event| {}).unwrap();
+        let i = report
+            .items
+            .iter()
+            .find(|i| i.item == "permissions:com.example.chat")
+            .unwrap();
+        assert!(
+            matches!(&i.outcome, Outcome::Skipped { reason } if reason.contains("could not be installed")),
+            "{i:?}"
+        );
+        assert!(target.app(CHAT).unwrap().granted.is_empty());
     }
 
     #[test]

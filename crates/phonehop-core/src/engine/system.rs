@@ -131,8 +131,12 @@ pub(crate) fn restore_system(
             return;
         }
         ctx.started("deviceid", 0);
-        let result =
-            deviceid::read_backup(dir.root(), &plan.deviceid, dir.password()).and_then(|ids| {
+        let result = deviceid::read_backup(dir.root(), &plan.deviceid, dir.password()).and_then(
+            |mut ids| {
+                // --apps: only the picked apps get their ID, as in a backup.
+                if let Some(picked) = &job.apps {
+                    ids.retain(|i| picked.contains(&i.package));
+                }
                 deviceid::restore(
                     dev,
                     &job.journal,
@@ -141,7 +145,8 @@ pub(crate) fn restore_system(
                     job.framework_timeout,
                     job.reconnect_timeout,
                 )
-            });
+            },
+        );
         match result {
             Ok(s) => {
                 let detail = if s.restored > 0 {

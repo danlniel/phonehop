@@ -134,6 +134,19 @@ impl SeriesKind {
         }
     }
 
+    /// Parts of this series may say they belong to `c` (any, for a series only a newer
+    /// phonehop knows).
+    pub fn allows(&self, c: CategoryId) -> bool {
+        match self {
+            SeriesKind::Media { .. } => matches!(c, CategoryId::Photos | CategoryId::Files),
+            SeriesKind::AppApk { .. } => c == CategoryId::Apps,
+            SeriesKind::AppData { .. } => c == CategoryId::AppData,
+            SeriesKind::Wifi => c == CategoryId::Wifi,
+            SeriesKind::DeviceId => c == CategoryId::DeviceId,
+            SeriesKind::Unknown => true,
+        }
+    }
+
     pub fn series(&self) -> String {
         match self {
             SeriesKind::Media { top } => format!("media/{top}"),
