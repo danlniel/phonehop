@@ -108,13 +108,12 @@ Backup saved in: backups/phonehop_20261222-105936Z_sdk-gphone64-x86-64
 | Files and downloads | Yes | Yes |
 | Apps you installed, with their split files and original store | Yes | Yes |
 | App permissions | Yes | Yes |
-| App data (logins, chats, game saves), including `Android/data` and `Android/obb` | No, Android blocks it | Yes [^secret] |
-| Wi-Fi networks | No, reading the passwords needs root | Yes [^secret] [^wifi] |
-| Device ID (the Android ID each app sees) | No | Yes, when you ask for it with `--only` [^secret] |
+| App data (logins, chats, game saves), including `Android/data` and `Android/obb` | No, Android blocks it | Yes, in backups with a password |
+| Wi-Fi networks | No, reading the passwords needs root | Yes, in backups with a password (restoring them needs Android 11 or newer, not root) |
+| Device ID (the Android ID each app sees) | No | Yes, in backups with a password, when you ask for it with `--only` |
 | Contacts, messages, call history, calendar | [Planned](#roadmap) | [Planned](#roadmap) |
 
-[^secret]: Only in backups that have a password, because it holds logins and passwords.
-[^wifi]: Restoring Wi-Fi networks needs Android 11 or newer, but not root.
+App data, Wi-Fi passwords and device IDs hold logins and secrets, so phonehop puts them only in backups that have a password.
 
 `phonehop check` shows the exact list for your phone.
 
