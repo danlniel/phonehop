@@ -18,7 +18,7 @@ latest() { ls -d "$1"/phonehop_* | tail -1; }
 # the run. Remove the call, and what it skips, together with the bug.
 known_bug() {
   echo "KNOWN BUG, NOT CHECKED: $*"
-  [ -z "${GITHUB_ACTIONS:-}" ] || echo "::warning title=Known bug, not checked::$*"
+  [ -z "${GITHUB_ACTIONS:-}" ] || echo "::warning title=Known bug (not checked)::$*"
 }
 SDK=$(sh_phone "getprop ro.build.version.sdk")
 
