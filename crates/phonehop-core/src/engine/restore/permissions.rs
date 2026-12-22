@@ -19,7 +19,7 @@ pub(crate) fn restore_permissions(
     }
     let dev = run.dev;
     for rec in plan.apps.iter().filter(|a| !a.permissions.is_empty()) {
-        let item = format!("permissions:{}", rec.package);
+        let item = CategoryId::Permissions.item(&rec.package);
         if run.stopped_before(&item, CategoryId::Permissions) {
             continue;
         }

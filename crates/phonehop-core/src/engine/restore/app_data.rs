@@ -25,7 +25,7 @@ pub(crate) fn restore_app_data(
         .iter()
         .filter(|a| plan.app_parts.contains_key(&a.data_series()))
     {
-        let item = format!("appdata:{}", rec.package);
+        let item = CategoryId::AppData.item(&rec.package);
         if run.stopped_before(&item, CategoryId::AppData) {
             continue;
         }

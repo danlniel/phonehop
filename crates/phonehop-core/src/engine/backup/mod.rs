@@ -136,8 +136,8 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
     }
     let items = folders
         .iter()
-        .map(|(t, _)| shared_storage::item_name(t))
-        .chain(app_plan.item_names())
+        .map(|(t, _)| t.category.item(&t.name))
+        .chain(app_plan.items().into_iter().map(|(item, _)| item))
         .chain(system_items(&selected))
         .collect();
     run.announce(items, total, left_out);

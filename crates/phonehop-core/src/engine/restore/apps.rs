@@ -11,35 +11,6 @@ use crate::journal;
 use crate::model::capability::{Reason, app_restore_state};
 use crate::model::category::CategoryId;
 
-pub(crate) fn item_names(plan: &RestorePlan) -> Vec<String> {
-    let mut v = Vec::new();
-    if plan.wants(CategoryId::Apps) {
-        v.extend(
-            plan.apps
-                .iter()
-                .filter(|a| plan.app_parts.contains_key(&a.apk_series()))
-                .map(|a| format!("apps:{}", a.package)),
-        );
-    }
-    if plan.wants(CategoryId::Permissions) {
-        v.extend(
-            plan.apps
-                .iter()
-                .filter(|a| !a.permissions.is_empty())
-                .map(|a| format!("permissions:{}", a.package)),
-        );
-    }
-    if plan.wants(CategoryId::AppData) {
-        v.extend(
-            plan.apps
-                .iter()
-                .filter(|a| plan.app_parts.contains_key(&a.data_series()))
-                .map(|a| format!("appdata:{}", a.package)),
-        );
-    }
-    v
-}
-
 /// The apps on the phone, by version code. None when no app, permission or app data is to be
 /// restored, or when the phone does not say: then each of those items has failed.
 pub(crate) fn installed_apps(
@@ -52,13 +23,10 @@ pub(crate) fn installed_apps(
     match packages::installed_versions(run.dev) {
         Ok(v) => Some(v),
         Err(e) => {
-            for n in item_names(plan) {
-                let c = n
-                    .split(':')
-                    .next()
-                    .and_then(CategoryId::from_id)
-                    .unwrap_or(CategoryId::Apps);
-                run.fail(&n, c, &e);
+            for (item, category) in plan.items() {
+                if category.per_app() {
+                    run.fail(&item, category, &e);
+                }
             }
             None
         }
@@ -99,7 +67,7 @@ pub(crate) fn restore_apps(
         }
     }
     for rec in todo {
-        let item = format!("apps:{}", rec.package);
+        let item = CategoryId::Apps.item(&rec.package);
         if run.stopped_before(&item, CategoryId::Apps) {
             continue;
         }

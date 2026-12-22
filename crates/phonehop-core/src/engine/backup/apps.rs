@@ -35,26 +35,20 @@ impl AppBackupPlan {
         apks + data
     }
 
+    /// One app's items: name and category.
     pub fn items_of(&self, pkg: &str) -> Vec<(String, CategoryId)> {
-        let mut v = Vec::new();
-        if self.with_apks {
-            v.push((format!("apps:{pkg}"), CategoryId::Apps));
-        }
-        if self.with_permissions {
-            v.push((format!("permissions:{pkg}"), CategoryId::Permissions));
-        }
-        if self.with_data {
-            v.push((format!("appdata:{pkg}"), CategoryId::AppData));
-        }
-        v
+        let picked = [
+            (CategoryId::Apps, self.with_apks),
+            (CategoryId::Permissions, self.with_permissions),
+            (CategoryId::AppData, self.with_data),
+        ];
+        let picked = picked.into_iter().filter(|(_, with)| *with);
+        picked.map(|(c, _)| (c.item(pkg), c)).collect()
     }
 
-    pub fn item_names(&self) -> Vec<String> {
-        self.apps
-            .iter()
-            .flat_map(|a| self.items_of(a.package()))
-            .map(|(n, _)| n)
-            .collect()
+    pub fn items(&self) -> Vec<(String, CategoryId)> {
+        let apps = self.apps.iter();
+        apps.flat_map(|a| self.items_of(a.package())).collect()
     }
 }
 
@@ -125,7 +119,7 @@ pub(crate) fn backup_apps(backup: &mut BackupRun, plan: &AppBackupPlan) -> Vec<A
         };
         let mut rec = apps::record_for(app, &details, app_key(&pkg, index, encrypted));
         if plan.with_apks {
-            let item = format!("apps:{pkg}");
+            let item = CategoryId::Apps.item(&pkg);
             let series = rec.apk_series();
             backup.run.started(&item, app.apk_bytes());
             match backup.write_series(&item, &series, CategoryId::Apps, app.apk_bytes(), |w, p| {
@@ -149,14 +143,14 @@ pub(crate) fn backup_apps(backup: &mut BackupRun, plan: &AppBackupPlan) -> Vec<A
             rec.permissions = permissions::recorded(&details);
             let detail = format!("{} granted permissions", rec.permissions.len());
             backup.run.done(
-                &format!("permissions:{pkg}"),
+                &CategoryId::Permissions.item(&pkg),
                 CategoryId::Permissions,
                 detail,
                 Vec::new(),
             );
         }
         if plan.with_data {
-            let item = format!("appdata:{pkg}");
+            let item = CategoryId::AppData.item(&pkg);
             if !backup.run.stopped_before(&item, CategoryId::AppData) {
                 let est = plan.data_bytes.get(&pkg).copied().unwrap_or(0);
                 let series = rec.data_series();

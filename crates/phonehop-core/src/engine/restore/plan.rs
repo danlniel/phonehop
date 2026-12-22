@@ -38,33 +38,54 @@ impl RestorePlan {
     }
 
     pub fn installs(&self) -> usize {
-        if !self.wants(CategoryId::Apps) {
-            return 0;
-        }
-        self.apps
-            .iter()
-            .filter(|a| self.app_parts.contains_key(&a.apk_series()))
-            .count()
+        self.apps_with(CategoryId::Apps).count()
     }
 
     pub fn permission_apps(&self) -> usize {
-        if !self.wants(CategoryId::Permissions) {
-            return 0;
-        }
-        self.apps
-            .iter()
-            .filter(|a| !a.permissions.is_empty())
-            .count()
+        self.apps_with(CategoryId::Permissions).count()
     }
 
     pub fn data_apps(&self) -> usize {
-        if !self.wants(CategoryId::AppData) {
-            return 0;
+        self.apps_with(CategoryId::AppData).count()
+    }
+
+    /// The apps this restore has something to do for in `c`.
+    fn apps_with(&self, c: CategoryId) -> impl Iterator<Item = &AppRecord> {
+        let wanted = self.wants(c);
+        self.apps.iter().filter(move |a| {
+            wanted
+                && match c {
+                    CategoryId::Apps => self.app_parts.contains_key(&a.apk_series()),
+                    CategoryId::Permissions => !a.permissions.is_empty(),
+                    CategoryId::AppData => self.app_parts.contains_key(&a.data_series()),
+                    _ => false,
+                }
+        })
+    }
+
+    /// Everything the restore will do, in that order: item names and categories.
+    pub fn items(&self) -> Vec<(String, CategoryId)> {
+        let mut items = Vec::new();
+        for c in [
+            CategoryId::Apps,
+            CategoryId::Permissions,
+            CategoryId::AppData,
+        ] {
+            items.extend(self.apps_with(c).map(|a| (c.item(&a.package), c)));
         }
-        self.apps
-            .iter()
-            .filter(|a| self.app_parts.contains_key(&a.data_series()))
-            .count()
+        for (series, parts) in &self.media {
+            let folder = series.strip_prefix("media/").unwrap_or(series);
+            items.push((parts[0].category.item(folder), parts[0].category));
+        }
+        for (c, parts) in [
+            (CategoryId::Wifi, &self.wifi),
+            (CategoryId::DeviceId, &self.deviceid),
+        ] {
+            if !parts.is_empty() {
+                items.push((c.id().to_string(), c));
+            }
+        }
+        items
     }
 
     pub fn is_empty(&self) -> bool {
@@ -159,7 +180,7 @@ pub fn plan_restore(
         ] {
             if has && plan.wants(c) {
                 plan.rejected.push(ItemReport {
-                    item: format!("{}:{}", c.id(), rec.package.escape_debug()),
+                    item: c.item(&rec.package.escape_debug().to_string()),
                     category: c,
                     outcome: Outcome::Failed {
                         error: error.clone(),

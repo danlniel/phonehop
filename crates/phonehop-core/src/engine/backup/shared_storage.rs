@@ -8,10 +8,6 @@ use crate::engine::job_run::megabytes;
 use crate::model::category::CategoryId;
 use crate::model::report::{ItemReport, Outcome};
 
-pub(super) fn item_name(top: &TopFolder) -> String {
-    format!("{}:{}", top.category.id(), top.name)
-}
-
 /// The folders to back up, with the size the exclude rules leave of them. A folder that is
 /// left out altogether goes to `left_out`.
 pub(super) fn plan_folders(
@@ -31,7 +27,7 @@ pub(super) fn plan_folders(
             }
             if shared_storage::excludes_all_below(&top.name, excludes) {
                 left_out.push(ItemReport {
-                    item: item_name(&top),
+                    item: top.category.item(&top.name),
                     category: top.category,
                     outcome: Outcome::Skipped {
                         reason: "left out by the exclude rules".into(),
@@ -52,7 +48,7 @@ pub(super) fn backup_folders(backup: &mut BackupRun, folders: &[(TopFolder, Phon
     let dev = backup.run.dev;
     let excludes = &backup.job.excludes;
     for (top, skips) in folders {
-        let item = item_name(top);
+        let item = top.category.item(&top.name);
         if backup.run.stopped_before_folder(&item, top.category) {
             continue;
         }

@@ -56,6 +56,11 @@ impl CategoryId {
         Self::ALL.into_iter().find(|c| c.id() == s)
     }
 
+    /// An item's name in events and reports: `photos:DCIM`, `apps:com.example.chat`.
+    pub fn item(self, name: &str) -> String {
+        format!("{}:{name}", self.id())
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             CategoryId::Photos => "Photos & videos",

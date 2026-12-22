@@ -10,7 +10,7 @@ use crate::device::Device;
 use crate::device::storage::RESTORE_RESERVE_BYTES;
 use crate::engine::RECONNECT_TIMEOUT;
 use crate::engine::job_run::JobRun;
-use crate::engine::restore::plan::{RestorePlan, plan_restore};
+use crate::engine::restore::plan::plan_restore;
 use crate::engine::restore::shared_storage::Folders;
 use crate::engine::selection::nothing_to_do;
 use crate::format::{BackupDir, Password};
@@ -76,17 +76,6 @@ impl<'a> RestoreJob<'a> {
     }
 }
 
-fn system_items(plan: &RestorePlan) -> Vec<String> {
-    let mut v = Vec::new();
-    if !plan.wifi.is_empty() {
-        v.push("wifi".to_string());
-    }
-    if !plan.deviceid.is_empty() {
-        v.push("deviceid".to_string());
-    }
-    v
-}
-
 pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Report> {
     let dev = job.device;
     let info = dev.info().clone();
@@ -119,11 +108,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     }
     let folders = Folders::check(dev, &plan, job.space_reserve)?;
     let app_bytes: u64 = plan.apps.iter().map(|a| a.apk_bytes + a.data_bytes).sum();
-    let items = apps::item_names(&plan)
-        .into_iter()
-        .chain(folders.item_names())
-        .chain(system_items(&plan))
-        .collect();
+    let items = plan.items().into_iter().map(|(item, _)| item).collect();
     run.announce(items, folders.bytes() + app_bytes, left_out);
 
     // Apps first: permissions and app data need them, and their size decides how much room

@@ -56,7 +56,7 @@ impl Folders {
             shared_storage::list_files(dev, &names)?
         };
         let items = plan.media.iter().zip(&names).map(|((_, parts), name)| {
-            let item = format!("{}:{name}", parts[0].category.id());
+            let item = parts[0].category.item(name);
             (item, parts.clone())
         });
         let folders = Folders {
@@ -82,10 +82,6 @@ impl Folders {
 
     pub fn bytes(&self) -> u64 {
         self.items.iter().map(|(_, parts)| size_of(parts)).sum()
-    }
-
-    pub fn item_names(&self) -> impl Iterator<Item = String> + '_ {
-        self.items.iter().map(|(item, _)| item.clone())
     }
 
     /// `after_installs`: apps were installed since `check` looked at the free space.
