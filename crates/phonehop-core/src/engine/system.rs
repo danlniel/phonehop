@@ -139,6 +139,7 @@ pub(crate) fn restore_system(
                     &ids,
                     job.framework_settle,
                     job.framework_timeout,
+                    job.reconnect_timeout,
                 )
             });
         match result {
@@ -151,11 +152,17 @@ pub(crate) fn restore_system(
                 } else {
                     "no installed app to give an ID to".to_string()
                 };
-                let warnings = s
+                let mut warnings: Vec<String> = s
                     .not_installed
                     .iter()
                     .map(|p| format!("{p}: the app is not installed"))
                     .collect();
+                if s.invalid > 0 {
+                    warnings.push(format!(
+                        "{} device IDs in the backup are not valid and were left out",
+                        s.invalid
+                    ));
+                }
                 ctx.done("deviceid", CategoryId::DeviceId, detail, warnings);
             }
             Err(e) => ctx.fail("deviceid", CategoryId::DeviceId, &e),

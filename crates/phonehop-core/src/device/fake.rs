@@ -29,6 +29,8 @@ struct State {
     free_kb: u64,
     gone_for: u32,
     stream_gone_for: u32,
+    /// (command line, how often the phone is gone when it is sent)
+    gone_on: Option<(String, u32)>,
     cut_restore_after: std::collections::VecDeque<usize>,
     restore_exit: Option<i32>,
     fail_next_run: Option<(i32, String)>,
@@ -82,6 +84,7 @@ impl FakeDevice {
                 free_kb: 50_000_000,
                 gone_for: 0,
                 stream_gone_for: 0,
+                gone_on: None,
                 cut_restore_after: Default::default(),
                 restore_exit: None,
                 fail_next_run: None,
@@ -158,6 +161,11 @@ impl FakeDevice {
     /// Like `disconnect_next`, but only streams fail (short commands still work).
     pub fn disconnect_next_stream(&self, streams: u32) {
         self.state.lock().unwrap().stream_gone_for = streams;
+    }
+
+    /// The phone is gone the next `times` times exactly this command is sent.
+    pub fn disconnect_on(&self, command: &str, times: u32) {
+        self.state.lock().unwrap().gone_on = Some((command.into(), times));
     }
 
     /// After a disconnect the phone does not come back within the wait.
@@ -272,7 +280,14 @@ impl FakeDevice {
     /// Records the command and simulates a disconnect if one is pending.
     fn enter(&self, cmd: &Cmd) -> Result<()> {
         let mut st = self.state.lock().unwrap();
-        st.log.push(cmd.render_for(self.info.root));
+        let line = cmd.render_for(self.info.root);
+        st.log.push(line.clone());
+        if let Some((on, times)) = st.gone_on.as_mut() {
+            if *on == line && *times > 0 {
+                *times -= 1;
+                return Err(Error::DeviceGone(self.info.serial.clone()));
+            }
+        }
         if st.gone_for > 0 {
             st.gone_for -= 1;
             return Err(Error::DeviceGone(self.info.serial.clone()));

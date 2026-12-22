@@ -13,7 +13,7 @@ use crate::cmd::Cmd;
 use crate::device::Device;
 use crate::format::crypto::Hidden;
 use crate::format::part::{PartSeriesWriter, append_json_entry, read_json_entry};
-use crate::format::{PartInfo, Password};
+use crate::format::{PartInfo, Password, valid_package};
 use crate::journal::{Change, Journal};
 use crate::xml::{self, Element, Node};
 use crate::{Error, Result};
@@ -76,8 +76,17 @@ pub fn read_backup(
     read_json_entry(root, parts, password, ENTRY)
 }
 
+/// A package and a value the settings provider could have written itself (hex digits). A
+/// backup is untrusted input, and the phone may not start with a file it cannot read.
+fn valid(s: &Ssaid) -> bool {
+    valid_package(&s.package)
+        && (1..=64).contains(&s.value.len())
+        && s.value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Gives each installed app its old ID, keyed by its uid on this phone. Returns how many
-/// were set and the packages that are not installed. Everything else in the document
+/// were set and the packages that are not installed. Entries that are not `valid` and the
+/// provider's own `userkey` are never touched. Everything else in the document
 /// (other entries, elements after the root) stays as it is.
 pub fn apply(
     doc: &mut xml::Document,
@@ -91,16 +100,17 @@ pub fn apply(
         .max()
         .map_or(0, |m| m + 1);
     let (mut set, mut missing) = (0u64, Vec::new());
-    for s in ids {
+    for s in ids.iter().filter(|s| valid(s)) {
         let Some(uid) = uids.get(&s.package) else {
             missing.push(s.package.clone());
             continue;
         };
         let uid = uid.to_string();
-        let existing = doc
-            .root
-            .elements_mut()
-            .find(|e| e.name == "setting" && e.attr("package") == Some(s.package.as_str()));
+        let existing = doc.root.elements_mut().find(|e| {
+            e.name == "setting"
+                && e.attr("name") != Some("userkey")
+                && e.attr("package") == Some(s.package.as_str())
+        });
         match existing {
             Some(e) => {
                 e.set_attr("name", &uid);
@@ -190,34 +200,55 @@ pub fn wait_for_framework(dev: &dyn Device, timeout: Duration) -> Result<()> {
 pub struct DeviceIdStats {
     pub restored: u64,
     pub not_installed: Vec<String>,
+    /// Entries left out because the backup's package or value is not a valid one.
+    pub invalid: u64,
+}
+
+/// Starts the framework, also when the cable was pulled meanwhile: a phone left without it
+/// shows a black screen. Starting one that runs changes nothing.
+fn start_framework(dev: &dyn Device, reconnect: Duration) -> Result<()> {
+    run_root(dev, &["start"])
+        .or_else(|_| {
+            dev.wait_until_back(reconnect)?;
+            run_root(dev, &["start"])
+        })
+        .map_err(|e| {
+            Error::Phone(format!(
+                "the phone's Android framework is stopped and could not be started again ({e}), so its screen stays black: connect the phone and run phonehop check, or restart the phone"
+            ))
+        })
 }
 
 /// Spec §8.6: the settings provider rewrites this file from memory while it runs, so the
 /// framework is stopped (journaled first), the file replaced, the framework started.
 /// `settle` passes first, so the installs and grants just made are written to disk before
-/// the stop (see `SETTLE_BEFORE_STOP`); `wait` bounds the framework's return.
+/// the stop (see `SETTLE_BEFORE_STOP`); `wait` bounds the framework's return, `reconnect`
+/// the wait for a phone that was unplugged while its framework is stopped.
 pub fn restore(
     dev: &dyn Device,
     journal: &Journal,
     ids: &[Ssaid],
     settle: Duration,
     wait: Duration,
+    reconnect: Duration,
 ) -> Result<DeviceIdStats> {
     let uids = apps::uids(dev)?;
     let (text, abx) = xml::read_phone_xml(dev, SSAID_PATH)?;
     let mut doc = xml::parse(&text)?;
     let (restored, not_installed) = apply(&mut doc, ids, &uids);
+    let stats = DeviceIdStats {
+        restored,
+        not_installed,
+        invalid: ids.iter().filter(|s| !valid(s)).count() as u64,
+    };
     if restored == 0 {
-        return Ok(DeviceIdStats {
-            restored,
-            not_installed,
-        });
+        return Ok(stats);
     }
     let new_path = format!("{SSAID_PATH}.phonehop-new");
     std::thread::sleep(settle);
     let id = journal.record(&dev.info().serial, Change::FrameworkStopped)?;
-    run_root(dev, &["stop"])?;
-    let written = write_file(dev, &new_path, xml::write(&doc).as_bytes())
+    let written = run_root(dev, &["stop"])
+        .and_then(|()| write_file(dev, &new_path, xml::write(&doc).as_bytes()))
         .and_then(|()| {
             if abx {
                 run_root(dev, &["xml2abx", "-i", &new_path])
@@ -229,17 +260,16 @@ pub fn restore(
         .and_then(|()| run_root(dev, &["chmod", "600", &new_path]))
         .and_then(|()| run_root(dev, &["restorecon", &new_path]))
         .and_then(|()| run_root(dev, &["mv", &new_path, SSAID_PATH]));
+    // Whatever failed above. A phone that stays away keeps the journal entry: the next run
+    // starts its framework.
+    start_framework(dev, reconnect)?;
     if written.is_err() {
         let _ = run_root(dev, &["rm", "-f", &new_path]);
     }
-    run_root(dev, &["start"])?; // a lost phone keeps the journal entry: the next run starts it
     journal.clear(id)?;
     written?;
     wait_for_framework(dev, wait)?;
-    Ok(DeviceIdStats {
-        restored,
-        not_installed,
-    })
+    Ok(stats)
 }
 
 #[cfg(test)]
@@ -392,7 +422,15 @@ mod tests {
         dev.put_file(SSAID_PATH, &abx(&provider()), 1);
         let journal = Journal::new(tmp.path());
         let ids = vec![id(E2E, "0123456789abcdef")];
-        let st = restore(&dev, &journal, &ids, Duration::ZERO, Duration::from_secs(1)).unwrap();
+        let st = restore(
+            &dev,
+            &journal,
+            &ids,
+            Duration::ZERO,
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .unwrap();
         assert_eq!((st.restored, st.not_installed.len()), (1, 0));
         let (data, _) = dev.file(SSAID_PATH).unwrap();
         assert!(data.starts_with(b"ABX\0"), "binary again");
@@ -434,11 +472,90 @@ mod tests {
         dev.fail_next_xml2abx();
         let journal = Journal::new(tmp.path());
         let ids = vec![id(E2E, "0123456789abcdef")];
-        assert!(restore(&dev, &journal, &ids, Duration::ZERO, Duration::from_secs(1)).is_err());
+        assert!(
+            restore(
+                &dev,
+                &journal,
+                &ids,
+                Duration::ZERO,
+                Duration::from_secs(1),
+                Duration::ZERO
+            )
+            .is_err()
+        );
         assert!(dev.framework_running());
         assert_eq!(dev.file(SSAID_PATH).map(|f| f.0), Some(old));
         assert!(!dev.exists(&format!("{SSAID_PATH}.phonehop-new")));
         assert!(journal.pending(&dev.info().serial).unwrap().is_empty());
+    }
+
+    /// The provider makes every new app's ID from its own `userkey` entry (package
+    /// `android`), and a value it cannot read back could keep the phone from starting.
+    #[test]
+    fn a_hand_made_backup_cannot_touch_the_user_key_or_write_odd_values() {
+        let mut doc = xml::parse(&provider()).unwrap();
+        let before = xml::write(&doc);
+        let uids: BTreeMap<String, u32> =
+            [("android".to_string(), 1000), (E2E.to_string(), 10301)].into();
+        let ids = [
+            id("android", "0123456789abcdef"),
+            id(E2E, "\u{1}"),
+            id(E2E, ""),
+            id(E2E, "\"/><x"),
+        ];
+        let (set, _) = apply(&mut doc, &ids, &uids);
+        assert_eq!(set, 0);
+        assert_eq!(xml::write(&doc), before);
+    }
+
+    /// The worst moment to pull the cable: the framework is stopped, the screen is black.
+    #[test]
+    fn a_cable_pulled_while_the_framework_is_stopped_is_waited_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = FakeDevice::android(34).with_root(RootMode::Adbd);
+        dev.install_app(FakeApp::new(E2E, 1));
+        dev.put_file(SSAID_PATH, &abx(&provider()), 1);
+        dev.disconnect_on("start", 1);
+        let journal = Journal::new(tmp.path());
+        let ids = vec![id(E2E, "0123456789abcdef")];
+        restore(
+            &dev,
+            &journal,
+            &ids,
+            Duration::ZERO,
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(dev.framework_running());
+        assert!(journal.pending(&dev.info().serial).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_phone_that_stays_away_is_explained_and_started_by_the_next_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = FakeDevice::android(34).with_root(RootMode::Adbd);
+        dev.install_app(FakeApp::new(E2E, 1));
+        dev.put_file(SSAID_PATH, &abx(&provider()), 1);
+        dev.disconnect_on("start", 1);
+        dev.stay_gone();
+        let journal = Journal::new(tmp.path());
+        let ids = vec![id(E2E, "0123456789abcdef")];
+        let err = restore(
+            &dev,
+            &journal,
+            &ids,
+            Duration::ZERO,
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("run phonehop check"), "{err}");
+        assert!(!dev.framework_running());
+        dev.come_back();
+        crate::journal::recover(&dev, &journal).unwrap();
+        assert!(dev.framework_running());
     }
 
     #[test]
@@ -453,6 +570,7 @@ mod tests {
             &ids,
             Duration::ZERO,
             Duration::from_secs(1),
+            Duration::ZERO,
         )
         .unwrap();
         assert_eq!(
@@ -497,6 +615,7 @@ mod tests {
             &ids,
             Duration::from_millis(300),
             Duration::from_secs(1),
+            Duration::ZERO,
         )
         .unwrap();
         assert_eq!(dev.app(E2E).unwrap().granted, vec![CAMERA.to_string()]);
