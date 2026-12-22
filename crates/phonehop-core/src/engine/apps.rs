@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use super::{BackupJob, Ctx, RestoreJob, RestorePlan, SeriesSpec, mb, with_retry, write_series};
+use super::{
+    BackupJob, Ctx, RestoreJob, RestorePlan, SeriesSpec, failed, is_fatal, mb, with_retry,
+    write_series,
+};
 use crate::Error;
 use crate::Result;
 use crate::capability::{CategoryId, Reason, app_restore_state};
@@ -10,7 +13,7 @@ use crate::category::apps::InstallDecision;
 use crate::category::{appdata, apps, permissions};
 use crate::device::Device;
 use crate::format::{AppRecord, BackupDir, PartInfo, app_key};
-use crate::journal;
+use crate::journal::{self, Change};
 
 /// What a backup does for apps, decided before anything is written.
 #[derive(Debug, Default)]
@@ -406,6 +409,18 @@ pub(crate) fn restore_apps(
                 );
                 continue;
             };
+            // Android apps cannot read data of a newer version of themselves.
+            if have < rec.version_code {
+                ctx.skipped(
+                    &item,
+                    CategoryId::AppData,
+                    format!(
+                        "the phone has an older version of this app ({have}) than the backup ({}); its data was left as it is",
+                        rec.version_code
+                    ),
+                );
+                continue;
+            }
             let mut warnings = Vec::new();
             if have > rec.version_code {
                 warnings.push(format!(
@@ -432,7 +447,24 @@ pub(crate) fn restore_apps(
                     let detail = format!("{} files, {}", s.files, mb(s.bytes));
                     ctx.done(&item, CategoryId::AppData, detail, warnings);
                 }
-                Err(e) => ctx.fail(&item, CategoryId::AppData, &e),
+                Err(e) => {
+                    let mut report = failed(&item, CategoryId::AppData, &e);
+                    let half_done = job
+                        .journal
+                        .pending(&dev.info().serial)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|e| matches!(&e.change, Change::AppDataRestore { package } if *package == rec.package));
+                    if half_done {
+                        report.warnings.push(
+                            "its data on the phone may be only partly replaced: restore it again or clear the app's data".into(),
+                        );
+                    }
+                    if is_fatal(&e) {
+                        ctx.stopped = Some(e.to_string());
+                    }
+                    ctx.finish(report);
+                }
             }
         }
     }

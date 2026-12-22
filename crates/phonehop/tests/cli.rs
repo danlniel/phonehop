@@ -1,11 +1,19 @@
 use std::process::Command;
 
+/// Each test has its own state folder: they all use the same fake phone, and phonehop runs
+/// one job per phone at a time.
+fn state_dir() -> std::path::PathBuf {
+    let test = std::thread::current()
+        .name()
+        .unwrap_or("main")
+        .replace("::", "-");
+    std::env::temp_dir().join("phonehop-test-state").join(test)
+}
+
 fn bin() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_phonehop"));
-    c.env_remove("PHONEHOP_PASSWORD").env(
-        "PHONEHOP_STATE_DIR",
-        std::env::temp_dir().join("phonehop-test-state"),
-    );
+    c.env_remove("PHONEHOP_PASSWORD")
+        .env("PHONEHOP_STATE_DIR", state_dir());
     c
 }
 
@@ -94,6 +102,32 @@ mod with_fake_phone {
             .unwrap();
         assert_eq!(photos["availability"]["state"], "available");
         assert!(photos["bytes"].as_u64().unwrap() >= 5000);
+    }
+
+    #[test]
+    fn check_works_while_another_phonehop_holds_the_phone_and_backup_does_not() {
+        let p = phone_dir();
+        let journal = phonehop_core::journal::Journal::new(state_dir());
+        let _held = journal.lock_phone("FAKE01").unwrap().unwrap();
+        let out = fake(&mut bin(), p.path()).arg("check").output().unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(
+            text(&out).contains("note: another phonehop is working on this phone"),
+            "{}",
+            text(&out)
+        );
+        let dest = tempfile::tempdir().unwrap();
+        let out = fake(&mut bin(), p.path())
+            .args(["backup", "--no-encrypt", "--to"])
+            .arg(dest.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        assert!(
+            text(&out).contains("another phonehop is working on this phone"),
+            "{}",
+            text(&out)
+        );
     }
 
     #[test]

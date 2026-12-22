@@ -28,7 +28,7 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
     let phone = open_phone(cli, serial)?;
     let dev = phone.device();
     let info = dev.info();
-    let notices = journal::recover(dev, &Journal::in_state_dir())?;
+    let notices = journal::recover_unless_busy(dev, &Journal::in_state_dir())?;
     // A password is the default (phonehop asks for one); the note says which rows need it.
     let states = backup_states(info, true);
     let ready = |c: CategoryId| {

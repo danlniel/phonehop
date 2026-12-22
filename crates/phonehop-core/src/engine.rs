@@ -446,6 +446,7 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
     let dev = job.device;
     let info = dev.info().clone();
     let started_at = utc_iso(now_secs());
+    let _phone = job.journal.lock_phone_for_job(&info.serial)?;
     for message in journal::recover(dev, &job.journal)? {
         sink.emit(&Event::Notice { message });
     }
@@ -851,6 +852,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     let dev = job.device;
     let info = dev.info().clone();
     let started_at = utc_iso(now_secs());
+    let _phone = job.journal.lock_phone_for_job(&info.serial)?;
     for message in journal::recover(dev, &job.journal)? {
         sink.emit(&Event::Notice { message });
     }
@@ -1288,7 +1290,12 @@ mod tests {
             run_backup(j, &mut |_: &Event| {}),
             Err(Error::NoSpace { .. })
         ));
-        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+        let made: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n != ".state") // the test's state folder, not the backup's
+            .collect();
+        assert!(made.is_empty(), "{made:?}");
     }
 
     #[test]
@@ -2181,6 +2188,89 @@ mod tests {
             o => panic!("{o:?}"),
         }
         assert!(target.app(CHAT).is_none());
+    }
+
+    #[test]
+    fn a_second_job_on_the_same_phone_is_refused_before_any_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = full_backup(tmp.path());
+        let target = rooted_target();
+        let job_of_restore = confirmed(&target, &backup);
+        let journal = job_of_restore.journal.clone();
+        let _held = journal.lock_phone("NEW01").unwrap().unwrap();
+        journal.record("NEW01", Change::FrameworkStopped).unwrap();
+        let before = target.log().len();
+        let err = run_restore(job_of_restore, &mut |_: &Event| {}).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("another phonehop is working on this phone"),
+            "{err}"
+        );
+        let mut b = job(&target, tmp.path());
+        b.journal = journal.clone();
+        let err = run_backup(b, &mut |_: &Event| {}).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("another phonehop is working on this phone"),
+            "{err}"
+        );
+        assert_eq!(target.log().len(), before, "{:?}", target.log());
+        assert_eq!(journal.pending("NEW01").unwrap().len(), 1);
+    }
+
+    /// The install fails (another signer), so the phone keeps its older app, and the data
+    /// that app can still read.
+    #[test]
+    fn data_of_a_newer_version_never_goes_into_an_older_app() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = full_backup(tmp.path());
+        let target = rooted_target();
+        target.install_app(FakeApp::new(CHAT, 5).signed_by("someone-else"));
+        let old = format!("/data/data/{CHAT}/files/old.txt");
+        target.put_file(&old, b"old", 1);
+        let report = run_restore(confirmed(&target, &backup), &mut |_: &Event| {}).unwrap();
+        let item = |n: &str| report.items.iter().find(|i| i.item == n).unwrap();
+        assert!(matches!(
+            item("apps:com.example.chat").outcome,
+            Outcome::Failed { .. }
+        ));
+        match &item("appdata:com.example.chat").outcome {
+            Outcome::Skipped { reason } => assert_eq!(
+                reason,
+                "the phone has an older version of this app (5) than the backup (7); its data was left as it is"
+            ),
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(target.file(&old).unwrap().0, b"old");
+        assert!(
+            target.log().iter().all(|c| !c.contains("force-stop")),
+            "{:?}",
+            target.log()
+        );
+    }
+
+    /// A wiped app is named right away, not only by the next run.
+    #[test]
+    fn a_half_replaced_app_says_what_to_do() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = full_backup(tmp.path());
+        let target = rooted_target();
+        target.fail_next_restore_exit(1);
+        let mut j = confirmed(&target, &backup);
+        j.only = Some(vec![CategoryId::Apps, CategoryId::AppData]);
+        let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+        let i = report
+            .items
+            .iter()
+            .find(|i| i.item == "appdata:com.example.chat")
+            .unwrap();
+        assert!(matches!(i.outcome, Outcome::Failed { .. }), "{i:?}");
+        assert!(
+            i.warnings
+                .iter()
+                .any(|w| w.contains("clear the app's data")),
+            "{i:?}"
+        );
     }
 
     #[test]

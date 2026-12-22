@@ -165,6 +165,50 @@ impl Journal {
     }
 }
 
+const PHONE_BUSY: &str = "another phonehop is working on this phone";
+
+/// Held for a whole backup or restore. Dropping it, or a crash, releases it.
+#[derive(Debug)]
+pub struct PhoneLock {
+    _file: File,
+}
+
+impl Journal {
+    /// The lock of one phone; None while another phonehop holds it. Not the journal's own
+    /// lock, which is only ever held for a moment while the file is read or written.
+    pub fn lock_phone(&self, serial: &str) -> Result<Option<PhoneLock>> {
+        let path = self.phone_lock_path(serial);
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)?;
+        let locked = fs4::fs_std::FileExt::try_lock_exclusive(&file)?;
+        Ok(locked.then_some(PhoneLock { _file: file }))
+    }
+
+    /// The lock a backup or restore holds from before its first phone command to its end.
+    pub fn lock_phone_for_job(&self, serial: &str) -> Result<PhoneLock> {
+        self.lock_phone(serial)?
+            .ok_or_else(|| Error::Phone(format!("{PHONE_BUSY}; wait until it is done")))
+    }
+
+    /// `phones/<serial>.lock`: a wireless serial has a `:`, which Windows refuses.
+    fn phone_lock_path(&self, serial: &str) -> PathBuf {
+        let name: String = serial
+            .chars()
+            .map(|c| match c {
+                'A'..='Z' | 'a'..='z' | '0'..='9' | '.' | '_' | '-' => c,
+                _ => '_',
+            })
+            .collect();
+        self.dir.join("phones").join(format!("{name}.lock"))
+    }
+}
+
 /// The paths a restore sends to the phone, one JSON string per line, each line flushed
 /// before its file goes out (spec §8.5). Not fsynced: it only has to outlive phonehop.
 pub struct RestoreLog {
@@ -336,6 +380,21 @@ pub fn recover(dev: &dyn Device, journal: &Journal) -> Result<Vec<String>> {
         recover_entry(dev, journal, e, &mut notices)?;
     }
     Ok(notices)
+}
+
+/// `recover` for a command that takes no part in the one-job-per-phone rule (`check`):
+/// while a job runs on this phone, its open changes are its own and stay.
+pub fn recover_unless_busy(dev: &dyn Device, journal: &Journal) -> Result<Vec<String>> {
+    let serial = &dev.info().serial;
+    if !journal.file().exists() && !journal.phone_lock_path(serial).exists() {
+        return Ok(Vec::new()); // nothing to undo, no job ever ran: create nothing
+    }
+    let Some(_lock) = journal.lock_phone(serial)? else {
+        return Ok(vec![format!(
+            "{PHONE_BUSY}; unfinished changes of earlier runs were not looked at"
+        )]);
+    };
+    recover(dev, journal)
 }
 
 #[cfg(test)]
@@ -528,6 +587,54 @@ mod tests {
         assert!(notices[0].starts_with("could not undo"), "{notices:?}");
         assert!(dev.exists("/storage/emulated/0/DCIM/a.jpg"));
         assert_eq!(j.pending(&dev.info().serial).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn one_job_per_phone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::new(tmp.path());
+        let held = j.lock_phone("192.168.1.5:5555").unwrap();
+        assert!(held.is_some());
+        assert!(tmp.path().join("phones/192.168.1.5_5555.lock").exists());
+        assert!(j.lock_phone("192.168.1.5:5555").unwrap().is_none());
+        assert!(j.lock_phone("OTHER").unwrap().is_some());
+        // The journal has its own lock: the job that holds the phone still writes to it.
+        j.record("192.168.1.5:5555", Change::FrameworkStopped)
+            .unwrap();
+        drop(held);
+        assert!(j.lock_phone("192.168.1.5:5555").unwrap().is_some());
+    }
+
+    /// The running job's changes look like leftovers to anyone else.
+    #[test]
+    fn check_leaves_a_running_jobs_changes_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::new(tmp.path());
+        let dev = FakeDevice::android(34);
+        let s = dev.info().serial.clone();
+        dev.set_setting("global", KEY, "0");
+        let held = j.lock_phone(&s).unwrap();
+        j.record(&s, setting_change(Some("1"))).unwrap();
+        let notices = recover_unless_busy(&dev, &j).unwrap();
+        assert!(
+            notices.len() == 1 && notices[0].contains("another phonehop is working"),
+            "{notices:?}"
+        );
+        assert_eq!(j.pending(&s).unwrap().len(), 1);
+        assert_eq!(dev.setting("global", KEY).as_deref(), Some("0"));
+        drop(held);
+        recover_unless_busy(&dev, &j).unwrap();
+        assert!(j.pending(&s).unwrap().is_empty());
+        assert_eq!(dev.setting("global", KEY).as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn a_check_with_nothing_to_undo_creates_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::new(tmp.path().join("state"));
+        let dev = FakeDevice::android(34);
+        assert!(recover_unless_busy(&dev, &j).unwrap().is_empty());
+        assert!(!tmp.path().join("state").exists());
     }
 
     #[test]
