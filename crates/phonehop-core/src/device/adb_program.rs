@@ -77,7 +77,11 @@ pub fn locate(
         }
     }
     let c = state_dir.join("platform-tools").join(adb_file_name());
-    Ok(c.is_file().then_some(c))
+    if !c.is_file() {
+        return Ok(None);
+    }
+    remove_old_staging(state_dir); // nothing is downloaded any more, so nobody else does it
+    Ok(Some(c))
 }
 
 pub fn locate_from_env(explicit: Option<&Path>) -> Result<Option<PathBuf>> {
@@ -445,6 +449,24 @@ mod tests {
             left,
             ["phones", "platform-tools", "platform-tools.download-2-0"]
         );
+    }
+
+    /// Usually the user tries again at once, and after that nothing is downloaded any more.
+    #[test]
+    fn leftovers_are_also_removed_when_our_adb_is_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["platform-tools", "platform-tools.download-1-0"] {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join(adb_file_name()), b"x").unwrap();
+            set_folder_time(
+                &dir,
+                std::time::SystemTime::now() - Duration::from_secs(30 * 3600),
+            );
+        }
+        let found = locate(None, None, None, tmp.path()).unwrap().unwrap();
+        assert!(found.is_file());
+        assert!(!tmp.path().join("platform-tools.download-1-0").exists());
     }
 
     fn set_folder_time(dir: &Path, time: std::time::SystemTime) {
