@@ -133,20 +133,48 @@ exclude_round_trip() {
   echo "exclude round trip OK"
 }
 
+# Waits until adb can talk to the phone, at most a minute.
+wait_for_phone() {
+  local i
+  for i in $(seq 1 60); do
+    [ "$("$ADB" -s "$S" get-state 2>/dev/null)" = device ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# Why the emulator was lost: the logs of both sides, and whether plain adb can read the file.
+why_lost() { # why_lost FILE
+  echo "--- adb's log on this computer:"
+  tail -n 25 "${TMPDIR:-/tmp}/adb.$(id -u).log" || true
+  if ! wait_for_phone; then echo "--- the phone did not come back within a minute"; return; fi
+  echo "--- the phone: how long it and adbd have been running, memory, adbd's log, crashes"
+  sh_phone "uptime; ps -A -o PID,ETIME,NAME | grep -w adbd; head -n 3 /proc/meminfo" || true
+  sh_phone "logcat -d -b all -v time | grep -iE 'adbd|lmkd|lowmemory|tombstoned|F/DEBUG|killinfo|am_kill' | tail -n 50" || true
+  [ -n "$1" ] || return 0
+  echo "--- the same file with plain adb, without phonehop:"
+  local try got
+  for try in 1 2 3; do
+    wait_for_phone || true
+    got=$({ "$ADB" -s "$S" shell -T "cat '$1'" || echo "adb: exit $?" >&2; } | wc -c)
+    echo "try $try: $got bytes"
+  done
+  wait_for_phone || true
+}
+
 # Runs phonehop with a lot of data. An emulator can lose its connection under that load, even
 # twice in a row, so then it may try again. What phonehop does with a lost phone is tested
-# elsewhere. The logs of both sides say why it was lost.
-heavy() { # heavy ARGUMENTS…
-  local try code
+# elsewhere.
+heavy() { # heavy FILE ARGUMENTS…   (FILE: a big file on the phone to try without phonehop, or "")
+  local try code file="$1"
+  shift
   for try in 1 2 3; do
     code=0
     "$PH" "$@" > "$OUT/heavy.log" 2>&1 || code=$?
     cat "$OUT/heavy.log"
     grep -q "disconnected" "$OUT/heavy.log" || return "$code"
-    echo "--- the emulator was lost (try $try, exit $code). adb's log on this computer:"
-    tail -n 25 "${TMPDIR:-/tmp}/adb.$(id -u).log" || true
-    echo "--- adbd and crashes on the phone:"
-    sh_phone "uptime; logcat -d -v time -s adbd:V lmkd:V lowmemorykiller:V init:V | tail -n 25; logcat -d -b crash | tail -n 40" || true
+    echo "--- the emulator was lost (try $try, exit $code)"
+    why_lost "$file"
     echo "---"
     [ "$code" != 0 ] || return 0
   done
@@ -166,10 +194,10 @@ big_file_round_trip() {
   sh_phone "cd '$D' && echo start > big && echo '2 GiB' | dd of=big bs=1048576 seek=2048 conv=notrunc 2>/dev/null && echo end | dd of=big bs=1048576 seek=2100 conv=notrunc 2>/dev/null && echo small > small"
   before="$(sh_phone "cd '$D' && stat -c '%s %n' big small && sha256sum big small")"
   grep -q '^2202009604 big' <<<"$before" || { echo "FAIL: could not make the big file: $before"; exit 1; }
-  heavy backup -d "$S" --to "$OUT/big" --only files --no-encrypt
+  heavy "$D/big" backup -d "$S" --to "$OUT/big" --only files --no-encrypt
   B="$(ls -d "$OUT/big"/phonehop_* | tail -1)"
   sh_phone "rm -rf '$D'"
-  heavy restore -d "$S" --yes "$B"
+  heavy "" restore -d "$S" --yes "$B"
   after="$(sh_phone "cd '$D' && stat -c '%s %n' big small && sha256sum big small")"
   diff <(echo "$before") <(echo "$after")
   sh_phone "rm -rf '$D'"
