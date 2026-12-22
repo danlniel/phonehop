@@ -810,7 +810,9 @@ pub(super) fn after_mkdir(dev: &FakeDevice, dir: &str) {
     let sdcardfs = dev.info.sdk <= 29;
     let (lower, gid) = match (view("data"), view("obb")) {
         (Some(p), _) => (format!("/data/media/0/Android/data/{p}"), 1078),
-        (_, Some(p)) if sdcardfs => (format!("/data/media/obb/{p}"), 1079),
+        // One folder for all users. Android 10 stopped that (`unshared_obb` in its
+        // sdcard.cpp; seen on an emulator), except on a kernel that is too old for it.
+        (_, Some(p)) if dev.info.sdk <= 28 => (format!("/data/media/obb/{p}"), 1079),
         (_, Some(p)) => (format!("/data/media/0/Android/obb/{p}"), 1079),
         _ => return,
     };
@@ -1083,6 +1085,22 @@ mod tests {
         assert!(shared.contains(
             "    User 0: \n      runtime permissions:\n        android.permission.CAMERA: granted=true"
         ), "{shared}");
+    }
+
+    #[test]
+    fn obb_files_are_shared_by_all_users_up_to_android_9_only() {
+        for (sdk, lower) in [
+            (28, "/data/media/obb/com.x"),
+            (29, "/data/media/0/Android/obb/com.x"),
+            (30, "/data/media/0/Android/obb/com.x"),
+        ] {
+            let d = FakeDevice::android(sdk);
+            let view = format!("{}/Android/obb/com.x", crate::device::STORAGE_ROOT);
+            d.run(&Cmd::new("mkdir").args(["-p", &view])).unwrap();
+            for place in ["/data/media/obb/com.x", "/data/media/0/Android/obb/com.x"] {
+                assert_eq!(d.exists(place), place == lower, "{sdk} {place}");
+            }
+        }
     }
 
     #[test]
