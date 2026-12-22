@@ -42,6 +42,10 @@ pub(super) struct Faults {
     cut_answer: Option<(String, usize, i32)>,
     pub(super) tar_int_limit: Option<u64>,
     pub(super) stays_gone: bool,
+    /// The next disconnect is a restart.
+    pub(super) restarts: bool,
+    /// `adb root` is over: root commands run as the shell user.
+    pub(super) adb_root_lost: bool,
     /// An old toybox: its tar does not know `--exclude`.
     pub(super) no_tar_exclude: bool,
     /// Exit code of every `tar -c` that finds its folder.
@@ -74,6 +78,22 @@ impl FakeDevice {
     /// After a disconnect the phone does not come back within the wait.
     pub fn stay_gone(&self) {
         self.state.lock().unwrap().faults.stays_gone = true;
+    }
+
+    /// The next disconnect is a restart, and nobody unlocks the phone: adb is back at once,
+    /// but shared storage and app data are still encrypted, and `adb root` is over.
+    pub fn come_back_locked(&self) {
+        self.state.lock().unwrap().faults.restarts = true;
+    }
+
+    /// The user enters the PIN. A test can do this when a `Waiting` event asks for it.
+    pub fn unlock(&self) {
+        self.state.lock().unwrap().fs.locked = false;
+    }
+
+    /// Someone runs `adb root` again after a restart.
+    pub fn adb_root_again(&self) {
+        self.state.lock().unwrap().faults.adb_root_lost = false;
     }
 
     /// The phone is back (after `stay_gone` / a disconnect).
@@ -260,6 +280,8 @@ impl FakeDevice {
 mod tests {
     use super::*;
     use crate::device::Device;
+    use crate::fake_phone::FakeApp;
+    use crate::model::phone::RootMode;
     use std::io::{Read, Write};
 
     const R: &str = "/storage/emulated/0";
@@ -371,6 +393,55 @@ mod tests {
         d.tar_miscounts_from(2_048);
         let _ = send_photos(&d);
         assert_eq!(photo_bytes(&d), 2_000);
+    }
+
+    #[test]
+    fn a_phone_that_restarted_is_locked_and_has_lost_the_root_of_adb() {
+        for (root, keeps_root) in [(RootMode::Adbd, false), (RootMode::Su, true)] {
+            let d = camera().with_root(root);
+            d.install_app(FakeApp::new("com.x", 1));
+            let ls = |path: &str| {
+                let cmd = Cmd::new("ls").args(["-1a", path]);
+                d.run(&if path == R { cmd } else { cmd.root() }).unwrap()
+            };
+            d.come_back_locked();
+            d.disconnect_next(1);
+            assert!(d.run(&Cmd::new("id")).is_err());
+            d.wait_until_back(Duration::ZERO).unwrap();
+
+            // What is encrypted with the PIN is not there, whoever asks.
+            assert_eq!(ls(R).code, 1);
+            assert!(ls(R).stderr.contains("No such file or directory"));
+            assert_ne!(ls("/data/data/com.x").code, 0);
+            let (bytes, end) = read_photos(&d);
+            assert_eq!((bytes.len(), end.unwrap().code), (0, 1));
+            assert_eq!(send_photos(&d).1.unwrap().code, 1);
+            let du = Cmd::new("du").args(["-s", "-k", R]);
+            assert_eq!(d.run(&du).unwrap().text(), "");
+            // The rest is.
+            assert_eq!(ls("/data/user_de/0/com.x").code == 0, keeps_root);
+            let list = Cmd::new("pm").args(["list", "packages"]);
+            assert!(d.run(&list).unwrap().text().contains("com.x"));
+            let id = d.run(&Cmd::new("id")).unwrap().text();
+            assert!(id.contains("uid=2000"), "{id}");
+
+            d.unlock();
+            assert_eq!(ls(R).code, 0);
+            assert_eq!(photo_bytes(&d), 2_000, "nothing was lost");
+            assert_eq!(ls("/data/data/com.x").code == 0, keeps_root);
+            d.adb_root_again();
+            assert_eq!(ls("/data/data/com.x").code, 0);
+        }
+    }
+
+    #[test]
+    fn only_the_next_disconnect_is_a_restart() {
+        let d = camera();
+        d.come_back_locked();
+        d.wait_until_back(Duration::ZERO).unwrap();
+        d.unlock();
+        d.wait_until_back(Duration::ZERO).unwrap();
+        assert!(!read_photos(&d).0.is_empty());
     }
 
     #[test]

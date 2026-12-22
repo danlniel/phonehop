@@ -418,8 +418,8 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream>
 /// `tar -x`, and a command nobody knows.
 pub(super) fn write_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SinkStream> {
     let root = match a {
-        ["tar", "-x", "-f", "-", "-C", root] => Some(root.to_string()),
-        _ => None,
+        ["tar", "-x", "-f", "-", "-C", root] => Ok(root.to_string()),
+        _ => Err((127, "fake: unknown command")),
     };
     let faults = &mut dev.state.lock().unwrap().faults;
     Box::new(FakeSink {
@@ -429,6 +429,27 @@ pub(super) fn write_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SinkStream> 
         cut: faults.restore_cuts.pop_front(),
         broken: false,
         exit: faults.restore_exit.take(),
+    })
+}
+
+/// A `tar -c` that the phone refuses to run.
+pub(super) fn no_source() -> Box<dyn SourceStream> {
+    Box::new(FakeSource {
+        data: Cursor::new(Vec::new()),
+        code: 1,
+        lost: None,
+    })
+}
+
+/// A command that the phone refuses to run, and that does not read its input.
+pub(super) fn no_sink(dev: &FakeDevice, why: &'static str) -> Box<dyn SinkStream> {
+    Box::new(FakeSink {
+        dev: dev.clone(),
+        root: Err((1, why)),
+        buf: Vec::new(),
+        cut: None,
+        broken: false,
+        exit: None,
     })
 }
 
@@ -487,7 +508,8 @@ impl SourceStream for FakeSource {
 
 struct FakeSink {
     dev: FakeDevice,
-    root: Option<String>,
+    /// The folder to extract to, or why nothing runs: exit code and stderr.
+    root: std::result::Result<String, (i32, &'static str)>,
     /// What reached the phone.
     buf: Vec<u8>,
     cut: Option<Cut>,
@@ -519,8 +541,9 @@ impl Write for FakeSink {
 
 impl SinkStream for FakeSink {
     fn finish(self: Box<Self>) -> Result<CmdOutput> {
-        let Some(root) = &self.root else {
-            return Ok(FakeDevice::out(127, "", "fake: unknown command"));
+        let root = match &self.root {
+            Ok(root) => root,
+            Err((code, why)) => return Ok(FakeDevice::out(*code, "", why)),
         };
         let mut out = extract(&self.dev, root, &self.buf);
         match self.cut.map(|cut| cut.end) {

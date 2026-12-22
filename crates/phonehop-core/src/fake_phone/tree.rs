@@ -35,6 +35,24 @@ pub(super) struct Tree {
     folded: BTreeMap<String, String>,
     /// Android 11+ folds every script, the versions before only a–z.
     unicode: bool,
+    /// Nobody has entered the PIN since the phone started.
+    pub locked: bool,
+}
+
+/// Is this encrypted until the first unlock? Shared storage and most app data are
+/// (Android's file-based encryption); `/data/user_de` is not.
+pub(super) fn needs_unlock(path: &str) -> bool {
+    [
+        "/storage/emulated/0",
+        "/data/media/0",
+        "/data/data",
+        "/data/user/0",
+    ]
+    .iter()
+    .any(|top| {
+        path.strip_prefix(top)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
 }
 
 fn parent(path: &str) -> &str {
@@ -95,6 +113,7 @@ impl Tree {
             nodes: BTreeMap::new(),
             folded: BTreeMap::new(),
             unicode: sdk >= 30,
+            locked: false,
         }
     }
 
@@ -191,6 +210,9 @@ impl Tree {
 
     /// What `path` leads to, links followed.
     pub fn look(&self, path: &str) -> Result<(String, &Node), &'static str> {
+        if self.locked && needs_unlock(path) {
+            return Err(NOT_FOUND);
+        }
         let place = self.walk(path, Last::Follow)?;
         let node = self.nodes.get(&place.path).ok_or(NOT_FOUND)?;
         Ok((place.path, node))

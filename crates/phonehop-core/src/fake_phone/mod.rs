@@ -96,6 +96,38 @@ impl FakeDevice {
         }
     }
 
+    fn adb_is_root(&self) -> bool {
+        self.info.root == RootMode::Adbd && !self.state.lock().unwrap().faults.adb_root_lost
+    }
+
+    /// Why this root command does not run as root, if so.
+    fn root_refused(&self, cmd: &Cmd) -> Option<&'static str> {
+        if !cmd.is_root() {
+            return None;
+        }
+        match self.info.root {
+            RootMode::None => Some("su: not found"),
+            RootMode::Su => None,
+            RootMode::Adbd if self.adb_is_root() => None,
+            // The shell user runs it instead, and may do this much.
+            RootMode::Adbd if cmd.argv().starts_with(&["am".into(), "force-stop".into()]) => None,
+            RootMode::Adbd => Some("Permission denied"),
+        }
+    }
+
+    /// The answer about a path that only the first unlock makes readable. `ls`, `du`, `mkdir`
+    /// and `tar` look for themselves.
+    fn still_locked(&self, a: &[&str]) -> Option<CmdOutput> {
+        let looks = ["ls", "du", "mkdir", "tar"].contains(&a[0]);
+        if looks || !self.state.lock().unwrap().fs.locked {
+            return None;
+        }
+        let path = a.iter().find(|p| tree::needs_unlock(p))?;
+        let code = i32::from(a[0] != "rm"); // `rm -f` does not mind
+        let why = format!("{}: {path}: {}\n", a[0], tree::NOT_FOUND);
+        Some(Self::out(code, "", &why))
+    }
+
     fn getprop(&self) -> String {
         let i = &self.info;
         format!(
@@ -116,18 +148,19 @@ impl Device for FakeDevice {
         if let Some(out) = self.answer_of_fault(&line) {
             return Ok(out);
         }
-        if cmd.is_root() && self.info.root == RootMode::None {
-            return Ok(Self::out(1, "", "su: not found"));
-        }
         let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
+        if let Some(why) = self.root_refused(cmd) {
+            return Ok(Self::out(1, "", why));
+        }
+        if let Some(out) = self.still_locked(&a) {
+            return Ok(out);
+        }
         if a.starts_with(&["pm", "install-commit"]) {
             self.commit_wait()?;
         }
         let out = match a.as_slice() {
             ["getprop"] => Self::out(0, self.getprop(), ""),
-            ["id"] if self.info.root == RootMode::Adbd => {
-                Self::out(0, "uid=0(root) gid=0(root)\n", "")
-            }
+            ["id"] if self.adb_is_root() => Self::out(0, "uid=0(root) gid=0(root)\n", ""),
             ["id"] => Self::out(0, "uid=2000(shell) gid=2000(shell)\n", ""),
             // Spike 2026-12-21: API 28 throws for scan_volume but still exits 0; 29/30 untested.
             // `content` reports the error with System.err + printStackTrace, so it lands on stderr.
@@ -152,6 +185,9 @@ impl Device for FakeDevice {
 
     fn read_stream(&self, cmd: &Cmd) -> Result<Box<dyn SourceStream>> {
         self.enter_stream(cmd)?;
+        if self.info.root != RootMode::None && self.root_refused(cmd).is_some() {
+            return Ok(tar::no_source());
+        }
         let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
         Ok(tar::read_stream(self, &a))
     }
@@ -164,6 +200,9 @@ impl Device for FakeDevice {
                 code: 1,
                 stderr: "su: not found".into(),
             });
+        }
+        if let Some(why) = self.root_refused(cmd) {
+            return Ok(tar::no_sink(self, why));
         }
         let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
         if let Some(sink) =
@@ -180,6 +219,10 @@ impl Device for FakeDevice {
             return Err(Error::DeviceGone(self.info.serial.clone()));
         }
         st.faults.gone_for = 0;
+        if std::mem::take(&mut st.faults.restarts) {
+            st.fs.locked = true;
+            st.faults.adb_root_lost = self.info.root == RootMode::Adbd;
+        }
         Ok(())
     }
 }
