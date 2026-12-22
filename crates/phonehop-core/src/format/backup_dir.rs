@@ -131,12 +131,22 @@ impl BackupDir {
         self.password.as_ref()
     }
 
-    fn sealed(&self, name: &str) -> PathBuf {
+    /// The file name of a JSON file in this backup (`.age` added when encrypted).
+    pub fn json_name(&self, name: &str) -> String {
         if self.header.encrypted {
-            self.root.join(format!("{name}.age"))
+            format!("{name}.age")
         } else {
-            self.root.join(name)
+            name.into()
         }
+    }
+
+    fn sealed(&self, name: &str) -> PathBuf {
+        self.root.join(self.json_name(name))
+    }
+
+    /// Whether this JSON file is in the backup; needs no password.
+    pub fn has_json(&self, name: &str) -> bool {
+        self.sealed(name).is_file()
     }
 
     fn need_password(&self) -> Result<&Password> {

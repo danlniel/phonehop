@@ -4,7 +4,18 @@ use super::backup_dir::BackupDir;
 use super::manifest::{Manifest, PartInfo};
 use super::part::{open_part, part_file, sha256_file, verify_checksum};
 use super::safety::safe_rel_path;
+use crate::capability::CategoryId;
+use crate::engine::{ItemReport, Outcome, Report};
 use crate::{Error, Result};
+
+/// A category with chosen items that are not in the backup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Gap {
+    pub category: CategoryId,
+    pub not_done: usize,
+    /// Items of this category the backup had to do.
+    pub total: usize,
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct VerifyReport {
@@ -13,17 +24,130 @@ pub struct VerifyReport {
     pub damaged: Vec<String>,
     pub missing: Vec<String>,
     pub deep: bool,
+    /// Whether the backup finished with every chosen item done; `None` when that could not be
+    /// read (no password given, or a damaged report).
+    pub complete: Option<bool>,
+    /// The report is written last: without it the backup was interrupted.
+    pub has_report: bool,
+    /// Why the backup stopped early.
+    pub stopped: Option<String>,
+    pub not_done: Vec<ItemReport>,
+    pub gaps: Vec<Gap>,
+    /// Items that were backed up with warnings, e.g. files the phone could not read.
+    pub with_warnings: Vec<ItemReport>,
 }
 
 impl VerifyReport {
-    pub fn ok(&self) -> bool {
+    /// Every file the backup lists is there and undamaged.
+    pub fn intact(&self) -> bool {
         self.damaged.is_empty() && self.missing.is_empty()
+    }
+
+    /// Intact, and known to be complete.
+    pub fn ok(&self) -> bool {
+        self.intact() && self.complete == Some(true)
+    }
+
+    /// 0: OK. 1: damaged. 2: intact, but incomplete or not known to be complete.
+    pub fn exit_code(&self) -> i32 {
+        if self.ok() {
+            0
+        } else if self.intact() {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// A JSON file's content, or `None` when it is absent (the caller says what that means) or
+    /// damaged. `password_ok`: the password opened another file of this backup, so if it does
+    /// not open this one, this one is damaged.
+    fn take<T>(
+        &mut self,
+        dir: &BackupDir,
+        name: &str,
+        read: Option<Result<T>>,
+        password_ok: bool,
+    ) -> Result<Option<T>> {
+        match read {
+            None => Ok(None),
+            Some(Ok(v)) => Ok(Some(v)),
+            Some(Err(e)) if is_damage(&e) || (password_ok && matches!(e, Error::WrongPassword)) => {
+                self.damaged.push(dir.json_name(name));
+                Ok(None)
+            }
+            Some(Err(e)) => Err(e),
+        }
+    }
+
+    fn read_outcome(&mut self, report: Report) {
+        self.not_done = report.not_done().cloned().collect();
+        for c in CategoryId::ALL {
+            let of = |i: &&ItemReport| i.category == c;
+            let not_done = self.not_done.iter().filter(of).count();
+            if not_done > 0 {
+                let done = report
+                    .items
+                    .iter()
+                    .filter(of)
+                    .filter(|i| matches!(i.outcome, Outcome::Done { .. }))
+                    .count();
+                self.gaps.push(Gap {
+                    category: c,
+                    not_done,
+                    total: not_done + done,
+                });
+            }
+        }
+        self.complete = Some(report.stopped.is_none() && self.not_done.is_empty());
+        self.stopped = report.stopped;
+        self.with_warnings = report
+            .items
+            .into_iter()
+            .filter(|i| matches!(i.outcome, Outcome::Done { .. }) && !i.warnings.is_empty())
+            .collect();
+    }
+}
+
+/// The file's contents are wrong, as opposed to the computer failing to read it.
+fn is_damage(e: &Error) -> bool {
+    use std::io::ErrorKind::{InvalidData, UnexpectedEof};
+    match e {
+        Error::Json(_) | Error::Format(_) => true,
+        Error::Io(io) => matches!(io.kind(), InvalidData | UnexpectedEof),
+        _ => false,
     }
 }
 
 pub fn verify(dir: &BackupDir) -> Result<VerifyReport> {
-    let mut r = VerifyReport::default();
-    let listed = dir.read_checksums()?;
+    let mut r = VerifyReport {
+        deep: !dir.header().encrypted || dir.password().is_some(),
+        ..VerifyReport::default()
+    };
+    r.has_report = dir.has_json("report.json");
+    let has_manifest = dir.has_json("manifest.json");
+    let report = (r.deep && r.has_report).then(|| dir.read_json::<Report>("report.json"));
+    let manifest = (r.deep && has_manifest).then(|| dir.read_json::<Manifest>("manifest.json"));
+    let password_ok = matches!(report, Some(Ok(_))) || matches!(manifest, Some(Ok(_)));
+    if let Some(report) = r.take(dir, "report.json", report, password_ok)? {
+        r.read_outcome(report);
+    } else if !r.has_report {
+        r.complete = Some(false);
+    }
+    let manifest = r.take(dir, "manifest.json", manifest, password_ok)?;
+    if !has_manifest {
+        r.missing.push(dir.json_name("manifest.json"));
+    }
+    let checksums = match dir.read_checksums() {
+        Ok(l) => Some(l),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            r.missing.push("checksums.sha256".into());
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    let has_checksums = checksums.is_some();
+    let listed = checksums.unwrap_or_default();
     for (sha, path) in &listed {
         r.parts_checked += 1;
         let Ok(full) = part_file(dir.root(), path) else {
@@ -36,13 +160,18 @@ pub fn verify(dir: &BackupDir) -> Result<VerifyReport> {
             r.damaged.push(path.clone());
         }
     }
-    r.deep = !dir.header().encrypted || dir.password().is_some();
-    if !r.deep {
+    let Some(manifest) = manifest else {
         return Ok(r);
-    }
-    let manifest: Manifest = dir.read_json("manifest.json")?;
+    };
     for part in &manifest.parts {
-        if !listed.iter().any(|(_, p)| p == &part.path) && !r.missing.contains(&part.path) {
+        let absent = if has_checksums {
+            !listed.iter().any(|(_, p)| p == &part.path)
+        } else {
+            // Checked against the manifest alone.
+            r.parts_checked += 1;
+            part_file(dir.root(), &part.path).is_ok_and(|f| !f.is_file())
+        };
+        if absent && !r.missing.contains(&part.path) {
             r.missing.push(part.path.clone());
         }
         if r.missing.contains(&part.path) || r.damaged.contains(&part.path) {
@@ -81,6 +210,36 @@ mod tests {
     use crate::format::Password;
     use crate::format::manifest::{BackupOptions, Manifest};
     use crate::format::part::{DEFAULT_SPLIT_BYTES, EntryKind, EntryMeta, PartSeriesWriter};
+
+    fn item(name: &str, outcome: Outcome) -> ItemReport {
+        ItemReport {
+            item: name.into(),
+            category: CategoryId::from_id(name.split(':').next().unwrap()).unwrap(),
+            outcome,
+            warnings: vec![],
+        }
+    }
+
+    fn done() -> Outcome {
+        Outcome::Done { detail: "x".into() }
+    }
+
+    fn skipped(reason: &str) -> Outcome {
+        Outcome::Skipped {
+            reason: reason.into(),
+        }
+    }
+
+    fn report(items: Vec<ItemReport>) -> Report {
+        Report {
+            job: "backup".into(),
+            device: "d".into(),
+            started_at: "a".into(),
+            finished_at: "b".into(),
+            stopped: None,
+            items,
+        }
+    }
 
     fn make(pw: Option<&str>) -> (tempfile::TempDir, BackupDir) {
         let tmp = tempfile::tempdir().unwrap();
@@ -125,6 +284,8 @@ mod tests {
             apps: vec![],
         };
         d.write_json("manifest.json", &m).unwrap();
+        d.write_json("report.json", &report(vec![item("photos:DCIM", done())]))
+            .unwrap();
         (tmp, d)
     }
 
@@ -143,9 +304,113 @@ mod tests {
         let (_t, d) = make(Some("pw"));
         let shallow = BackupDir::open(d.root(), None).unwrap();
         let r = verify(&shallow).unwrap();
-        assert!(r.ok() && !r.deep);
+        assert!(r.intact() && !r.ok() && !r.deep);
+        assert_eq!((r.complete, r.exit_code()), (None, 2));
         let deep = BackupDir::open(d.root(), Some(Password::new("pw"))).unwrap();
         assert!(verify(&deep).unwrap().deep);
+    }
+
+    /// A locked category is skipped in every backup of a phone without root.
+    #[test]
+    fn items_skipped_on_purpose_do_not_make_a_backup_incomplete() {
+        let (_t, d) = make(None);
+        let r = report(vec![
+            item("photos:DCIM", done()),
+            item("files:Download", skipped("left out by the exclude rules")),
+            item("appdata", skipped("Needs a rooted phone")),
+        ]);
+        d.write_json("report.json", &r).unwrap();
+        assert!(verify(&d).unwrap().ok());
+    }
+
+    #[test]
+    fn gaps_count_the_items_not_done_per_category() {
+        let (_t, d) = make(None);
+        let mut r = report(vec![
+            item("photos:DCIM", done()),
+            item("apps:com.a.a", done()),
+            item("apps:com.a.b", Outcome::Failed { error: "x".into() }),
+            item("apps:com.a.c", skipped("the job stopped before this item")),
+            item("wifi", skipped("Needs a rooted phone")),
+        ]);
+        r.stopped = Some("gone".into());
+        d.write_json("report.json", &r).unwrap();
+        let v = verify(&d).unwrap();
+        assert_eq!(
+            v.gaps,
+            vec![Gap {
+                category: CategoryId::Apps,
+                not_done: 2,
+                total: 3
+            }]
+        );
+        assert_eq!(v.not_done.len(), 2);
+        assert_eq!((v.complete, v.exit_code()), (Some(false), 2));
+    }
+
+    #[test]
+    fn a_damaged_report_is_damage() {
+        for pw in [None, Some("pw")] {
+            let (_t, d) = make(pw);
+            let p = d.root().join(d.json_name("report.json"));
+            let len = std::fs::metadata(&p).unwrap().len();
+            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_len(len - 5).unwrap();
+            let r = verify(&d).unwrap();
+            assert_eq!(r.damaged, vec![d.json_name("report.json")], "{r:?}");
+            assert_eq!((r.complete, r.exit_code()), (None, 1));
+        }
+    }
+
+    #[test]
+    fn a_damaged_manifest_is_damage() {
+        for pw in [None, Some("pw")] {
+            let (_t, d) = make(pw);
+            let p = d.root().join(d.json_name("manifest.json"));
+            let len = std::fs::metadata(&p).unwrap().len();
+            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_len(len - 5).unwrap();
+            let r = verify(&d).unwrap();
+            assert_eq!(r.damaged, vec![d.json_name("manifest.json")], "{r:?}");
+            assert_eq!((r.parts_checked, r.exit_code()), (1, 1));
+        }
+    }
+
+    /// Damage in an age header looks like a wrong password; the other file tells them apart.
+    #[test]
+    fn a_file_the_right_password_does_not_open_is_damage() {
+        for name in ["report.json", "manifest.json"] {
+            let (_t, d) = make(Some("pw"));
+            let other = BackupDir::open(d.root(), Some(Password::new("nope")))
+                .unwrap()
+                .with_work_factor(10);
+            other.write_json(name, &"x").unwrap();
+            let r = verify(&d).unwrap();
+            assert_eq!(r.damaged, vec![d.json_name(name)], "{r:?}");
+            assert_eq!(r.exit_code(), 1);
+        }
+    }
+
+    #[test]
+    fn without_checksums_the_parts_are_checked_against_the_manifest() {
+        let (_t, d) = make(None);
+        std::fs::remove_file(d.root().join("checksums.sha256")).unwrap();
+        let r = verify(&d).unwrap();
+        assert_eq!(r.missing, vec!["checksums.sha256"]);
+        assert_eq!((r.damaged.len(), r.entries_checked), (0, 1));
+        std::fs::remove_file(d.root().join("media/DCIM.0001.tar.zst")).unwrap();
+        let r = verify(&d).unwrap();
+        assert_eq!(
+            r.missing,
+            vec!["checksums.sha256", "media/DCIM.0001.tar.zst"]
+        );
+    }
+
+    #[test]
+    fn a_wrong_password_is_an_error_not_damage() {
+        let (_t, d) = make(Some("pw"));
+        let bad = BackupDir::open(d.root(), Some(Password::new("nope"))).unwrap();
+        assert!(matches!(verify(&bad), Err(Error::WrongPassword)));
     }
 
     #[test]

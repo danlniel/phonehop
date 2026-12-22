@@ -211,6 +211,256 @@ mod with_fake_phone {
         assert!(text(&out).contains("damaged"));
     }
 
+    /// A backup of the fake phone made in-process, so a test can unplug the phone part-way.
+    fn make_backup(dest: &Path, password: Option<&str>, unplug: bool) -> std::path::PathBuf {
+        use phonehop_core::engine::{BackupJob, Event, run_backup};
+        let p = phone_dir();
+        let dev = phonehop_core::device::fake::FakeDevice::from_dir(p.path(), 34).unwrap();
+        if unplug {
+            dev.disconnect_next_stream(9);
+            dev.stay_gone();
+        }
+        let mut job = BackupJob::new(&dev, dest.to_path_buf());
+        job.free_space = |_| Ok(u64::MAX);
+        job.reconnect_timeout = std::time::Duration::from_millis(10);
+        job.password = password.map(phonehop_core::format::Password::new);
+        job.work_factor = Some(10);
+        job.journal = phonehop_core::journal::Journal::new(dest.join(".state"));
+        let (backup, report) = run_backup(job, &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.stopped.is_some(), unplug, "{report:?}");
+        backup
+    }
+
+    fn verify(backup: &Path, args: &[&str], password: Option<&str>) -> Output {
+        let mut c = bin();
+        if let Some(pw) = password {
+            c.env("PHONEHOP_PASSWORD", pw);
+        }
+        c.arg("verify").arg(backup).args(args).output().unwrap()
+    }
+
+    fn json(o: &Output) -> serde_json::Value {
+        serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", text(o)))
+    }
+
+    #[test]
+    fn verify_of_a_finished_backup_is_ok() {
+        let dest = tempfile::tempdir().unwrap();
+        for pw in [None, Some("pw")] {
+            let backup = make_backup(&dest.path().join(pw.unwrap_or("plain")), pw, false);
+            let out = verify(&backup, &[], pw);
+            assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+            assert!(text(&out).contains("Backup is OK."), "{}", text(&out));
+            let v = json(&verify(&backup, &["--json"], pw));
+            assert_eq!(v["complete"], true, "{v}");
+            assert_eq!(v["not_done"], serde_json::json!([]), "{v}");
+        }
+    }
+
+    #[test]
+    fn verify_says_what_a_stopped_backup_lacks() {
+        let dest = tempfile::tempdir().unwrap();
+        for pw in [None, Some("pw")] {
+            let backup = make_backup(&dest.path().join(pw.unwrap_or("plain")), pw, true);
+            let out = verify(&backup, &[], pw);
+            let t = text(&out);
+            assert_eq!(out.status.code(), Some(2), "{t}");
+            assert!(!t.contains("Backup is OK."), "{t}");
+            assert!(
+                t.contains(
+                    "The parts are intact, but this backup stopped before it finished. \
+                     Not backed up: Photos & videos, Files & downloads."
+                ),
+                "{t}"
+            );
+            assert!(t.contains("Stopped early:"), "{t}");
+            let v = json(&verify(&backup, &["--json"], pw));
+            assert_eq!(v["complete"], false, "{v}");
+            assert!(v["stopped"].is_string(), "{v}");
+            assert_eq!(v["not_done"][0]["item"], "photos:DCIM", "{v}");
+            assert_eq!(v["not_done"][0]["outcome"], "failed", "{v}");
+            assert_eq!(v["not_done"][1]["item"], "files:Download", "{v}");
+            assert_eq!(v["not_done"][1]["outcome"], "skipped", "{v}");
+        }
+    }
+
+    #[test]
+    fn verify_names_a_failed_item() {
+        let dest = tempfile::tempdir().unwrap();
+        let backup = make_backup(dest.path(), None, false);
+        let path = backup.join("report.json");
+        let mut r: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let photos = r["items"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|i| i["item"] == "photos:DCIM")
+            .unwrap();
+        *photos = serde_json::json!({
+            "item": "photos:DCIM", "category": "photos", "outcome": "failed", "error": "tar broke"
+        });
+        std::fs::write(&path, serde_json::to_vec(&r).unwrap()).unwrap();
+        let out = verify(&backup, &[], None);
+        let t = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{t}");
+        assert!(
+            t.contains(
+                "The parts are intact, but this backup finished with failed items. \
+                 Not backed up: Photos & videos."
+            ),
+            "{t}"
+        );
+        assert!(t.contains("photos:DCIM") && t.contains("tar broke"), "{t}");
+    }
+
+    #[test]
+    fn verify_of_a_backup_without_a_report_is_not_ok() {
+        let dest = tempfile::tempdir().unwrap();
+        for (pw, given, file) in [
+            (None, None, "report.json"),
+            (Some("pw"), Some("pw"), "report.json.age"),
+            // Whether the report is there shows without the password.
+            (Some("pw"), None, "report.json.age"),
+        ] {
+            let parent = tempfile::tempdir_in(dest.path()).unwrap();
+            let backup = make_backup(parent.path(), pw, false);
+            std::fs::remove_file(backup.join(file)).unwrap();
+            let out = verify(&backup, &[], given);
+            let t = text(&out);
+            assert_eq!(out.status.code(), Some(2), "{t}");
+            assert!(
+                t.contains("The parts are intact, but this backup was interrupted"),
+                "{t}"
+            );
+            assert!(!t.contains("Backup is OK."), "{t}");
+            let v = json(&verify(&backup, &["--json"], given));
+            assert_eq!(v["complete"], false, "{v}");
+            assert_eq!(v["has_report"], false, "{v}");
+        }
+    }
+
+    /// The phone's tar could not read some files: the item is done, with a warning.
+    #[test]
+    fn verify_shows_the_warnings_of_the_backup() {
+        use phonehop_core::engine::{BackupJob, Event, run_backup};
+        let dest = tempfile::tempdir().unwrap();
+        let p = phone_dir();
+        let dev = phonehop_core::device::fake::FakeDevice::from_dir(p.path(), 34).unwrap();
+        dev.set_tar_exit(1);
+        let mut job = BackupJob::new(&dev, dest.path().to_path_buf());
+        job.free_space = |_| Ok(u64::MAX);
+        job.journal = phonehop_core::journal::Journal::new(dest.path().join(".state"));
+        let (backup, _) = run_backup(job, &mut |_: &Event| {}).unwrap();
+        let out = verify(&backup, &[], None);
+        let t = text(&out);
+        assert_eq!(out.status.code(), Some(0), "{t}");
+        assert!(t.contains("warning: photos:DCIM: "), "{t}");
+        assert!(t.contains("could not be read"), "{t}");
+        assert!(!t.contains("Backup is OK."), "{t}");
+        assert!(
+            t.contains("Backup is OK, but it was made with 2 warnings"),
+            "{t}"
+        );
+        let v = json(&verify(&backup, &["--json"], None));
+        assert_eq!(v["complete"], true, "{v}");
+        assert_eq!(v["with_warnings"][0]["item"], "photos:DCIM", "{v}");
+    }
+
+    /// phonehop was killed while it copied: no manifest, no checksums, no report.
+    #[test]
+    fn verify_of_a_backup_killed_part_way_says_it_cannot_be_restored() {
+        let dest = tempfile::tempdir().unwrap();
+        let backup = make_backup(dest.path(), None, false);
+        for f in ["report.json", "checksums.sha256", "manifest.json"] {
+            std::fs::remove_file(backup.join(f)).unwrap();
+        }
+        let out = verify(&backup, &[], None);
+        let t = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{t}");
+        assert!(t.contains("missing: manifest.json"), "{t}");
+        assert!(
+            t.contains("This backup was interrupted before it finished and cannot be restored"),
+            "{t}"
+        );
+        let v = json(&verify(&backup, &["--json"], None));
+        assert_eq!(v["complete"], false, "{v}");
+    }
+
+    #[test]
+    fn verify_without_the_password_does_not_say_ok() {
+        let dest = tempfile::tempdir().unwrap();
+        for unplug in [false, true] {
+            let backup = make_backup(&dest.path().join(unplug.to_string()), Some("pw"), unplug);
+            let out = verify(&backup, &[], None);
+            let t = text(&out);
+            assert_eq!(out.status.code(), Some(2), "{t}");
+            assert!(!t.contains("Backup is OK."), "{t}");
+            assert!(
+                t.contains("give the password to also check that the backup finished"),
+                "{t}"
+            );
+            let v = json(&verify(&backup, &["--json"], None));
+            assert!(v["complete"].is_null() && v["has_report"] == true, "{v}");
+        }
+    }
+
+    fn restore(backup: &Path, dump: &Path, args: &[&str]) -> Output {
+        let p = phone_dir();
+        std::fs::write(p.path().join("Download/doc.pdf"), b"the phone's own").unwrap();
+        fake(&mut bin(), p.path())
+            .env("PHONEHOP_FAKE_DUMP", dump)
+            .arg("restore")
+            .args(args)
+            .arg(backup)
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn overwrite_without_a_terminal_needs_yes() {
+        let dest = tempfile::tempdir().unwrap();
+        let backup = make_backup(dest.path(), None, false);
+        for args in [&["--overwrite"][..], &["--overwrite", "--json"][..]] {
+            let dump = tempfile::tempdir().unwrap();
+            let out = restore(&backup, dump.path(), args);
+            let t = text(&out);
+            assert_eq!(out.status.code(), Some(64), "{args:?}: {t}");
+            assert!(
+                t.contains(
+                    "--overwrite replaces files on the phone; add --yes to do that without a terminal"
+                ),
+                "{args:?}: {t}"
+            );
+            assert_eq!(std::fs::read_dir(dump.path()).unwrap().count(), 0);
+            // Nothing else is looked at first: not the phone, and not even the backup.
+            let missing = dest.path().join("not-there");
+            let out = restore(&missing, dump.path(), args);
+            assert!(
+                text(&out).contains("--overwrite replaces files"),
+                "{args:?}: {}",
+                text(&out)
+            );
+        }
+    }
+
+    #[test]
+    fn overwrite_with_yes_and_a_plain_restore_run_without_a_terminal() {
+        let dest = tempfile::tempdir().unwrap();
+        let backup = make_backup(dest.path(), None, false);
+        for (args, want) in [
+            (&["--overwrite", "--yes"][..], &b"pdf"[..]),
+            (&[][..], &b"the phone's own"[..]),
+            (&["--json"][..], &b"the phone's own"[..]),
+        ] {
+            let dump = tempfile::tempdir().unwrap();
+            let out = restore(&backup, dump.path(), args);
+            assert_eq!(out.status.code(), Some(0), "{args:?}: {}", text(&out));
+            let got = std::fs::read(dump.path().join("Download/doc.pdf")).unwrap();
+            assert_eq!(got, want, "{args:?}");
+        }
+    }
+
     fn only_entry(dir: &Path) -> std::path::PathBuf {
         let mut it = std::fs::read_dir(dir).unwrap();
         let p = it.next().unwrap().unwrap().path();

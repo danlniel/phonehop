@@ -1,11 +1,11 @@
 use std::io::IsTerminal;
 
-use phonehop_core::Result;
 use phonehop_core::capability::parse_only;
 use phonehop_core::category::apps::parse_app_list;
 use phonehop_core::category::media::Conflict;
 use phonehop_core::engine::{RestoreJob, plan_restore, run_restore};
 use phonehop_core::format::{BackupDir, Manifest};
+use phonehop_core::{Error, Result};
 
 use crate::cli::{Cli, RestoreArgs};
 use crate::connect::{finish_phone, open_phone};
@@ -32,6 +32,13 @@ fn ask(question: &str, default_yes: bool) -> Result<bool> {
 }
 
 pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
+    let interactive = !cli.json && std::io::stdin().is_terminal();
+    if a.overwrite && !a.yes && !interactive {
+        return Err(Error::Usage(
+            "--overwrite replaces files on the phone; add --yes to do that without a terminal"
+                .into(),
+        ));
+    }
     let only = a.only.as_deref().map(parse_only).transpose()?;
     let apps = a.apps.as_deref().map(parse_app_list).transpose()?;
     let encrypted = BackupDir::open(&a.backup, None)?.header().encrypted;
@@ -46,7 +53,6 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
         only.as_deref(),
         apps.as_deref(),
     )?;
-    let interactive = !cli.json && std::io::stdin().is_terminal();
     if !a.yes && interactive {
         // With --overwrite the safe answer is no.
         let warn = if a.overwrite {
