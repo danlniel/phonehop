@@ -3,16 +3,14 @@
 //! password is ever in a command line on the computer.
 
 use std::io::Write;
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::device::cmd::Cmd;
 use crate::device::{Device, root_shell};
 use crate::format::crypto::Hidden;
-use crate::format::part_reader::read_json_entry;
+use crate::format::part_reader::SeriesReader;
 use crate::format::part_writer::{PartSeriesWriter, append_json_entry};
-use crate::format::{PartInfo, Password};
 use crate::xml::{self, Element};
 use crate::{Error, Result};
 
@@ -158,12 +156,8 @@ pub fn backup(dev: &dyn Device, writer: &mut PartSeriesWriter) -> Result<WifiBac
     Ok(b)
 }
 
-pub fn read_backup(
-    root: &Path,
-    parts: &[PartInfo],
-    password: Option<&Password>,
-) -> Result<WifiBackup> {
-    read_json_entry(root, parts, password, ENTRY)
+pub fn read_backup(series: SeriesReader) -> Result<WifiBackup> {
+    series.read_json_entry(ENTRY)
 }
 
 /// Marks the start of `cmd wifi list-networks` in the restore output.
@@ -374,7 +368,10 @@ mod tests {
         let b = backup(&dev, &mut w).unwrap();
         let parts = w.finish().unwrap();
         assert_eq!(parts[0].path, "wifi.0001.tar.zst");
-        assert_eq!(read_backup(tmp.path(), &parts, None).unwrap(), b);
+        assert_eq!(
+            read_backup(SeriesReader::new(tmp.path(), &parts, None)).unwrap(),
+            b
+        );
         let mut w =
             PartSeriesWriter::new(part_spec(&tmp.path().join("x"), "wifi", CategoryId::Wifi));
         assert!(

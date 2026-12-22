@@ -1,8 +1,7 @@
 //! SHA-256 of files.
 
 use std::fs::File;
-use std::io;
-use std::io::{BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::Path;
 
 use sha2::{Digest, Sha256};

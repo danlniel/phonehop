@@ -986,9 +986,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
             let mut s = shared_storage::RestoreStats::default();
             let result = shared_storage::restore_series(
                 dev,
-                dir.root(),
-                parts,
-                dir.password(),
+                dir.series(parts),
                 &rules,
                 &mut s,
                 &mut |n| {

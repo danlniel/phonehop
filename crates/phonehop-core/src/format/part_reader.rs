@@ -10,35 +10,63 @@ use crate::format::safe_path::part_file;
 use crate::format::{PartInfo, Password};
 use crate::{Error, Result};
 
-/// Largest JSON entry `read_json_entry` reads (a hand-made backup may claim anything).
+/// Largest JSON entry that is read (a hand-made backup may claim anything).
 pub const MAX_JSON_ENTRY: u64 = 16 * 1024 * 1024;
 
-/// Reads the JSON entry `name` from a series (checksums first; at most 16 MiB).
-pub fn read_json_entry<T: serde::de::DeserializeOwned>(
-    root: &Path,
-    parts: &[PartInfo],
-    password: Option<&Password>,
-    name: &str,
-) -> Result<T> {
-    for p in parts {
-        verify_checksum(root, p)?;
-    }
-    for part in parts {
-        let mut ar = open_part(root, part, password)?;
-        for entry in ar.entries()? {
-            let mut e = entry?;
-            if e.path()?.to_string_lossy() != name {
-                continue;
-            }
-            if e.size() > MAX_JSON_ENTRY {
-                return Err(Error::Format(format!("{name} is too big")));
-            }
-            let mut buf = Vec::new();
-            e.read_to_end(&mut buf)?;
-            return Ok(serde_json::from_slice(&buf)?);
+/// The parts of one series in a backup folder.
+#[derive(Clone, Copy)]
+pub struct SeriesReader<'a> {
+    root: &'a Path,
+    parts: &'a [PartInfo],
+    password: Option<&'a Password>,
+}
+
+impl<'a> SeriesReader<'a> {
+    pub fn new(root: &'a Path, parts: &'a [PartInfo], password: Option<&'a Password>) -> Self {
+        SeriesReader {
+            root,
+            parts,
+            password,
         }
     }
-    Err(Error::Format(format!("the backup part has no {name}")))
+
+    pub fn parts(&self) -> &'a [PartInfo] {
+        self.parts
+    }
+
+    /// Checks every part against the checksum in the manifest.
+    pub fn verify(&self) -> Result<()> {
+        for part in self.parts {
+            verify_checksum(self.root, part)?;
+        }
+        Ok(())
+    }
+
+    /// Decrypts and unpacks one of the parts.
+    pub fn open(&self, part: &PartInfo) -> Result<tar::Archive<Box<dyn Read>>> {
+        open_part(self.root, part, self.password)
+    }
+
+    /// Reads the JSON entry `name` (checksums first; at most 16 MiB).
+    pub fn read_json_entry<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<T> {
+        self.verify()?;
+        for part in self.parts {
+            let mut ar = self.open(part)?;
+            for entry in ar.entries()? {
+                let mut e = entry?;
+                if e.path()?.to_string_lossy() != name {
+                    continue;
+                }
+                if e.size() > MAX_JSON_ENTRY {
+                    return Err(Error::Format(format!("{name} is too big")));
+                }
+                let mut buf = Vec::new();
+                e.read_to_end(&mut buf)?;
+                return Ok(serde_json::from_slice(&buf)?);
+            }
+        }
+        Err(Error::Format(format!("the backup part has no {name}")))
+    }
 }
 
 pub fn verify_checksum(root: &Path, part: &PartInfo) -> Result<()> {

@@ -318,9 +318,7 @@ pub(crate) fn restore_apps(
                         apps::install(
                             dev,
                             &job.journal,
-                            dir.root(),
-                            parts,
-                            dir.password(),
+                            dir.series(parts),
                             rec,
                             with_installer,
                             job.install_notice_after,
@@ -447,15 +445,7 @@ pub(crate) fn restore_apps(
             let parts = &plan.app_parts[&rec.data_series()];
             ctx.started(&item, rec.data_bytes);
             let result = with_retry(ctx, &item, rec.data_bytes, |p| {
-                app_data::restore_data(
-                    dev,
-                    &job.journal,
-                    &rec.package,
-                    dir.root(),
-                    parts,
-                    dir.password(),
-                    p,
-                )
+                app_data::restore_data(dev, &job.journal, &rec.package, dir.series(parts), p)
             });
             match result {
                 Ok(s) => {

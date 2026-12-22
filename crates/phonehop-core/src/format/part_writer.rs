@@ -225,7 +225,7 @@ mod tests {
     use crate::Error;
     use crate::checksum::sha256_file;
     use crate::format::crypto::Password;
-    use crate::format::part_reader::{open_part, read_json_entry, verify_checksum};
+    use crate::format::part_reader::{SeriesReader, open_part, verify_checksum};
     use crate::model::category::CategoryId;
     use std::path::Path;
 
@@ -439,11 +439,12 @@ mod tests {
             .unwrap();
         let parts = w.finish().unwrap();
         let pw = Password::new("pw");
-        let got: Vec<String> = read_json_entry(tmp.path(), &parts, Some(&pw), "a.json").unwrap();
+        let series = SeriesReader::new(tmp.path(), &parts, Some(&pw));
+        let got: Vec<String> = series.read_json_entry("a.json").unwrap();
         assert_eq!(got, ["x", "y"]);
-        let missing = read_json_entry::<Vec<String>>(tmp.path(), &parts, Some(&pw), "b.json");
+        let missing = series.read_json_entry::<Vec<String>>("b.json");
         assert!(matches!(missing, Err(Error::Format(_))), "{missing:?}");
-        let big = read_json_entry::<String>(tmp.path(), &parts, Some(&pw), "big.json");
+        let big = series.read_json_entry::<String>("big.json");
         assert!(
             matches!(&big, Err(Error::Format(m)) if m.contains("too big")),
             "{big:?}"

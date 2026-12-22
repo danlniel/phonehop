@@ -1,7 +1,6 @@
 //! One entry of a part: a file, a folder or a link, with its path, date and mode.
 
-use std::io;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntryKind {

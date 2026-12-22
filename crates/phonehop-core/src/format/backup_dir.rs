@@ -10,6 +10,7 @@ use super::header::Header;
 use super::manifest::PartInfo;
 use super::part_writer::PartSpec;
 use crate::format::Manifest;
+use crate::format::part_reader::SeriesReader;
 use crate::model::category::CategoryId;
 use crate::model::phone::DeviceInfo;
 use crate::model::report::Report;
@@ -179,6 +180,11 @@ impl BackupDir {
 
     pub fn report(&self) -> Result<Report> {
         self.read_json("report.json")
+    }
+
+    /// The parts of one series, to read them.
+    pub fn series<'a>(&'a self, parts: &'a [PartInfo]) -> SeriesReader<'a> {
+        SeriesReader::new(&self.root, parts, self.password())
     }
 
     pub fn part_spec(

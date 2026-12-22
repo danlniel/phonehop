@@ -1,7 +1,6 @@
 //! Apps (spec §8.6): listing, APK backup, install sessions, Play Protect pause.
 
 use std::io::Read;
-use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -10,10 +9,10 @@ use crate::device::cmd::Cmd;
 use crate::device::packages::{PackageDetails, PhoneApp};
 use crate::device::settings::{get_setting, put_setting};
 use crate::device::{CmdOutput, Device};
-use crate::format::part_reader::{open_part, verify_checksum};
+use crate::format::AppRecord;
+use crate::format::part_reader::SeriesReader;
 use crate::format::part_writer::PartSeriesWriter;
 use crate::format::tar_entry::{EntryKind, EntryMeta};
-use crate::format::{AppRecord, PartInfo, Password};
 use crate::journal::{Change, Journal, undo_now};
 use crate::model::event::InstallStep;
 use crate::model::package_name::valid_package;
@@ -235,20 +234,17 @@ fn run_noticing(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn write_and_commit(
     dev: &dyn Device,
     session: u32,
-    root: &Path,
-    parts: &[PartInfo],
-    password: Option<&Password>,
+    series: SeriesReader,
     rec: &AppRecord,
     notice_after: Duration,
     step: &mut dyn FnMut(InstallStep),
 ) -> Result<()> {
     let mut written = 0usize;
-    for part in parts {
-        let mut ar = open_part(root, part, password)?;
+    for part in series.parts() {
+        let mut ar = series.open(part)?;
         for entry in ar.entries()? {
             let mut e = entry?;
             let name = e.path()?.to_string_lossy().to_string();
@@ -329,22 +325,17 @@ fn close_earlier_sessions(dev: &dyn Device, journal: &Journal) -> Result<()> {
 /// Installs one app from its APK series in one session (spec §8.6 steps 3–6). The session
 /// is journaled; on any failure it is abandoned, after a lost phone the retry or the next
 /// run does it.
-#[allow(clippy::too_many_arguments)]
 pub fn install(
     dev: &dyn Device,
     journal: &Journal,
-    root: &Path,
-    parts: &[PartInfo],
-    password: Option<&Password>,
+    series: SeriesReader,
     rec: &AppRecord,
     with_installer: bool,
     notice_after: Duration,
     step: &mut dyn FnMut(InstallStep),
 ) -> Result<()> {
     close_earlier_sessions(dev, journal)?;
-    for p in parts {
-        verify_checksum(root, p)?;
-    }
+    series.verify()?;
     let mut create = Cmd::new("pm")
         .args(["install-create", "-r", "-S"])
         .arg(rec.apk_bytes.to_string());
@@ -363,7 +354,7 @@ pub fn install(
         stderr: format!("{}{}", out.text(), out.stderr),
     })?;
     let id = journal.record(&dev.info().serial, Change::InstallSession { session })?;
-    let result = write_and_commit(dev, session, root, parts, password, rec, notice_after, step);
+    let result = write_and_commit(dev, session, series, rec, notice_after, step);
     if matches!(result, Err(Error::DeviceGone(_))) {
         return result; // the journal entry stays: the retry or the next run abandons it
     }
@@ -476,9 +467,7 @@ mod tests {
         install(
             &target,
             &journal,
-            tmp.path(),
-            &parts,
-            None,
+            SeriesReader::new(tmp.path(), &parts, None),
             &rec,
             true,
             INSTALL_NOTICE_AFTER,
@@ -505,9 +494,7 @@ mod tests {
         install(
             &old,
             &journal,
-            tmp.path(),
-            &parts,
-            None,
+            SeriesReader::new(tmp.path(), &parts, None),
             &rec,
             false,
             INSTALL_NOTICE_AFTER,
@@ -529,9 +516,7 @@ mod tests {
         let err = install(
             &target,
             &journal,
-            tmp.path(),
-            &parts,
-            None,
+            SeriesReader::new(tmp.path(), &parts, None),
             &rec,
             false,
             INSTALL_NOTICE_AFTER,
@@ -556,9 +541,7 @@ mod tests {
         let err = install(
             &target,
             &journal,
-            tmp.path(),
-            &parts,
-            None,
+            SeriesReader::new(tmp.path(), &parts, None),
             &rec,
             false,
             INSTALL_NOTICE_AFTER,
@@ -579,9 +562,7 @@ mod tests {
         let r = install(
             &target,
             &journal,
-            tmp.path(),
-            &parts,
-            None,
+            SeriesReader::new(tmp.path(), &parts, None),
             &rec,
             false,
             INSTALL_NOTICE_AFTER,
@@ -603,9 +584,7 @@ mod tests {
             install(
                 &target,
                 &journal,
-                tmp.path(),
-                &parts,
-                None,
+                SeriesReader::new(tmp.path(), &parts, None),
                 &rec,
                 false,
                 INSTALL_NOTICE_AFTER,
@@ -635,9 +614,7 @@ mod tests {
         let err = install(
             &target,
             &journal,
-            tmp.path(),
-            &parts,
-            None,
+            SeriesReader::new(tmp.path(), &parts, None),
             &rec,
             false,
             INSTALL_NOTICE_AFTER,

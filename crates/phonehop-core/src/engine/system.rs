@@ -94,8 +94,8 @@ pub(crate) fn restore_system(
     let dev = ctx.dev;
     if !plan.wifi.is_empty() && !ctx.stopped_before("wifi", CategoryId::Wifi) {
         ctx.started("wifi", 0);
-        let result = wifi::read_backup(dir.root(), &plan.wifi, dir.password())
-            .and_then(|b| wifi::restore(dev, &b.networks));
+        let result =
+            wifi::read_backup(dir.series(&plan.wifi)).and_then(|b| wifi::restore(dev, &b.networks));
         match result {
             Ok(s) if s.failed.is_empty() => ctx.done(
                 "wifi",
@@ -137,7 +137,7 @@ pub(crate) fn restore_system(
         ctx.started("deviceid", 0);
         let mut left_out = Vec::new();
         let sink = &mut *ctx.sink;
-        let result = device_id::read_backup(dir.root(), &plan.deviceid, dir.password()).and_then(
+        let result = device_id::read_backup(dir.series(&plan.deviceid)).and_then(
             |mut ids| {
                 // --apps: only the picked apps get their ID, as in a backup.
                 if let Some(picked) = &job.apps {

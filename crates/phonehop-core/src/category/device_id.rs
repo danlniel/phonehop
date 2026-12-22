@@ -2,7 +2,6 @@
 //! kept by the settings provider in settings_ssaid.xml under the app's uid.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -11,9 +10,8 @@ use crate::device::framework::{start_framework, wait_for_framework};
 use crate::device::root_shell::{run_root, write_file};
 use crate::device::{Device, packages, root_shell};
 use crate::format::crypto::Hidden;
-use crate::format::part_reader::read_json_entry;
+use crate::format::part_reader::SeriesReader;
 use crate::format::part_writer::{PartSeriesWriter, append_json_entry};
-use crate::format::{PartInfo, Password};
 use crate::journal::{Change, Journal};
 use crate::model::package_name::valid_package;
 use crate::xml::{self, Element, Node};
@@ -67,12 +65,8 @@ pub fn backup(
     Ok(ids)
 }
 
-pub fn read_backup(
-    root: &Path,
-    parts: &[PartInfo],
-    password: Option<&Password>,
-) -> Result<Vec<Ssaid>> {
-    read_json_entry(root, parts, password, ENTRY)
+pub fn read_backup(series: SeriesReader) -> Result<Vec<Ssaid>> {
+    series.read_json_entry(ENTRY)
 }
 
 /// A package and a value the settings provider could have written itself (hex digits). A
@@ -332,7 +326,10 @@ mod tests {
         let ids = backup(&dev, &[E2E.to_string()], &mut w).unwrap();
         let parts = w.finish().unwrap();
         assert_eq!(ids.len(), 1);
-        assert_eq!(read_backup(tmp.path(), &parts, None).unwrap(), ids);
+        assert_eq!(
+            read_backup(SeriesReader::new(tmp.path(), &parts, None)).unwrap(),
+            ids
+        );
     }
 
     #[test]

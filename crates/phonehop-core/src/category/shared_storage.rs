@@ -2,18 +2,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::path::Path;
 
 use crate::counting_reader::Counting;
 use crate::device::cmd::Cmd;
 use crate::device::parse::{parse_du_k, parse_ls, parse_stat_listing};
 use crate::device::quote::sh_quote;
 use crate::device::{CmdOutput, Device, STORAGE_ROOT};
-use crate::format::part_reader::{open_part, verify_checksum};
+use crate::format::part_reader::SeriesReader;
 use crate::format::part_writer::PartSeriesWriter;
 use crate::format::safe_path::{check_link_target, safe_rel_path};
 use crate::format::tar_entry::{EntryKind, EntryMeta, append_entry};
-use crate::format::{PartInfo, Password};
 use crate::model::category::{CategoryId, classify};
 use crate::{Error, Result};
 
@@ -441,12 +439,9 @@ fn series_top(series: &str) -> Result<&str> {
         .ok_or_else(|| Error::UnsafePath(series.to_string()))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn send_parts<W: std::io::Write>(
     out: W,
-    root: &Path,
-    parts: &[PartInfo],
-    password: Option<&Password>,
+    series: SeriesReader,
     rules: &RestoreRules,
     stats: &mut RestoreStats,
     progress: &mut dyn FnMut(u64),
@@ -459,9 +454,9 @@ fn send_parts<W: std::io::Write>(
         .map(|(k, v)| (k.to_lowercase(), *v))
         .collect();
     let mut b = tar::Builder::new(out);
-    for part in parts {
+    for part in series.parts() {
         let top = series_top(&part.series)?;
-        let mut ar = open_part(root, part, password)?;
+        let mut ar = series.open(part)?;
         for entry in ar.entries()? {
             let mut e = entry?;
             let rel = safe_rel_path(&e.path()?.to_string_lossy())?;
@@ -543,25 +538,18 @@ fn send_parts<W: std::io::Write>(
 
 /// Streams one series into the phone's `tar -x`. `stats` is filled as it goes, so it also
 /// says what was sent when the series fails.
-#[allow(clippy::too_many_arguments)]
 pub fn restore_series(
     dev: &dyn Device,
-    root: &Path,
-    parts: &[PartInfo],
-    password: Option<&Password>,
+    series: SeriesReader,
     rules: &RestoreRules,
     stats: &mut RestoreStats,
     progress: &mut dyn FnMut(u64),
     log: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<()> {
-    for p in parts {
-        verify_checksum(root, p)?;
-    }
+    series.verify()?;
     let cmd = Cmd::new("tar").args(["-x", "-f", "-", "-C", STORAGE_ROOT]);
     let mut sink = dev.write_stream(&cmd)?;
-    let sent = send_parts(
-        &mut *sink, root, parts, password, rules, stats, progress, log,
-    );
+    let sent = send_parts(&mut *sink, series, rules, stats, progress, log);
     let finished = sink.finish();
     match (sent, finished) {
         (_, Err(e @ Error::DeviceGone(_))) => Err(e),
@@ -641,9 +629,9 @@ pub fn rescan(dev: &dyn Device, restored: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::fake_phone::FakeDevice;
-    use crate::format::PartInfo;
     use crate::format::part_reader::open_part;
     use crate::format::part_writer::PartSeriesWriter as Writer;
+    use crate::format::{PartInfo, Password};
     use crate::test_support::part_spec;
     use std::collections::HashMap;
     use std::io::Read;
@@ -1004,9 +992,7 @@ mod tests {
         let mut s = RestoreStats::default();
         restore_series(
             dev,
-            root,
-            parts,
-            pw,
+            SeriesReader::new(root, parts, pw),
             &rules,
             &mut s,
             &mut |_| {},
@@ -1055,9 +1041,7 @@ mod tests {
         let mut logged = Vec::new();
         restore_series(
             &target,
-            tmp.path(),
-            &parts,
-            None,
+            SeriesReader::new(tmp.path(), &parts, None),
             &rules,
             &mut s,
             &mut |_| {},

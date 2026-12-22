@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
-use std::path::Path;
 
 use crate::counting_reader::Counting;
 use crate::device::cmd::Cmd;
@@ -10,11 +9,10 @@ use crate::device::parse::{parse_du_k, parse_ls};
 use crate::device::root_shell::{root_cmd, run_ok};
 use crate::device::storage::{RESTORE_RESERVE_BYTES, free_space_if_told};
 use crate::device::{CmdOutput, Device, STORAGE_ROOT, SinkStream};
-use crate::format::part_reader::{open_part, verify_checksum};
+use crate::format::part_reader::SeriesReader;
 use crate::format::part_writer::PartSeriesWriter;
 use crate::format::safe_path::{check_link_target, safe_rel_path};
 use crate::format::tar_entry::{EntryKind, EntryMeta, append_entry};
-use crate::format::{PartInfo, Password};
 use crate::journal::{Change, Journal};
 use crate::{Error, Result};
 
@@ -383,17 +381,13 @@ fn restore_locations(
     dev: &dyn Device,
     pkg: &str,
     app_uid: u32,
-    root: &Path,
-    parts: &[PartInfo],
-    password: Option<&Password>,
+    series: SeriesReader,
     progress: &mut dyn FnMut(u64),
 ) -> Result<DataStats> {
     force_stop(dev, pkg)?;
     let mut stats = DataStats::default();
     let mut open: Option<Target> = None;
-    let sent = send_entries(
-        dev, pkg, app_uid, root, parts, password, &mut open, &mut stats, progress,
-    );
+    let sent = send_entries(dev, pkg, app_uid, series, &mut open, &mut stats, progress);
     match (sent, open.take()) {
         (Ok(()), Some(t)) => finish_location(dev, t)?,
         (Err(e), Some(mut t)) => t.close(Err(e))?,
@@ -405,21 +399,18 @@ fn restore_locations(
 
 /// Streams the entries into the phone, one location after the other; the last one stays
 /// in `open`, also when an entry fails.
-#[allow(clippy::too_many_arguments)]
 fn send_entries(
     dev: &dyn Device,
     pkg: &str,
     app_uid: u32,
-    root: &Path,
-    parts: &[PartInfo],
-    password: Option<&Password>,
+    series: SeriesReader,
     open: &mut Option<Target>,
     stats: &mut DataStats,
     progress: &mut dyn FnMut(u64),
 ) -> Result<()> {
     let mut done: Vec<Location> = Vec::new();
-    for part in parts {
-        let mut ar = open_part(root, part, password)?;
+    for part in series.parts() {
+        let mut ar = series.open(part)?;
         for entry in ar.entries()? {
             let mut e = entry?;
             let full = safe_rel_path(&e.path()?.to_string_lossy())?;
@@ -499,14 +490,10 @@ fn send_entries(
 const BLOCK: u64 = 4096;
 
 /// Space the backup's entries take on the phone (whole blocks) and the locations they are in.
-fn wanted_space(
-    root: &Path,
-    parts: &[PartInfo],
-    password: Option<&Password>,
-) -> Result<(u64, Vec<Location>)> {
+fn wanted_space(series: SeriesReader) -> Result<(u64, Vec<Location>)> {
     let (mut bytes, mut locations) = (0u64, Vec::new());
-    for part in parts {
-        for entry in open_part(root, part, password)?.entries()? {
+    for part in series.parts() {
+        for entry in series.open(part)?.entries()? {
             let e = entry?;
             bytes = bytes.saturating_add(e.size().div_ceil(BLOCK).max(1).saturating_mul(BLOCK));
             let path = e.path()?;
@@ -526,24 +513,18 @@ fn wanted_space(
 /// The old data is deleted before the new data arrives, so the new data must fit: into what
 /// is free plus what deleting frees (not the caches, not places the backup does not hold).
 /// A phone that does not say how much is free is not held up.
-fn check_space(
-    dev: &dyn Device,
-    pkg: &str,
-    root: &Path,
-    parts: &[PartInfo],
-    password: Option<&Password>,
-) -> Result<()> {
+fn check_space(dev: &dyn Device, pkg: &str, series: SeriesReader) -> Result<()> {
     let Some(free) = free_space_if_told(dev)? else {
         return Ok(());
     };
-    let at_most = parts.iter().fold(RESTORE_RESERVE_BYTES, |n, p| {
+    let at_most = series.parts().iter().fold(RESTORE_RESERVE_BYTES, |n, p| {
         n.saturating_add(p.uncompressed_bytes)
             .saturating_add(p.entries.saturating_mul(BLOCK))
     });
     if at_most <= free {
         return Ok(()); // nearly always: no need to read the parts twice
     }
-    let (needed, locations) = wanted_space(root, parts, password)?;
+    let (needed, locations) = wanted_space(series)?;
     let mut freed = 0u64;
     for loc in locations {
         let du = outside_keep(&loc.folder(pkg, dev.info().sdk))
@@ -573,15 +554,11 @@ pub fn restore_data(
     dev: &dyn Device,
     journal: &Journal,
     pkg: &str,
-    root: &Path,
-    parts: &[PartInfo],
-    password: Option<&Password>,
+    series: SeriesReader,
     progress: &mut dyn FnMut(u64),
 ) -> Result<DataStats> {
     need_root(dev)?;
-    for p in parts {
-        verify_checksum(root, p)?;
-    }
+    series.verify()?;
     let Some((app_uid, _)) = owner_of(dev, &Location::Ce.folder(pkg, dev.info().sdk))? else {
         return Err(Error::Phone(format!(
             "{pkg} is not installed on this phone, so its data was not restored"
@@ -599,7 +576,7 @@ pub fn restore_data(
         .iter()
         .any(|e| matches!(&e.change, Change::AppDataRestore { package } if package == pkg));
     if !cut_before {
-        check_space(dev, pkg, root, parts, password)?;
+        check_space(dev, pkg, series)?;
     }
     journal.record(
         &serial,
@@ -607,7 +584,7 @@ pub fn restore_data(
             package: pkg.to_string(),
         },
     )?;
-    let stats = restore_locations(dev, pkg, app_uid, root, parts, password, progress)?;
+    let stats = restore_locations(dev, pkg, app_uid, series, progress)?;
     for e in journal.pending(&serial)? {
         if matches!(&e.change, Change::AppDataRestore { package } if package == pkg) {
             journal.clear(e.id)?;
@@ -620,10 +597,12 @@ pub fn restore_data(
 mod tests {
     use super::*;
     use crate::fake_phone::{FakeApp, FakeDevice};
+    use crate::format::PartInfo;
     use crate::journal::Journal;
     use crate::model::category::CategoryId;
     use crate::model::phone::RootMode;
     use crate::test_support::part_spec;
+    use std::path::Path;
 
     const P: &str = "com.example.chat";
 
@@ -682,6 +661,17 @@ mod tests {
         let (st, parts) = backup_of(&seeded(), root);
         assert_eq!((st.files, st.bytes), (5, 5 + 6 + 2 + 3 + 3));
         parts
+    }
+
+    /// Restores the app's data from `parts` in `root`.
+    fn restored(
+        target: &FakeDevice,
+        journal: &Journal,
+        root: &Path,
+        parts: &[PartInfo],
+    ) -> Result<DataStats> {
+        let series = SeriesReader::new(root, parts, None);
+        restore_data(target, journal, P, series, &mut |_| {})
     }
 
     fn names(root: &Path, parts: &[PartInfo]) -> Vec<String> {
@@ -752,7 +742,7 @@ mod tests {
         target.put_file(&format!("/data/data/{P}/files/old.txt"), b"old", 1);
         target.put_file(&format!("/data/data/{P}/cache/keep.tmp"), b"c", 1);
         let journal = Journal::new(tmp.path().join(".state"));
-        let st = restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {}).unwrap();
+        let st = restored(&target, &journal, tmp.path(), &parts).unwrap();
         assert_eq!(st.files, 5);
         let hello = format!("/data/data/{P}/files/hello.txt");
         assert_eq!(
@@ -812,7 +802,7 @@ mod tests {
         let target = rooted(29);
         target.install_app(FakeApp::new(P, 7));
         let journal = Journal::new(tmp.path().join(".state"));
-        restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {}).unwrap();
+        restored(&target, &journal, tmp.path(), &parts).unwrap();
         let obb = format!("/data/media/obb/{P}/main.7.obb");
         assert_eq!(target.file(&obb).map(|f| f.0), Some(b"obb".to_vec()));
         assert_eq!(target.owner(&obb), Some((1023, 1023)));
@@ -824,7 +814,7 @@ mod tests {
         let parts = backed_up(tmp.path());
         let target = rooted(34);
         let journal = Journal::new(tmp.path().join(".state"));
-        let err = restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {})
+        let err = restored(&target, &journal, tmp.path(), &parts)
             .unwrap_err()
             .to_string();
         assert!(err.contains("not installed"), "{err}");
@@ -845,7 +835,7 @@ mod tests {
         target.install_app(FakeApp::new(P, 7));
         target.fail_next_restore_exit(2);
         let journal = Journal::new(tmp.path().join(".state"));
-        assert!(restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {}).is_err());
+        assert!(restored(&target, &journal, tmp.path(), &parts).is_err());
         let pending = journal.pending(&target.info().serial).unwrap();
         assert_eq!(pending.len(), 1);
         assert!(matches!(&pending[0].change, Change::AppDataRestore { package } if package == P));
@@ -858,7 +848,7 @@ mod tests {
         let target = FakeDevice::android(34);
         target.install_app(FakeApp::new(P, 7));
         let journal = Journal::new(tmp.path().join(".state"));
-        let err = restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {})
+        let err = restored(&target, &journal, tmp.path(), &parts)
             .unwrap_err()
             .to_string();
         assert!(err.contains("root"), "{err}");
@@ -907,7 +897,7 @@ mod tests {
         let target = rooted(34);
         target.install_app(FakeApp::new(P, 7));
         let journal = Journal::new(tmp.path().join(".state"));
-        let st = restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {}).unwrap();
+        let st = restored(&target, &journal, tmp.path(), &parts).unwrap();
         assert!(!target.exists(&format!("/data/data/{P}/lib/evil.so")));
         assert!(!target.exists(&format!("/data/data/{P}/cache/evil")));
         // Still the folder Android made, not the backup's link.
@@ -940,7 +930,7 @@ mod tests {
         let target = rooted(34);
         target.install_app(FakeApp::new(P, 7));
         let journal = Journal::new(tmp.path().join(".state"));
-        let st = restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {}).unwrap();
+        let st = restored(&target, &journal, tmp.path(), &parts).unwrap();
         assert!(!target.exists(&format!("/data/data/{P}/x/org.other.app/evil")));
         assert_eq!(target.file(&format!("/data/data/{P}/x")), None);
         assert!(target.exists(&format!("/data/data/{P}/xy")));
@@ -957,10 +947,9 @@ mod tests {
         target.install_app(FakeApp::new(P, 7));
         target.cut_next_restore_after(600);
         let journal = Journal::new(tmp.path().join(".state"));
-        let err =
-            restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {}).unwrap_err();
+        let err = restored(&target, &journal, tmp.path(), &parts).unwrap_err();
         assert!(matches!(err, Error::DeviceGone(_)), "{err}");
-        restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {}).unwrap();
+        restored(&target, &journal, tmp.path(), &parts).unwrap();
         assert!(journal.pending(&target.info().serial).unwrap().is_empty());
     }
 
@@ -974,7 +963,7 @@ mod tests {
         target.cut_next_restore_after(600);
         target.fail_next_restore_exit(1);
         let journal = Journal::new(tmp.path().join(".state"));
-        let err = restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {})
+        let err = restored(&target, &journal, tmp.path(), &parts)
             .unwrap_err()
             .to_string();
         assert!(err.contains("tar: write error"), "{err}");
@@ -990,7 +979,7 @@ mod tests {
         target.put_file(&old, b"old", 1);
         target.set_free_kb(1);
         let journal = Journal::new(tmp.path().join(".state"));
-        let err = restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {})
+        let err = restored(&target, &journal, tmp.path(), &parts)
             .unwrap_err()
             .to_string();
         assert!(err.contains("not enough free space"), "{err}");
@@ -1018,7 +1007,7 @@ mod tests {
             target.put_file(&kept, &vec![1u8; 200_000_000], 1);
             target.set_free_kb(1);
             let journal = Journal::new(tmp.path().join(".state"));
-            let r = restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {});
+            let r = restored(&target, &journal, tmp.path(), &parts);
             assert!(r.is_err(), "{kept}");
             assert!(target.exists(&old), "{kept}");
         }
@@ -1040,9 +1029,9 @@ mod tests {
         target.set_free_kb(1);
         let journal = Journal::new(tmp.path().join(".state"));
         target.cut_next_restore_after(1000);
-        let first = restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {});
+        let first = restored(&target, &journal, tmp.path(), &parts);
         assert!(matches!(first, Err(Error::DeviceGone(_))), "{first:?}");
-        restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {}).unwrap();
+        restored(&target, &journal, tmp.path(), &parts).unwrap();
     }
 
     /// Shared storage holds no links, and it folds names in ways we cannot copy exactly.
@@ -1063,7 +1052,7 @@ mod tests {
         let target = rooted(34);
         target.install_app(FakeApp::new(P, 7));
         let journal = Journal::new(tmp.path().join(".state"));
-        let st = restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {}).unwrap();
+        let st = restored(&target, &journal, tmp.path(), &parts).unwrap();
         assert!(!target.exists(&format!("/data/media/0/Android/data/{P}/\u{df}")));
         assert!(!target.exists(&format!("/data/media/0/Android/obb/{P}/l")));
         assert_eq!((st.files, st.warnings.len()), (2, 2), "{:?}", st.warnings);
@@ -1082,7 +1071,7 @@ mod tests {
         let old = format!("/data/data/{P}/databases/mmssms.db");
         target.put_file(&old, b"sms", 1);
         let journal = Journal::new(tmp.path().join(".state"));
-        let err = restore_data(&target, &journal, P, tmp.path(), &parts, None, &mut |_| {})
+        let err = restored(&target, &journal, tmp.path(), &parts)
             .unwrap_err()
             .to_string();
         assert!(err.contains("part of Android"), "{err}");
