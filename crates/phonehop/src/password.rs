@@ -1,81 +1,208 @@
-//! Where the password comes from.
+//! Where the password comes from, and which readings of it open an existing backup.
 
 use std::path::Path;
 
-use phonehop_core::format::Password;
+use phonehop_core::format::{BackupDir, Password};
 use phonehop_core::{Error, Result};
 
 use crate::cli::Cli;
 use crate::prompt::{self, NewPassword};
 
-pub fn read_file(path: &Path) -> Result<Password> {
-    let text = std::fs::read_to_string(path)?;
-    let line = text.lines().next().unwrap_or("").trim_end_matches('\r');
-    if line.is_empty() {
-        return Err(Error::Usage(format!("{} is empty", path.display())));
+/// Notepad and Windows PowerShell put it in front of a UTF-8 file. No editor shows it.
+const BYTE_ORDER_MARK: char = '\u{feff}';
+
+/// The first line of a password file, as it is.
+fn read_file(path: &Path) -> Result<String> {
+    let problem = |what: String| Error::Usage(format!("password file {}: {what}", path.display()));
+    let bytes = std::fs::read(path).map_err(|e| problem(e.to_string()))?;
+    let line = bytes.split(|b| *b == b'\n').next().unwrap_or_default();
+    // UTF-16, which PowerShell's `>` writes, has a zero byte in every plain letter.
+    let line = std::str::from_utf8(line)
+        .ok()
+        .filter(|l| !l.contains('\0'))
+        .ok_or_else(|| problem("this is not UTF-8 text; save it as UTF-8".into()))?
+        .trim_end_matches('\r');
+    if without_mark(line).is_empty() {
+        return Err(problem("the first line is empty".into()));
     }
-    Ok(Password::new(line))
+    warn_if_others_can_read(path);
+    Ok(line.into())
 }
 
-fn from_env() -> Option<Password> {
+fn without_mark(line: &str) -> &str {
+    line.strip_prefix(BYTE_ORDER_MARK).unwrap_or(line)
+}
+
+#[cfg(unix)]
+fn warn_if_others_can_read(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    // Not a pipe, as in `--password-file <(command)`: nobody else can open that.
+    let open_to_others =
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o044 != 0);
+    if open_to_others {
+        eprintln!(
+            "warning: other users of this computer can read the password file; to stop that: chmod 600 {}",
+            path.display()
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn warn_if_others_can_read(_: &Path) {}
+
+fn from_env() -> Option<String> {
     std::env::var("PHONEHOP_PASSWORD")
         .ok()
         .filter(|s| !s.is_empty())
-        .map(Password::new)
 }
 
-/// A password if one was supplied (file or env); never prompts.
-pub fn from_file_or_env(file: Option<&Path>) -> Result<Option<Password>> {
-    match file {
-        Some(f) => Ok(Some(read_file(f)?)),
-        None => Ok(from_env()),
+/// What a given password can mean for an existing backup, the most likely reading first.
+/// Up to version 0.2.1, a new backup took the first line of a password file with every
+/// invisible character in it.
+fn readings(given: &str) -> Vec<String> {
+    let text = without_mark(given);
+    let mut all: Vec<String> = Vec::new();
+    for reading in [
+        text.to_string(),
+        given.to_string(),
+        text.trim().to_string(),
+        format!("{BYTE_ORDER_MARK}{text}"),
+    ] {
+        if !reading.is_empty() && !all.contains(&reading) {
+            all.push(reading);
+        }
+    }
+    all
+}
+
+/// Why typing this password by hand could fail.
+fn hidden_part(password: &str) -> Option<&'static str> {
+    if password.starts_with(BYTE_ORDER_MARK) {
+        Some(
+            "starts with an invisible byte order mark from a password file; phonehop opens it with or without the mark, but other programs need the mark",
+        )
+    } else if password != password.trim() {
+        Some("starts or ends with a space; type the space too when you enter it by hand")
+    } else {
+        None
     }
 }
 
-/// For reading an existing backup: file, env, then a question if somebody can answer.
-pub fn for_reading(cli: &Cli, encrypted: bool, file: Option<&Path>) -> Result<Option<Password>> {
-    if !encrypted {
-        return Ok(None);
+/// What to do with an encrypted backup when nobody gives the password.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Missing {
+    /// Stop with an error.
+    Stop,
+    /// Read what can be read without it.
+    Go,
+}
+
+/// The password for an existing backup: file, environment, then a question if somebody can
+/// answer.
+fn given(cli: &Cli, file: Option<&Path>, missing: Missing) -> Result<Option<String>> {
+    if let Some(f) = file {
+        return read_file(f).map(Some);
     }
-    if let Some(p) = from_file_or_env(file)? {
+    if let Some(p) = from_env() {
         return Ok(Some(p));
     }
     if prompt::can_ask(cli) {
-        if let Some(p) = prompt::backup_password()? {
+        if let Some(p) = prompt::backup_password(missing == Missing::Go)? {
             return Ok(Some(p));
         }
     }
-    Err(Error::Usage(
-        "This backup is encrypted. Use --password-file FILE or set PHONEHOP_PASSWORD.".into(),
-    ))
+    match missing {
+        Missing::Go => Ok(None),
+        Missing::Stop => Err(Error::Usage(
+            "This backup is encrypted. Use --password-file FILE or set PHONEHOP_PASSWORD.".into(),
+        )),
+    }
+}
+
+/// Opens an existing backup and reads it with `read`, which runs once for each reading of the
+/// password until one is right.
+///
+/// Whether a backup is encrypted stands in a file that anybody who can write to the folder can
+/// change. So a password for a backup without one is a sign that it was replaced.
+pub fn open_backup<T>(
+    cli: &Cli,
+    backup: &Path,
+    file: Option<&Path>,
+    missing: Missing,
+    read: impl Fn(&BackupDir) -> Result<T>,
+) -> Result<T> {
+    let plain = BackupDir::open(backup, None)?;
+    if !plain.header().encrypted {
+        if file.is_some() {
+            return Err(Error::Usage(format!(
+                "{} is not encrypted, but a password was given. If you made this backup with a password, somebody has replaced it: do not restore it. If you made it without one, leave out --password-file.",
+                backup.display()
+            )));
+        }
+        if from_env().is_some() {
+            eprintln!(
+                "warning: this backup is not encrypted, so PHONEHOP_PASSWORD was not used. If you made the backup with a password, somebody has replaced it: do not restore it."
+            );
+        }
+        return read(&plain);
+    }
+    let Some(given) = given(cli, file, missing)? else {
+        return read(&plain);
+    };
+    for password in readings(&given) {
+        let dir = BackupDir::open(backup, Some(Password::new(password.as_str())))?;
+        match read(&dir) {
+            Err(Error::WrongPassword) => continue,
+            result => {
+                if let Some(why) = hidden_part(&password) {
+                    eprintln!("note: this backup's password {why}");
+                }
+                return result;
+            }
+        }
+    }
+    Err(Error::WrongPassword)
 }
 
 /// How a new backup gets its password.
 #[derive(Debug)]
-pub enum BackupPassword {
+enum BackupPassword {
     Plain,
     Use(Password),
     Prompt,
 }
 
 /// The password rules for a new backup: `--no-encrypt`, then `--password-file`,
-/// then `PHONEHOP_PASSWORD`, then a prompt in a terminal; otherwise a usage error.
-pub fn decide_backup(
+/// then `PHONEHOP_PASSWORD`, then a prompt if somebody can answer; otherwise a usage error.
+fn decide_backup(
     no_encrypt: bool,
     file: Option<&Path>,
     env: Option<String>,
-    tty: bool,
+    can_ask: bool,
 ) -> Result<BackupPassword> {
     if no_encrypt {
         return Ok(BackupPassword::Plain);
     }
     if let Some(f) = file {
-        return Ok(BackupPassword::Use(read_file(f)?));
+        let line = read_file(f)?;
+        let text = without_mark(&line);
+        if text != text.trim() {
+            return Err(Error::Usage(format!(
+                "password file {}: the password starts or ends with a space, which is easy to miss when you type it later. Remove the space, or set PHONEHOP_PASSWORD if it belongs to the password.",
+                f.display()
+            )));
+        }
+        return Ok(BackupPassword::Use(Password::new(text)));
     }
-    if let Some(e) = env.filter(|s| !s.is_empty()) {
+    if let Some(e) = env {
+        if e != e.trim() {
+            eprintln!(
+                "warning: PHONEHOP_PASSWORD starts or ends with a space, and the space is part of this backup's password"
+            );
+        }
         return Ok(BackupPassword::Use(Password::new(e)));
     }
-    if tty {
+    if can_ask {
         return Ok(BackupPassword::Prompt);
     }
     Err(no_password())
@@ -88,8 +215,7 @@ fn no_password() -> Error {
 }
 
 pub fn for_backup(cli: &Cli, no_encrypt: bool, file: Option<&Path>) -> Result<Option<Password>> {
-    let env = std::env::var("PHONEHOP_PASSWORD").ok();
-    match decide_backup(no_encrypt, file, env, prompt::can_ask(cli))? {
+    match decide_backup(no_encrypt, file, from_env(), prompt::can_ask(cli))? {
         BackupPassword::Plain => Ok(None),
         BackupPassword::Use(p) => Ok(Some(p)),
         BackupPassword::Prompt => match prompt::new_password()? {
@@ -134,5 +260,18 @@ mod tests {
         ));
         std::fs::write(&f, "\n").unwrap();
         assert!(decide_backup(false, Some(&f), None, false).is_err());
+    }
+
+    #[test]
+    fn the_readings_of_a_password_come_in_order() {
+        assert_eq!(readings("pw"), ["pw", "\u{feff}pw"]);
+        assert_eq!(readings("\u{feff}pw"), ["pw", "\u{feff}pw"]);
+        assert_eq!(readings("pw "), ["pw ", "pw", "\u{feff}pw "]);
+        assert_eq!(
+            readings("\u{feff} pw"),
+            [" pw", "\u{feff} pw", "pw"],
+            "without the mark, as written, trimmed"
+        );
+        assert_eq!(readings(" "), [" ", "\u{feff} "]);
     }
 }

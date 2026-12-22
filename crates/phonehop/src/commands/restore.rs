@@ -4,7 +4,7 @@ use phonehop_core::{Error, Result};
 
 use crate::cli::{Cli, RestoreArgs, parse_categories, parse_packages};
 use crate::fake_setup::save_fake_phone;
-use crate::password;
+use crate::password::{Missing, open_backup};
 use crate::phones::open_phone;
 use crate::prompt::{self, ask};
 use crate::render::{JsonEvents, TextProgress};
@@ -19,9 +19,10 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
     }
     let only = a.only.as_deref().map(parse_categories).transpose()?;
     let apps = a.apps.as_deref().map(parse_packages).transpose()?;
-    let encrypted = BackupDir::open(&a.backup, None)?.header().encrypted;
-    let pw = password::for_reading(cli, encrypted, a.password_file.as_deref())?;
-    let manifest = BackupDir::open(&a.backup, pw.clone())?.manifest()?;
+    let read = |dir: &BackupDir| Ok((dir.password().cloned(), dir.manifest()?));
+    let file = a.password_file.as_deref();
+    let (pw, manifest) = open_backup(cli, &a.backup, file, Missing::Stop, read)?;
+    let encrypted = pw.is_some();
     let phone = open_phone(cli, a.device.as_deref())?;
     let dev = phone.device();
     let plan = plan_restore(
@@ -32,18 +33,19 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
         apps.as_deref(),
     )?;
     if !a.yes && interactive {
-        // With --overwrite the safe answer is no.
-        let warn = if a.overwrite {
-            " Files the phone already has will be REPLACED."
-        } else {
-            ""
-        };
-        let q = format!(
-            "Restore {} to {} ({})?{warn}",
+        let mut q = format!(
+            "Restore {} to {} ({})?",
             a.backup.display(),
             dev.info().display_name(),
             dev.info().serial
         );
+        if !encrypted {
+            q.push_str(" This backup is NOT encrypted.");
+        }
+        if a.overwrite {
+            q.push_str(" Files the phone already has will be REPLACED.");
+        }
+        // With --overwrite the safe answer is no.
         if !ask(&q, !a.overwrite)? {
             eprintln!("Cancelled.");
             return Ok(1);

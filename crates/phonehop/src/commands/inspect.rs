@@ -4,14 +4,12 @@ use phonehop_core::Result;
 use phonehop_core::format::BackupDir;
 
 use crate::cli::Cli;
-use crate::password;
+use crate::password::{Missing, open_backup};
 use crate::render::{AppRow, app_table, human_bytes};
 
 pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32> {
-    let header = BackupDir::open(backup, None)?.header().clone();
-    let pw = password::for_reading(cli, header.encrypted, password_file)?;
-    let dir = BackupDir::open(backup, pw)?;
-    let m = dir.manifest()?;
+    let read = |dir: &BackupDir| Ok((dir.header().clone(), dir.manifest()?));
+    let (header, m) = open_backup(cli, backup, password_file, Missing::Stop, read)?;
     if cli.json {
         println!("{}", serde_json::json!({ "header": header, "manifest": m }));
         return Ok(0);

@@ -2,16 +2,13 @@ use std::path::Path;
 
 use phonehop_core::Result;
 use phonehop_core::engine::Outcome;
-use phonehop_core::format::BackupDir;
 use phonehop_core::format::verify::{VerifyReport, verify};
 
 use crate::cli::Cli;
-use crate::password;
+use crate::password::{Missing, open_backup};
 
 pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32> {
-    let pw = password::from_file_or_env(password_file)?;
-    let dir = BackupDir::open(backup, pw)?;
-    let r = verify(&dir)?;
+    let r = open_backup(cli, backup, password_file, Missing::Go, verify)?;
     if cli.json {
         println!("{}", serde_json::to_string(&r)?);
     } else {

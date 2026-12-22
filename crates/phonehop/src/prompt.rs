@@ -74,9 +74,13 @@ pub fn download_adb(folder: &Path) -> Result<bool> {
 }
 
 /// The password of an existing backup; `None` when the user gives none.
-pub fn backup_password() -> Result<Option<Password>> {
-    let typed = read_password("Backup password: ")?;
-    Ok(typed.filter(|t| !t.is_empty()).map(Password::new))
+pub fn backup_password(optional: bool) -> Result<Option<String>> {
+    let question = if optional {
+        "Backup password (leave empty to check only for damage): "
+    } else {
+        "Backup password: "
+    };
+    Ok(read_password(question)?.filter(|typed| !typed.is_empty()))
 }
 
 /// The user's choice for a new backup.
