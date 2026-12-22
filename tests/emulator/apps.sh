@@ -14,6 +14,12 @@ trap 'rm -rf "$OUT"' EXIT
 sh_phone() { "$ADB" -s "$S" shell "$1" | tr -d '\r'; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 latest() { ls -d "$1"/phonehop_* | tail -1; }
+# Says what is not checked because phonehop does it wrong today. On GitHub also as a warning on
+# the run. Remove the call, and what it skips, together with the bug.
+known_bug() {
+  echo "KNOWN BUG, NOT CHECKED: $*"
+  [ -z "${GITHUB_ACTIONS:-}" ] || echo "::warning title=Known bug, not checked::$*"
+}
 SDK=$(sh_phone "getprop ro.build.version.sdk")
 
 "$HERE/build-test-apk.sh" "$OUT/apk" 1 "$OUT/e2e.jks" >/dev/null
@@ -165,8 +171,6 @@ grep -q "already has version" "$OUT/again.txt" || { cat "$OUT/again.txt"; fail "
 echo "apps non-root OK"
 
 # Root: app data in all four places, device ID, Wi-Fi (Android 12+). Secrets need a password.
-# On Android 11 phonehop adds a network and then takes it for refused, because that version has
-# other words in its list. Until phonehop knows them, Wi-Fi is left out there.
 echo "root round trip: restarting adbd as root"
 "$ADB" -s "$S" root >/dev/null
 for i in $(seq 0 60); do   # not wait-for-device: it has no time limit
@@ -182,10 +186,11 @@ if [ "$SDK" -le 28 ]; then OBB=/data/media/obb/$PKG; else OBB=/data/media/0/Andr
 BEFORE=$(probe write)
 check_places "$BEFORE" ce de ext obb
 sh_phone "ls $OBB/obb.txt" | grep -q "^$OBB/obb.txt$" || fail "obb files are not in $OBB on this Android"
-# Android 10 has them where Android 11 does, and phonehop looks in the place of Android 9: they
-# are missing from its backup. Until phonehop knows, this script does not expect them back there.
 RESTORED="ce de ext obb"
-if [ "$SDK" = 29 ]; then RESTORED="ce de ext"; echo "  Android 10: obb files are not backed up, and not checked"; fi
+if [ "$SDK" = 29 ]; then
+  RESTORED="ce de ext"
+  known_bug "obb files are missing from a backup of Android 10. phonehop looks for them where Android 9 keeps them."
+fi
 OWN_ID=$(field android_id "$BEFORE")
 [ -n "$OWN_ID" ] && [ "$OWN_ID" != null ] || fail "the test app has no ANDROID_ID: $BEFORE"
 # The settings provider writes the new device ID to its file a little later.
@@ -211,6 +216,7 @@ if [ "$SDK" -ge 30 ]; then
 fi
 if [ "$SDK" = 30 ]; then
   forget_wifi
+  known_bug "Wi-Fi is not restored on Android 11. phonehop adds a network and then takes it for refused, because that version lists networks in other words."
 elif [ "$SDK" -gt 30 ]; then
   # Android writes its Wi-Fi store 10–15 s after a change (spike 2026-12-21).
   for i in $(seq 0 60); do
@@ -234,7 +240,12 @@ check_app
 same_owner_and_label "$CE" "$CE/files/ce.txt"
 same_owner_and_label "$DE" "$DE/files/de.txt"
 same_owner_and_label "$EXT" "$EXT/files/ext.txt"
-[ "$SDK" = 29 ] || same_owner_and_label "$OBB" "$OBB/obb.txt"
+if [ "$SDK" = 29 ]; then
+  [ "$(sh_phone "[ -e $OBB/obb.txt ] && echo there || echo missing")" = missing ] ||
+    fail "obb files come back on Android 10 now: remove this known bug from apps.sh and check them like the others"
+else
+  same_owner_and_label "$OBB" "$OBB/obb.txt"
+fi
 AFTER=$(probe)
 # shellcheck disable=SC2086  # a list of words
 check_places "$AFTER" $RESTORED
