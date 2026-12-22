@@ -1,0 +1,26 @@
+name: Feature request
+description: Suggest something phonehop should do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The situation you are in, rather than only the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help?
+      description: How you imagine it working, for example a command and its output.
+  - type: textarea
+    id: today
+    attributes:
+      label: What do you do today instead?
+      description: Another tool, a manual step, or nothing.
+  - type: input
+    id: phone
+    attributes:
+      label: Phone and Android version, if it matters
+      placeholder: Pixel 8, Android 16, not rooted

@@ -1,0 +1,77 @@
+name: Bug report
+description: Something went wrong, or a phone behaves differently
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. **Before you post, remove personal data** from commands and output:
+        phone serial numbers, your user name in folder paths, and names of files, apps and Wi-Fi networks you don't want to share. Never post a password or attach a backup.
+  - type: input
+    id: phone
+    attributes:
+      label: Phone maker and model
+      placeholder: Google Pixel 8
+    validations:
+      required: true
+  - type: input
+    id: android
+    attributes:
+      label: Android version
+      placeholder: "16"
+    validations:
+      required: true
+  - type: dropdown
+    id: root
+    attributes:
+      label: Is the phone rooted?
+      options:
+        - "No"
+        - Yes, with Magisk
+        - Yes, with KernelSU
+        - Yes, another way
+        - I don't know
+    validations:
+      required: true
+  - type: input
+    id: computer
+    attributes:
+      label: Computer operating system
+      placeholder: Windows 11, macOS 26 or Ubuntu 24.04
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: phonehop version
+      description: What `phonehop --version` prints.
+      placeholder: phonehop 0.2.1
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command
+      description: The command you ran, without personal paths.
+      placeholder: phonehop backup --to BACKUPS --only apps
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: What phonehop printed, with serials and personal paths removed. For `check` and `backup`, adding `--json` gives more detail. Don't add it to `restore`, which then starts without asking.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect instead?
+  - type: checkboxes
+    id: clean
+    attributes:
+      label: Personal data
+      options:
+        - label: I removed phone serials, personal paths and other private details from this report.
+          required: true
