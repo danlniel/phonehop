@@ -8,7 +8,7 @@ use std::io::{Cursor, Read, Write};
 use super::FakeDevice;
 use super::faults::{Cut, End};
 use super::tree::{Last, Node, Tree};
-use crate::device::{CmdOutput, SinkStream, SourceStream};
+use crate::device::{CmdOutput, STORAGE_ROOT, SinkStream, SourceStream};
 use crate::{Error, Result};
 
 /// mtime of a file tar was still writing when the stream broke (tar sets the real one last).
@@ -464,6 +464,8 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream>
         {
             (Vec::new(), 1)
         }
+        // The folder itself is there before the first unlock, but what is in it is not.
+        ["tar", "-c", "-f", "-", "-C", STORAGE_ROOT, ..] if st.fs.locked => (vec![0; 2 * BLOCK], 1),
         ["tar", "-c", "-f", "-", "-C", root, names @ ..] if !names.is_empty() => {
             if st.fs.look(root).is_ok() {
                 let (bytes, missing) = create(&st.fs, root, names, &skips);

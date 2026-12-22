@@ -40,7 +40,7 @@ pub fn backup(
             .args(["-c", "-f", "-", "-C", folder.as_str()])
             .args(names)
             .root();
-        let (out, _) = phone_tar::copy(dev, &cmd, writer, progress, |entry| {
+        let copied = phone_tar::copy(dev, &cmd, writer, progress, |entry| {
             let raw = entry.path()?.to_string_lossy().to_string();
             let Ok(rel) = safe_rel_path(&raw) else {
                 stats.warnings.push(format!("skipped unsafe path {raw}"));
@@ -59,7 +59,8 @@ pub fn backup(
                 mode: entry.header().mode().unwrap_or(0o600),
                 kind,
             }))
-        })?;
+        });
+        let out = copied.end?;
         if out.code != 0 {
             stats.warnings.push(format!(
                 "some {} files could not be read (tar exit {}): {}",

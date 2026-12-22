@@ -415,8 +415,9 @@ mod tests {
             assert_eq!(ls(R).code, 1);
             assert!(ls(R).stderr.contains("No such file or directory"));
             assert_ne!(ls("/data/data/com.x").code, 0);
+            // An archive that is whole, with nothing in it (Android 17, 2026-12-22).
             let (bytes, end) = read_photos(&d);
-            assert_eq!((bytes.len(), end.unwrap().code), (0, 1));
+            assert_eq!((bytes.len(), end.unwrap().code), (1_024, 1));
             assert_eq!(send_photos(&d).1.unwrap().code, 1);
             let du = Cmd::new("du").args(["-s", "-k", R]);
             assert_eq!(d.run(&du).unwrap().text(), "");

@@ -1,14 +1,14 @@
 //! Copies the folders of shared storage into the backup.
 
-use crate::Result;
-use crate::category::phone_tar;
+use crate::category::phone_tar::{self, Copied};
 use crate::category::shared_storage::TopFolder;
 use crate::category::shared_storage::exclude::{PhoneSkips, is_excluded};
 use crate::device::cmd::Cmd;
-use crate::device::{CmdOutput, Device, STORAGE_ROOT};
+use crate::device::{Device, STORAGE_ROOT};
 use crate::format::part_writer::PartSeriesWriter;
 use crate::format::safe_path::safe_rel_path;
 use crate::format::tar_entry::EntryMeta;
+use crate::{Error, Result};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BackupStats {
@@ -27,14 +27,15 @@ pub fn backup(
     skips: &PhoneSkips,
     progress: &mut dyn FnMut(u64),
 ) -> Result<BackupStats> {
-    let (mut stats, mut out, received) =
-        stream_top(dev, top, writer, excludes, &skips.patterns, progress)?;
-    if out.code != 0 && received == 0 && !skips.patterns.is_empty() {
+    let (mut stats, mut copied) = stream_top(dev, top, writer, excludes, &skips.patterns, progress);
+    let refused = matches!(copied.end, Err(Error::Command { .. })) && copied.received == 0;
+    if refused && !skips.patterns.is_empty() {
         // Nothing came at all: an old tar without `--exclude`. The computer filters then.
-        (stats, out, _) = stream_top(dev, top, writer, excludes, &[], progress)?;
+        (stats, copied) = stream_top(dev, top, writer, excludes, &[], progress);
     } else {
         stats.excluded += skips.files;
     }
+    let out = copied.end?;
     if out.code != 0 {
         stats.warnings.push(format!(
             "some files in {} could not be read (tar exit {}): {}",
@@ -46,8 +47,7 @@ pub fn backup(
     Ok(stats)
 }
 
-/// One `tar -c` of a top folder on the phone, written to `writer`. Also says how many bytes
-/// the phone sent.
+/// One `tar -c` of a top folder on the phone, written to `writer`.
 fn stream_top(
     dev: &dyn Device,
     top: &TopFolder,
@@ -55,7 +55,7 @@ fn stream_top(
     excludes: &[String],
     patterns: &[String],
     progress: &mut dyn FnMut(u64),
-) -> Result<(BackupStats, CmdOutput, u64)> {
+) -> (BackupStats, Copied) {
     // `./` keeps a folder named like `-x` from being read as a tar option.
     let operand = format!("./{}", top.name);
     let cmd = Cmd::new("tar")
@@ -63,7 +63,7 @@ fn stream_top(
         .args(patterns.iter().flat_map(|p| ["--exclude", p.as_str()]))
         .arg(operand);
     let mut stats = BackupStats::default();
-    let (out, received) = phone_tar::copy(dev, &cmd, writer, progress, |entry| {
+    let copied = phone_tar::copy(dev, &cmd, writer, progress, |entry| {
         let raw = entry.path()?.to_string_lossy().to_string();
         let Ok(rel) = safe_rel_path(&raw) else {
             stats
@@ -90,14 +90,13 @@ fn stream_top(
             mode: entry.header().mode().unwrap_or(0o660),
             kind,
         }))
-    })?;
-    Ok((stats, out, received))
+    });
+    (stats, copied)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Error;
     use crate::category::shared_storage::tests::{R, back_up, backup_of, phone, with_files};
     use crate::fake_phone::FakeDevice;
     use crate::format::part_reader::open_part;
@@ -200,42 +199,58 @@ mod tests {
         );
     }
 
-    #[test]
-    fn missing_folder_is_a_warning_and_disconnect_is_an_error() {
+    /// Backs up one folder without any rules.
+    fn try_backup(dev: &FakeDevice, name: &str) -> Result<BackupStats> {
         let tmp = tempfile::tempdir().unwrap();
-        let dev = phone();
-        let spec = |s: &str| part_spec(tmp.path(), s, CategoryId::Files);
-        let gone = TopFolder {
-            name: "Nope".into(),
-            category: CategoryId::Files,
-            bytes: 0,
-        };
-        let mut w = PartSeriesWriter::new(spec("media/Nope"));
-        let stats = backup(
-            &dev,
-            &gone,
-            &mut w,
-            &[],
-            &PhoneSkips::default(),
-            &mut |_| {},
-        )
-        .unwrap();
-        assert_eq!(stats.files, 0);
-        assert_eq!(stats.warnings.len(), 1);
-        w.abort();
-
-        dev.disconnect_next(1);
         let top = TopFolder {
-            name: "Download".into(),
+            name: name.into(),
             category: CategoryId::Files,
             bytes: 0,
         };
-        let mut w = PartSeriesWriter::new(spec("media/Download"));
-        assert!(matches!(
-            backup(&dev, &top, &mut w, &[], &PhoneSkips::default(), &mut |_| {}),
-            Err(Error::DeviceGone(_))
-        ));
-        w.abort();
+        let spec = part_spec(tmp.path(), &format!("media/{name}"), CategoryId::Files);
+        let mut w = PartSeriesWriter::new(spec);
+        backup(dev, &top, &mut w, &[], &PhoneSkips::default(), &mut |_| {})
+    }
+
+    #[test]
+    fn a_missing_folder_and_a_lost_phone_are_errors() {
+        let dev = phone();
+        let gone = try_backup(&dev, "Nope");
+        assert!(
+            matches!(gone, Err(Error::Command { code: 1, .. })),
+            "{gone:?}"
+        );
+        dev.disconnect_next(1);
+        let lost = try_backup(&dev, "Download");
+        assert!(matches!(lost, Err(Error::DeviceGone(_))), "{lost:?}");
+    }
+
+    #[test]
+    fn an_archive_without_its_end_is_never_whole() {
+        let dev = with_files(&["Music/a.mp3", "Music/b/c.mp3"]);
+        // Folder, file, folder, file, each file with one block of data, and the end.
+        let whole = 6 * 512 + 1024;
+        for at in (0..whole).step_by(256) {
+            dev.end_next_backup_after(at, 0);
+            let r = try_backup(&dev, "Music");
+            assert!(matches!(r, Err(Error::DeviceGone(_))), "{at}: {r:?}");
+            dev.end_next_backup_after(at, 137);
+            let r = try_backup(&dev, "Music");
+            assert!(
+                matches!(r, Err(Error::Command { code: 137, .. })),
+                "{at}: {r:?}"
+            );
+        }
+        dev.end_next_backup_after(whole, 0);
+        assert_eq!(try_backup(&dev, "Music").unwrap().files, 2);
+    }
+
+    #[test]
+    fn a_whole_archive_from_a_tar_with_errors_is_a_warning() {
+        let dev = with_files(&["Music/a.mp3"]);
+        dev.set_tar_exit(1);
+        let stats = try_backup(&dev, "Music").unwrap();
+        assert_eq!((stats.files, stats.warnings.len()), (1, 1), "{stats:?}");
     }
 
     #[test]

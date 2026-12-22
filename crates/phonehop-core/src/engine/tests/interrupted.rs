@@ -136,6 +136,43 @@ fn a_backup_cut_at_any_byte_is_whole_after_the_retry() {
     }
 }
 
+/// adb before 35.0.1 ends with 0 when it lost the phone, wherever that was.
+#[test]
+fn a_backup_that_adb_ends_early_without_a_word_is_read_again() {
+    for (category, dev) in streams() {
+        let clean = tempfile::tempdir().unwrap();
+        let clean = contents(&backup_one(&dev, clean.path(), category).0);
+        for at in [0, 1, 300, 512, 1_024, 1_540, 2_048, 2_049] {
+            let tmp = tempfile::tempdir().unwrap();
+            dev.end_next_backup_after(at, 0);
+            let (dir, report, waited) = backup_one(&dev, tmp.path(), category);
+            assert_eq!((report.exit_code(), waited), (0, 1), "{category:?} {at}");
+            assert!(contents(&dir) == clean, "{category:?} {at}");
+            assert_eq!(part_files(&dir).len(), clean.len(), "{category:?} {at}");
+        }
+    }
+}
+
+#[test]
+fn a_tar_that_was_killed_or_never_ran_is_never_done() {
+    for (category, dev) in streams() {
+        // No tar at all, tar killed at once, and tar killed between two entries.
+        for (at, code) in [(0, 127), (0, 137), (512, 137), (700, 1)] {
+            let tmp = tempfile::tempdir().unwrap();
+            dev.end_next_backup_after(at, code);
+            let (dir, report, waited) = backup_one(&dev, tmp.path(), category);
+            assert_eq!((report.exit_code(), waited), (2, 0), "{category:?} {at}");
+            assert!(part_files(&dir).is_empty(), "{category:?} {at}");
+            let failed = report.items.iter().find_map(|i| match &i.outcome {
+                Outcome::Failed { error } => Some(error.clone()),
+                _ => None,
+            });
+            let error = failed.expect("an item failed");
+            assert!(error.contains(&format!("code {code}")), "{error}");
+        }
+    }
+}
+
 #[test]
 fn a_backup_cut_twice_stops_and_leaves_no_parts() {
     for (category, dev) in streams() {
