@@ -21,6 +21,7 @@ known_bug() {
   [ -z "${GITHUB_ACTIONS:-}" ] || echo "::warning title=Known bug (not checked)::$*"
 }
 SDK=$(sh_phone "getprop ro.build.version.sdk")
+WIFI_STORE=/data/misc/apexdata/com.android.wifi/WifiConfigStore.xml   # Android 11+
 
 "$HERE/build-test-apk.sh" "$OUT/apk" 1 "$OUT/e2e.jks" >/dev/null
 INSTALLER=$(sh_phone "pm list packages" | sed -n 's/^package:\(.*packageinstaller\)$/\1/p' | head -1)
@@ -220,7 +221,7 @@ if [ "$SDK" = 30 ]; then
 elif [ "$SDK" -gt 30 ]; then
   # Android writes its Wi-Fi store 10–15 s after a change (spike 2026-12-21).
   for i in $(seq 0 60); do
-    sh_phone "grep -q phonehop-e2e /data/misc/apexdata/com.android.wifi/WifiConfigStore.xml && echo saved" | grep -q saved && break
+    sh_phone "grep -q phonehop-e2e $WIFI_STORE && echo saved" | grep -q saved && break
     [ "$i" = 60 ] && fail "the Wi-Fi network was not saved within 60 s"
     sleep 1
   done
@@ -252,7 +253,13 @@ check_places "$AFTER" $RESTORED
 [ "$(field android_id "$AFTER")" = "$OLD_ID" ] || fail "the app sees device ID $(field android_id "$AFTER") after the restore, not the backup's"
 echo "  the app reads its restored files and sees its old device ID"
 if [ "$SDK" -gt 30 ]; then
-  sh_phone "cmd wifi list-networks" | grep -q phonehop-e2e || fail "Wi-Fi network not added back"
+  # Android saves a new network some seconds later. Restoring the device ID stops Android's
+  # framework, and a network that is not saved by then is lost.
+  LIST=$(sh_phone "cmd wifi list-networks")
+  if ! grep -q phonehop-e2e <<<"$LIST"; then
+    SAVED=$(sh_phone "grep -q phonehop-e2e $WIFI_STORE && echo yes || echo no")
+    fail "Wi-Fi network not added back. Saved by Android: $SAVED. Android's list: $LIST"
+  fi
   forget_wifi
 fi
 sh_phone "pm uninstall $PKG" >/dev/null
