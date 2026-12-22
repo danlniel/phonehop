@@ -1,0 +1,202 @@
+# Backup format, version 1
+
+This page describes the files in a phonehop backup: what they are called, what is in them, and what a program that reads them has to know.
+
+Everything uses common formats: tar, zstd, [age](https://age-encryption.org), JSON and SHA-256. You can open a backup without phonehop. The `README.txt` in every backup says how.
+
+## The folder
+
+A backup is one folder, `phonehop_<date>-<time>Z_<model>`, for example `phonehop_20260102-030405Z_Pixel-7`. The time is UTC. Every character of the model other than `A-Z a-z 0-9 -` becomes `-`.
+
+```
+phonehop_20260102-030405Z_Pixel-7/
+  header.json                               format, version, encrypted or not
+  README.txt                                how to unpack by hand
+  media/<folder>.0001.tar.zst[.age]         photos and files, one series per top-level folder
+  apps/<key>/apk.0001.tar.zst[.age]         the APK files of one app
+  apps/<key>/data.0001.tar.zst.age          the data of one app
+  wifi.0001.tar.zst.age                     Wi-Fi networks
+  deviceid.0001.tar.zst.age                 device IDs
+  manifest.json[.age]                       what the backup holds
+  checksums.sha256                          a checksum for every part
+  report.json[.age]                         the result of every item
+```
+
+`.age` is there only in an encrypted backup. App data, Wi-Fi networks and device IDs hold passwords and logins, so they are only ever written to an encrypted backup.
+
+The files are written in this order: `header.json`, `README.txt`, the parts, `manifest.json`, `checksums.sha256`, `report.json`. **A backup without a report was interrupted.**
+
+Every file except `README.txt` is first written under a name that ends in `.partial`, then synced to the disk, then renamed. A file with its final name is a whole file.
+
+## `header.json`
+
+Never encrypted, so a program can tell what it has before it asks for a password.
+
+```json
+{
+  "format": "phonehop-backup",
+  "version": 1,
+  "encrypted": true,
+  "created_by": "phonehop 0.2.0"
+}
+```
+
+A reader refuses a `format` it does not know and a `version` higher than its own.
+
+## Parts and series
+
+A **part** is one file: a tar archive, compressed with zstd, then encrypted with age if the backup has a password. Each part can be opened on its own.
+
+A **series** is all the parts that belong together. Its name is the path without the number and the endings: the series `media/DCIM` has the parts `media/DCIM.0001.tar.zst`, `media/DCIM.0002.tar.zst`, and so on.
+
+| Series | Holds | Paths inside the tar |
+|---|---|---|
+| `media/<folder>` | One top-level folder of the phone's shared storage | From the storage's root: `DCIM/Camera/a.jpg` |
+| `apps/<key>/apk` | One app's APK files | `base.apk` and its split APKs |
+| `apps/<key>/data` | One app's data | `ce/…`, `de/…`, `ext/…`, `obb/…` (see below) |
+| `wifi` | Wi-Fi networks | `wifi.json` |
+| `deviceid` | Device IDs | `ssaid.json` |
+
+- **Key.** `<key>` is the package name in a plain backup, and a number (`0001`, `0002`, …) in an encrypted one. The manifest says which app each number is.
+- **Photos or files.** `DCIM`, `Pictures` and `Movies` belong to the category `photos`, every other folder to `files`. `Android` is never read.
+- **Splitting.** A new part starts when the current one already holds 2 GiB of tar data, counted as 512 bytes per entry plus the content rounded up to 512. One file is never split, so a part with a big video can be much larger.
+- **File names.** Part names must also work on Windows. Characters that Windows refuses (`< > : " \ | ? *` and control characters) become `_`, and so does a dot or space at the end. If two folders then share a name, the second one gets `~2`. The real name is in the manifest, in `series`.
+
+### Inside the tar
+
+- GNU headers. Names longer than a header holds are in `L` and `K` headers.
+- Date and mode are kept (APK files always get mode 644). User and group are always 0, and SELinux labels are not stored: a restore takes both from the target phone.
+- Folders, files and links only. Anything else on the phone is skipped with a warning, and so is a link that points outside its folder.
+
+### App data
+
+| Prefix | Folder on the phone |
+|---|---|
+| `ce/` | `/data/data/<package>` |
+| `de/` | `/data/user_de/0/<package>` |
+| `ext/` | `Android/data/<package>` in the shared storage |
+| `obb/` | `Android/obb/<package>` in the shared storage |
+
+The folders `cache`, `code_cache` and `lib` are left out.
+
+### `wifi.json` and `ssaid.json`
+
+```json
+{
+  "networks": [
+    { "ssid": "Home", "security": "wpa2", "passphrase": "example", "hidden": false }
+  ],
+  "skipped": ["Office: an enterprise or other network (WPA_EAP); add it by hand"]
+}
+```
+
+`security` is `open`, `owe`, `wpa2` or `wpa3`. The first two have no `passphrase`.
+
+```json
+[{ "package": "com.example.chat", "value": "0123456789abcdef" }]
+```
+
+Each of these two files may be at most 16 MiB.
+
+Wi-Fi passwords and device IDs are only in these parts, never in the manifest or the report.
+
+## `manifest.json`
+
+| Field | Meaning |
+|---|---|
+| `format_version` | 1 |
+| `created_at` | When the backup started, UTC |
+| `tool_version` | The phonehop version that made it |
+| `source` | The phone: `serial`, `model`, `manufacturer`, `android_release`, `sdk`, `abi`, `root` (`None`, `Adbd` or `Su`) |
+| `categories` | One entry per category: `category`, `included`, and why it could not be backed up: `reason` or `newer_reason` |
+| `parts` | One entry per part, in the order they were written |
+| `options` | `compression_level` and `excludes` |
+| `apps` | One entry per app. Absent when there is none |
+
+**A part:** `path`, `series`, `category`, `sha256` and `bytes` of the file on disk, `entries` in the tar, `uncompressed_bytes`.
+
+**An app:**
+
+| Field | Meaning |
+|---|---|
+| `package`, `key` | The package name, and its folder below `apps/` |
+| `version_code`, `version_name`, `min_sdk`, `target_sdk` | From the installed app |
+| `installer` | The package name of the store it came from. Absent when unknown |
+| `apks`, `apk_bytes` | The files in the `apk` series, `base.apk` first, and their size |
+| `permissions` | The permissions granted at backup time. Empty when permissions were not backed up |
+| `data_bytes` | Size of the app data. 0 when it was not backed up |
+
+**`reason` and `newer_reason`:** phonehop 0.1.0 cannot read a manifest with a reason it does not know. So `reason` only holds the five it knows (`needs_root_here`, `target_not_rooted`, `made_without_root`, `not_selected_at_backup`, `not_yet_supported`), and every later one goes into `newer_reason`.
+
+## `report.json`
+
+The result of the backup, item by item.
+
+```json
+{
+  "job": "backup",
+  "device": "Google Pixel 7 (SERIAL)",
+  "started_at": "2026-01-02T03:04:05Z",
+  "finished_at": "2026-01-02T03:14:05Z",
+  "items": [
+    { "item": "photos:DCIM", "category": "photos", "outcome": "done", "detail": "812 files, 3021.4 MB" },
+    { "item": "wifi", "category": "wifi", "outcome": "skipped", "reason": "Needs a rooted phone" }
+  ]
+}
+```
+
+- `outcome` is `done` (with `detail`), `skipped` (with `reason`) or `failed` (with `error`).
+- An item can also have `warnings`, a list of texts.
+- `stopped` is there only when the job ended early, and says why. Items it did not reach are `skipped` with the reason `the job stopped before this item`. `verify` looks for exactly this text.
+
+## Checksums
+
+`checksums.sha256` has one line per part, in the format of `sha256sum`. The checksum is made over the file on disk, so anyone can check a backup without its password:
+
+```bash
+sha256sum -c checksums.sha256
+```
+
+It lists the parts only. The manifest and the report are not in it.
+
+A restore does not use this file. It checks each part against the `sha256` in the manifest before it opens it. In an encrypted backup nobody can change the manifest without the password.
+
+## Encryption
+
+- Every part, the manifest and the report are encrypted one by one with age, using the password (age's scrypt recipient). The JSON files are not compressed.
+- age picks the cost of guessing a password (the work factor) for the speed of the computer. phonehop opens files with a work factor of up to 22, which needs about 4 GiB of memory.
+- There is no way to open an encrypted backup without its password.
+
+**What an encrypted backup still shows** to someone without the password:
+
+- the phone's model and the date, in the folder's name;
+- **the names of the top-level folders** of the phone's shared storage, such as `media/DCIM` or `media/WhatsApp`, because the parts are named after them;
+- how many apps there are, but not which: their folders are numbers;
+- whether there is app data, Wi-Fi or device IDs;
+- the number, the sizes and the checksums of the parts;
+- the phonehop version, in `header.json`.
+
+A later version will hide the folder names too.
+
+## Reading a backup safely
+
+A backup may come from anyone, or be damaged. phonehop's reader follows these rules, and another reader should too:
+
+- A part's `path` must stay inside the backup folder. An absolute path or one with `..` is refused.
+- The same goes for every path inside a tar. Links must not point outside.
+- Extended (`x`, `g`) and sparse (`S`) tar headers are refused: phonehop never writes them. `L` and `K` headers may hold at most 64 KiB.
+- Package names go into commands on the phone, so an app whose `package` or `installer` is not a valid package name is not restored.
+- The parts of a series must name the category that belongs to the series.
+
+## Compatibility
+
+**The promise: a newer phonehop opens every backup an older one made.** A backup made by 0.1.0 is part of the tests, and `crates/phonehop-core/tests/compat.rs` checks and restores it on every change.
+
+The other way round works as far as possible. An older phonehop ignores manifest fields it does not know, skips a series it does not know with a warning, and restores the rest.
+
+For a change to the format this means:
+
+- Add optional fields with a default. Never rename a field, remove one or change what it means.
+- New data gets a new series name.
+- `category` and `reason` in the manifest only take values that 0.1.0 knows, or it cannot read the manifest at all.
+- Raise `version` only when an old reader would do something wrong with the new backup. It then refuses the backup and asks for an update.
