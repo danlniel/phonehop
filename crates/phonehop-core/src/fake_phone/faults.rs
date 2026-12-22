@@ -4,8 +4,27 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use super::FakeDevice;
+use crate::device::CmdOutput;
 use crate::device::cmd::Cmd;
 use crate::{Error, Result};
+
+/// How a stream ends before its time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum End {
+    /// The phone is gone, and adb says so.
+    Gone,
+    /// The command on the phone ends with this code; or adb does, and says no more.
+    Exit(i32),
+    /// Only for a restore: nobody notices, everything seems to be taken.
+    Unnoticed,
+}
+
+/// A stream that ends after `after` bytes.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Cut {
+    pub(super) after: usize,
+    pub(super) end: End,
+}
 
 #[derive(Debug, Default)]
 pub(super) struct Faults {
@@ -13,10 +32,20 @@ pub(super) struct Faults {
     pub(super) stream_gone_for: u32,
     /// (command line, how often the phone is gone when it is sent)
     pub(super) gone_on: Option<(String, u32)>,
-    pub(super) cut_restore_after: VecDeque<usize>,
+    pub(super) backup_cuts: VecDeque<Cut>,
+    pub(super) restore_cuts: VecDeque<Cut>,
     pub(super) restore_exit: Option<i32>,
     pub(super) fail_next_run: Option<(i32, String)>,
+    /// (start of the command line, exit code, stderr)
+    fail_next: Option<(String, i32, String)>,
+    /// (start of the command line, bytes of its answer that arrive, exit code)
+    cut_answer: Option<(String, usize, i32)>,
+    pub(super) tar_int_limit: Option<u64>,
     pub(super) stays_gone: bool,
+    /// The next disconnect is a restart.
+    pub(super) restarts: bool,
+    /// `adb root` is over: root commands run as the shell user.
+    pub(super) adb_root_lost: bool,
     /// An old toybox: its tar does not know `--exclude`.
     pub(super) no_tar_exclude: bool,
     /// Exit code of every `tar -c` that finds its folder.
@@ -51,6 +80,22 @@ impl FakeDevice {
         self.state.lock().unwrap().faults.stays_gone = true;
     }
 
+    /// The next disconnect is a restart, and nobody unlocks the phone: adb is back at once,
+    /// but shared storage and app data are still encrypted, and `adb root` is over.
+    pub fn come_back_locked(&self) {
+        self.state.lock().unwrap().faults.restarts = true;
+    }
+
+    /// The user enters the PIN. A test can do this when a `Waiting` event asks for it.
+    pub fn unlock(&self) {
+        self.state.lock().unwrap().fs.locked = false;
+    }
+
+    /// Someone runs `adb root` again after a restart.
+    pub fn adb_root_again(&self) {
+        self.state.lock().unwrap().faults.adb_root_lost = false;
+    }
+
     /// The phone is back (after `stay_gone` / a disconnect).
     pub fn come_back(&self) {
         let mut st = self.state.lock().unwrap();
@@ -64,23 +109,73 @@ impl FakeDevice {
         self.state.lock().unwrap().faults.fail_next_run = Some((code, stderr.into()));
     }
 
+    /// The next command that starts with `command` fails with this exit code and stderr, and
+    /// prints nothing.
+    pub fn fail_next(&self, command: &str, code: i32, stderr: &str) {
+        self.state.lock().unwrap().faults.fail_next = Some((command.into(), code, stderr.into()));
+    }
+
+    /// Only the first `bytes` bytes of the answer to the next command that starts with
+    /// `command` arrive, and it ends with `code`: 255 from adb 35.0.1 on, 0 before.
+    pub fn cut_next_answer_to(&self, command: &str, bytes: usize, code: i32) {
+        self.state.lock().unwrap().faults.cut_answer = Some((command.into(), bytes, code));
+    }
+
+    fn cut(&self, backup: bool, after: usize, end: End) {
+        let faults = &mut self.state.lock().unwrap().faults;
+        let cuts = if backup {
+            &mut faults.backup_cuts
+        } else {
+            &mut faults.restore_cuts
+        };
+        cuts.push_back(Cut { after, end });
+    }
+
+    // Streams. Calls queue up: the second one is for the stream after. They apply to every
+    // `tar`, so to photos, APK files (backup only) and app data alike. A restore stream that is
+    // not longer than `bytes` goes through whole, without a fault: check in the test that the
+    // fault did happen. `usize::MAX` lets one stream pass on purpose.
+
+    /// The next `tar -c` stream breaks after `bytes` bytes: the phone drops off.
+    pub fn cut_next_backup_after(&self, bytes: usize) {
+        self.cut(true, bytes, End::Gone);
+    }
+
+    /// The next `tar -c` stream just ends after `bytes` bytes, with exit `code`, and the phone
+    /// answers the next command. 0: adb before 35.0.1 lost the phone and did not say so.
+    /// 137: tar was killed. 127: there is no tar.
+    pub fn end_next_backup_after(&self, bytes: usize, code: i32) {
+        self.cut(true, bytes, End::Exit(code));
+    }
+
     /// The next `tar -x` stream takes `bytes` bytes, then the phone drops off: tar has
     /// extracted what arrived, and a file it was writing stays behind, cut short.
-    /// Calls queue up: the second one applies to the stream after.
     pub fn cut_next_restore_after(&self, bytes: usize) {
-        self.state
-            .lock()
-            .unwrap()
-            .faults
-            .cut_restore_after
-            .push_back(bytes);
+        self.cut(false, bytes, End::Gone);
+    }
+
+    /// The next `tar -x` gives up after `bytes` bytes and exits with `code`. The file it was
+    /// writing stays cut short; the phone stays connected.
+    pub fn end_next_restore_after(&self, bytes: usize, code: i32) {
+        self.cut(false, bytes, End::Exit(code));
+    }
+
+    /// The phone is lost after it got `bytes` bytes of the next `tar -x` stream, and adb (one
+    /// before 35.0.1) does not say so: it takes everything and exits with 0.
+    pub fn lose_next_restore_after(&self, bytes: usize) {
+        self.cut(false, bytes, End::Unnoticed);
     }
 
     /// The next `tar -x` extracts everything, then exits with `code` (like a bad entry).
-    /// Together with `cut_next_restore_after`, tar stops at that byte (the file it was
-    /// writing stays cut short) and exits with `code`; the phone stays connected.
     pub fn fail_next_restore_exit(&self, code: i32) {
         self.state.lock().unwrap().faults.restore_exit = Some(code);
+    }
+
+    /// `tar` on Android 9 and 10 gets sizes from 2 GiB on wrong. `bytes`, a power of two,
+    /// takes the place of these 2 GiB, so that a test needs no such file.
+    pub fn tar_miscounts_from(&self, bytes: u64) {
+        assert!(bytes.is_power_of_two());
+        self.state.lock().unwrap().faults.tar_int_limit = Some(bytes);
     }
 
     /// Behaves like a phone whose tar has no `--exclude`.
@@ -145,6 +240,31 @@ impl FakeDevice {
         Ok(())
     }
 
+    /// The answer a fault gives instead of the phone.
+    pub(super) fn answer_of_fault(&self, line: &str) -> Option<CmdOutput> {
+        let faults = &mut self.state.lock().unwrap().faults;
+        if let Some((code, stderr)) = faults.fail_next_run.take() {
+            return Some(Self::out(code, "", &stderr));
+        }
+        let (_, code, stderr) = faults
+            .fail_next
+            .take_if(|(command, ..)| line.starts_with(command.as_str()))?;
+        Some(Self::out(code, "", &stderr))
+    }
+
+    /// What arrives of the phone's answer.
+    pub(super) fn cut_answer(&self, line: &str, mut out: CmdOutput) -> CmdOutput {
+        let faults = &mut self.state.lock().unwrap().faults;
+        if let Some((_, bytes, code)) = faults
+            .cut_answer
+            .take_if(|(command, ..)| line.starts_with(command.as_str()))
+        {
+            out.stdout.truncate(bytes);
+            out.code = code;
+        }
+        out
+    }
+
     pub(super) fn enter_stream(&self, cmd: &Cmd) -> Result<()> {
         {
             let mut st = self.state.lock().unwrap();
@@ -162,30 +282,168 @@ impl FakeDevice {
 mod tests {
     use super::*;
     use crate::device::Device;
+    use crate::fake_phone::FakeApp;
+    use crate::model::phone::RootMode;
+    use std::io::{Read, Write};
 
     const R: &str = "/storage/emulated/0";
 
-    #[test]
-    fn a_cut_restore_with_an_exit_code_fails_and_the_phone_stays() {
+    /// One photo of 2000 bytes: a folder's header, a file's header, the data.
+    fn camera() -> FakeDevice {
         let d = FakeDevice::android(34);
-        d.put_dir(&format!("{R}/DCIM"), 1);
-        let mut tar = tar::Builder::new(Vec::new());
-        let mut h = tar::Header::new_gnu();
-        h.set_size(2_000);
-        h.set_mode(0o660);
-        h.set_mtime(5);
-        tar.append_data(&mut h, "DCIM/a.jpg", [3u8; 2_000].as_slice())
-            .unwrap();
-        let bytes = tar.into_inner().unwrap();
-        d.cut_next_restore_after(512 + 1_000);
-        d.fail_next_restore_exit(2);
+        d.put_file(&format!("{R}/DCIM/a.jpg"), &[3u8; 2_000], 5);
+        d
+    }
+
+    fn read_photos(d: &FakeDevice) -> (Vec<u8>, Result<CmdOutput>) {
+        let cmd = Cmd::new("tar").args(["-c", "-f", "-", "-C", R, "DCIM"]);
+        let mut s = d.read_stream(&cmd).unwrap();
+        let mut bytes = Vec::new();
+        s.read_to_end(&mut bytes).unwrap();
+        (bytes, s.finish())
+    }
+
+    /// Sends a photo to an empty phone; says whether everything was taken.
+    fn send_photos(d: &FakeDevice) -> (bool, Result<CmdOutput>) {
+        let (bytes, _) = read_photos(&camera());
         let cmd = Cmd::new("tar").args(["-x", "-f", "-", "-C", R]);
         let mut s = d.write_stream(&cmd).unwrap();
-        assert!(s.write_all(&bytes).is_err());
-        let out = s.finish().unwrap();
-        assert_eq!(out.code, 2);
-        assert_eq!(d.file(&format!("{R}/DCIM/a.jpg")).unwrap().0.len(), 1_000);
-        assert!(d.run(&Cmd::new("id")).is_ok());
+        (s.write_all(&bytes).is_ok(), s.finish())
+    }
+
+    fn photo_bytes(d: &FakeDevice) -> usize {
+        d.file(&format!("{R}/DCIM/a.jpg")).map_or(0, |f| f.0.len())
+    }
+
+    #[test]
+    fn a_backup_stream_breaks_at_any_byte() {
+        let d = camera();
+        let whole = read_photos(&d).0;
+        for at in [0, 1, 512, 1_500, 4_000] {
+            d.cut_next_backup_after(at);
+            let (bytes, end) = read_photos(&d);
+            assert!(bytes == whole[..at], "{at}");
+            assert!(matches!(end, Err(Error::DeviceGone(_))), "{at}");
+        }
+        let (bytes, end) = read_photos(&d);
+        assert!(bytes == whole && end.unwrap().code == 0);
+    }
+
+    #[test]
+    fn a_backup_stream_can_end_early_without_a_word() {
+        let d = camera();
+        let whole = read_photos(&d).0;
+        d.end_next_backup_after(512, 0);
+        d.end_next_backup_after(0, 137);
+        let (bytes, end) = read_photos(&d);
+        assert!(bytes == whole[..512]);
+        assert_eq!(end.unwrap().code, 0);
+        let (bytes, end) = read_photos(&d);
+        assert_eq!((bytes.len(), end.unwrap().code), (0, 137));
+        assert!(d.run(&Cmd::new("id")).is_ok(), "the phone is still there");
+    }
+
+    #[test]
+    fn a_restore_stream_breaks_with_the_phone_or_without_it() {
+        let d = FakeDevice::android(34);
+        d.end_next_restore_after(2 * 512 + 1_000, 2);
+        let (taken, end) = send_photos(&d);
+        assert_eq!((taken, end.unwrap().code), (false, 2));
+        assert_eq!(photo_bytes(&d), 1_000);
+
+        d.cut_next_restore_after(2 * 512 + 500);
+        let (taken, end) = send_photos(&d);
+        assert!(!taken && matches!(end, Err(Error::DeviceGone(_))));
+        assert_eq!(photo_bytes(&d), 500);
+    }
+
+    #[test]
+    fn a_lost_restore_stream_can_look_like_a_success() {
+        let d = FakeDevice::android(34);
+        d.lose_next_restore_after(0);
+        let (taken, end) = send_photos(&d);
+        assert_eq!((taken, end.unwrap().code), (true, 0));
+        assert_eq!(photo_bytes(&d), 0);
+        let (taken, end) = send_photos(&d);
+        assert_eq!((taken, end.unwrap().code), (true, 0));
+        assert_eq!(photo_bytes(&d), 2_000);
+    }
+
+    #[test]
+    fn an_answer_can_be_cut_or_refused() {
+        let d = camera();
+        d.put_file(&format!("{R}/DCIM/b.jpg"), b"b", 5);
+        let ls = Cmd::new("ls").args(["-1a", &format!("{R}/DCIM")]);
+        d.cut_next_answer_to("ls ", 11, 255);
+        assert_eq!(d.run(&Cmd::new("id")).unwrap().code, 0);
+        let out = d.run(&ls).unwrap();
+        assert_eq!((out.code, out.text().as_str()), (255, ".\n..\na.jpg\n"));
+        d.fail_next("ls -1a", 1, "Permission denied");
+        assert_eq!(d.run(&Cmd::new("id")).unwrap().code, 0);
+        let out = d.run(&ls).unwrap();
+        assert_eq!((out.code, out.text().as_str()), (1, ""));
+        assert_eq!(out.stderr, "Permission denied");
+        assert!(d.run(&ls).unwrap().text().contains("b.jpg"));
+    }
+
+    #[test]
+    fn a_small_size_can_stand_for_2_gib() {
+        let d = FakeDevice::android(29);
+        d.tar_miscounts_from(1_024);
+        let _ = send_photos(&d);
+        assert_eq!(photo_bytes(&d), 0, "2000 is a negative number for this tar");
+        d.tar_miscounts_from(2_048);
+        let _ = send_photos(&d);
+        assert_eq!(photo_bytes(&d), 2_000);
+    }
+
+    #[test]
+    fn a_phone_that_restarted_is_locked_and_has_lost_the_root_of_adb() {
+        for (root, keeps_root) in [(RootMode::Adbd, false), (RootMode::Su, true)] {
+            let d = camera().with_root(root);
+            d.install_app(FakeApp::new("com.x", 1));
+            let ls = |path: &str| {
+                let cmd = Cmd::new("ls").args(["-1a", path]);
+                d.run(&if path == R { cmd } else { cmd.root() }).unwrap()
+            };
+            d.come_back_locked();
+            d.disconnect_next(1);
+            assert!(d.run(&Cmd::new("id")).is_err());
+            d.wait_until_back(Duration::ZERO).unwrap();
+
+            // What is encrypted with the PIN is not there, whoever asks.
+            assert_eq!(ls(R).code, 1);
+            assert!(ls(R).stderr.contains("No such file or directory"));
+            assert_ne!(ls("/data/data/com.x").code, 0);
+            let (bytes, end) = read_photos(&d);
+            assert_eq!((bytes.len(), end.unwrap().code), (0, 1));
+            assert_eq!(send_photos(&d).1.unwrap().code, 1);
+            let du = Cmd::new("du").args(["-s", "-k", R]);
+            assert_eq!(d.run(&du).unwrap().text(), "");
+            // The rest is.
+            assert_eq!(ls("/data/user_de/0/com.x").code == 0, keeps_root);
+            let list = Cmd::new("pm").args(["list", "packages"]);
+            assert!(d.run(&list).unwrap().text().contains("com.x"));
+            let id = d.run(&Cmd::new("id")).unwrap().text();
+            assert!(id.contains("uid=2000"), "{id}");
+
+            d.unlock();
+            assert_eq!(ls(R).code, 0);
+            assert_eq!(photo_bytes(&d), 2_000, "nothing was lost");
+            assert_eq!(ls("/data/data/com.x").code == 0, keeps_root);
+            d.adb_root_again();
+            assert_eq!(ls("/data/data/com.x").code, 0);
+        }
+    }
+
+    #[test]
+    fn only_the_next_disconnect_is_a_restart() {
+        let d = camera();
+        d.come_back_locked();
+        d.wait_until_back(Duration::ZERO).unwrap();
+        d.unlock();
+        d.wait_until_back(Duration::ZERO).unwrap();
+        assert!(!read_photos(&d).0.is_empty());
     }
 
     #[test]

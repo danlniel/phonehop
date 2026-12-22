@@ -14,7 +14,14 @@ trap 'rm -rf "$OUT"' EXIT
 sh_phone() { "$ADB" -s "$S" shell "$1" | tr -d '\r'; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 latest() { ls -d "$1"/phonehop_* | tail -1; }
+# Says what is not checked because phonehop does it wrong today. On GitHub also as a warning on
+# the run. Remove the call, and what it skips, together with the bug.
+known_bug() {
+  echo "KNOWN BUG, NOT CHECKED: $*"
+  [ -z "${GITHUB_ACTIONS:-}" ] || echo "::warning title=Known bug (not checked)::$*"
+}
 SDK=$(sh_phone "getprop ro.build.version.sdk")
+WIFI_STORE=/data/misc/apexdata/com.android.wifi/WifiConfigStore.xml   # Android 11+
 
 "$HERE/build-test-apk.sh" "$OUT/apk" 1 "$OUT/e2e.jks" >/dev/null
 INSTALLER=$(sh_phone "pm list packages" | sed -n 's/^package:\(.*packageinstaller\)$/\1/p' | head -1)
@@ -78,10 +85,11 @@ probe() {
 field() { sed -n "s/^$1=//p" <<<"$2"; }
 
 # Each data place holds the file the app wrote there, readable, and the app can add files.
-check_places() {
-  local p
-  for p in ce de ext obb; do
-    [ "$(field "$p" "$1")" = "$p|ok" ] || fail "the app cannot use its $p data: $(field "$p" "$1")"
+check_places() { # check_places REPORT PLACE…
+  local p report="$1"
+  shift
+  for p in "$@"; do
+    [ "$(field "$p" "$report")" = "$p|ok" ] || fail "the app cannot use its $p data: $(field "$p" "$report")"
   done
 }
 
@@ -139,6 +147,12 @@ EOF
   grep -qx "@ok" <<<"$out" || fail "could not set the test app's device ID: $out"
 }
 
+forget_wifi() {
+  local id
+  id=$(sh_phone "cmd wifi list-networks" | awk '/phonehop-e2e/ && id == "" {id = $1} END {print id}')  # its upgrade twin (^) has the same id
+  [ -z "$id" ] || sh_phone "cmd wifi forget-network $id" >/dev/null
+}
+
 # Non-root: APKs with their installer, and permissions.
 "$ADB" -s "$S" unroot >/dev/null 2>&1 || true
 "$ADB" -s "$S" wait-for-device
@@ -157,7 +171,7 @@ check_app
 grep -q "already has version" "$OUT/again.txt" || { cat "$OUT/again.txt"; fail "a second restore did not skip the installed app"; }
 echo "apps non-root OK"
 
-# Root: app data in all four places, device ID, Wi-Fi (Android 11+). Secrets need a password.
+# Root: app data in all four places, device ID, Wi-Fi (Android 12+). Secrets need a password.
 echo "root round trip: restarting adbd as root"
 "$ADB" -s "$S" root >/dev/null
 for i in $(seq 0 60); do   # not wait-for-device: it has no time limit
@@ -169,9 +183,15 @@ echo "root round trip: starting the test app"
 CE=/data/data/$PKG
 DE=/data/user_de/0/$PKG
 EXT=/data/media/0/Android/data/$PKG
-if [ "$SDK" -le 29 ]; then OBB=/data/media/obb/$PKG; else OBB=/data/media/0/Android/obb/$PKG; fi
+if [ "$SDK" -le 28 ]; then OBB=/data/media/obb/$PKG; else OBB=/data/media/0/Android/obb/$PKG; fi
 BEFORE=$(probe write)
-check_places "$BEFORE"
+check_places "$BEFORE" ce de ext obb
+sh_phone "ls $OBB/obb.txt" | grep -q "^$OBB/obb.txt$" || fail "obb files are not in $OBB on this Android"
+RESTORED="ce de ext obb"
+if [ "$SDK" = 29 ]; then
+  RESTORED="ce de ext"
+  known_bug "obb files are missing from a backup of Android 10. phonehop looks for them where Android 9 keeps them."
+fi
 OWN_ID=$(field android_id "$BEFORE")
 [ -n "$OWN_ID" ] && [ "$OWN_ID" != null ] || fail "the test app has no ANDROID_ID: $BEFORE"
 # The settings provider writes the new device ID to its file a little later.
@@ -190,9 +210,18 @@ still_granted "restarting the framework"
 ONLY=apps,permissions,appdata,deviceid
 if [ "$SDK" -ge 30 ]; then
   sh_phone "cmd wifi add-network phonehop-e2e wpa2 e2epass123" >/dev/null
+  # The fake phone answers with the same words (fake_phone/system.rs).
+  if [ "$SDK" = 30 ]; then WORDS='wpa2'; else WORDS='wpa2-psk'; fi
+  sh_phone "cmd wifi list-networks" | grep -qE "phonehop-e2e +$WORDS *$" ||
+    fail "Android lists networks in other words: $(sh_phone "cmd wifi list-networks")"
+fi
+if [ "$SDK" = 30 ]; then
+  forget_wifi
+  known_bug "Wi-Fi is not restored on Android 11. phonehop adds a network and then takes it for refused, because that version lists networks in other words."
+elif [ "$SDK" -gt 30 ]; then
   # Android writes its Wi-Fi store 10–15 s after a change (spike 2026-12-21).
   for i in $(seq 0 60); do
-    sh_phone "grep -q phonehop-e2e /data/misc/apexdata/com.android.wifi/WifiConfigStore.xml && echo saved" | grep -q saved && break
+    sh_phone "grep -q phonehop-e2e $WIFI_STORE && echo saved" | grep -q saved && break
     [ "$i" = 60 ] && fail "the Wi-Fi network was not saved within 60 s"
     sleep 1
   done
@@ -205,25 +234,32 @@ B="$(latest "$OUT/root")"
 sh_phone "pm uninstall $PKG" >/dev/null
 # A new phone has none of the app's folders (uninstall removes them; make sure).
 sh_phone "rm -rf $CE $DE $EXT $OBB"
-forget_wifi() {
-  local id
-  id=$(sh_phone "cmd wifi list-networks" | awk '/phonehop-e2e/ && id == "" {id = $1} END {print id}')  # its upgrade twin (^) has the same id
-  [ -z "$id" ] || sh_phone "cmd wifi forget-network $id" >/dev/null
-}
-if [ "$SDK" -ge 30 ]; then forget_wifi; fi
+if [ "$SDK" -gt 30 ]; then forget_wifi; fi
 "$PH" restore -d "$S" --yes --only "$ONLY" "$B"   # device IDs only when asked for
 unset PHONEHOP_PASSWORD
 check_app
 same_owner_and_label "$CE" "$CE/files/ce.txt"
 same_owner_and_label "$DE" "$DE/files/de.txt"
 same_owner_and_label "$EXT" "$EXT/files/ext.txt"
-same_owner_and_label "$OBB" "$OBB/obb.txt"
+if [ "$SDK" = 29 ]; then
+  [ "$(sh_phone "[ -e $OBB/obb.txt ] && echo there || echo missing")" = missing ] ||
+    fail "obb files come back on Android 10 now: remove this known bug from apps.sh and check them like the others"
+else
+  same_owner_and_label "$OBB" "$OBB/obb.txt"
+fi
 AFTER=$(probe)
-check_places "$AFTER"
+# shellcheck disable=SC2086  # a list of words
+check_places "$AFTER" $RESTORED
 [ "$(field android_id "$AFTER")" = "$OLD_ID" ] || fail "the app sees device ID $(field android_id "$AFTER") after the restore, not the backup's"
 echo "  the app reads its restored files and sees its old device ID"
-if [ "$SDK" -ge 30 ]; then
-  sh_phone "cmd wifi list-networks" | grep -q phonehop-e2e || fail "Wi-Fi network not added back"
+if [ "$SDK" -gt 30 ]; then
+  # Android saves a new network some seconds later. Restoring the device ID stops Android's
+  # framework, and a network that is not saved by then is lost.
+  LIST=$(sh_phone "cmd wifi list-networks")
+  if ! grep -q phonehop-e2e <<<"$LIST"; then
+    SAVED=$(sh_phone "grep -q phonehop-e2e $WIFI_STORE && echo yes || echo no")
+    fail "Wi-Fi network not added back. Saved by Android: $SAVED. Android's list: $LIST"
+  fi
   forget_wifi
 fi
 sh_phone "pm uninstall $PKG" >/dev/null

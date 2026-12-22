@@ -133,11 +133,98 @@ exclude_round_trip() {
   echo "exclude round trip OK"
 }
 
+# Waits until adb can talk to the phone, at most a minute.
+wait_for_phone() {
+  local i
+  for i in $(seq 1 60); do
+    [ "$("$ADB" -s "$S" get-state 2>/dev/null)" = device ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# Why the emulator was lost: the logs of both sides, and whether plain adb can read the file.
+PLAIN_GOT=0 PLAIN_LOST=0
+why_lost() { # why_lost FILE SIZE   (FILE may be "")
+  echo "--- adb's log on this computer:"
+  tail -n 10 "${TMPDIR:-/tmp}/adb.$(id -u).log" || true
+  if ! wait_for_phone; then echo "--- the phone did not come back within a minute"; return; fi
+  echo "--- the phone: how long it and adbd have been running, memory, adbd's log, crashes"
+  sh_phone "uptime; ps -A -o PID,ETIME,NAME | grep -w adbd; head -n 3 /proc/meminfo" || true
+  sh_phone "logcat -d -b all -v time -s adbd:V lowmemorykiller:V tombstoned:V DEBUG:V am_kill:V | tail -n 25" || true
+  [ -n "$1" ] || return 0
+  echo "--- the same file ($2 bytes) with plain adb, without phonehop:"
+  local try got
+  for try in 1 2 3; do
+    wait_for_phone || true
+    got=$({ "$ADB" -s "$S" shell -T "cat '$1'" || echo "adb: exit $?" >&2; } | wc -c | tr -d ' ')
+    echo "try $try: $got bytes"
+    if [ "$got" = "$2" ]; then PLAIN_GOT=$((PLAIN_GOT + 1)); else PLAIN_LOST=$((PLAIN_LOST + 1)); fi
+  done
+  wait_for_phone || true
+}
+
+# Runs phonehop with a lot of data. Some emulators on GitHub lose their connection then, for
+# phonehop and for plain adb: see "Emulator tests" in docs/development.md. Cause unknown.
+# So it may try again. What phonehop does with a lost phone is tested elsewhere.
+# Returns 75 when phonehop lost the phone every time, and plain adb lost it more often than not.
+heavy() { # heavy FILE SIZE ARGUMENTS…   (FILE: what to try with plain adb, or "")
+  local try code file="$1" size="$2"
+  shift 2
+  PLAIN_GOT=0 PLAIN_LOST=0
+  for try in 1 2 3; do
+    code=0
+    "$PH" "$@" > "$OUT/heavy.log" 2>&1 || code=$?
+    cat "$OUT/heavy.log"
+    grep -q "disconnected" "$OUT/heavy.log" || return "$code"
+    echo "--- the emulator was lost (try $try, exit $code)"
+    why_lost "$file" "$size"
+    echo "---"
+    [ "$code" != 0 ] || return 0
+  done
+  [ "$PLAIN_LOST" -le "$PLAIN_GOT" ] || return 75
+  return "$code"
+}
+
+# A file of more than 2 GiB, where sizes no longer fit into 32 bits. It is nearly all zeros, so
+# it takes no space on the computer. Marks at its start, at 2 GiB and at its end show whether
+# every byte is in its place.
+big_file_round_trip() {
+  local D="$R/Download/ph e2e" B before after size=2202009604 code=0
+  if [ "$(sh_phone "getprop ro.build.version.sdk" | tr -d '\r')" -lt 30 ]; then
+    echo "big file: not on Android 9 and 10, whose tar cannot unpack files of 2 GiB and more"
+    return 0
+  fi
+  sh_phone "rm -rf '$D'; mkdir -p '$D'"
+  sh_phone "cd '$D' && echo start > big && echo '2 GiB' | dd of=big bs=1048576 seek=2048 conv=notrunc 2>/dev/null && echo end | dd of=big bs=1048576 seek=2100 conv=notrunc 2>/dev/null && echo small > small"
+  before="$(sh_phone "cd '$D' && stat -c '%s %n' big small && sha256sum big small")"
+  grep -q "^$size big" <<<"$before" || { echo "FAIL: could not make the big file: $before"; exit 1; }
+  heavy "$D/big" "$size" backup -d "$S" --to "$OUT/big" --only files --no-encrypt || code=$?
+  if [ "$code" = 75 ]; then
+    local why="this emulator loses its connection while the file is read, with plain adb too ($PLAIN_LOST of $((PLAIN_LOST + PLAIN_GOT)) times)"
+    echo "NOT CHECKED: a file of more than 2 GiB: $why"
+    [ -z "${GITHUB_ACTIONS:-}" ] || echo "::warning title=File of more than 2 GiB not checked::$why"
+    sh_phone "rm -rf '$D'"
+    rm -rf "$OUT/big"
+    return 0
+  fi
+  [ "$code" = 0 ] || { echo "FAIL: backup of a file of more than 2 GiB (exit $code)"; exit 1; }
+  B="$(ls -d "$OUT/big"/phonehop_* | tail -1)"
+  sh_phone "rm -rf '$D'"
+  heavy "" 0 restore -d "$S" --yes "$B"
+  after="$(sh_phone "cd '$D' && stat -c '%s %n' big small && sha256sum big small")"
+  diff <(echo "$before") <(echo "$after")
+  sh_phone "rm -rf '$D'"
+  rm -rf "$OUT/big"
+  echo "round trip of a file of more than 2 GiB OK"
+}
+
 wait_for_storage
 round_trip plain --no-encrypt
 export PHONEHOP_PASSWORD="e2e secret"
 round_trip encrypted
 unset PHONEHOP_PASSWORD
 exclude_round_trip
+big_file_round_trip
 wipe
 echo "E2E OK"

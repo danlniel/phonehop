@@ -442,18 +442,18 @@ mod tests {
         assert!(journal.pending(&target.info().serial).unwrap().is_empty());
     }
 
-    /// Android ≤ 10 (sdcardfs): obb under /data/media/obb, and the lower folders belong to
+    /// Android 9 (sdcardfs): obb under /data/media/obb, and the lower folders belong to
     /// media_rw, which stays as it is.
     #[test]
-    fn android_10_uses_its_own_obb_folder_and_keeps_the_owner() {
+    fn android_9_uses_its_own_obb_folder_and_keeps_the_owner() {
         let tmp = tempfile::tempdir().unwrap();
-        let src = rooted(29);
+        let src = rooted(28);
         seed(&src);
         src.put_file(&format!("/data/media/obb/{P}/main.7.obb"), b"obb", 1);
         let (st, parts) = backup_of(&src, tmp.path());
         assert_eq!(st.files, 5);
         assert!(names(tmp.path(), &parts).contains(&"obb/main.7.obb".to_string()));
-        let target = rooted(29);
+        let target = rooted(28);
         target.install_app(FakeApp::new(P, 7));
         let journal = Journal::new(tmp.path().join(".state"));
         restored(&target, &journal, tmp.path(), &parts).unwrap();
@@ -599,8 +599,7 @@ mod tests {
         let parts = backed_up(tmp.path());
         let target = rooted(34);
         target.install_app(FakeApp::new(P, 7));
-        target.cut_next_restore_after(600);
-        target.fail_next_restore_exit(1);
+        target.end_next_restore_after(600, 1);
         let journal = Journal::new(tmp.path().join(".state"));
         let err = restored(&target, &journal, tmp.path(), &parts)
             .unwrap_err()

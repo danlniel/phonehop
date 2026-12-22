@@ -182,14 +182,18 @@ pub(super) fn run(dev: &FakeDevice, cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> 
 
 /// `cmd wifi add-network` and `cmd wifi list-networks` like API 37 (spike 2026-12-21):
 /// a network Android refuses (passphrase not 8–63 characters, unknown type) gives exit 0
-/// and no output, and is simply not added.
+/// and no output, and is simply not added. Android 11 differs (`WifiShellCommand` in its
+/// source): it has no hidden networks, its list has other names for the types, and no rows
+/// for automatic upgrades.
 fn wifi(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
     if dev.info.sdk < 30 {
         return Some(FakeDevice::out(255, "", "Unknown command"));
     }
     let out = match a {
         ["cmd", "wifi", "add-network", ssid, kind, rest @ ..] => {
-            let hidden = rest.contains(&"-h");
+            let android_11 = dev.info.sdk == 30;
+            let asks_hidden = rest.contains(&"-h");
+            let hidden = asks_hidden && !android_11;
             let pass = rest.iter().find(|x| **x != "-h").map(|s| s.to_string());
             let ok = match *kind {
                 "open" | "owe" => pass.is_none(),
@@ -208,17 +212,26 @@ fn wifi(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
                         .push((ssid.to_string(), kind.to_string(), pass, hidden)),
                 }
             }
-            FakeDevice::out(0, "", "")
+            let says = if asks_hidden && android_11 {
+                "Ignoring unknown option -h\n"
+            } else {
+                ""
+            };
+            FakeDevice::out(0, says, "")
         }
         ["cmd", "wifi", "add-network", ..] => FakeDevice::out(
             255,
             "",
             "Invalid args for add-network: java.lang.IllegalArgumentException\n",
         ),
+        ["cmd", "wifi", "list-networks"] if dev.wifi_networks().is_empty() => {
+            FakeDevice::out(0, "No networks\n", "")
+        }
         ["cmd", "wifi", "list-networks"] => {
             let mut s = "Network Id      SSID                         Security type\n".to_string();
             for (id, (ssid, kind, _, _)) in dev.wifi_networks().iter().enumerate() {
                 let types: &[&str] = match kind.as_str() {
+                    kind if dev.info.sdk == 30 => &[kind],
                     "open" => &["open", "owe^"],
                     "owe" => &["owe "],
                     "wpa2" => &["wpa2-psk", "wpa3-sae^"],
@@ -369,5 +382,53 @@ pub(super) fn write_stream(dev: &FakeDevice, a: &[&str]) -> Option<Box<dyn SinkS
             }))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::Device;
+
+    fn wifi(d: &FakeDevice, args: &[&str]) -> CmdOutput {
+        d.run(&Cmd::new("cmd").arg("wifi").args(args.iter().copied()))
+            .unwrap()
+    }
+
+    #[test]
+    fn android_11_lists_networks_in_its_own_words() {
+        let list = |sdk: u32| {
+            let d = FakeDevice::android(sdk);
+            assert_eq!(wifi(&d, &["list-networks"]).text(), "No networks\n");
+            for args in [
+                &["add-network", "Home", "wpa2", "homepass1"][..],
+                &["add-network", "New", "wpa3", "homepass1"],
+                &["add-network", "Cafe", "open"],
+                &["add-network", "Shop", "owe"],
+            ] {
+                assert_eq!(wifi(&d, args).code, 0);
+            }
+            let rows = wifi(&d, &["list-networks"]).text();
+            let kinds = rows.lines().skip(1).map(|l| l[46..].trim_end().to_string());
+            kinds.collect::<Vec<_>>()
+        };
+        assert_eq!(list(30), ["wpa2", "wpa3", "open", "owe"]);
+        let later = ["wpa2-psk", "wpa3-sae^", "wpa3-sae", "open", "owe^", "owe"];
+        assert_eq!(list(31), later);
+        assert_eq!(list(36), later);
+    }
+
+    #[test]
+    fn android_11_does_not_know_hidden_networks() {
+        for (sdk, hidden, says) in [
+            (30, false, "Ignoring unknown option -h\n"),
+            (31, true, ""),
+            (36, true, ""),
+        ] {
+            let d = FakeDevice::android(sdk);
+            let out = wifi(&d, &["add-network", "Home", "wpa2", "homepass1", "-h"]);
+            assert_eq!((out.code, out.text().as_str()), (0, says), "{sdk}");
+            assert_eq!(d.wifi_networks()[0].3, hidden, "{sdk}");
+        }
     }
 }

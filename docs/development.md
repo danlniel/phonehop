@@ -39,6 +39,7 @@ Every test keeps its state in a temporary folder of its own, so several checkout
 | `crates/phonehop/tests/backup_checks.rs` | What the program says about old, newer and swapped backups | `cargo test -p phonehop --test backup_checks` |
 | `crates/phonehop-core/tests/compat.rs` | A backup made by 0.1.0 still opens | `cargo test -p phonehop-core --all-features --test compat` |
 | `crates/phonehop-core/tests/layers.rs` | The layer rules | `cargo test -p phonehop-core --test layers` |
+| `tests/by-hand.sh` | An encrypted backup opens with `age`, `zstd` and `tar` alone | see below |
 | `tests/emulator/` | The program with a real Android | see below |
 
 `test_support.rs` has the data and builders that several tests share: a phone with photos, a phone with apps, a full backup, a restore that is ready to run. Look there before you write your own.
@@ -47,7 +48,14 @@ The tests of the program share `crates/phonehop/tests/support/mod.rs`. `answerin
 
 `crates/phonehop-core/tests/fixtures/api28` to `api37` hold what Android really answered, recorded from emulators. The backup that `compat.rs` opens was made by 0.1.0. Never make it again with a newer version: that would remove the point of the test.
 
-Two tests are ignored on purpose. `work_factor_22_opens` needs about 4 GB of memory; run it by hand after a change to the encryption. `make_v010_fixtures` made the 0.1.0 backup.
+Some tests are ignored on purpose. `work_factor_22_opens` needs about 4 GB of memory; run it by hand after a change to the encryption. `make_v010_fixtures` made the 0.1.0 backup. The tests named `real_device_…` need an emulator, [see below](#emulator-tests).
+
+A backup must open without phonehop. After a change to the format or the encryption, open one with the standard tools. You need `age`, `zstd` and Python 3:
+
+```bash
+cargo build -p phonehop --features fake
+tests/by-hand.sh target/debug/phonehop
+```
 
 ### The layer test
 
@@ -61,10 +69,19 @@ It compares whole commands, word by word. A command it does not know fails with 
 
 | File in `fake_phone/` | What it answers |
 |---|---|
-| `files.rs` | `ls`, `du`, `df`, `find`, `mkdir`, `tar` |
+| `files.rs` | `ls`, `du`, `df`, `find`, `mkdir` |
+| `tar.rs` | `tar` |
 | `packages.rs` | `pm`, `dumpsys package`, install sessions, permissions, app data folders |
 | `system.rs` | settings, Wi-Fi, device IDs, stopping and starting Android, root scripts |
+| `tree.rs` | Nothing. It finds files the way Android does: links, and names in shared storage whatever their case |
 | `faults.rs` | Nothing. It holds what can go wrong |
+
+It is meant to be as strict as a real phone of its Android version, so `FakeDevice::android(29)` and `android(34)` can give different results for the same backup:
+
+- `tar` clashes, miscounts and gives up like the one of that version: a file where the phone has a folder, a path below a file, a file of 2 GiB on Android 9 and 10, an archive that ends early or has no entries. Where `tar` on Android 9 and 10 would wait for ever, the fake phone panics and says so.
+- Shared storage has one file per name, whatever its case.
+- `cmd wifi` answers in other words on Android 11.
+- From Android 13 on, `pm list packages` without `--user` is for every user.
 
 `faults.rs` is the way to test bad moments. Some examples:
 
@@ -73,11 +90,21 @@ It compares whole commands, word by word. A command it does not know fails with 
 | `disconnect_next(1)` | The cable is out for the next command |
 | `disconnect_on("pm path com.a.b", 1)` | The cable is out at exactly this command |
 | `stay_gone()` | A lost phone does not come back |
+| `come_back_locked()` | The next time it is lost, the phone restarts: files and app data are not there until `unlock()`, and adb has no root until `adb_root_again()` |
+| `cut_next_backup_after(5000)` | The next `tar -c` breaks after 5000 bytes, and the phone is lost |
+| `end_next_backup_after(5000, 0)` | The same, but nobody says so: old versions of adb end with exit code 0 |
 | `cut_next_restore_after(5000)` | The next `tar -x` breaks after 5000 bytes, in the middle of a file |
-| `fail_next_restore_exit(1)` | The next `tar -x` ends with an error |
+| `end_next_restore_after(5000, 1)` | The next `tar -x` gives up there, and the phone stays |
+| `lose_next_restore_after(5000)` | Only 5000 bytes arrive, and adb says that all is well |
+| `fail_next_restore_exit(1)` | The next `tar -x` extracts everything and ends with an error |
+| `cut_next_answer_to("pm list", 100, 0)` | Only 100 bytes of the answer to this command arrive |
+| `fail_next("du ", 1, "…")` | The next command that starts like this fails |
 | `lose_next_install_commit()` | The cable is out while an app installs |
+| `tar_miscounts_from(1024)` | 1 KiB stands for the 2 GiB that `tar` on Android 9 and 10 gets wrong, so the test needs no such file |
 
-`set_free_kb` in `files.rs` makes a phone nearly full. For the computer's disk, tests in the library have `SmallDisk` in `atomic_file.rs`.
+The calls for streams queue up: call one twice to break the retry too.
+
+`set_free_kb` in `files.rs` makes a phone nearly full. For the computer's disk, tests in the library have `SmallDisk` in `atomic_file.rs`. In `packages.rs`, `add_user(10)` adds a second user, `add_private_user(150)` one that adb may not ask about, and `FakeApp` has `for_users` and `sharing_user`.
 
 ### By hand
 
@@ -118,7 +145,7 @@ It prints `same: …` or the differences. It needs `zstd`. It does not cover roo
 
 ## Emulator tests
 
-The fake phone shows that phonehop does what we think. Only a real Android shows that Android does. The two scripts need an Android SDK with build-tools and a platform, a JDK, `adb` and `zstd`:
+The fake phone shows that phonehop does what we think. Only a real Android shows that Android does. The scripts need an Android SDK with build-tools and a platform, a JDK, `adb` and `zstd`:
 
 ```bash
 cargo build --release
@@ -126,18 +153,48 @@ tests/emulator/run.sh emulator-5554 ./target/release/phonehop    # files
 tests/emulator/apps.sh emulator-5554 ./target/release/phonehop   # apps; set ANDROID_HOME first
 ```
 
-> [!WARNING]
-> Use an emulator you can throw away. The scripts delete photos and files on the device they are given.
+Where phonehop has a known bug, `apps.sh` leaves that part out and prints `KNOWN BUG, NOT CHECKED`. On GitHub the run shows it as a warning. Remove the skip together with the bug:
 
-One test in the library, `real_device_probe_and_stream`, talks to a real `adb` device. It does nothing until you set `PHONEHOP_TEST_SERIAL` to the serial of an emulator.
+- Android 10: obb files are missing from the backup. The script fails when they come back, so this skip cannot be forgotten.
+- Android 11: Wi-Fi networks are not restored.
+
+`run.sh` also sends a file of more than 2 GiB. Some emulators on GitHub lose their connection during that, for phonehop and for plain `adb`. The script then prints the logs of both sides and tries again. It skips the file, with `NOT CHECKED` and a warning on the run, only when plain `adb` lost it more often than not. If plain `adb` gets the file and phonehop does not, the script fails.
+
+**Android 15 is not in CI for that reason.** On GitHub we read files with plain `adb`, without phonehop, in December 2026. This many reads broke off:
+
+| Emulator | File of 2.2 GB | File of 3 MB |
+|---|---|---|
+| Android 15, emulator 37.3.10 | 23 of 30 | 3 of 160 |
+| Android 15, five other versions of the emulator (35.6 to 37.4) | 77 of 95 | 15 of 760 |
+| Android 15, the images `default`, `aosp_atd` and `google_atd` | 47 of 60 | 5 of 480 |
+| Android 16 | 10 of 10 | 1 of 80 |
+| Android 11, 12, 13, 14 and 17 | 0 of 50 | 0 of 400 |
+
+The older connection of the emulator (`-feature -VirtioVsockPipe`) does not help: Android 15, 16 and 17 never connect with it. We do not know the cause. Android 16 stays in CI because it depends on the machine there: most runs lose nothing. If its job fails with "was disconnected", run it again.
+
+The library's own tests with a real Android are ignored elsewhere. One of them sends the same difficult archives to a real `tar` and to the fake phone's, and compares what they leave behind. CI does not run them. They need `adb root`:
+
+```bash
+adb -s emulator-5554 root
+PHONEHOP_TEST_SERIAL=emulator-5554 cargo test -p phonehop-core --lib real_device_ -- --ignored --nocapture
+```
+
+> [!WARNING]
+> Use an emulator you can throw away. The scripts and tests delete photos and files on the device they are given.
 
 ## CI
 
 | Workflow | When | What |
 |---|---|---|
-| `ci.yml` | Every push and pull request | The three checks and a release build on Linux, Windows and macOS |
-| `emulator.yml` | Every pull request | Both emulator scripts on Android 9, 12, 14, 16 and 17 |
+| `ci.yml` | Every pull request, and every push to `main` | The three checks and a release build on Linux, Windows and macOS, the tests with Rust 1.85, and `tests/by-hand.sh` |
+| `advisories.yml` | Every Monday, and a pull request that changes `Cargo.lock` | Known security problems in the crates phonehop uses |
+| `emulator.yml` | Every pull request | Both emulator scripts on Android 9 to 17 (all but 12L and 15), with a program built like the Linux download |
 | `release.yml` | A version tag, or a pull request that changes the build | Builds every download; a tag also adds them to its release |
 
-If a macOS job finds no runner, run it again.
+A push to a branch without a pull request runs nothing. Open a draft pull request to see the checks early. If a macOS job finds no runner, run it again.
+
+When `advisories.yml` finds something, look whether phonehop uses the affected part. If it does, update the crate. If it does not, add the entry to `.cargo/audit.toml` with the reason.
+
+Actions are pinned to a commit, with the version in a comment. Change both together. `release.yml` still names versions only.
+
 What to check before a release is in [release-checklist.md](release-checklist.md).

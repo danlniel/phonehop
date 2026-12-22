@@ -231,8 +231,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let parts = backup_of(&phone(), tmp.path(), "DCIM");
         let target = FakeDevice::android(34);
-        target.cut_next_restore_after(600);
-        target.fail_next_restore_exit(1);
+        target.end_next_restore_after(600, 1);
         let err = restore(
             &target,
             tmp.path(),
@@ -312,6 +311,13 @@ mod tests {
     fn restore_skips_links_and_keeps_the_phone_file() {
         let tmp = tempfile::tempdir().unwrap();
         let mut w = PartSeriesWriter::new(part_spec(tmp.path(), "media/DCIM", CategoryId::Photos));
+        let folder = EntryMeta {
+            path: "DCIM".into(),
+            mtime: 1,
+            mode: 0o771,
+            kind: EntryKind::Dir,
+        };
+        w.append(&folder, &mut std::io::empty()).unwrap();
         let link = EntryMeta {
             path: "DCIM/a.jpg".into(),
             mtime: 1,
