@@ -9,7 +9,7 @@ use crate::device::STORAGE_ROOT as R;
 use crate::engine::{BackupJob, RestoreJob, run_backup};
 use crate::fake_phone::{FakeApp, FakeDevice};
 use crate::format::Password;
-use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSpec};
+use crate::format::part_writer::{DEFAULT_SPLIT_BYTES, PartSpec};
 use crate::model::category::CategoryId;
 use crate::model::event::Event;
 use crate::model::phone::{DeviceInfo, RootMode};

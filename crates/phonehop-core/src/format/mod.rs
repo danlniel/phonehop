@@ -2,7 +2,7 @@ pub mod backup_dir;
 pub mod crypto;
 pub mod header;
 pub mod manifest;
-pub mod part;
+pub mod part_writer;
 pub mod safe_path;
 pub mod tar_guard;
 pub mod verify;

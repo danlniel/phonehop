@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use super::crypto::{Password, decrypt_reader, encrypt_writer};
 use super::header::Header;
 use super::manifest::PartInfo;
-use super::part::PartSpec;
+use super::part_writer::PartSpec;
 use crate::model::category::CategoryId;
 use crate::model::phone::DeviceInfo;
 use crate::time::utc_stamp;

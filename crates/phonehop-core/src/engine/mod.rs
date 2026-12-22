@@ -9,7 +9,7 @@ use crate::device::Device;
 use crate::device::storage::{RESTORE_RESERVE_BYTES, free_space, free_space_if_told};
 use crate::format::header::FORMAT_VERSION;
 use crate::format::manifest::{AppRecord, BackupOptions, CategoryRecord, Manifest, SeriesKind};
-use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSeriesWriter};
+use crate::format::part_writer::{DEFAULT_SPLIT_BYTES, PartSeriesWriter};
 use crate::format::{BackupDir, PartInfo, Password};
 use crate::journal::{self, Change, Journal, RestoreLog};
 use crate::model::capability::{
