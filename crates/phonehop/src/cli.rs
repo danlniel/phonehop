@@ -1,6 +1,11 @@
+//! Commands and options, and the lists that `--only` and `--apps` take.
+
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
+use phonehop_core::model::category::CategoryId;
+use phonehop_core::model::package_name::valid_package;
+use phonehop_core::{Error, Result};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -101,4 +106,68 @@ pub struct RestoreArgs {
     /// Don't ask for confirmation
     #[arg(long, short = 'y')]
     pub yes: bool,
+}
+
+/// `--only photos,files`.
+pub fn parse_categories(list: &str) -> Result<Vec<CategoryId>> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            CategoryId::from_id(s).ok_or_else(|| {
+                let valid: Vec<&str> = CategoryId::ALL.iter().map(|c| c.id()).collect();
+                Error::Usage(format!(
+                    "unknown category `{s}`; valid: {}",
+                    valid.join(", ")
+                ))
+            })
+        })
+        .collect()
+}
+
+/// `--apps com.a,com.b`.
+pub fn parse_packages(list: &str) -> Result<Vec<String>> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if valid_package(s) {
+                Ok(s.to_string())
+            } else {
+                Err(Error::Usage(format!(
+                    "`{s}` is not an app package name (like com.example.chat)"
+                )))
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_only_and_ids() {
+        assert_eq!(
+            parse_categories("photos, files").unwrap(),
+            vec![CategoryId::Photos, CategoryId::Files]
+        );
+        let err = parse_categories("photo").unwrap_err().to_string();
+        assert!(err.contains("photo") && err.contains("photos"), "{err}");
+        for c in CategoryId::ALL {
+            assert_eq!(CategoryId::from_id(c.id()), Some(c));
+        }
+    }
+
+    #[test]
+    fn app_lists_from_the_command_line() {
+        assert_eq!(
+            parse_packages("com.a.b, org.c.d").unwrap(),
+            vec!["com.a.b", "org.c.d"]
+        );
+        assert!(matches!(
+            parse_packages("com.a.b,bad"),
+            Err(Error::Usage(_))
+        ));
+    }
 }

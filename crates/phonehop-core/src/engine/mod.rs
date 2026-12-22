@@ -7,6 +7,7 @@ mod job_run;
 mod restore;
 mod selection;
 
+pub use crate::category::shared_storage::Conflict;
 pub use crate::model::event::{Event, EventSink};
 pub use crate::model::report::{ItemReport, Outcome, Report};
 pub use backup::{BackupJob, disk_free, run_backup};

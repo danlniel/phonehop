@@ -7,7 +7,6 @@ use crate::device::packages;
 use crate::engine::job_run::JobRun;
 use crate::engine::{RestoreJob, RestorePlan};
 use crate::format::{AppRecord, BackupDir};
-use crate::journal;
 use crate::model::capability::{Reason, app_restore_state};
 use crate::model::category::CategoryId;
 
@@ -130,7 +129,7 @@ pub(crate) fn restore_apps(
         }
     }
     if let Some(id) = paused {
-        if let Err(e) = journal::undo_now(dev, &job.journal, id) {
+        if let Err(e) = apps::resume_play_protect(dev, &job.journal, id) {
             run.notice(format!(
                 "Play Protect could not be switched back on: {e}; the next phonehop run does it"
             ));

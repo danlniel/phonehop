@@ -13,10 +13,8 @@ mod exclude;
 pub mod gallery;
 mod restore;
 
-pub use backup::{BackupStats, backup};
-pub use exclude::{
-    PhoneSkips, default_excluded, excludes_all_below, glob_match, is_excluded, plan_excludes,
-};
+pub use backup::backup;
+pub use exclude::{PhoneSkips, excludes_all_below, plan_excludes};
 pub use restore::{Conflict, RestoreRules, RestoreStats, restore};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +89,7 @@ pub fn list_files(dev: &dyn Device, folders: &[String]) -> Result<HashMap<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::category::shared_storage::backup::BackupStats;
     use crate::fake_phone::FakeDevice;
     use crate::format::PartInfo;
     use crate::format::part_reader::open_part;

@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::category::CategoryId;
 use crate::model::phone::DeviceInfo;
-use crate::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -202,22 +201,6 @@ pub fn app_restore_state(
         availability,
         detail,
     }
-}
-
-pub fn parse_only(list: &str) -> Result<Vec<CategoryId>> {
-    list.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            CategoryId::from_id(s).ok_or_else(|| {
-                let valid: Vec<&str> = CategoryId::ALL.iter().map(|c| c.id()).collect();
-                Error::Usage(format!(
-                    "unknown category `{s}`; valid: {}",
-                    valid.join(", ")
-                ))
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -418,19 +401,6 @@ mod tests {
             Reason::NeedsNewerAndroid,
         ] {
             assert!(!r.known_to_v010());
-        }
-    }
-
-    #[test]
-    fn parse_only_and_ids() {
-        assert_eq!(
-            parse_only("photos, files").unwrap(),
-            vec![CategoryId::Photos, CategoryId::Files]
-        );
-        let err = parse_only("photo").unwrap_err().to_string();
-        assert!(err.contains("photo") && err.contains("photos"), "{err}");
-        for c in CategoryId::ALL {
-            assert_eq!(CategoryId::from_id(c.id()), Some(c));
         }
     }
 

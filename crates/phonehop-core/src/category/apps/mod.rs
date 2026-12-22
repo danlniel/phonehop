@@ -1,34 +1,14 @@
 //! Apps (spec §8.6): listing, APK backup, install sessions, Play Protect pause.
 
-use crate::model::package_name::valid_package;
-use crate::{Error, Result};
-
 mod backup;
 mod install;
 mod play_protect;
 
-pub use backup::{ApkStats, backup, record_for};
-pub use install::{
-    INSTALL_NOTICE_AFTER, InstallDecision, decide, install, install_failure_message,
-};
-pub use play_protect::{PLAY_PROTECT_KEY, pause_play_protect, resume_play_protect};
-
-/// `--apps com.a,com.b`.
-pub fn parse_app_list(list: &str) -> Result<Vec<String>> {
-    list.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            if valid_package(s) {
-                Ok(s.to_string())
-            } else {
-                Err(Error::Usage(format!(
-                    "`{s}` is not an app package name (like com.example.chat)"
-                )))
-            }
-        })
-        .collect()
-}
+pub use backup::{backup, record_for};
+pub use install::{INSTALL_NOTICE_AFTER, InstallDecision, decide, install};
+#[cfg(test)]
+pub use play_protect::PLAY_PROTECT_KEY;
+pub use play_protect::{pause_play_protect, resume_play_protect};
 
 #[cfg(test)]
 mod tests {
@@ -54,17 +34,5 @@ mod tests {
         assert_eq!(stats.names, vec!["base.apk", "split_config.de.apk"]);
         assert_eq!(seen, stats.bytes);
         (rec, w.finish().unwrap())
-    }
-
-    #[test]
-    fn app_lists_from_the_command_line() {
-        assert_eq!(
-            parse_app_list("com.a.b, org.c.d").unwrap(),
-            vec!["com.a.b", "org.c.d"]
-        );
-        assert!(matches!(
-            parse_app_list("com.a.b,bad"),
-            Err(Error::Usage(_))
-        ));
     }
 }

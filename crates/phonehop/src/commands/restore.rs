@@ -1,11 +1,8 @@
-use phonehop_core::category::apps::parse_app_list;
-use phonehop_core::category::shared_storage::Conflict;
-use phonehop_core::engine::{RestoreJob, plan_restore, run_restore};
+use phonehop_core::engine::{Conflict, RestoreJob, plan_restore, run_restore};
 use phonehop_core::format::BackupDir;
-use phonehop_core::model::capability::parse_only;
 use phonehop_core::{Error, Result};
 
-use crate::cli::{Cli, RestoreArgs};
+use crate::cli::{Cli, RestoreArgs, parse_categories, parse_packages};
 use crate::fake_setup::save_fake_phone;
 use crate::password;
 use crate::phones::open_phone;
@@ -20,8 +17,8 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
                 .into(),
         ));
     }
-    let only = a.only.as_deref().map(parse_only).transpose()?;
-    let apps = a.apps.as_deref().map(parse_app_list).transpose()?;
+    let only = a.only.as_deref().map(parse_categories).transpose()?;
+    let apps = a.apps.as_deref().map(parse_packages).transpose()?;
     let encrypted = BackupDir::open(&a.backup, None)?.header().encrypted;
     let pw = password::for_reading(encrypted, a.password_file.as_deref())?;
     let manifest = BackupDir::open(&a.backup, pw.clone())?.manifest()?;
