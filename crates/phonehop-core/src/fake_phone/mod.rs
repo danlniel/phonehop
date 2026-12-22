@@ -248,6 +248,8 @@ impl Device for FakeDevice {
         st.faults.gone_for = 0;
         if std::mem::take(&mut st.faults.restarts) {
             st.fs.locked = true;
+            st.faults.no_storage_for = 0;
+            st.sys.framework_running = true;
             st.sys.starting_for = std::mem::take(&mut st.faults.starting_for);
             st.faults.adb_root_lost = self.info.root == RootMode::Adbd;
         }

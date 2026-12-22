@@ -48,6 +48,15 @@ impl FakeDevice {
     fn is_locked(&self) -> bool {
         self.state.lock().unwrap().fs.locked
     }
+
+    /// One look at the shared storage, which may have stopped.
+    fn storage_is_gone(&self) -> bool {
+        let looks = &mut self.state.lock().unwrap().faults.no_storage_for;
+        let gone = *looks > 0;
+        *looks = looks.saturating_sub(1);
+        gone
+    }
+
     pub fn set_free_kb(&self, kb: u64) {
         self.state.lock().unwrap().free_kb = kb;
     }
@@ -142,6 +151,9 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
     let out = match a {
         // Before the first unlock the storage is an empty folder that nobody may write to
         // (Android 17 emulator with a PIN, 2026-12-23).
+        ["ls", "-1a", STORAGE_ROOT] if dev.storage_is_gone() => {
+            missing("ls", STORAGE_ROOT, "Transport endpoint is not connected")
+        }
         ["ls", "-1a", STORAGE_ROOT] if dev.is_locked() => FakeDevice::out(0, ".\n..\n", ""),
         ["du", "-s", "-k", STORAGE_ROOT] if dev.is_locked() => {
             FakeDevice::out(0, format!("0\t{STORAGE_ROOT}\n"), "")

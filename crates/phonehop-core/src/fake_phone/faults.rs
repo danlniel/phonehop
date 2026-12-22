@@ -19,6 +19,17 @@ pub(super) enum End {
     Unnoticed,
 }
 
+/// See `FakeDevice::restarts_in_the_next_backup`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StorageStop {
+    /// So many files `tar -c` still reads.
+    pub(super) files: usize,
+    /// Android stops, too.
+    pub(super) restart: bool,
+    /// The storage is back after so many looks.
+    pub(super) looks: u32,
+}
+
 /// A stream that ends after `after` bytes.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Cut {
@@ -42,6 +53,9 @@ pub(super) struct Faults {
     /// (command line, how often the phone is gone when it is sent)
     pub(super) gone_on: Option<(String, u32)>,
     pub(super) backup_cuts: VecDeque<Cut>,
+    pub(super) storage_stop: Option<StorageStop>,
+    /// So many looks at the shared storage still fail.
+    pub(super) no_storage_for: u32,
     pub(super) restore_cuts: VecDeque<Cut>,
     pub(super) restore_exit: Option<i32>,
     pub(super) fail_next_run: Option<(i32, String)>,
@@ -124,6 +138,34 @@ impl FakeDevice {
     /// but shared storage and app data are still encrypted, and `adb root` is over.
     pub fn come_back_locked(&self) {
         self.state.lock().unwrap().faults.restarts = true;
+    }
+
+    /// The phone restarts during the next `tar -c`. Android stops the storage first and adb
+    /// last: tar reads `files` files, names the others and ends by itself, and the phone still
+    /// answers until somebody waits for it. Then it comes back locked.
+    pub fn restarts_in_the_next_backup(&self, files: usize) {
+        let faults = &mut self.state.lock().unwrap().faults;
+        faults.restarts = true;
+        faults.storage_stop = Some(StorageStop {
+            files,
+            restart: true,
+            looks: u32::MAX,
+        });
+    }
+
+    /// The same, but only the shared storage stops, and is back after `looks` looks. Android
+    /// goes on and says that the phone is unlocked.
+    pub fn storage_stops_in_the_next_backup(&self, files: usize, looks: u32) {
+        self.state.lock().unwrap().faults.storage_stop = Some(StorageStop {
+            files,
+            restart: false,
+            looks,
+        });
+    }
+
+    /// The shared storage is not there for the first `looks` looks.
+    pub fn has_no_storage_for(&self, looks: u32) {
+        self.state.lock().unwrap().faults.no_storage_for = looks;
     }
 
     /// The phone was restarted some time ago, and nobody has unlocked it.

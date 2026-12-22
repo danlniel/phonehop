@@ -34,6 +34,9 @@ enum Blocker {
     Locked,
     /// The PIN was right, but the files are not there yet.
     Unlocking,
+    /// Android says that it is unlocked, but its shared storage cannot be listed: it has
+    /// stopped, for a moment or because the phone is about to restart.
+    NoStorage,
     /// Root through adb ends with a restart.
     NoRoot,
 }
@@ -59,12 +62,25 @@ fn user_state() -> Cmd {
     Cmd::new("am").args(["get-started-user-state", "0"])
 }
 
+fn list_storage() -> Cmd {
+    Cmd::new("ls").args(["-1a", STORAGE_ROOT])
+}
+
 /// Whether the shared storage shows the user's folders, as only an unlocked phone does.
 /// Android makes `Android` itself, so there is always one more.
 fn shows_user_folders(dev: &dyn Device) -> Result<bool> {
-    let ls = dev.run(&Cmd::new("ls").args(["-1a", STORAGE_ROOT]))?;
+    let ls = dev.run(&list_storage())?;
     let names = parse_ls(&ls.text()).unwrap_or_default();
     Ok(ls.code == 0 && names.len() > 1 && names.iter().any(|n| n == "Android"))
+}
+
+/// Whether the shared storage can be listed at all.
+fn storage_answers(dev: &dyn Device) -> Result<bool> {
+    let ls = dev.run(&list_storage())?;
+    if ls.code == 0 && parse_ls(&ls.text()).is_none() {
+        return Err(Error::DeviceGone(dev.info().serial.clone())); // a lost answer
+    }
+    Ok(ls.code == 0)
 }
 
 /// `by_storage`: when the phone does not say whether it is locked, its storage does.
@@ -89,6 +105,9 @@ fn blocker(dev: &dyn Device, with_root: bool, by_storage: bool) -> Result<Option
         // changed it: ask again.
         _ => return Ok(Some(Blocker::Unclear)),
     }
+    if !storage_answers(dev)? {
+        return Ok(Some(Blocker::NoStorage));
+    }
     if with_root && !dev.root_answers(dev.info().root)? {
         return Ok(Some(Blocker::NoRoot));
     }
@@ -101,7 +120,7 @@ impl Blocker {
     fn may_pass_at_once(self) -> bool {
         matches!(
             self,
-            Blocker::Unclear | Blocker::Locked | Blocker::Unlocking
+            Blocker::Unclear | Blocker::Locked | Blocker::Unlocking | Blocker::NoStorage
         )
     }
 
@@ -117,6 +136,7 @@ impl Blocker {
                 "The phone was restarted and is locked. Unlock it with its PIN, pattern or password: until then nobody can read its files."
             }
             Blocker::Unlocking => "The phone is unlocked and gets its files ready.",
+            Blocker::NoStorage => "The phone's storage does not answer.",
             Blocker::NoRoot if root == RootMode::Adbd => {
                 "The phone was restarted, and adb has no root access any more. Run `adb root`."
             }
@@ -142,6 +162,7 @@ impl Blocker {
             Blocker::Unlocking => {
                 "the phone was unlocked, but its files are not ready: wait a moment"
             }
+            Blocker::NoStorage => "the phone's storage does not answer: restart the phone",
         };
         Some(Error::PhoneNotReady(format!("{what}, then run this again")))
     }
@@ -223,6 +244,16 @@ pub fn lock_state(dev: &dyn Device) -> Result<LockState> {
             let error = other.error(&dev.info().serial);
             error.map_or(Ok(LockState::Unlocked), Err)
         }
+    }
+}
+
+/// Can the phone's files be read right now? One look, after a command that failed: a phone
+/// that restarts stops its storage first and adb last.
+pub fn is_usable(dev: &dyn Device) -> Result<bool> {
+    match lock_state(dev) {
+        Ok(state) => Ok(state != LockState::Locked),
+        Err(Error::DeviceGone(_) | Error::PhoneNotReady(_)) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -384,6 +415,31 @@ mod tests {
         let (result, said) = waits(&dev, Duration::from_secs(4));
         user.join().unwrap();
         assert!(!result.unwrap().lacks_root, "{said:?}");
+    }
+
+    #[test]
+    fn a_storage_that_never_answers_is_an_error() {
+        let dev = FakeDevice::android(34);
+        dev.has_no_storage_for(u32::MAX);
+        let (result, said) = waits(&dev, Duration::from_millis(50));
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::PhoneNotReady(_)), "{error:?}");
+        assert!(error.to_string().contains("restart the phone"), "{error}");
+        assert!(said.len() == 1 && said[0].contains("storage"), "{said:?}");
+        assert!(!is_usable(&dev).unwrap());
+    }
+
+    /// adb before 35.0.1 ends with 0 when it loses the phone.
+    #[test]
+    fn a_lost_answer_about_the_storage_is_a_lost_phone() {
+        let dev = FakeDevice::android(34);
+        dev.put_file(&format!("{STORAGE_ROOT}/DCIM/a.jpg"), b"a", 1);
+        dev.cut_next_answer_to("ls -1a", 0, 0);
+        assert!(!is_usable(&dev).unwrap());
+        assert!(is_usable(&dev).unwrap());
+        dev.cut_next_answer_to("ls -1a", 0, 0);
+        let (result, _) = waits(&dev, Duration::from_secs(5));
+        assert!(result.unwrap().waited);
     }
 
     /// Its storage showed the user's folders once. While phonehop waits for root, it restarts.

@@ -14,7 +14,7 @@ pub type FakeWifi = (String, String, Option<String>, bool);
 #[derive(Debug)]
 pub(super) struct SysState {
     settings: BTreeMap<String, String>,
-    framework_running: bool,
+    pub(super) framework_running: bool,
     framework_stops: u32,
     settings_down: u32,
     /// See `FakeDevice::starts_slowly`.

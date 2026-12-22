@@ -329,6 +329,86 @@ fn a_phone_may_be_lost_three_times_during_an_item() {
     }
 }
 
+fn three_photos(sdk: u32) -> FakeDevice {
+    let dev = FakeDevice::android(sdk);
+    for name in ["a.jpg", "b.jpg", "c.jpg"] {
+        dev.put_file(&format!("{R}/DCIM/Camera/{name}"), &[1; 3_000], 1);
+    }
+    dev
+}
+
+/// Tar ends by itself then, with a whole archive of the few files it got.
+#[test]
+fn a_restart_that_tar_notices_before_adb_is_a_lost_phone() {
+    for (sdk, files) in [(29, 1), (34, 0), (34, 1), (34, 2)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = three_photos(sdk);
+        dev.restarts_in_the_next_backup(files);
+        let mut said = Said::default();
+        let mut j = job(&dev, tmp.path());
+        j.reconnect_timeout = Duration::from_secs(5);
+        let (_, report) = run_backup(j, &mut |e: &Event| {
+            said.note(e);
+            if matches!(e, Event::Waiting { reason } if reason.contains("Unlock")) {
+                dev.unlock();
+            }
+        })
+        .unwrap();
+        assert_eq!(report.exit_code(), 0, "{sdk} {files}: {report:?}");
+        let photos = item(&report, "photos:DCIM");
+        assert!(detail_of(photos).starts_with("3 files"), "{photos:?}");
+        assert_eq!(photos.warnings, Vec::<String>::new());
+        assert!(said.waiting[0].contains("try 2 of 4"), "{:?}", said.waiting);
+
+        // The same, but nobody unlocks it.
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = three_photos(sdk);
+        dev.restarts_in_the_next_backup(files);
+        let mut j = job(&dev, tmp.path());
+        j.reconnect_timeout = Duration::from_millis(50);
+        let (_, report) = run_backup(j, &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 1, "{sdk} {files}: {report:?}");
+        let error = error_of(item(&report, "photos:DCIM"));
+        assert!(error.contains("locked"), "{error}");
+    }
+}
+
+/// Android says that the phone is unlocked, so only a look at the storage can tell. Without a
+/// wait all tries would be over in a moment.
+#[test]
+fn a_storage_that_stops_is_waited_for() {
+    for sdk in [29, 34] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = three_photos(sdk);
+        dev.storage_stops_in_the_next_backup(1, 12);
+        let mut said = Said::default();
+        let mut j = job(&dev, tmp.path());
+        j.reconnect_timeout = Duration::from_secs(5);
+        let (_, report) = run_backup(j, &mut |e: &Event| said.note(e)).unwrap();
+        assert_eq!(report.exit_code(), 0, "{sdk}: {report:?}");
+        let photos = item(&report, "photos:DCIM");
+        assert!(detail_of(photos).starts_with("3 files"), "{photos:?}");
+        assert_eq!(photos.warnings, Vec::<String>::new());
+        let told = said.waiting.iter().filter(|w| w.contains("storage"));
+        assert_eq!(told.count(), 1, "{:?}", said.waiting);
+    }
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_no_lost_phone() {
+    for sdk in [29, 34] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = three_photos(sdk);
+        dev.tar_cannot_open(&format!("{R}/DCIM/Camera/b.jpg"));
+        let mut said = Said::default();
+        let (_, report) = run_backup(job(&dev, tmp.path()), &mut |e: &Event| said.note(e)).unwrap();
+        assert_eq!(said.waiting, Vec::<String>::new());
+        let photos = item(&report, "photos:DCIM");
+        assert!(detail_of(photos).starts_with("2 files"), "{photos:?}");
+        assert!(photos.warnings.iter().any(|w| w.contains("b.jpg")));
+    }
+}
+
 /// Between two streams phonehop sends short commands. The cable does not care.
 #[test]
 fn a_cable_pulled_between_two_streams_of_a_backup_is_waited_for() {

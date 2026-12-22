@@ -499,7 +499,9 @@ mod tests {
             assert!((1_000..=2_024).contains(&seen), "not counted twice: {seen}");
             assert_eq!(stats.warnings.len(), 1, "{sdk}: {stats:?}");
             assert!(stats.warnings[0].contains("DCIM/b [1].jpg"), "{stats:?}");
-            assert_eq!(dev.log().len(), tars, "{sdk}");
+            let ran = dev.log();
+            let ran = ran.iter().filter(|c| c.starts_with("tar "));
+            assert_eq!(ran.count(), tars, "{sdk}");
         }
     }
 
