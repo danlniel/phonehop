@@ -7,9 +7,28 @@ use phonehop_core::Result;
 use phonehop_core::device::adb_program;
 use phonehop_core::format::Password;
 
+use crate::fake_setup::{fake_answer, has_fake_answers};
+
 /// Somebody can answer.
 pub fn can_ask() -> bool {
-    std::io::stdin().is_terminal()
+    has_fake_answers() || std::io::stdin().is_terminal()
+}
+
+fn read_line() -> Result<String> {
+    if let Some(typed) = fake_answer() {
+        return Ok(typed.unwrap_or_default());
+    }
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line)
+}
+
+fn read_password(question: &str) -> Result<String> {
+    if let Some(typed) = fake_answer() {
+        eprint!("{question}");
+        return Ok(typed.unwrap_or_default());
+    }
+    Ok(rpassword::prompt_password(question)?)
 }
 
 /// A `[Y/n]` / `[y/N]` answer; anything unclear takes the default.
@@ -26,9 +45,7 @@ pub fn ask(question: &str, default_yes: bool) -> Result<bool> {
         "{question} {} ",
         if default_yes { "[Y/n]" } else { "[y/N]" }
     );
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(answer(&line, default_yes))
+    Ok(answer(&read_line()?, default_yes))
 }
 
 /// Only a plain `n` means no here.
@@ -38,35 +55,28 @@ pub fn download_adb(folder: &Path) -> Result<bool> {
         adb_program::PLATFORM_TOOLS_VERSION,
         folder.display()
     );
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(!line.trim().eq_ignore_ascii_case("n"))
+    Ok(!read_line()?.trim().eq_ignore_ascii_case("n"))
 }
 
 /// The password of an existing backup.
 pub fn backup_password() -> Result<Password> {
-    Ok(Password::new(rpassword::prompt_password(
-        "Backup password: ",
-    )?))
+    Ok(Password::new(read_password("Backup password: ")?))
 }
 
 /// The password of a new backup, typed twice; None when the user wants none.
 pub fn new_password() -> Result<Option<Password>> {
     loop {
-        let a =
-            rpassword::prompt_password("Password to protect the backup (leave empty for none): ")?;
+        let a = read_password("Password to protect the backup (leave empty for none): ")?;
         if a.is_empty() {
             eprint!(
                 "Save the backup WITHOUT a password? Anyone with the files can read them. [y/N] "
             );
-            let mut line = String::new();
-            std::io::stdin().read_line(&mut line)?;
-            if line.trim().eq_ignore_ascii_case("y") {
+            if read_line()?.trim().eq_ignore_ascii_case("y") {
                 return Ok(None);
             }
             continue;
         }
-        let b = rpassword::prompt_password("Type it again: ")?;
+        let b = read_password("Type it again: ")?;
         if a == b {
             return Ok(Some(Password::new(a)));
         }

@@ -1,4 +1,5 @@
-//! The fake phone, set up from environment variables (feature `fake`, for tests).
+//! The fake phone, and a user who answers questions, set up from environment variables
+//! (feature `fake`, for tests).
 
 use phonehop_core::Result;
 
@@ -24,12 +25,45 @@ pub fn fake_phone() -> Option<Phone> {
             d.install_app(app);
         }
     }
+    // An app whose APK is no plain file, so its backup fails.
+    if let Ok(package) = std::env::var("PHONEHOP_FAKE_BROKEN_APP") {
+        let apks = phonehop_core::fake_phone::apk_dir(&package);
+        d.put_link(&format!("{apks}/base.apk"), "/nowhere");
+    }
+    // `com.a.b/files/x=text`: one file in an app's private folder.
+    if let Ok(file) = std::env::var("PHONEHOP_FAKE_APP_FILE") {
+        let (path, content) = file.split_once('=').expect("path=text");
+        d.put_file(&format!("/data/data/{path}"), content.as_bytes(), 1);
+    }
     Some(Phone::Fake(d))
 }
 
 #[cfg(not(feature = "fake"))]
 pub fn fake_phone() -> Option<Phone> {
     None
+}
+
+/// The next line of the file `PHONEHOP_FAKE_ANSWERS`: what somebody types in a terminal.
+/// `None` without that file, `Some(None)` when its lines are used up (Ctrl-D).
+#[cfg(feature = "fake")]
+pub fn fake_answer() -> Option<Option<String>> {
+    use std::sync::Mutex;
+    static USED: Mutex<usize> = Mutex::new(0);
+    let file = std::env::var_os("PHONEHOP_FAKE_ANSWERS")?;
+    let lines = std::fs::read_to_string(file).expect("fake answers file");
+    let mut used = USED.lock().unwrap();
+    *used += 1;
+    Some(lines.lines().nth(*used - 1).map(str::to_string))
+}
+
+#[cfg(not(feature = "fake"))]
+pub fn fake_answer() -> Option<Option<String>> {
+    None
+}
+
+/// Somebody answers from the file `PHONEHOP_FAKE_ANSWERS`.
+pub fn has_fake_answers() -> bool {
+    cfg!(feature = "fake") && std::env::var_os("PHONEHOP_FAKE_ANSWERS").is_some()
 }
 
 /// Ends a command's use of the phone. With the fake phone and
@@ -42,6 +76,10 @@ pub fn save_fake_phone(phone: &Phone) -> Result<()> {
     #[cfg(feature = "fake")]
     if let (Phone::Fake(d), Some(f)) = (phone, std::env::var_os("PHONEHOP_FAKE_DUMP_APPS")) {
         std::fs::write(f, serde_json::to_vec_pretty(&d.apps())?)?;
+    }
+    #[cfg(feature = "fake")]
+    if let (Phone::Fake(d), Some(f)) = (phone, std::env::var_os("PHONEHOP_FAKE_DUMP_COMMANDS")) {
+        std::fs::write(f, d.log().join("\n"))?;
     }
     let _ = phone;
     Ok(())
