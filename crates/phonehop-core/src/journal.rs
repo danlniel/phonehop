@@ -24,6 +24,8 @@ pub enum Change {
     Setting {
         namespace: String,
         key: String,
+        /// Must be there, null included: without it the old value is not known.
+        #[serde(deserialize_with = "Option::deserialize")]
         old: Option<String>,
     },
     /// A temporary file or folder under PHONE_TEMP_ROOT.
@@ -618,6 +620,9 @@ mod tests {
                 "kind": "sms_role", "old": {"holder": "com.example.sms", "users": [0, 10]}}),
             serde_json::json!({"id": 3, "serial": serial, "created_at": "2027-01-01T00:00:00Z",
                 "kind": "phone_temp"}),
+            // Without `old` nobody knows what to put back; null would mean "was unset".
+            serde_json::json!({"id": 4, "serial": serial, "created_at": "2027-01-01T00:00:00Z",
+                "kind": "setting", "namespace": "global", "key": "other", "previous": "1"}),
             serde_json::json!({"note": "no id, serial or kind"}),
             serde_json::json!("x"),
         ]
@@ -639,7 +644,7 @@ mod tests {
         write_raw(tmp.path(), &unknown);
         let id = j.record("S1", Change::FrameworkStopped).unwrap();
         assert_eq!(id, 8);
-        assert_eq!(raw(tmp.path())[..4], unknown);
+        assert_eq!(raw(tmp.path())[..5], unknown);
         assert_eq!(j.pending("S1").unwrap().len(), 1);
         assert!(j.get(7).unwrap().is_none());
         j.clear(id).unwrap();
@@ -693,7 +698,7 @@ mod tests {
             .iter()
             .filter(|n| n.contains("was left as it is"))
             .collect();
-        let expected: Vec<String> = ["sms_role", "phone_temp", "unknown", "unknown"]
+        let expected: Vec<String> = ["sms_role", "phone_temp", "setting", "unknown", "unknown"]
             .iter()
             .map(|kind| {
                 format!(
@@ -703,7 +708,7 @@ mod tests {
             })
             .collect();
         assert_eq!(left, expected.iter().collect::<Vec<_>>());
-        assert_eq!(notices.len(), 6, "{notices:?}");
+        assert_eq!(notices.len(), 7, "{notices:?}");
         let mut kept = unknown;
         kept.push(other);
         assert_eq!(raw(tmp.path()), kept);
