@@ -6,11 +6,13 @@ pub const APK_PATHS_SCRIPT: &str = "for p in \"$@\"; do echo \"@pkg $p\"; pm pat
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use crate::category::media::Counting;
 use crate::cmd::Cmd;
-use crate::device::Device;
 use crate::device::parse::{FileStat, parse_stat_listing};
+use crate::device::{CmdOutput, Device};
 use crate::format::part::{EntryKind, EntryMeta, PartSeriesWriter, open_part, verify_checksum};
 use crate::format::{AppRecord, PartInfo, Password, valid_package};
 use crate::journal::{Change, Journal, get_setting, put_setting, undo_now};
@@ -505,6 +507,37 @@ fn parse_session(text: &str) -> Option<u32> {
     s.split_once(']')?.0.trim().parse().ok()
 }
 
+/// What an install tells its caller while it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallStep {
+    /// So many more bytes were sent.
+    Bytes(u64),
+    /// The phone has everything and is taking its time; the text says what to do.
+    Waiting(String),
+}
+
+/// `dev.run`, calling `on_slow` once if there is no answer after `slow_after`. It waits on.
+fn run_noticing(
+    dev: &dyn Device,
+    cmd: &Cmd,
+    slow_after: Duration,
+    on_slow: impl FnOnce(),
+) -> Result<CmdOutput> {
+    std::thread::scope(|s| {
+        let (tx, rx) = mpsc::channel::<()>();
+        let run = s.spawn(move || {
+            let _tx = tx; // dropped with the answer, which ends the wait below
+            dev.run(cmd)
+        });
+        if rx.recv_timeout(slow_after) == Err(mpsc::RecvTimeoutError::Timeout) {
+            on_slow();
+        }
+        run.join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_and_commit(
     dev: &dyn Device,
     session: u32,
@@ -512,7 +545,8 @@ fn write_and_commit(
     parts: &[PartInfo],
     password: Option<&Password>,
     rec: &AppRecord,
-    progress: &mut dyn FnMut(u64),
+    notice_after: Duration,
+    step: &mut dyn FnMut(InstallStep),
 ) -> Result<()> {
     let mut written = 0usize;
     for part in parts {
@@ -534,7 +568,7 @@ fn write_and_commit(
             let copied = std::io::copy(
                 &mut Counting {
                     inner: &mut e,
-                    progress: &mut *progress,
+                    progress: &mut |n| step(InstallStep::Bytes(n)),
                 },
                 &mut *sink,
             );
@@ -561,7 +595,12 @@ fn write_and_commit(
         )));
     }
     let commit = Cmd::new("pm").args(["install-commit".to_string(), session.to_string()]);
-    let out = dev.run(&commit)?;
+    let out = run_noticing(dev, &commit, notice_after, || {
+        step(InstallStep::Waiting(format!(
+            "Waiting for the phone: {} is not installed yet; if the phone asks about it (Play Protect), answer there",
+            rec.package
+        )));
+    })?;
     let text = format!("{}{}", out.text(), out.stderr);
     if out.code == 0 && text.contains("Success") {
         Ok(())
@@ -569,6 +608,10 @@ fn write_and_commit(
         Err(Error::Phone(install_failure_message(&text)))
     }
 }
+
+/// How long `pm install-commit` may take before the user is told to look at the phone:
+/// Play Protect can wait there for a tap for minutes.
+pub const INSTALL_NOTICE_AFTER: Duration = Duration::from_secs(10);
 
 /// Abandons the sessions an attempt cut off by a lost phone left open, and forgets them.
 /// Only this job installs apps on this phone (`Journal::lock_phone_for_job`).
@@ -593,7 +636,8 @@ pub fn install(
     password: Option<&Password>,
     rec: &AppRecord,
     with_installer: bool,
-    progress: &mut dyn FnMut(u64),
+    notice_after: Duration,
+    step: &mut dyn FnMut(InstallStep),
 ) -> Result<()> {
     close_earlier_sessions(dev, journal)?;
     for p in parts {
@@ -617,7 +661,7 @@ pub fn install(
         stderr: format!("{}{}", out.text(), out.stderr),
     })?;
     let id = journal.record(&dev.info().serial, Change::InstallSession { session })?;
-    let result = write_and_commit(dev, session, root, parts, password, rec, progress);
+    let result = write_and_commit(dev, session, root, parts, password, rec, notice_after, step);
     if matches!(result, Err(Error::DeviceGone(_))) {
         return result; // the journal entry stays: the retry or the next run abandons it
     }
@@ -910,7 +954,12 @@ mod tests {
             None,
             &rec,
             true,
-            &mut |n| sent += n,
+            INSTALL_NOTICE_AFTER,
+            &mut |s| {
+                if let InstallStep::Bytes(n) = s {
+                    sent += n;
+                }
+            },
         )
         .unwrap();
         let got = target.app("com.example.chat").unwrap();
@@ -934,6 +983,7 @@ mod tests {
             None,
             &rec,
             false,
+            INSTALL_NOTICE_AFTER,
             &mut |_| {},
         )
         .unwrap();
@@ -957,6 +1007,7 @@ mod tests {
             None,
             &rec,
             false,
+            INSTALL_NOTICE_AFTER,
             &mut |_| {},
         )
         .unwrap_err();
@@ -983,6 +1034,7 @@ mod tests {
             None,
             &rec,
             false,
+            INSTALL_NOTICE_AFTER,
             &mut |_| {},
         )
         .unwrap_err()
@@ -1005,6 +1057,7 @@ mod tests {
             None,
             &rec,
             false,
+            INSTALL_NOTICE_AFTER,
             &mut |_| {},
         );
         assert!(matches!(r, Err(Error::DeviceGone(_))), "{r:?}");

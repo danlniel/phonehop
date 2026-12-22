@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::capability::{
     Availability, CategoryId, CategoryState, Reason, backup_states, restore_states,
 };
+use crate::category::apps::InstallStep;
 use crate::category::media::{self, Conflict, PhoneSkips, TopEntry};
 use crate::cmd::Cmd;
 use crate::device::parse::parse_df_available_kb;
@@ -391,12 +392,34 @@ pub(crate) fn with_retry<T>(
     bytes_total: u64,
     mut body: impl FnMut(&mut dyn FnMut(u64)) -> Result<T>,
 ) -> Result<T> {
+    with_retry_steps(ctx, item, bytes_total, |step| {
+        body(&mut |n| step(InstallStep::Bytes(n)))
+    })
+}
+
+/// `with_retry` for a step that may also wait for the user; said once, retry included.
+pub(crate) fn with_retry_steps<T>(
+    ctx: &mut Ctx<'_, '_>,
+    item: &str,
+    bytes_total: u64,
+    mut body: impl FnMut(&mut dyn FnMut(InstallStep)) -> Result<T>,
+) -> Result<T> {
     let mut retried = false;
+    let mut said_waiting = false;
     loop {
         let (mut done, mut shown) = (0u64, 0u64);
         let result = {
             let sink = &mut *ctx.sink;
-            body(&mut |n| {
+            body(&mut |step| {
+                let n = match step {
+                    InstallStep::Bytes(n) => n,
+                    InstallStep::Waiting(reason) => {
+                        if !std::mem::replace(&mut said_waiting, true) {
+                            sink.emit(&Event::Waiting { reason });
+                        }
+                        return;
+                    }
+                };
                 done += n;
                 if done - shown >= PROGRESS_STEP {
                     shown = done;
@@ -692,6 +715,9 @@ pub struct RestoreJob<'a> {
     /// How long the phone settles before a device ID restore stops its framework, so the
     /// installs and grants just made are on disk (`deviceid::SETTLE_BEFORE_STOP`).
     pub framework_settle: Duration,
+    /// How long the phone may take to finish an install before the user is told to look at
+    /// it (`apps::INSTALL_NOTICE_AFTER`).
+    pub install_notice_after: Duration,
 }
 
 impl<'a> RestoreJob<'a> {
@@ -711,6 +737,7 @@ impl<'a> RestoreJob<'a> {
             confirm_device_id: false,
             framework_timeout: crate::category::deviceid::FRAMEWORK_TIMEOUT,
             framework_settle: crate::category::deviceid::SETTLE_BEFORE_STOP,
+            install_notice_after: crate::category::apps::INSTALL_NOTICE_AFTER,
         }
     }
 }
@@ -2179,6 +2206,52 @@ mod tests {
             let notes = crate::journal::recover(&target, &journal).unwrap();
             assert_eq!(notes, Vec::<String>::new());
         }
+    }
+
+    /// The reasons of a restore's Waiting events.
+    fn waits(job: RestoreJob<'_>) -> Vec<String> {
+        let mut reasons = Vec::new();
+        let report = run_restore(job, &mut |e: &Event| {
+            if let Event::Waiting { reason } = e {
+                reasons.push(reason.clone());
+            }
+        })
+        .unwrap();
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        reasons
+    }
+
+    #[test]
+    fn an_install_the_phone_does_not_finish_names_the_app_once() {
+        let message = format!(
+            "Waiting for the phone: {CHAT} is not installed yet; if the phone asks about it (Play Protect), answer there"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let target = FakeDevice::android(35).with_serial("NEW01");
+        target.install_commits_take(Duration::from_millis(100));
+        let mut j = apps_restore(tmp.path(), &target);
+        j.install_notice_after = Duration::from_millis(5);
+        assert_eq!(waits(j), vec![message.clone()]);
+
+        // The phone is lost while it asks: the retry does not say it again.
+        let tmp = tempfile::tempdir().unwrap();
+        let target = FakeDevice::android(35).with_serial("NEW01");
+        target.install_commits_take(Duration::from_millis(100));
+        target.lose_next_install_commit();
+        let mut j = apps_restore(tmp.path(), &target);
+        j.install_notice_after = Duration::from_millis(5);
+        let got = waits(j);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0], message);
+        assert!(got[1].contains("disconnected"), "{got:?}");
+    }
+
+    #[test]
+    fn a_fast_install_does_not_mention_waiting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = FakeDevice::android(35).with_serial("NEW01");
+        let j = apps_restore(tmp.path(), &target);
+        assert_eq!(waits(j), Vec::<String>::new());
     }
 
     #[test]

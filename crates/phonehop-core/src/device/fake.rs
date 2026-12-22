@@ -454,6 +454,9 @@ impl Device for FakeDevice {
             return Ok(Self::out(1, "", "su: not found"));
         }
         let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
+        if a.starts_with(&["pm", "install-commit"]) {
+            self.commit_wait()?;
+        }
         let out = match a.as_slice() {
             ["getprop"] => Self::out(0, self.getprop(), ""),
             ["id"] if self.info.root == RootMode::Adbd => {
