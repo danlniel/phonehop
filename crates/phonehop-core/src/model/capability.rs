@@ -16,6 +16,9 @@ pub enum Reason {
     NeedsPassword,
     MadeWithoutPassword,
     NeedsNewerAndroid,
+    /// Any other value: a newer phonehop wrote it. Never written.
+    #[serde(other)]
+    Other,
 }
 
 impl Reason {
@@ -31,6 +34,7 @@ impl Reason {
             }
             Reason::MadeWithoutPassword => "Not in this backup (it was made without a password)",
             Reason::NeedsNewerAndroid => "Needs a newer Android version on this phone",
+            Reason::Other => "Not in this backup (a newer version of phonehop can say why)",
         }
     }
 

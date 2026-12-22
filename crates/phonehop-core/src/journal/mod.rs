@@ -1,7 +1,7 @@
 //! Cleanup journal (spec §10): every change phonehop makes to a phone is recorded here
 //! before it is made, so a later run can undo it after a crash or a pulled cable.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::time::{now_secs, utc_iso};
-use crate::{Error, Result, atomic_file};
+use crate::{Error, Result, atomic_file, private};
 
 mod phone_lock;
 mod restore_log;
@@ -110,8 +110,8 @@ impl Journal {
     /// Runs `f` on the entries under the journal's lock, and saves them if `f` changed them.
     /// Two phonehop processes (two phones) never lose each other's entries.
     fn locked<T>(&self, f: impl FnOnce(&mut Vec<Value>) -> Result<T>) -> Result<T> {
-        fs::create_dir_all(&self.dir)?;
-        let lock = OpenOptions::new()
+        private::create_dir_all(&self.dir)?;
+        let lock = private::file_options()
             .create(true)
             .truncate(false)
             .write(true)

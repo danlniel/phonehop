@@ -1,16 +1,29 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::PathBuf;
 
 use super::crypto::{Password, encrypt_writer};
 use super::manifest::PartInfo;
-use crate::Result;
-use crate::atomic_file::{self, partial_path};
+use crate::atomic_file::{self, AtomicFile, partial_path};
 use crate::checksum::HashWriter;
+use crate::format::SeriesKind;
 use crate::format::tar_entry::{EntryKind, EntryMeta, append_entry};
 use crate::model::category::CategoryId;
+use crate::{Error, Result, private};
 
 pub const DEFAULT_SPLIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// The most tar data a part takes, unless a single file has more: a little less than twice
+/// the split size. With the default that is below 4 GiB, the largest file a FAT32 drive
+/// holds; the rest of it is for what zstd and age add.
+fn most_bytes(split_bytes: u64) -> u64 {
+    split_bytes.saturating_mul(2) - split_bytes / 64
+}
+
+/// What an entry takes in the tar: its header, and its content in whole blocks.
+fn tar_bytes(content: u64) -> u64 {
+    content.div_ceil(512).saturating_add(1).saturating_mul(512)
+}
 
 /// Series names keep the phone's real folder name; file names must also be valid on Windows.
 pub fn windows_safe_name(series: &str) -> String {
@@ -31,6 +44,19 @@ pub fn windows_safe_name(series: &str) -> String {
     s
 }
 
+/// What the file names of a series start with; the `n`-th choice, for when others are taken.
+/// Different folder names can map to one file name ("Notes " and "Notes_"), and a series must
+/// never write over another one's parts.
+fn stem(series: &str, encrypted: bool, n: u32) -> String {
+    // The names of folders say which apps someone uses. In an encrypted backup only the
+    // manifest has them, as for apps (`app_key`).
+    if encrypted && matches!(SeriesKind::parse(series), SeriesKind::Media { .. }) {
+        return format!("media/{n:04}");
+    }
+    let name = windows_safe_name(series);
+    if n == 1 { name } else { format!("{name}~{n}") }
+}
+
 #[derive(Debug, Clone)]
 pub struct PartSpec {
     pub root: PathBuf,
@@ -42,7 +68,7 @@ pub struct PartSpec {
     pub work_factor: Option<u8>,
 }
 
-type FileSink = HashWriter<BufWriter<File>>;
+type FileSink = HashWriter<BufWriter<AtomicFile>>;
 
 enum PartOutput {
     Plain(FileSink),
@@ -75,12 +101,15 @@ impl PartOutput {
 
 struct OpenPart {
     rel: String,
-    fin: PathBuf,
+    /// Its first entry: in a part that is too large for the drive, the file that is.
+    first: String,
     tar: tar::Builder<zstd::stream::write::Encoder<'static, PartOutput>>,
     entries: u64,
     uncompressed: u64,
 }
 
+/// Writes one series. Unless it is finished, all its parts are removed: half a series is of
+/// no use, and on a full disk it takes the room of what is needed.
 pub struct PartSeriesWriter {
     spec: PartSpec,
     /// File name stem of this series' parts, chosen when the first part opens.
@@ -101,7 +130,7 @@ impl PartSeriesWriter {
         }
     }
 
-    fn open_next(&mut self) -> Result<()> {
+    fn open_next(&mut self, first: &str) -> Result<()> {
         let suffix = if self.spec.password.is_some() {
             ".age"
         } else {
@@ -110,19 +139,14 @@ impl PartSeriesWriter {
         let stem = match &self.stem {
             Some(s) => s.clone(),
             None => {
-                // Different folder names can map to one file name ("Notes " and "Notes_"):
-                // never write over another series' parts.
-                let base = windows_safe_name(&self.spec.series);
                 let taken = |stem: &str| {
                     let first = self.spec.root.join(format!("{stem}.0001.tar.zst{suffix}"));
                     first.exists() || partial_path(&first).exists()
                 };
-                let mut stem = base.clone();
-                let mut n = 2;
-                while taken(&stem) {
-                    stem = format!("{base}~{n}");
-                    n += 1;
-                }
+                let stem = (1..)
+                    .map(|n| stem(&self.spec.series, self.spec.password.is_some(), n))
+                    .find(|s| !taken(s))
+                    .expect("there is always another number");
                 self.stem = Some(stem.clone());
                 stem
             }
@@ -130,9 +154,9 @@ impl PartSeriesWriter {
         let rel = format!("{stem}.{:04}.tar.zst{suffix}", self.next_index);
         let fin = self.spec.root.join(&rel);
         if let Some(parent) = fin.parent() {
-            fs::create_dir_all(parent)?;
+            private::create_dir_all(parent)?;
         }
-        let hw = HashWriter::new(BufWriter::new(File::create(partial_path(&fin))?));
+        let hw = HashWriter::new(BufWriter::new(AtomicFile::create(&fin)?));
         let sealed = match &self.spec.password {
             Some(pw) => PartOutput::Age(encrypt_writer(hw, pw, self.spec.work_factor)?),
             None => PartOutput::Plain(hw),
@@ -140,7 +164,7 @@ impl PartSeriesWriter {
         let z = zstd::stream::write::Encoder::new(sealed, self.spec.level)?;
         self.open = Some(OpenPart {
             rel,
-            fin,
+            first: first.into(),
             tar: tar::Builder::new(z),
             entries: 0,
             uncompressed: 0,
@@ -150,14 +174,21 @@ impl PartSeriesWriter {
     }
 
     fn close_open(&mut self) -> Result<()> {
-        let Some(p) = self.open.take() else {
+        let Some(part) = self.open.take() else {
             return Ok(());
         };
+        let first = part.first.clone();
+        let part = self.close(part).map_err(|e| explain_too_large(e, &first))?;
+        self.done.push(part);
+        Ok(())
+    }
+
+    fn close(&self, p: OpenPart) -> Result<PartInfo> {
         let z = p.tar.into_inner()?;
         let sealed = z.finish()?;
         let (out, sha256, bytes) = sealed.finish()?.finish();
-        atomic_file::commit(out, &p.fin)?;
-        self.done.push(PartInfo {
+        atomic_file::commit(out)?;
+        Ok(PartInfo {
             path: p.rel,
             series: self.spec.series.clone(),
             category: self.spec.category,
@@ -165,39 +196,60 @@ impl PartSeriesWriter {
             bytes,
             entries: p.entries,
             uncompressed_bytes: p.uncompressed,
-        });
-        Ok(())
+        })
     }
 
     pub fn append(&mut self, entry: &EntryMeta, data: &mut dyn Read) -> Result<()> {
+        let content = entry.kind.file_size().unwrap_or(0);
         let full = match &self.open {
             None => true,
-            Some(p) => p.uncompressed >= self.spec.split_bytes,
+            Some(p) => {
+                let with_this = p.uncompressed.saturating_add(tar_bytes(content));
+                p.uncompressed >= self.spec.split_bytes
+                    || with_this > most_bytes(self.spec.split_bytes)
+            }
         };
         if full {
             self.close_open()?;
-            self.open_next()?;
+            self.open_next(&entry.path)?;
         }
         let p = self.open.as_mut().expect("opened above");
-        let size = append_entry(&mut p.tar, entry, data)?;
+        let size = append_entry(&mut p.tar, entry, data)
+            .map_err(|e| explain_too_large(e.into(), &p.first))?;
         p.entries += 1;
-        p.uncompressed += 512 + size.div_ceil(512) * 512;
+        p.uncompressed += tar_bytes(size);
         Ok(())
     }
 
     pub fn finish(mut self) -> Result<Vec<PartInfo>> {
         self.close_open()?;
-        Ok(self.done)
+        Ok(std::mem::take(&mut self.done))
     }
 
-    pub fn abort(mut self) {
-        if let Some(p) = self.open.take() {
-            drop(p.tar);
-            let _ = fs::remove_file(partial_path(&p.fin));
+    /// Removes what was written. The same happens to a writer that is dropped, also when
+    /// `finish` fails.
+    pub fn abort(self) {}
+}
+
+impl Drop for PartSeriesWriter {
+    fn drop(&mut self) {
+        for part in &self.done {
+            // A part that stays is not in the manifest, so nothing reads it.
+            let _ = fs::remove_file(self.spec.root.join(&part.path));
         }
-        for d in &self.done {
-            let _ = fs::remove_file(self.spec.root.join(&d.path));
-        }
+    }
+}
+
+/// The drive refused a part because of its size. That is one large file: see `most_bytes`.
+fn explain_too_large(e: Error, file: &str) -> Error {
+    match e {
+        Error::Io(io) if io.kind() == io::ErrorKind::FileTooLarge => Error::Io(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!(
+                "{file}: too large for the drive the backup goes to. A FAT32 drive holds files up to 4 GB; use a drive with exFAT, or leave this file out"
+            ),
+        )),
+        e => e,
     }
 }
 
@@ -222,7 +274,8 @@ pub fn append_json_entry<T: serde::Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Error;
+    use crate::atomic_file::noise;
+    use crate::atomic_file::small_disk::SmallDisk;
     use crate::checksum::sha256_file;
     use crate::format::crypto::Password;
     use crate::format::part_reader::{SeriesReader, open_part, verify_checksum};
@@ -347,6 +400,27 @@ mod tests {
         assert_eq!(read_all(tmp.path(), &pb, None)[0].1, b"second");
     }
 
+    /// Two folders, one of them called like a number, and a second part.
+    #[test]
+    fn encrypted_media_parts_have_numbers_and_never_share_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        for series in ["media/Telegram", "media/0001"] {
+            let mut s = spec(tmp.path(), 1024, Some("pw"));
+            s.series = series.into();
+            let files = [file("x/a", &[1; 2000], 1), file("x/b", &[2; 2000], 1)];
+            let parts = write(s, &files);
+            assert!(parts.iter().all(|p| p.series == series));
+            paths.extend(parts.into_iter().map(|p| p.path));
+        }
+        let expected = ["0001.0001", "0001.0002", "0002.0001", "0002.0002"];
+        assert_eq!(paths, expected.map(|n| format!("media/{n}.tar.zst.age")));
+        let mut wifi = spec(tmp.path(), 1024, Some("pw"));
+        wifi.series = "wifi".into();
+        let parts = write(wifi, &[file("wifi.json", b"{}", 1)]);
+        assert_eq!(parts[0].path, "wifi.0001.tar.zst.age");
+    }
+
     #[test]
     fn part_paths_must_stay_inside_the_backup() {
         let tmp = tempfile::tempdir().unwrap();
@@ -386,6 +460,24 @@ mod tests {
         assert_eq!(parts[0].entries, 1);
     }
 
+    /// FAT32 holds files up to 4 GiB, twice the split size. Only one file that is larger by
+    /// itself may pass that.
+    #[test]
+    fn a_part_does_not_grow_past_twice_the_split_size_because_of_its_last_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sizes = [6000, 15_000, 500, 500, 30_000, 500];
+        let items: Vec<_> = sizes
+            .iter()
+            .map(|n| file(&format!("DCIM/{n}"), &noise(*n), 1))
+            .collect();
+        let parts = write(spec(tmp.path(), 10_000, None), &items);
+        let entries: Vec<u64> = parts.iter().map(|p| p.entries).collect();
+        assert_eq!(entries, [1, 1, 2, 1, 1], "{parts:?}");
+        let over = |p: &&PartInfo| p.uncompressed_bytes > 20_000 - 20_000 / 128;
+        assert_eq!(parts.iter().filter(over).count(), 1);
+        assert_eq!(read_all(tmp.path(), &parts, None).len(), sizes.len());
+    }
+
     #[test]
     fn encrypted_round_trip_and_wrong_password() {
         let tmp = tempfile::tempdir().unwrap();
@@ -393,7 +485,7 @@ mod tests {
             spec(tmp.path(), DEFAULT_SPLIT_BYTES, Some("hunter2")),
             &[file("DCIM/a.jpg", b"secret", 1)],
         );
-        assert_eq!(parts[0].path, "media/DCIM.0001.tar.zst.age");
+        assert_eq!(parts[0].path, "media/0001.0001.tar.zst.age");
         let good = Password::new("hunter2");
         assert_eq!(read_all(tmp.path(), &parts, Some(&good))[0].1, b"secret");
         let bad = Password::new("nope");
@@ -481,6 +573,38 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
         assert!(err.to_string().contains("10485760"), "{err}");
+    }
+
+    /// Small files are still in the buffers when the last part is closed, so that is where a
+    /// full disk shows. The part before was already finished.
+    #[test]
+    fn a_disk_full_while_the_last_part_is_closed_leaves_nothing_of_the_series() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _disk = SmallDisk::new(tmp.path(), 7000);
+        let mut w = PartSeriesWriter::new(spec(tmp.path(), 1024, None));
+        for name in ["DCIM/a.jpg", "DCIM/b.jpg"] {
+            let (meta, data) = file(name, &noise(5000), 1);
+            w.append(&meta, &mut data.as_slice()).unwrap();
+        }
+        assert!(tmp.path().join("media/DCIM.0001.tar.zst").is_file());
+        let err = w.finish().unwrap_err();
+        assert!(err.ends_job(), "{err}");
+        assert_eq!(walk(tmp.path()), Vec::<String>::new());
+    }
+
+    /// The same when a part in the middle is closed because the next one starts.
+    #[test]
+    fn a_disk_full_while_a_part_is_split_leaves_nothing_of_the_series() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _disk = SmallDisk::new(tmp.path(), 7000);
+        let mut w = PartSeriesWriter::new(spec(tmp.path(), 1024, Some("pw")));
+        let (meta, data) = file("DCIM/a.jpg", &noise(5000), 1);
+        w.append(&meta, &mut data.as_slice()).unwrap();
+        w.append(&meta, &mut data.as_slice()).unwrap();
+        let err = w.append(&meta, &mut data.as_slice()).unwrap_err();
+        assert!(err.ends_job(), "{err}");
+        w.abort();
+        assert_eq!(walk(tmp.path()), Vec::<String>::new());
     }
 
     #[test]

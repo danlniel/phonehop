@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::checksum::sha256;
 use crate::state_dir::state_dir;
-use crate::{Error, Result};
+use crate::{Error, Result, private};
 
 pub const PLATFORM_TOOLS_VERSION: &str = "37.0.4";
 
@@ -115,6 +115,7 @@ pub fn download(
     // written: a half-extracted adb would otherwise be found and used on every later run.
     let staging = staging_dir(state_dir);
     let _ = std::fs::remove_dir_all(&staging);
+    private::create_dir_all(state_dir)?;
     let result = extract(&bytes, &staging).and_then(|()| {
         let fresh = staging.join("platform-tools");
         if !fresh.join(adb_file_name()).is_file() {
@@ -218,6 +219,24 @@ mod tests {
                 0o111
             );
         }
+    }
+
+    /// The download may be the first thing that needs phonehop's folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_state_folder_made_for_the_download_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let z = zip_with(&[(&format!("platform-tools/{}", adb_file_name()), b"x")]);
+        let digest = sha(&z);
+        let pinned = Pinned {
+            url: "u",
+            sha256: &digest,
+        };
+        download(&state, &pinned, &|_| Ok(z.clone())).unwrap();
+        let mode = std::fs::metadata(&state).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]

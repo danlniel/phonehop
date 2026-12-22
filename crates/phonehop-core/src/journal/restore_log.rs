@@ -1,10 +1,10 @@
 //! The files an interrupted restore was sending, for the next run (spec §8.5).
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
-use crate::Result;
+use crate::{Result, private};
 
 /// The paths a restore sends to the phone, one JSON string per line, each line flushed
 /// before its file goes out (spec §8.5). Not fsynced: it only has to outlive phonehop.
@@ -15,10 +15,13 @@ pub struct RestoreLog {
 impl RestoreLog {
     pub fn create(path: &Path) -> Result<RestoreLog> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            private::create_dir_all(parent)?;
         }
         Ok(RestoreLog {
-            file: OpenOptions::new().create(true).append(true).open(path)?,
+            file: private::file_options()
+                .create(true)
+                .append(true)
+                .open(path)?,
         })
     }
 

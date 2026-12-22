@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -9,13 +9,15 @@ use super::crypto::{Password, decrypt_reader, encrypt_writer};
 use super::header::Header;
 use super::manifest::PartInfo;
 use super::part_writer::PartSpec;
+use crate::atomic_file::{self, AtomicFile, noise};
+use crate::checksum::HashWriter;
 use crate::format::Manifest;
 use crate::format::part_reader::SeriesReader;
 use crate::model::category::CategoryId;
 use crate::model::phone::DeviceInfo;
 use crate::model::report::Report;
 use crate::time::utc_stamp;
-use crate::{Error, Result, atomic_file};
+use crate::{Error, Result, private};
 
 pub const README_TXT: &str = "\
 This folder is a phonehop backup of an Android phone.
@@ -25,8 +27,13 @@ Restore it with:   phonehop restore \"<this folder>\"
 Without phonehop: every part is a standard tar archive compressed with zstd,
 and encrypted with age (passphrase) when its name ends in .age:
 
-  age -d media/DCIM.0001.tar.zst.age | zstd -d | tar -x     (encrypted)
+  age -d media/0001.0001.tar.zst.age | zstd -d | tar -x     (encrypted)
   zstd -d < media/DCIM.0001.tar.zst | tar -x                 (not encrypted)
+
+In an encrypted backup, the files in media/ have numbers instead of the names
+of folders. The manifest says which folder each number is:
+
+  age -d manifest.json.age
 
 Apps: apps/<package name>/apk.0001.tar.zst holds an app's base.apk and split
 APKs (encrypted backups: apps/<number>/apk.0001.tar.zst.age, and the manifest
@@ -71,14 +78,17 @@ impl BackupDir {
     ) -> Result<Self> {
         fs::create_dir_all(parent)?;
         let root = parent.join(Self::folder_name(info, now));
-        fs::create_dir(&root)?;
+        private::create_dir(&root)?;
         let header = Header::new(password.is_some());
         let json = serde_json::to_vec_pretty(&header)?;
         atomic_file::write(&root.join("header.json"), |mut w| {
             w.write_all(&json)?;
             Ok(w)
         })?;
-        fs::write(root.join("README.txt"), README_TXT)?;
+        atomic_file::write(&root.join("README.txt"), |mut w| {
+            w.write_all(README_TXT.as_bytes())?;
+            Ok(w)
+        })?;
         Ok(BackupDir {
             root,
             header,
@@ -87,6 +97,9 @@ impl BackupDir {
         })
     }
 
+    /// A password for a backup that is not encrypted is an error. `header.json` is the only
+    /// thing that says "not encrypted", and anyone who can write to the folder can change it:
+    /// the user expects a backup only they could have made.
     pub fn open(root: &Path, password: Option<Password>) -> Result<Self> {
         let f = File::open(root.join("header.json")).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => Error::Usage(format!(
@@ -97,6 +110,12 @@ impl BackupDir {
         })?;
         let header: Header = serde_json::from_reader(BufReader::new(f))?;
         header.validate()?;
+        if !header.encrypted && password.is_some() {
+            return Err(Error::Usage(format!(
+                "{}: this backup is not encrypted, but a password was given. If you made it with a password, this is not your backup: do not restore it. If you did not, leave the password out.",
+                root.display()
+            )));
+        }
         Ok(BackupDir {
             root: root.to_path_buf(),
             header,
@@ -117,6 +136,24 @@ impl BackupDir {
     }
     pub fn password(&self) -> Option<&Password> {
         self.password.as_ref()
+    }
+
+    /// Takes `bytes` of the disk until the result is dropped, so that the files a backup
+    /// writes last still fit when its parts have filled the disk.
+    #[must_use = "the space is given back when this is dropped"]
+    pub fn reserve_space(&self, bytes: u64) -> Result<AtomicFile> {
+        const BLOCK: usize = 1024 * 1024;
+        let mut reserve = AtomicFile::create(&self.root.join("reserve"))?;
+        // Real bytes: many file systems give an empty file no space, or compress zeros away.
+        let block = noise(BLOCK.min(usize::try_from(bytes).unwrap_or(BLOCK)));
+        let mut left = bytes;
+        while left > 0 {
+            let n = left.min(block.len() as u64);
+            reserve.write_all(&block[..n as usize])?;
+            left -= n;
+        }
+        reserve.sync()?;
+        Ok(reserve)
     }
 
     /// The file name of a JSON file in this backup (`.age` added when encrypted).
@@ -143,23 +180,52 @@ impl BackupDir {
             .ok_or_else(|| Error::Usage("this backup is encrypted; a password is needed".into()))
     }
 
+    /// Writes the files that end a backup: the manifest, the checksums of every part, of the
+    /// manifest and of the report, and the report. The report gets its name last: a backup
+    /// without one was interrupted.
+    pub fn finish(&self, manifest: &Manifest, report: &Report) -> Result<()> {
+        // Both are ready before one gets its name: with a password that takes a moment, and a
+        // stop in it would leave a manifest without a checksum.
+        let (manifest_file, manifest_sha) = self.prepare_json("manifest.json", manifest)?;
+        let report = self.prepare_json("report.json", report);
+        // Also without a report: the manifest is all a restore needs.
+        atomic_file::commit(manifest_file)?;
+        let (report_file, report_sha) = report?;
+        let parts = manifest.parts.iter();
+        let mut listed: Vec<(String, String)> =
+            parts.map(|p| (p.sha256.clone(), p.path.clone())).collect();
+        listed.push((manifest_sha, self.json_name("manifest.json")));
+        listed.push((report_sha, self.json_name("report.json")));
+        self.write_checksums(&listed)?;
+        atomic_file::commit(report_file)
+    }
+
+    #[cfg(test)]
     pub fn write_json<T: Serialize>(&self, name: &str, v: &T) -> Result<()> {
+        atomic_file::commit(self.prepare_json(name, v)?.0)
+    }
+
+    /// Writes a JSON file, whole and on the disk, that only needs its name
+    /// (`atomic_file::commit`). Also gives its SHA-256.
+    fn prepare_json<T: Serialize>(
+        &self,
+        name: &str,
+        v: &T,
+    ) -> Result<(BufWriter<AtomicFile>, String)> {
         let bytes = serde_json::to_vec_pretty(v)?;
-        let path = self.sealed(name);
+        let file = BufWriter::new(AtomicFile::create(&self.sealed(name))?);
+        let mut out = HashWriter::new(file);
         if self.header.encrypted {
-            let pw = self.need_password()?.clone();
-            let wf = self.work_factor;
-            atomic_file::write(&path, |out| {
-                let mut w = encrypt_writer(out, &pw, wf)?;
-                w.write_all(&bytes)?;
-                Ok(w.finish()?)
-            })
+            let mut sealed = encrypt_writer(out, self.need_password()?, self.work_factor)?;
+            sealed.write_all(&bytes)?;
+            out = sealed.finish()?;
         } else {
-            atomic_file::write(&path, |mut out| {
-                out.write_all(&bytes)?;
-                Ok(out)
-            })
+            out.write_all(&bytes)?;
         }
+        let (mut file, sha256, _) = out.finish();
+        file.flush()?;
+        file.get_mut().sync()?;
+        Ok((file, sha256))
     }
 
     pub fn read_json<T: DeserializeOwned>(&self, name: &str) -> Result<T> {
@@ -205,10 +271,11 @@ impl BackupDir {
         }
     }
 
-    pub fn write_checksums(&self, parts: &[PartInfo]) -> Result<()> {
-        let text: String = parts
+    /// `files`: SHA-256 and path, as `read_checksums` returns them.
+    fn write_checksums(&self, files: &[(String, String)]) -> Result<()> {
+        let text: String = files
             .iter()
-            .map(|p| format!("{}  {}\n", p.sha256, p.path))
+            .map(|(sha256, path)| format!("{sha256}  {path}\n"))
             .collect();
         atomic_file::write(&self.root.join("checksums.sha256"), |mut w| {
             w.write_all(text.as_bytes())?;
@@ -231,6 +298,7 @@ impl BackupDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::atomic_file::small_disk::SmallDisk;
     use crate::test_support::device_info;
 
     pub(crate) fn info() -> DeviceInfo {
@@ -255,6 +323,76 @@ mod tests {
         );
     }
 
+    fn manifest_and_report() -> (Manifest, Report) {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/backup-v0.1.0/plain");
+        let old = BackupDir::open(&dir, None).unwrap();
+        (old.manifest().unwrap(), old.report().unwrap())
+    }
+
+    /// A backup without a report was interrupted, so the report must wait for the list.
+    #[test]
+    fn without_a_checksum_list_there_is_no_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = BackupDir::create(tmp.path(), &info(), 1, None).unwrap();
+        std::fs::create_dir(d.root().join("checksums.sha256")).unwrap();
+        let (manifest, report) = manifest_and_report();
+        assert!(d.finish(&manifest, &report).is_err());
+        assert!(!d.has_json("report.json"));
+        assert_eq!(d.manifest().unwrap(), manifest);
+    }
+
+    /// Until the manifest has a checksum, a stop looks like damage.
+    #[test]
+    #[cfg(unix)] // on Windows, looking at a file can get in the way of its new name
+    fn the_report_is_ready_before_the_manifest_gets_its_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = BackupDir::create(tmp.path(), &info(), 1, Some(Password::new("pw"))).unwrap();
+        let d = d.with_work_factor(15);
+        let (manifest, report) = manifest_and_report();
+        let named = d.sealed("report.json");
+        let size = |path: &Path| fs::metadata(path).map_or(0, |m| m.len());
+        std::thread::scope(|s| {
+            let ready = s.spawn(|| {
+                let start = std::time::Instant::now();
+                while !d.has_json("manifest.json") {
+                    assert!(start.elapsed().as_secs() < 60, "no manifest");
+                    std::thread::yield_now();
+                }
+                size(&atomic_file::partial_path(&named)).max(size(&named))
+            });
+            d.finish(&manifest, &report).unwrap();
+            assert_eq!(ready.join().unwrap(), size(&named));
+        });
+    }
+
+    /// A restore needs the manifest only, so a report that does not fit must not cost it.
+    #[test]
+    fn a_report_that_does_not_fit_does_not_cost_the_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = BackupDir::create(tmp.path(), &info(), 1, None).unwrap();
+        let (manifest, mut report) = manifest_and_report();
+        report.items[0].warnings = vec!["a file the phone could not read".into(); 2000];
+        let _disk = SmallDisk::new(tmp.path(), 20_000);
+        let err = d.finish(&manifest, &report).unwrap_err();
+        assert!(err.ends_job(), "{err}");
+        assert!(!d.has_json("report.json"));
+        assert_eq!(d.manifest().unwrap(), manifest);
+    }
+
+    /// Moved out of its folder, a file is still for its owner only.
+    #[cfg(unix)]
+    #[test]
+    fn the_files_of_a_backup_are_for_their_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let d = BackupDir::create(tmp.path(), &info(), 1, None).unwrap();
+        d.write_json("manifest.json", &1).unwrap();
+        for name in ["header.json", "README.txt", "manifest.json"] {
+            let meta = std::fs::metadata(d.root().join(name)).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{name}");
+        }
+    }
+
     /// Spec §7: a backup stays usable without phonehop, apps included.
     #[test]
     fn readme_tells_how_to_reinstall_apps_by_hand() {
@@ -264,6 +402,8 @@ mod tests {
         for want in [
             "apps/<package name>/apk.0001.tar.zst",
             "apps/<number>/apk.0001.tar.zst.age",
+            "age -d media/0001.0001.tar.zst.age",
+            "The manifest says which folder each number is",
             "adb install-multiple *.apk",
             "only in encrypted backups",
         ] {

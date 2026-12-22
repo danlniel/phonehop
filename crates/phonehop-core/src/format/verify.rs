@@ -25,6 +25,9 @@ pub struct VerifyReport {
     pub entries_checked: u64,
     pub damaged: Vec<String>,
     pub missing: Vec<String>,
+    /// Files that could not be checked: an encrypted manifest or report, without the password,
+    /// in a backup of phonehop 0.2.0 or older, which has no checksum for them.
+    pub unchecked: Vec<String>,
     pub deep: bool,
     /// Whether the backup finished with every chosen item done; `None` when that could not be
     /// read (no password given, or a damaged report).
@@ -63,7 +66,7 @@ impl VerifyReport {
 
     /// A JSON file's content, or `None` when it is absent (the caller says what that means) or
     /// damaged. `password_ok`: the password opened another file of this backup, so if it does
-    /// not open this one, this one is damaged.
+    /// not open this one, this one is damaged. So is one with a wrong checksum.
     fn take<T>(
         &mut self,
         dir: &BackupDir,
@@ -71,11 +74,14 @@ impl VerifyReport {
         read: Option<Result<T>>,
         password_ok: bool,
     ) -> Result<Option<T>> {
+        let name = dir.json_name(name);
+        let known = self.damaged.contains(&name);
         match read {
             None => Ok(None),
             Some(Ok(v)) => Ok(Some(v)),
+            Some(Err(_)) if known => Ok(None),
             Some(Err(e)) if is_damage(&e) || (password_ok && matches!(e, Error::WrongPassword)) => {
-                self.damaged.push(dir.json_name(name));
+                self.damaged.push(name);
                 Ok(None)
             }
             Some(Err(e)) => Err(e),
@@ -126,6 +132,31 @@ pub fn verify(dir: &BackupDir) -> Result<VerifyReport> {
         deep: !dir.header().encrypted || dir.password().is_some(),
         ..VerifyReport::default()
     };
+    let checksums = match dir.read_checksums() {
+        Ok(l) => Some(l),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            r.missing.push("checksums.sha256".into());
+            None
+        }
+        Err(e) if is_damage(&e) => {
+            r.damaged.push("checksums.sha256".into());
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    let has_checksums = checksums.is_some();
+    let listed = checksums.unwrap_or_default();
+    let ends = ["manifest.json", "report.json"].map(|name| dir.json_name(name));
+    // One that is not there is dealt with below: without a report the backup was interrupted.
+    for name in ends.iter().filter(|name| dir.root().join(name).is_file()) {
+        match listed.iter().find(|(_, path)| path == name) {
+            Some((sha, _)) if &sha256_file(&dir.root().join(name))? != sha => {
+                r.damaged.push(name.clone());
+            }
+            None if !r.deep => r.unchecked.push(name.clone()),
+            _ => {}
+        }
+    }
     r.has_report = dir.has_json("report.json");
     let has_manifest = dir.has_json("manifest.json");
     let report = (r.deep && r.has_report).then(|| dir.report());
@@ -140,17 +171,7 @@ pub fn verify(dir: &BackupDir) -> Result<VerifyReport> {
     if !has_manifest {
         r.missing.push(dir.json_name("manifest.json"));
     }
-    let checksums = match dir.read_checksums() {
-        Ok(l) => Some(l),
-        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            r.missing.push("checksums.sha256".into());
-            None
-        }
-        Err(e) => return Err(e),
-    };
-    let has_checksums = checksums.is_some();
-    let listed = checksums.unwrap_or_default();
-    for (sha, path) in &listed {
+    for (sha, path) in listed.iter().filter(|(_, path)| !ends.contains(path)) {
         r.parts_checked += 1;
         let Ok(full) = part_file(dir.root(), path) else {
             r.damaged.push(path.clone()); // points outside the backup: never read
@@ -263,7 +284,6 @@ mod tests {
         };
         w.append(&meta, &mut b"abc".as_slice()).unwrap();
         let parts = w.finish().unwrap();
-        d.write_checksums(&parts).unwrap();
         let m = Manifest {
             format_version: 1,
             created_at: "x".into(),
@@ -277,8 +297,7 @@ mod tests {
             },
             apps: vec![],
         };
-        d.write_json("manifest.json", &m).unwrap();
-        d.write_json("report.json", &report(vec![item("photos:DCIM", done())]))
+        d.finish(&m, &report(vec![item("photos:DCIM", done())]))
             .unwrap();
         (tmp, d)
     }
@@ -290,7 +309,11 @@ mod tests {
         assert!(r.ok() && r.deep);
         assert_eq!((r.parts_checked, r.entries_checked), (1, 1));
         let text = std::fs::read_to_string(d.root().join("checksums.sha256")).unwrap();
-        assert!(text.ends_with("  media/DCIM.0001.tar.zst\n"));
+        let names: Vec<&str> = text.lines().map(|l| &l[66..]).collect();
+        assert_eq!(
+            names,
+            ["media/DCIM.0001.tar.zst", "manifest.json", "report.json"]
+        );
     }
 
     #[test]
@@ -313,7 +336,7 @@ mod tests {
             item("files:Download", skipped("left out by the exclude rules")),
             item("appdata", skipped("Needs a rooted phone")),
         ]);
-        d.write_json("report.json", &r).unwrap();
+        d.finish(&d.manifest().unwrap(), &r).unwrap();
         assert!(verify(&d).unwrap().ok());
     }
 
@@ -328,7 +351,7 @@ mod tests {
             item("wifi", skipped("Needs a rooted phone")),
         ]);
         r.stopped = Some("gone".into());
-        d.write_json("report.json", &r).unwrap();
+        d.finish(&d.manifest().unwrap(), &r).unwrap();
         let v = verify(&d).unwrap();
         assert_eq!(
             v.gaps,
@@ -400,6 +423,38 @@ mod tests {
         );
     }
 
+    /// The start of an encrypted file is damaged, and no other file can tell whether the
+    /// password is right. The checksum can.
+    #[test]
+    fn a_damaged_manifest_is_not_a_wrong_password() {
+        let (_t, d) = make(Some("pw"));
+        let path = d.root().join("manifest.json.age");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[40] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::remove_file(d.root().join("report.json.age")).unwrap();
+        let r = verify(&d).unwrap();
+        assert_eq!(
+            (r.damaged, r.has_report),
+            (vec!["manifest.json.age".to_string()], false)
+        );
+    }
+
+    #[test]
+    fn a_checksum_list_that_is_not_text_is_damage() {
+        let (_t, d) = make(None);
+        std::fs::write(d.root().join("checksums.sha256"), [0xff, 0xfe, 0x00]).unwrap();
+        let r = verify(&d).unwrap();
+        assert_eq!(
+            (r.damaged.as_slice(), r.exit_code()),
+            (&["checksums.sha256".to_string()][..], 1)
+        );
+        assert_eq!(
+            r.entries_checked, 1,
+            "the parts are checked against the manifest"
+        );
+    }
+
     #[test]
     fn a_wrong_password_is_an_error_not_damage() {
         let (_t, d) = make(Some("pw"));
@@ -430,7 +485,12 @@ mod tests {
         let (_t, d) = make(None);
         let mut m: Manifest = d.read_json("manifest.json").unwrap();
         m.parts[0].sha256 = "0".repeat(64);
-        d.write_json("manifest.json", &m).unwrap();
+        d.finish(&m, &d.report().unwrap()).unwrap();
+        // The list has the wrong checksum now too, so put the part's real one back.
+        let list = d.root().join("checksums.sha256");
+        let real = sha256_file(&d.root().join("media/DCIM.0001.tar.zst")).unwrap();
+        let text = std::fs::read_to_string(&list).unwrap();
+        std::fs::write(&list, text.replace(&"0".repeat(64), &real)).unwrap();
         assert_eq!(verify(&d).unwrap().damaged, vec!["media/DCIM.0001.tar.zst"]);
     }
 

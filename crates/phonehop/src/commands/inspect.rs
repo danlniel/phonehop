@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use phonehop_core::Result;
-use phonehop_core::format::BackupDir;
+use phonehop_core::format::{BackupDir, PartInfo, SeriesKind};
 
 use crate::cli::Cli;
 use crate::output::{Text, print_json};
@@ -77,6 +77,11 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
     if !also.is_empty() {
         out.line("");
         out.line(format!("Also: {}", also.join(", ")));
+    }
+    let newer = |p: &PartInfo| SeriesKind::parse(&p.series) == SeriesKind::Unknown;
+    if m.parts.iter().any(newer) {
+        out.line("");
+        out.line("This backup also has data from a newer phonehop. Update phonehop to restore it.");
     }
     let missing: Vec<_> = m.categories.iter().filter(|c| !c.included).collect();
     if !missing.is_empty() {

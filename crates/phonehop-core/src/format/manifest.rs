@@ -345,6 +345,16 @@ mod tests {
     }
 
     #[test]
+    fn a_reason_from_a_newer_phonehop_is_read_as_other() {
+        for (field, value) in [("reason", "needs_a_nose"), ("newer_reason", "needs_a_nose")] {
+            let json = serde_json::json!({"category": "wifi", "included": false, field: value});
+            let r: CategoryRecord = serde_json::from_value(json).unwrap();
+            assert_eq!(r.why(), Some(Reason::Other), "{field}");
+        }
+        assert!(!Reason::Other.known_to_v010());
+    }
+
+    #[test]
     fn json_round_trip() {
         let m = sample();
         let s = serde_json::to_string_pretty(&m).unwrap();
