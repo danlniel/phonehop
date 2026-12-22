@@ -6,6 +6,7 @@ use super::crypto::{Password, encrypt_writer};
 use super::manifest::PartInfo;
 use crate::atomic_file::{self, AtomicFile, partial_path};
 use crate::checksum::HashWriter;
+use crate::format::SeriesKind;
 use crate::format::tar_entry::{EntryKind, EntryMeta, append_entry};
 use crate::model::category::CategoryId;
 use crate::{Error, Result};
@@ -41,6 +42,19 @@ pub fn windows_safe_name(series: &str) -> String {
         s.push('_');
     }
     s
+}
+
+/// What the file names of a series start with; the `n`-th choice, for when others are taken.
+/// Different folder names can map to one file name ("Notes " and "Notes_"), and a series must
+/// never write over another one's parts.
+fn stem(series: &str, encrypted: bool, n: u32) -> String {
+    // The names of folders say which apps someone uses. In an encrypted backup only the
+    // manifest has them, as for apps (`app_key`).
+    if encrypted && matches!(SeriesKind::parse(series), SeriesKind::Media { .. }) {
+        return format!("media/{n:04}");
+    }
+    let name = windows_safe_name(series);
+    if n == 1 { name } else { format!("{name}~{n}") }
 }
 
 #[derive(Debug, Clone)]
@@ -125,19 +139,14 @@ impl PartSeriesWriter {
         let stem = match &self.stem {
             Some(s) => s.clone(),
             None => {
-                // Different folder names can map to one file name ("Notes " and "Notes_"):
-                // never write over another series' parts.
-                let base = windows_safe_name(&self.spec.series);
                 let taken = |stem: &str| {
                     let first = self.spec.root.join(format!("{stem}.0001.tar.zst{suffix}"));
                     first.exists() || partial_path(&first).exists()
                 };
-                let mut stem = base.clone();
-                let mut n = 2;
-                while taken(&stem) {
-                    stem = format!("{base}~{n}");
-                    n += 1;
-                }
+                let stem = (1..)
+                    .map(|n| stem(&self.spec.series, self.spec.password.is_some(), n))
+                    .find(|s| !taken(s))
+                    .expect("there is always another number");
                 self.stem = Some(stem.clone());
                 stem
             }
@@ -391,6 +400,27 @@ mod tests {
         assert_eq!(read_all(tmp.path(), &pb, None)[0].1, b"second");
     }
 
+    /// Two folders, one of them called like a number, and a second part.
+    #[test]
+    fn encrypted_media_parts_have_numbers_and_never_share_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        for series in ["media/Telegram", "media/0001"] {
+            let mut s = spec(tmp.path(), 1024, Some("pw"));
+            s.series = series.into();
+            let files = [file("x/a", &[1; 2000], 1), file("x/b", &[2; 2000], 1)];
+            let parts = write(s, &files);
+            assert!(parts.iter().all(|p| p.series == series));
+            paths.extend(parts.into_iter().map(|p| p.path));
+        }
+        let expected = ["0001.0001", "0001.0002", "0002.0001", "0002.0002"];
+        assert_eq!(paths, expected.map(|n| format!("media/{n}.tar.zst.age")));
+        let mut wifi = spec(tmp.path(), 1024, Some("pw"));
+        wifi.series = "wifi".into();
+        let parts = write(wifi, &[file("wifi.json", b"{}", 1)]);
+        assert_eq!(parts[0].path, "wifi.0001.tar.zst.age");
+    }
+
     #[test]
     fn part_paths_must_stay_inside_the_backup() {
         let tmp = tempfile::tempdir().unwrap();
@@ -455,7 +485,7 @@ mod tests {
             spec(tmp.path(), DEFAULT_SPLIT_BYTES, Some("hunter2")),
             &[file("DCIM/a.jpg", b"secret", 1)],
         );
-        assert_eq!(parts[0].path, "media/DCIM.0001.tar.zst.age");
+        assert_eq!(parts[0].path, "media/0001.0001.tar.zst.age");
         let good = Password::new("hunter2");
         assert_eq!(read_all(tmp.path(), &parts, Some(&good))[0].1, b"secret");
         let bad = Password::new("nope");

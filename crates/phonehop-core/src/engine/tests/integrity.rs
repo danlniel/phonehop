@@ -2,10 +2,15 @@
 
 use std::path::Path;
 
+use crate::Error;
 use crate::checksum::sha256_file;
+use crate::device::STORAGE_ROOT as R;
+use crate::engine::{run_backup, run_restore};
+use crate::fake_phone::FakeDevice;
 use crate::format::verify::{VerifyReport, verify};
 use crate::format::{BackupDir, Password};
-use crate::test_support::{backup_of, source_phone};
+use crate::model::event::Event;
+use crate::test_support::{backup_of, job, restore_job, source_phone};
 
 fn flip_a_bit(path: &Path) {
     let mut bytes = std::fs::read(path).unwrap();
@@ -77,4 +82,66 @@ fn a_listed_report_that_is_not_there_means_interrupted_not_damaged() {
     let r = check(&backup, None);
     assert!(r.intact() && !r.has_report, "{r:?}");
     assert_eq!((r.complete, r.exit_code()), (Some(false), 2));
+}
+
+/// Whoever can write to the folder of an encrypted backup can put their own plain one there.
+/// The user who gives a password must hear of it before anything goes to the phone.
+#[test]
+fn a_plain_backup_is_refused_when_a_password_was_given() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&source_phone(), tmp.path(), None);
+    assert!(!BackupDir::open(&backup, None).unwrap().header().encrypted);
+    let target = FakeDevice::android(34).with_serial("NEW01");
+    let job = restore_job(&target, &backup, Some("pw"));
+    let restored = run_restore(job, &mut |_: &Event| {}).map(|_| ());
+    let opened = BackupDir::open(&backup, Some(Password::new("pw"))).map(|_| ());
+    for result in [restored, opened] {
+        let Err(Error::Usage(message)) = &result else {
+            panic!("{result:?}");
+        };
+        assert!(
+            message.contains("is not encrypted, but a password was given"),
+            "{message}"
+        );
+    }
+    assert!(target.log().is_empty(), "{:?}", target.log());
+}
+
+/// The names of folders say which apps someone uses. The manifest, which is encrypted, has them.
+#[test]
+fn an_encrypted_backup_does_not_show_the_names_of_folders() {
+    let dev = source_phone();
+    dev.put_file(&format!("{R}/Telegram/a.txt"), b"hello", 1_600_000_000);
+    let tmp = tempfile::tempdir().unwrap();
+    let mut j = job(&dev, tmp.path());
+    j.password = Some(Password::new("pw"));
+    j.work_factor = Some(10);
+    let backup = run_backup(j, &mut |_: &Event| {}).unwrap().0;
+    let dir = BackupDir::open(&backup, Some(Password::new("pw"))).unwrap();
+    let manifest = dir.manifest().unwrap();
+    let parts: Vec<(&str, &str)> = manifest
+        .parts
+        .iter()
+        .map(|p| (p.series.as_str(), p.path.as_str()))
+        .collect();
+    assert_eq!(
+        parts,
+        [
+            ("media/DCIM", "media/0001.0001.tar.zst.age"),
+            ("media/Download", "media/0002.0001.tar.zst.age"),
+            ("media/Telegram", "media/0003.0001.tar.zst.age"),
+        ]
+    );
+    let sums = std::fs::read_to_string(backup.join("checksums.sha256")).unwrap();
+    for name in ["DCIM", "Download", "Telegram"] {
+        assert!(!sums.contains(name), "{sums}");
+    }
+    let target = FakeDevice::android(34).with_serial("NEW01");
+    run_restore(
+        restore_job(&target, &backup, Some("pw")),
+        &mut |_: &Event| {},
+    )
+    .unwrap();
+    let restored = target.file(&format!("{R}/Telegram/a.txt"));
+    assert_eq!(restored, Some((b"hello".to_vec(), 1_600_000_000)));
 }

@@ -12,7 +12,8 @@ A backup is one folder, `phonehop_<date>-<time>Z_<model>`, for example `phonehop
 phonehop_20260102-030405Z_Pixel-7/
   header.json                               format, version, encrypted or not
   README.txt                                how to unpack by hand
-  media/<folder>.0001.tar.zst[.age]         photos and files, one series per top-level folder
+  media/<folder>.0001.tar.zst               photos and files, one series per top-level folder
+  media/<number>.0001.tar.zst.age           the same in an encrypted backup
   apps/<key>/apk.0001.tar.zst[.age]         the APK files of one app
   apps/<key>/data.0001.tar.zst.age          the data of one app
   wifi.0001.tar.zst.age                     Wi-Fi networks
@@ -51,7 +52,7 @@ A reader refuses a `format` it does not know and a `version` higher than its own
 
 A **part** is one file: a tar archive, compressed with zstd, then encrypted with age if the backup has a password. Each part can be opened on its own.
 
-A **series** is all the parts that belong together. Its name is the path without the number and the endings: the series `media/DCIM` has the parts `media/DCIM.0001.tar.zst`, `media/DCIM.0002.tar.zst`, and so on.
+A **series** is all the parts that belong together. Its name is usually the path without the number and the endings: the series `media/DCIM` has the parts `media/DCIM.0001.tar.zst`, `media/DCIM.0002.tar.zst`, and so on. A reader must take both from the manifest (`series` and `path` of each part) and never work out one from the other.
 
 | Series | Holds | Paths inside the tar |
 |---|---|---|
@@ -62,6 +63,7 @@ A **series** is all the parts that belong together. Its name is the path without
 | `deviceid` | Device IDs | `ssaid.json` |
 
 - **Key.** `<key>` is the package name in a plain backup, and a number (`0001`, `0002`, …) in an encrypted one. The manifest says which app each number is.
+- **Folder names.** In an encrypted backup, the files of `media/DCIM` are not called `DCIM`: they have a number (`media/0001.0001.tar.zst.age`), because the names of folders tell which apps someone uses. The series keeps its name in the manifest. Backups made by 0.2.0 and older have the folder's name in both.
 - **Photos or files.** `DCIM`, `Pictures` and `Movies` belong to the category `photos`, every other folder to `files`. `Android` is never read.
 - **Splitting.** A new part starts when the current one already holds 2 GiB of tar data, counted as 512 bytes per entry plus the content rounded up to 512. It also starts when the next file would take the part to nearly 4 GiB, because FAT32 drives hold no larger file. One file is never split, so a part with a very big video can still be larger. On a FAT32 drive that folder fails, and the report names the file.
 - **File names.** Part names must also work on Windows. Characters that Windows refuses (`< > : " \ | ? *` and control characters) become `_`, and so does a dot or space at the end. If two folders then share a name, the second one gets `~2`. The real name is in the manifest, in `series`.
@@ -176,13 +178,11 @@ A restore does not use this file. It checks each part against the `sha256` in th
 **What an encrypted backup still shows** to someone without the password:
 
 - the phone's model and the date, in the folder's name;
-- **the names of the top-level folders** of the phone's shared storage, such as `media/DCIM` or `media/WhatsApp`, because the parts are named after them;
+- how many top-level folders the phone's shared storage has, but not their names (up to 0.2.0, the parts were named after them, such as `media/WhatsApp`);
 - how many apps there are, but not which: their folders are numbers;
 - whether there is app data, Wi-Fi or device IDs;
 - the number, the sizes and the checksums of the parts;
 - the phonehop version, in `header.json`.
-
-A later version will hide the folder names too.
 
 ## Reading a backup safely
 

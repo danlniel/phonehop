@@ -27,8 +27,13 @@ Restore it with:   phonehop restore \"<this folder>\"
 Without phonehop: every part is a standard tar archive compressed with zstd,
 and encrypted with age (passphrase) when its name ends in .age:
 
-  age -d media/DCIM.0001.tar.zst.age | zstd -d | tar -x     (encrypted)
+  age -d media/0001.0001.tar.zst.age | zstd -d | tar -x     (encrypted)
   zstd -d < media/DCIM.0001.tar.zst | tar -x                 (not encrypted)
+
+In an encrypted backup, the files in media/ have numbers instead of the names
+of folders. The manifest says which folder each number is:
+
+  age -d manifest.json.age
 
 Apps: apps/<package name>/apk.0001.tar.zst holds an app's base.apk and split
 APKs (encrypted backups: apps/<number>/apk.0001.tar.zst.age, and the manifest
@@ -89,6 +94,9 @@ impl BackupDir {
         })
     }
 
+    /// A password for a backup that is not encrypted is an error. `header.json` is the only
+    /// thing that says "not encrypted", and anyone who can write to the folder can change it:
+    /// the user expects a backup only they could have made.
     pub fn open(root: &Path, password: Option<Password>) -> Result<Self> {
         let f = File::open(root.join("header.json")).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => Error::Usage(format!(
@@ -99,6 +107,12 @@ impl BackupDir {
         })?;
         let header: Header = serde_json::from_reader(BufReader::new(f))?;
         header.validate()?;
+        if !header.encrypted && password.is_some() {
+            return Err(Error::Usage(format!(
+                "{}: this backup is not encrypted, but a password was given. If you made it with a password, this is not your backup: do not restore it. If you did not, leave the password out.",
+                root.display()
+            )));
+        }
         Ok(BackupDir {
             root: root.to_path_buf(),
             header,
@@ -321,6 +335,8 @@ mod tests {
         for want in [
             "apps/<package name>/apk.0001.tar.zst",
             "apps/<number>/apk.0001.tar.zst.age",
+            "age -d media/0001.0001.tar.zst.age",
+            "The manifest says which folder each number is",
             "adb install-multiple *.apk",
             "only in encrypted backups",
         ] {
