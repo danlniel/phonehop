@@ -7,6 +7,7 @@ use std::path::Path;
 use crate::counting_reader::Counting;
 use crate::device::cmd::Cmd;
 use crate::device::parse::{parse_df_available_kb, parse_du_k, parse_ls};
+use crate::device::root_shell::{root_cmd, run_ok};
 use crate::device::{CmdOutput, Device, STORAGE_ROOT, SinkStream};
 use crate::format::part::{
     EntryKind, EntryMeta, PartSeriesWriter, append_entry, open_part, verify_checksum,
@@ -68,14 +69,6 @@ impl Location {
             Location::Ce | Location::De => None,
         }
     }
-}
-
-fn root_cmd(program: &str, args: &[&str]) -> Cmd {
-    Cmd::new(program).args(args.iter().copied()).root()
-}
-
-fn run_ok(dev: &dyn Device, cmd: &Cmd) -> Result<String> {
-    Ok(dev.run(cmd)?.check(cmd)?.text())
 }
 
 fn need_root(dev: &dyn Device) -> Result<()> {

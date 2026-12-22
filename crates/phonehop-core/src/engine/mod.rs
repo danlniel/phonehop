@@ -611,7 +611,7 @@ pub struct RestoreJob<'a> {
     /// How long the framework may take to come back after a device ID restore.
     pub framework_timeout: Duration,
     /// How long the phone settles before a device ID restore stops its framework, so the
-    /// installs and grants just made are on disk (`device_id::SETTLE_BEFORE_STOP`).
+    /// installs and grants just made are on disk (`framework::SETTLE_BEFORE_STOP`).
     pub framework_settle: Duration,
     /// How long the phone may take to finish an install before the user is told to look at
     /// it (`apps::INSTALL_NOTICE_AFTER`).
@@ -633,8 +633,8 @@ impl<'a> RestoreJob<'a> {
             pause_play_protect: false,
             confirm_app_data: false,
             confirm_device_id: false,
-            framework_timeout: crate::category::device_id::FRAMEWORK_TIMEOUT,
-            framework_settle: crate::category::device_id::SETTLE_BEFORE_STOP,
+            framework_timeout: crate::device::framework::FRAMEWORK_TIMEOUT,
+            framework_settle: crate::device::framework::SETTLE_BEFORE_STOP,
             install_notice_after: crate::category::apps::INSTALL_NOTICE_AFTER,
         }
     }

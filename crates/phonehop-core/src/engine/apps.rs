@@ -8,7 +8,7 @@ use super::{
 };
 use crate::category::apps::InstallDecision;
 use crate::category::{app_data, apps, permissions};
-use crate::device::Device;
+use crate::device::{Device, packages};
 use crate::format::{AppRecord, BackupDir, PartInfo, app_key};
 use crate::journal::{self, Change};
 use crate::model::capability::{Reason, app_restore_state};
@@ -18,7 +18,7 @@ use crate::{Error, Result};
 /// What a backup does for apps, decided before anything is written.
 #[derive(Debug, Default)]
 pub(crate) struct AppBackupPlan {
-    pub apps: Vec<apps::PhoneApp>,
+    pub apps: Vec<packages::PhoneApp>,
     pub data_bytes: BTreeMap<String, u64>,
     pub with_apks: bool,
     pub with_permissions: bool,
@@ -28,7 +28,7 @@ pub(crate) struct AppBackupPlan {
 impl AppBackupPlan {
     pub fn bytes(&self) -> u64 {
         let apks: u64 = if self.with_apks {
-            self.apps.iter().map(apps::PhoneApp::apk_bytes).sum()
+            self.apps.iter().map(packages::PhoneApp::apk_bytes).sum()
         } else {
             0
         };
@@ -76,7 +76,7 @@ pub(crate) fn plan_backup(
     if !need_list {
         return Ok(AppBackupPlan::default());
     }
-    let mut list = apps::list_apps(dev)?;
+    let mut list = packages::list_apps(dev)?;
     if let Some(only) = only_apps {
         if let Some(p) = only
             .iter()
@@ -125,7 +125,7 @@ pub(crate) fn backup_apps(
             }
             continue;
         }
-        let details = match apps::package_details(dev, &pkg) {
+        let details = match packages::package_details(dev, &pkg) {
             Ok(d) => d,
             Err(e) => {
                 for (item, c) in &items {
@@ -247,7 +247,7 @@ pub(crate) fn restore_apps(
     }
     let dev = ctx.dev;
     let sdk = dev.info().sdk;
-    let mut installed = match apps::installed_versions(dev) {
+    let mut installed = match packages::installed_versions(dev) {
         Ok(v) => v,
         Err(e) => {
             for n in item_names(plan) {
@@ -380,7 +380,7 @@ pub(crate) fn restore_apps(
             }
             // Only what the installed version asks for can be granted (API 37: `pm grant` of
             // anything else exits 0 and grants nothing).
-            let requested = match apps::package_details(dev, &rec.package) {
+            let requested = match packages::package_details(dev, &rec.package) {
                 Ok(d) => d.requested,
                 Err(e) => {
                     ctx.fail(&item, CategoryId::Permissions, &e);

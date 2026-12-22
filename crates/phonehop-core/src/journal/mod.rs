@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::category::device_id;
-use crate::device::Device;
 use crate::device::cmd::Cmd;
+use crate::device::settings::put_setting;
+use crate::device::{Device, framework};
 use crate::time::{now_secs, utc_iso};
 use crate::{Error, Result};
 
@@ -291,28 +291,6 @@ pub fn read_log(path: &Path) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// `settings get`: None when unset (Android prints `null`).
-pub fn get_setting(dev: &dyn Device, namespace: &str, key: &str) -> Result<Option<String>> {
-    let cmd = Cmd::new("settings").args(["get", namespace, key]);
-    let v = dev.run(&cmd)?.check(&cmd)?.text().trim().to_string();
-    Ok((v != "null" && !v.is_empty()).then_some(v))
-}
-
-/// `settings put`, or `settings delete` for None.
-pub fn put_setting(
-    dev: &dyn Device,
-    namespace: &str,
-    key: &str,
-    value: Option<&str>,
-) -> Result<()> {
-    let cmd = match value {
-        Some(v) => Cmd::new("settings").args(["put", namespace, key, v]),
-        None => Cmd::new("settings").args(["delete", namespace, key]),
-    };
-    dev.run(&cmd)?.check(&cmd)?;
-    Ok(())
-}
-
 /// Undoes one change. Ok(Some(what was done)); Ok(None) for the kinds a later restore
 /// finishes instead (`restore_files`, `app_data_restore`).
 pub fn undo(dev: &dyn Device, change: &Change) -> Result<Option<String>> {
@@ -421,7 +399,7 @@ pub fn recover(dev: &dyn Device, journal: &Journal) -> Result<Vec<String>> {
         recover_entry(dev, journal, e, &mut notices)?;
     }
     if !stopped.is_empty() {
-        match device_id::wait_for_framework(dev, device_id::FRAMEWORK_TIMEOUT) {
+        match framework::wait_for_framework(dev, framework::FRAMEWORK_TIMEOUT) {
             Ok(()) => {}
             Err(Error::DeviceGone(s)) => return Err(Error::DeviceGone(s)),
             Err(err) => notices.push(err.to_string()),
@@ -560,7 +538,7 @@ mod tests {
         );
     }
 
-    /// Settings come back a moment after the framework (see `device_id::wait_for_framework`):
+    /// Settings come back a moment after the framework (see `framework::wait_for_framework`):
     /// the setting is put back only once they answer, not lost with a "could not undo".
     #[test]
     fn recover_waits_for_settings_after_starting_the_framework() {
@@ -844,19 +822,6 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("phones"), "{err}");
-    }
-
-    #[test]
-    fn settings_helpers() {
-        let dev = FakeDevice::android(34);
-        assert_eq!(get_setting(&dev, "global", KEY).unwrap(), None);
-        put_setting(&dev, "global", KEY, Some("1")).unwrap();
-        assert_eq!(
-            get_setting(&dev, "global", KEY).unwrap().as_deref(),
-            Some("1")
-        );
-        put_setting(&dev, "global", KEY, None).unwrap();
-        assert_eq!(get_setting(&dev, "global", KEY).unwrap(), None);
     }
 
     #[test]

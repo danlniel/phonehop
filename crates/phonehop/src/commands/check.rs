@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use phonehop_core::Result;
-use phonehop_core::category::{app_data, apps, shared_storage};
+use phonehop_core::category::{app_data, shared_storage};
+use phonehop_core::device::packages;
 use phonehop_core::journal::{self, Journal};
 use phonehop_core::model::capability::{Availability, CategoryState, Reason, backup_states};
 use phonehop_core::model::category::CategoryId;
@@ -42,7 +43,7 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
         || ready(CategoryId::Permissions)
         || ready(CategoryId::AppData)
     {
-        apps::list_apps(dev)?
+        packages::list_apps(dev)?
     } else {
         Vec::new()
     };
@@ -52,7 +53,7 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
     } else {
         BTreeMap::new()
     };
-    let apk_total: u64 = app_list.iter().map(apps::PhoneApp::apk_bytes).sum();
+    let apk_total: u64 = app_list.iter().map(packages::PhoneApp::apk_bytes).sum();
     let bytes = |c: CategoryId| -> Option<u64> {
         match c {
             CategoryId::Photos | CategoryId::Files => Some(

@@ -8,8 +8,12 @@ use crate::{Error, Result};
 pub mod adb;
 pub mod adb_program;
 pub mod cmd;
+pub mod framework;
+pub mod packages;
 pub mod parse;
 pub mod quote;
+pub mod root_shell;
+pub mod settings;
 
 pub const STORAGE_ROOT: &str = "/storage/emulated/0";
 

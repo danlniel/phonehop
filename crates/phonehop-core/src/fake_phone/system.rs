@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use super::FakeDevice;
-use crate::category::device_id::WRITE_FILE_SCRIPT;
 use crate::device::cmd::Cmd;
+use crate::device::root_shell::WRITE_FILE_SCRIPT;
 use crate::device::{CmdOutput, SinkStream};
 
 /// A saved Wi-Fi network: (ssid, add-network type, passphrase, hidden).

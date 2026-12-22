@@ -7,8 +7,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::device::Device;
 use crate::device::cmd::Cmd;
+use crate::device::{Device, root_shell};
 use crate::format::crypto::Hidden;
 use crate::format::part::{PartSeriesWriter, append_json_entry, read_json_entry};
 use crate::format::{PartInfo, Password};
@@ -151,7 +151,7 @@ pub fn parse_store(text: &str) -> Result<WifiBackup> {
 
 /// Root: reads the store and writes `wifi.json` into the series.
 pub fn backup(dev: &dyn Device, writer: &mut PartSeriesWriter) -> Result<WifiBackup> {
-    let (text, _) = xml::read_phone_xml(dev, store_path(dev.info().sdk))?;
+    let (text, _) = root_shell::read_phone_xml(dev, store_path(dev.info().sdk))?;
     let b = parse_store(&text)?;
     append_json_entry(writer, ENTRY, &b)?;
     Ok(b)

@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use super::FakeDevice;
 use crate::Result;
-use crate::category::apps::APK_PATHS_SCRIPT;
 use crate::category::permissions::GRANT_SCRIPT;
 use crate::device::cmd::Cmd;
+use crate::device::packages::APK_PATHS_SCRIPT;
 use crate::device::{CmdOutput, SinkStream};
 
 /// What the fake package manager reads from a fake `base.apk` (it is JSON).

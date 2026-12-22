@@ -4,9 +4,9 @@
 use std::collections::BTreeSet;
 
 use crate::Result;
-use crate::category::apps::PackageDetails;
 use crate::device::Device;
 use crate::device::cmd::Cmd;
+use crate::device::packages::PackageDetails;
 
 /// One adb call per app. Arguments: the package, then the permissions. Prints
 /// `@ok <perm>` or `@fail <perm> <first useful line of pm's answer>`: on an error `pm`
@@ -101,7 +101,7 @@ pub fn grant_all(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::category::apps::package_details;
+    use crate::device::packages::package_details;
     use crate::fake_phone::{FakeApp, FakeDevice};
 
     const CAMERA: &str = "android.permission.CAMERA";
