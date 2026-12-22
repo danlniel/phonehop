@@ -16,4 +16,6 @@ Run on at least one non-rooted and one rooted phone, on macOS and Windows.
 - [ ] Play Protect (spec S8): restore with the pause and without it on a Play-certified phone; note whether a prompt appears either way; Settings > Security > Play Protect > "Scan apps with Play Protect"/"Verify apps over USB" is back as it was afterwards
 - [ ] Pull the cable during a restore of apps, plug it back in, run the restore again: no half-installed app, and the next run reports nothing left open
 - [ ] Rooted phone (Magisk/KernelSU, spec S6): back up and restore one app's data (a chat app): the app opens logged in, or says why not (keystore-bound logins cannot move)
+- [ ] Rooted phone, app data restore onto a nearly full phone: the app's data is left as it is, with the space message. Then, with enough space, once with the cable pulled mid-way: the next run names the half-replaced app, and running the restore again finishes it
+- [ ] Rooted phone, advanced restore with device IDs: pull the cable while the screen restarts, plug it back within 2 minutes: the screen comes back (phonehop starts the framework), or phonehop says what to do (`phonehop check` or restart the phone); `phonehop check` afterwards reports nothing left open
 - [ ] Rooted phone: Wi-Fi networks back up; on a second Android 11+ phone (rooted or not) they appear in saved networks
