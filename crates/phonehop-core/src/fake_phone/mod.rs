@@ -10,10 +10,10 @@ use crate::device::{CmdOutput, Device, STORAGE_ROOT, SinkStream, SourceStream};
 use crate::model::phone::{DeviceInfo, RootMode};
 use crate::{Error, Result};
 
-mod apps;
+mod packages;
 mod system;
 
-pub use apps::{FakeApp, apk_dir};
+pub use packages::{FakeApp, apk_dir};
 pub use system::FakeWifi;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +41,7 @@ struct State {
     /// Exit code of every `tar -c` that finds its folder.
     tar_exit: i32,
     sys: system::SysState,
-    pkg: apps::PkgState,
+    pkg: packages::PkgState,
 }
 
 #[derive(Debug, Clone)]
@@ -533,7 +533,7 @@ impl Device for FakeDevice {
             }
             ["mkdir", "-p", dir] => {
                 self.put_dir(dir, 0);
-                apps::after_mkdir(self, dir);
+                packages::after_mkdir(self, dir);
                 Self::out(0, "", "")
             }
             // Spike 2026-12-21: API 28 throws for scan_volume but still exits 0; 29/30 untested.
@@ -546,7 +546,7 @@ impl Device for FakeDevice {
             ["content", "call", ..] | ["am", "broadcast", ..] | ["sh", "-c", _] => {
                 Self::out(0, "", "")
             }
-            _ => match system::run(self, cmd, &a).or_else(|| apps::run(self, cmd, &a)) {
+            _ => match system::run(self, cmd, &a).or_else(|| packages::run(self, cmd, &a)) {
                 Some(o) => o,
                 None => Self::out(127, "", "fake: unknown command"),
             },
@@ -594,7 +594,8 @@ impl Device for FakeDevice {
             });
         }
         let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
-        if let Some(sink) = system::write_stream(self, &a).or_else(|| apps::write_stream(self, &a))
+        if let Some(sink) =
+            system::write_stream(self, &a).or_else(|| packages::write_stream(self, &a))
         {
             return Ok(sink);
         }
