@@ -73,9 +73,9 @@ It compares whole commands, word by word. A command it does not know fails with 
 | `tree.rs` | Nothing. It finds files the way Android does: links, and names in shared storage whatever their case |
 | `faults.rs` | Nothing. It holds what can go wrong |
 
-It is as strict as a real phone of its Android version, so `FakeDevice::android(29)` and `android(34)` can give different results for the same backup:
+It is meant to be as strict as a real phone of its Android version, so `FakeDevice::android(29)` and `android(34)` can give different results for the same backup:
 
-- `tar` clashes, miscounts and gives up like the one of that version: a file where the phone has a folder, a path below a file, a file of 2 GiB on Android 9 and 10, an archive that ends early.
+- `tar` clashes, miscounts and gives up like the one of that version: a file where the phone has a folder, a path below a file, a file of 2 GiB on Android 9 and 10, an archive that ends early or has no entries. Where `tar` on Android 9 and 10 would wait for ever, the fake phone panics and says so.
 - Shared storage has one file per name, whatever its case.
 - `cmd wifi` answers in other words on Android 11.
 - From Android 13 on, `pm list packages` without `--user` is for every user.
@@ -160,12 +160,12 @@ PHONEHOP_TEST_SERIAL=emulator-5554 cargo test -p phonehop-core --lib real_device
 
 | Workflow | When | What |
 |---|---|---|
-| `ci.yml` | Every push and pull request | The three checks and a release build on Linux, Windows and macOS, the tests with Rust 1.85, and `tests/by-hand.sh` |
+| `ci.yml` | Every pull request, and every push to `main` | The three checks and a release build on Linux, Windows and macOS, the tests with Rust 1.85, and `tests/by-hand.sh` |
 | `advisories.yml` | Every Monday, and a pull request that changes `Cargo.lock` | Known security problems in the crates phonehop uses |
 | `emulator.yml` | Every pull request | Both emulator scripts on Android 9, 12, 14, 16 and 17 |
 | `release.yml` | A version tag, or a pull request that changes the build | Builds every download; a tag also adds them to its release |
 
-If a macOS job finds no runner, run it again.
+A push to a branch without a pull request runs nothing. Open a draft pull request to see the checks early. If a macOS job finds no runner, run it again.
 
 When `advisories.yml` finds something, look whether phonehop uses the affected part. If it does, update the crate. If it does not, add the entry to `.cargo/audit.toml` with the reason.
 

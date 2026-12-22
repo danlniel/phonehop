@@ -1,8 +1,8 @@
 name: ci
 on:
   push:
-    # Not for tags: the release workflow calls this one.
-    branches: ['**']
+    # Not for other branches: their pull request runs it. Not for tags: the release does.
+    branches: [main]
   pull_request:
   workflow_call:
 permissions:
