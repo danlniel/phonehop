@@ -61,6 +61,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// The code of a file without comments and without its tests module.
 fn shipped_code(text: &str) -> String {
+    let text = text.replace("\r\n", "\n");
     let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
     code.lines()
         .filter(|l| !l.trim_start().starts_with("//"))
@@ -193,10 +194,13 @@ fn the_engine_builds_no_phone_command() {
 /// The rule test is worth something only if it sees every way of naming a module.
 #[test]
 fn every_form_of_a_path_is_seen() {
-    let code = shipped_code(
-        "use crate::device::cmd::Cmd;\nuse crate::{Error, format::{BackupDir, x::Y}, journal};\n\
-         // crate::comment::x\nlet a = crate::engine::run();\n#[cfg(test)]\nmod tests { use crate::fake_phone::X; }",
-    );
-    let seen: Vec<String> = names_after("crate::", &code).into_iter().collect();
-    assert_eq!(seen, ["Error", "device", "engine", "format", "journal"]);
+    let file = "use crate::device::cmd::Cmd;\nuse crate::{Error, format::{BackupDir, x::Y}, journal};\n\
+         // crate::comment::x\nlet a = crate::engine::run();\n#[cfg(test)]\nmod tests { use crate::fake_phone::X; }";
+    // Git may check the files out with Windows line endings.
+    for text in [file.to_string(), file.replace('\n', "\r\n")] {
+        let seen: Vec<String> = names_after("crate::", &shipped_code(&text))
+            .into_iter()
+            .collect();
+        assert_eq!(seen, ["Error", "device", "engine", "format", "journal"]);
+    }
 }
