@@ -159,6 +159,11 @@ forget_wifi() {
 sh_phone "pm uninstall $PKG" >/dev/null || true
 install_test_app
 sh_phone "pm grant $PKG android.permission.CAMERA"
+# phonehop can also work when Android does not say whether it is unlocked, but only after a long
+# wait. So a new Android that says it in other words must not go unnoticed.
+"$PH" check -d "$S" > "$OUT/check.txt" 2>&1 || { cat "$OUT/check.txt"; fail "phonehop check"; }
+! grep -q "lock state" "$OUT/check.txt" || { cat "$OUT/check.txt"; fail "phonehop cannot read the lock state of this Android"; }
+
 "$PH" backup -d "$S" --only apps,permissions --apps "$PKG" --no-encrypt --to "$OUT/plain"
 B="$(latest "$OUT/plain")"
 "$PH" verify "$B"
