@@ -469,6 +469,99 @@ fn the_next_run_replaces_the_broken_file_and_no_other() {
     }
 }
 
+/// A later restore that does not get to this folder must not forget the file: it would then
+/// pass for the user's own.
+#[test]
+fn a_file_cut_short_is_remembered_until_its_folder_is_restored() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = camera_phone(&[("a.mp4", 3_000)]);
+    let pdf = format!("{R}/Download/d.pdf");
+    src.put_file(&pdf, &[5; 20_000], 1);
+    let backup = backup_of(&src, tmp.path(), None);
+    let part = std::fs::read_dir(backup.join("media"))
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .find(|p| p.to_string_lossy().contains("Download"))
+        .unwrap();
+    for damaged in [false, true] {
+        let target = FakeDevice::android(34).with_serial(&format!("S{damaged}"));
+        let mut only_files = restore_job(&target, &backup, None);
+        only_files.only = Some(vec![CategoryId::Files]);
+        target.cut_next_restore_after(2 * 512 + 8_000);
+        target.stay_gone();
+        let report = run_restore(only_files, &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 1, "{report:?}");
+        assert!(target.file(&pdf).unwrap().0.len() < 20_000);
+        target.come_back();
+
+        // Now only the photos: they were asked for, or the part with the PDF is damaged.
+        let whole = std::fs::read(&part).unwrap();
+        let mut second = restore_job(&target, &backup, None);
+        if damaged {
+            std::fs::write(&part, b"damaged").unwrap();
+        } else {
+            second.only = Some(vec![CategoryId::Photos]);
+        }
+        let report = run_restore(second, &mut |_: &Event| {}).unwrap();
+        std::fs::write(&part, whole).unwrap();
+        assert_eq!(
+            report.exit_code(),
+            if damaged { 2 } else { 0 },
+            "{report:?}"
+        );
+        assert!(target.exists(&format!("{R}/DCIM/Camera/a.mp4")));
+        assert_eq!(left_to_finish(&target, &backup), 1);
+
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        assert!(target.file(&pdf) == Some((vec![5; 20_000], 1)), "{damaged}");
+        assert_eq!(left_to_finish(&target, &backup), 0);
+    }
+}
+
+#[test]
+fn a_larger_file_is_not_one_that_an_earlier_restore_cut_short() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = camera_phone(&[("a.mp4", 20_000)]);
+    let backup = backup_of(&src, tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.cut_next_restore_after(2 * 512 + 8_000);
+    target.stay_gone();
+    run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(left_to_finish(&target, &backup), 1);
+    target.come_back();
+    let a = format!("{R}/DCIM/Camera/a.mp4");
+    target.put_file(&a, &[9; 20_001], 1_800_000_000);
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert!(target.file(&a) == Some((vec![9; 20_001], 1_800_000_000)));
+}
+
+/// The phone is lost, and an app makes a file with the name of one that did not arrive.
+#[test]
+fn nobody_is_told_to_delete_a_file_of_their_own() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = camera_phone(&[("a.mp4", 3_000), ("b.mp4", 3_000), ("c.mp4", 3_000)]);
+    let backup = backup_of(&src, tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.lose_next_restore_after(3 * 512 + 1_000);
+    let b = format!("{R}/DCIM/Camera/b.mp4");
+    let report = run_restore(restore_job(&target, &backup, None), &mut |e: &Event| {
+        if matches!(e, Event::Waiting { .. }) {
+            target.put_file(&b, &[9; 9_000], 1_800_000_000);
+        }
+    })
+    .unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    let w = &report.items[0].warnings;
+    assert!(
+        w.len() == 1 && w[0].contains("kept the phone's own"),
+        "{w:#?}"
+    );
+    assert!(target.file(&b) == Some((vec![9; 9_000], 1_800_000_000)));
+    assert_eq!(left_to_finish(&target, &backup), 0);
+}
+
 /// An app may change a file as soon as it is there. That is no reason to replace it.
 #[test]
 fn a_file_that_grew_on_the_phone_is_not_called_broken() {

@@ -1,7 +1,7 @@
 //! Copies an app's data folders into the backup.
 
 use crate::Result;
-use crate::category::app_data::{DataFolder, DataStats, NEVER_TOUCHED, force_stop, need_root};
+use crate::category::app_data::{DataFolder, DataStats, force_stop, need_root};
 use crate::category::phone_tar;
 use crate::device::Device;
 use crate::device::cmd::Cmd;
@@ -30,7 +30,7 @@ pub fn backup(
         }
         let names: Vec<String> = parse_ls(&ls.text())
             .into_iter()
-            .filter(|n| !NEVER_TOUCHED.contains(&n.as_str()))
+            .filter(|n| !loc.never_touches(n))
             .map(|n| format!("./{n}"))
             .collect();
         if names.is_empty() {

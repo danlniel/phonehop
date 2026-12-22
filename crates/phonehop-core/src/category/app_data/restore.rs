@@ -2,16 +2,14 @@
 
 use std::collections::HashMap;
 
-use crate::category::app_data::{
-    DataFolder, DataStats, NEVER_TOUCHED, find_replaceable, force_stop, need_root,
-};
+use crate::category::app_data::{DataFolder, DataStats, find_replaceable, force_stop, need_root};
 use crate::category::phone_tar::{self, Sender, Target, check_sizes, name_broken};
 use crate::counting_reader::CountingReader;
 use crate::device::Device;
 use crate::device::cmd::Cmd;
 use crate::device::parse::{parse_du_k, parse_stat_listing};
 use crate::device::root_shell::{root_cmd, run_ok};
-use crate::device::storage::{RESTORE_RESERVE_BYTES, free_space_if_told, storage_key};
+use crate::device::storage::{RESTORE_RESERVE_BYTES, free_space_if_told};
 use crate::format::part_reader::SeriesReader;
 use crate::format::safe_path::safe_rel_path;
 use crate::format::tar_entry::{EntryKind, EntryMeta};
@@ -65,7 +63,7 @@ fn start_location<'a>(
     };
     run_ok(
         dev,
-        &find_replaceable(&folder)
+        &find_replaceable(loc, &folder)
             .args(["-exec", "rm", "-rf", "{}", "+"])
             .root(),
     )?;
@@ -111,18 +109,18 @@ fn check_files(dev: &dyn Device, folder: &str, files: &[(String, u64)]) -> Resul
 
 fn finish_location(dev: &dyn Device, t: OpenFolder) -> Result<()> {
     let OpenFolder {
+        loc,
         folder,
         owner,
         sender,
         files,
-        ..
     } = t;
     sender.finish()?;
     check_files(dev, &folder, &files)?;
     run_ok(dev, &root_cmd("chown", &[&owner, &folder]))?;
     run_ok(
         dev,
-        &find_replaceable(&folder)
+        &find_replaceable(loc, &folder)
             .args(["-exec", "chown", "-R", owner.as_str(), "{}", "+"])
             .root(),
     )?;
@@ -172,19 +170,12 @@ fn send_entries<'a>(
                 .ok_or_else(|| Error::UnsafePath(full.clone()))?;
             let loc =
                 DataFolder::from_prefix(prefix).ok_or_else(|| Error::UnsafePath(full.clone()))?;
-            // Kept on the phone, and `lib` is a link out of the app's folder. No backup of
-            // ours holds them.
-            let first = rel.split('/').next().unwrap_or(rel);
             let in_shared_storage = matches!(loc, DataFolder::Ext | DataFolder::Obb);
-            let first = if in_shared_storage {
-                storage_key(first, dev.info().sdk)
-            } else {
-                first.to_string()
-            };
-            if NEVER_TOUCHED.contains(&first.as_str()) {
+            // Kept on the phone, and `lib` is a link out of the app's folder.
+            if loc.never_touches(rel.split('/').next().unwrap_or(rel)) {
                 stats
                     .warnings
-                    .push(format!("skipped {full}: not part of a backup"));
+                    .push(format!("skipped {full}: caches and `lib` are not restored"));
                 continue;
             }
             if open.as_ref().map(|t| t.loc) != Some(loc) {
@@ -278,7 +269,7 @@ fn check_space(dev: &dyn Device, pkg: &str, series: SeriesReader) -> Result<()> 
     let (needed, locations) = wanted_space(series)?;
     let mut freed = 0u64;
     for loc in locations {
-        let du = find_replaceable(&loc.folder(pkg, dev.info().sdk))
+        let du = find_replaceable(loc, &loc.folder(pkg, dev.info().sdk))
             .args(["-exec", "du", "-s", "-k", "{}", "+"])
             .root();
         for (_, kb) in parse_du_k(&dev.run(&du)?.text()) {
@@ -708,6 +699,40 @@ mod tests {
                 assert!(!target.exists(&format!("{ext}/stolen")), "{sdk} {pad}");
                 assert!(target.exists(&format!("{ext}/cache/t.tmp")), "{sdk} {pad}");
             }
+        }
+    }
+
+    /// `Cache` is `cache` in shared storage: no backup holds it, and no restore touches it.
+    /// `Lib` has nothing to do with the link `lib` next to the app's data.
+    #[test]
+    fn only_caches_stay_out_of_an_apps_shared_storage() {
+        for sdk in [28, 30, 34] {
+            let phone = rooted(sdk);
+            phone.install_app(FakeApp::new(P, 7));
+            let ext = DataFolder::Ext.folder(P, sdk);
+            for name in ["Cache/a", "CODE_CACHE/a", "Lib/a", "files/a"] {
+                phone.put_file(&format!("{ext}/{name}"), b"old", 1);
+            }
+            let ce = DataFolder::Ce.folder(P, sdk);
+            phone.put_file(&format!("{ce}/Cache/a"), b"old", 1);
+            let tmp = tempfile::tempdir().unwrap();
+            let (_, parts) = backup_of(&phone, tmp.path());
+            let in_backup = names(tmp.path(), &parts);
+            assert!(
+                !in_backup.iter().any(|n| n.starts_with("ext/C")),
+                "{in_backup:?}"
+            );
+            for name in ["Cache/a", "Lib/a", "files/a"] {
+                phone.put_file(&format!("{ext}/{name}"), b"new", 2);
+            }
+            let journal = Journal::new(tmp.path().join(".state"));
+            let stats = restored(&phone, &journal, tmp.path(), &parts).unwrap();
+            assert!(stats.warnings.is_empty(), "{stats:?}");
+            let now = |path: String| phone.file(&path).map(|(data, _)| data);
+            assert_eq!(now(format!("{ext}/Cache/a")).unwrap(), b"new", "{sdk}");
+            assert_eq!(now(format!("{ext}/Lib/a")).unwrap(), b"old", "{sdk}");
+            assert_eq!(now(format!("{ext}/files/a")).unwrap(), b"old", "{sdk}");
+            assert_eq!(now(format!("{ce}/Cache/a")).unwrap(), b"old", "{sdk}");
         }
     }
 

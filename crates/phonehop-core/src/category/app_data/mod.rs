@@ -15,7 +15,7 @@ pub use backup::backup;
 pub use restore::restore;
 
 /// Never backed up, never replaced: caches, and the link to the app's native code.
-pub const NEVER_TOUCHED: [&str; 3] = ["cache", "code_cache", "lib"];
+const NEVER_TOUCHED: [&str; 3] = ["cache", "code_cache", "lib"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataFolder {
@@ -59,6 +59,23 @@ impl DataFolder {
         }
     }
 
+    /// Does this name directly in the folder stay out of backups, and on the phone in a
+    /// restore? In shared storage `Cache` is the same folder as `cache`. `Lib` there is not
+    /// the link to the app's code but a folder of its own.
+    fn never_touches(self, name: &str) -> bool {
+        NEVER_TOUCHED.iter().any(|never| {
+            if self.ignores_case_of(never) {
+                name.eq_ignore_ascii_case(never)
+            } else {
+                name == *never
+            }
+        })
+    }
+
+    fn ignores_case_of(self, never_touched: &str) -> bool {
+        matches!(self, DataFolder::Ext | DataFolder::Obb) && never_touched != "lib"
+    }
+
     /// The app's own folders, by every name an absolute link to them may use. None for ext
     /// and obb: shared storage holds no links.
     fn targets_of_links(self, pkg: &str) -> Vec<String> {
@@ -90,24 +107,19 @@ fn need_root(dev: &dyn Device) -> Result<()> {
     }
 }
 
-/// `find <folder> -mindepth 1 -maxdepth 1 ! -name cache ! -name code_cache ! -name lib`
-fn find_replaceable(folder: &str) -> Cmd {
-    Cmd::new("find").args([
-        folder,
-        "-mindepth",
-        "1",
-        "-maxdepth",
-        "1",
-        "!",
-        "-name",
-        "cache",
-        "!",
-        "-name",
-        "code_cache",
-        "!",
-        "-name",
-        "lib",
-    ])
+/// `find <folder> -mindepth 1 -maxdepth 1 ! -name cache ! -name code_cache ! -name lib`, with
+/// `-iname` where the case does not count: everything in the folder that is replaced.
+fn find_replaceable(loc: DataFolder, folder: &str) -> Cmd {
+    let mut cmd = Cmd::new("find").args([folder, "-mindepth", "1", "-maxdepth", "1"]);
+    for never in NEVER_TOUCHED {
+        let test = if loc.ignores_case_of(never) {
+            "-iname"
+        } else {
+            "-name"
+        };
+        cmd = cmd.args(["!", test, never]);
+    }
+    cmd
 }
 
 /// Bytes of app data per package (root `du`, 50 packages per call); missing folders are 0.

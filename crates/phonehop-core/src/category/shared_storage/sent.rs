@@ -48,6 +48,10 @@ impl SentFiles {
         let Some(on_phone) = self.listing(dev)? else {
             return Ok(());
         };
+        // No write of ours leaves more than was sent: a larger file is somebody else's, and
+        // ours did not arrive.
+        self.files
+            .retain(|key, f| on_phone.get(key).is_none_or(|there| there.0 <= f.size));
         self.on_phone = on_phone;
         self.writing = None;
         self.cut_short = self
@@ -68,12 +72,12 @@ impl SentFiles {
         self.files.contains_key(key) && self.on_phone.get(key) == Some(&(size, mtime))
     }
 
-    /// A file that appeared since the job began and is not this job's: not sent, or larger
-    /// than what was sent, which may not have arrived at all.
+    /// A file that appeared since the job began and is not this job's.
     pub(super) fn new_on_phone(&self, key: &str) -> Option<(u64, u64)> {
-        let there = self.on_phone.get(key).copied()?;
-        let ours = self.files.get(key).is_some_and(|f| there.0 <= f.size);
-        (!ours).then_some(there)
+        if self.files.contains_key(key) {
+            return None;
+        }
+        self.on_phone.get(key).copied()
     }
 
     /// This file is sent next; the one before it was sent whole.

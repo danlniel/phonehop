@@ -101,6 +101,7 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 | `fail_next("du ", 1, "…")` | The next command that starts like this fails |
 | `lose_next_install_commit()` | The cable is out while an app installs |
 | `tar_cannot_open("/storage/…/a.jpg")` | `tar -c` may not read this file, and answers as its Android version does |
+| `long_names_arrive_in_pieces()` | From now on `tar -x` on Android 9 and 10 gets a name of more than 100 bytes without its last byte at first, and does not wait for the rest |
 | `empty_after_restore("/storage/…/a.jpg")` | The next restore of this file leaves it empty, with the right date, and nobody says so |
 | `empty_at_gallery_refresh("/storage/…/a.jpg")` | The same, but only when the gallery is refreshed |
 | `grow_after_restore("/storage/…/a.jpg")` | An app adds to this file right after the next restore wrote it |

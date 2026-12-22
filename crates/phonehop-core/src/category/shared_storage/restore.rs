@@ -157,7 +157,9 @@ fn send_parts(
                         stats.identical += 1;
                         continue;
                     }
-                    if rules.conflict == Conflict::KeepPhone && !rules.cut_short.contains(&key) {
+                    // An earlier restore left at most what the backup has.
+                    let ours = rules.cut_short.contains(&key) && have_size <= size;
+                    if rules.conflict == Conflict::KeepPhone && !ours {
                         stats.conflicts += 1;
                         // A file an interrupted restore cut short looks like this, too.
                         stats.warnings.push(format!(

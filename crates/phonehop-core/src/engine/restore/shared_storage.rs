@@ -59,7 +59,7 @@ impl Folders {
         let names: Vec<String> = plan
             .media
             .iter()
-            .map(|(s, _)| s.strip_prefix("media/").unwrap_or(s).to_string())
+            .map(|(_, parts)| folder_of(parts).to_string())
             .collect();
         let on_phone = shared_storage::list_files(dev, &names)?;
         let items = plan.media.iter().zip(&names).map(|((_, parts), name)| {
@@ -117,6 +117,7 @@ impl Folders {
         let mut unfinished = false;
         // Files known not to be whole.
         let mut broken: Vec<String> = Vec::new();
+        let mut finished_folders: HashSet<String> = HashSet::new();
         let mut whole_folders: Vec<SentFiles> = Vec::new();
         for (item, parts) in &self.items {
             let category = parts[0].category;
@@ -151,6 +152,9 @@ impl Folders {
             });
             unfinished |= !sent.is_empty() && (result.is_err() || stats.full);
             broken.extend(stats.broken.iter().map(|f| f.path.clone()));
+            if result.is_ok() && !stats.full {
+                finished_folders.insert(storage_key(folder_of(parts), dev.info().sdk));
+            }
             // Whatever an attempt wrote takes space, even when the folder then failed.
             space_left = space_left.saturating_sub(space_used);
             let mut warnings = stats.warnings;
@@ -203,18 +207,25 @@ impl Folders {
                 }
             }
         }
-        // Every folder finished, or failed before sending a file: nothing is left cut short,
-        // by this run or earlier ones. Otherwise the next restore of this backup replaces
-        // those files. A phone lost from here on changes nothing about them.
+        // Every folder finished, or failed before sending a file: this run leaves nothing cut
+        // short but what it knows. Otherwise the next restore of this backup replaces whatever
+        // was sent. A phone lost from here on changes nothing about those files.
         let finished = !run.has_stopped() && !phone_gone && !unfinished;
         if !restored.is_empty() && !phone_gone {
             broken.extend(refresh_gallery(run, &restored, &whole_folders));
         }
         if finished {
-            written.forget_all_but(&job.journal, run.dev, &broken)?;
+            broken.extend(written.earlier_outside(&finished_folders, dev.info().sdk));
+            written.forget_all_but(&job.journal, dev, &broken)?;
         }
         Ok(())
     }
+}
+
+/// The top-level folder that these parts hold.
+fn folder_of(parts: &[PartInfo]) -> &str {
+    let series = &parts[0].series;
+    series.strip_prefix("media/").unwrap_or(series)
 }
 
 fn size_of(parts: &[PartInfo]) -> u64 {
@@ -264,7 +275,9 @@ struct WrittenFiles {
     backup_id: String,
     /// Journal entry and log file of each of those restores; this one is the last.
     entries: Vec<(u64, String)>,
-    /// What the earlier ones were writing, by `storage_key`: ours to replace (spec §8.5).
+    /// What the earlier ones were writing.
+    earlier: BTreeSet<String>,
+    /// The same by `storage_key`: ours to replace (spec §8.5).
     cut_short: HashSet<String>,
 }
 
@@ -274,18 +287,17 @@ impl WrittenFiles {
     fn open(run: &mut JobRun, journal: &Journal, backup_id: String) -> Result<WrittenFiles> {
         let info = run.dev.info();
         let serial = &info.serial;
-        let mut cut_short: HashSet<String> = HashSet::new();
+        let mut earlier: BTreeSet<String> = BTreeSet::new();
         let mut entries: Vec<(u64, String)> = Vec::new();
         for e in journal.pending(serial)? {
             if let Change::RestoreFiles { backup, log } = &e.change {
                 if *backup == backup_id {
-                    for p in journal::read_log(&journal.log_path(log))? {
-                        cut_short.insert(storage_key(&p, info.sdk));
-                    }
+                    earlier.extend(journal::read_log(&journal.log_path(log))?);
                     entries.push((e.id, log.clone()));
                 }
             }
         }
+        let cut_short: HashSet<String> = earlier.iter().map(|p| storage_key(p, info.sdk)).collect();
         if !cut_short.is_empty() {
             run.notice(format!(
                 "An earlier restore of this backup was cut short; {} file(s) it was writing are replaced if they differ.",
@@ -298,17 +310,25 @@ impl WrittenFiles {
             log,
             backup_id,
             entries,
+            earlier,
             cut_short,
         })
     }
 
+    /// What earlier restores were writing in other folders than these (by `storage_key`).
+    fn earlier_outside(&self, folders: &HashSet<String>, sdk: u32) -> Vec<String> {
+        let top = |path: &str| storage_key(path.split('/').next().unwrap_or(path), sdk);
+        let others = self.earlier.iter().filter(|p| !folders.contains(&top(p)));
+        others.cloned().collect()
+    }
+
     /// Nothing is left cut short on the phone but these files. The next restore replaces only
     /// them: the user may have changed the others until then.
-    fn forget_all_but(self, journal: &Journal, dev: &dyn Device, broken: &[String]) -> Result<()> {
-        if !broken.is_empty() {
+    fn forget_all_but(self, journal: &Journal, dev: &dyn Device, left: &[String]) -> Result<()> {
+        if !left.is_empty() {
             let serial = &dev.info().serial;
-            let (mut log, ..) = start_log(journal, serial, &self.backup_id, "-broken")?;
-            for path in broken {
+            let (mut log, ..) = start_log(journal, serial, &self.backup_id, "-left")?;
+            for path in left {
                 log.append(path)?;
             }
         }

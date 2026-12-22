@@ -7,7 +7,9 @@ use crate::device::cmd::Cmd;
 use crate::device::root_shell::root_cmd;
 use crate::device::storage::storage_key;
 use crate::device::{CmdOutput, Device, SinkStream};
-use crate::format::tar_entry::{EntryKind, EntryMeta, append_entry};
+use crate::format::tar_entry::{
+    EntryKind, EntryMeta, append_entry, append_ustar_entry, fits_in_ustar,
+};
 use crate::time::utc_iso;
 use crate::{Error, Result};
 
@@ -26,6 +28,12 @@ const TOO_LARGE_FOR_OLD_TAR: u64 = 1 << 31;
 /// Writes stdin to the file $1 in the folder $2, with the time $3 and, unless it is empty,
 /// the mode $4.
 pub const WRITE_ONE_SCRIPT: &str = "mkdir -p \"$2\" && cat > \"$1\" && touch -d \"$3\" \"$1\" && { [ -z \"$4\" ] || chmod \"$4\" \"$1\"; }";
+
+/// Makes the folder $1 with the mode $2, unless that is empty.
+pub const MAKE_FOLDER_SCRIPT: &str = "mkdir -p \"$1\" && { [ -z \"$2\" ] || chmod \"$2\" \"$1\"; }";
+
+/// Makes the link $1 to $3 in the folder $2.
+pub const MAKE_LINK_SCRIPT: &str = "mkdir -p \"$2\" && rm -f \"$1\" && ln -s -- \"$3\" \"$1\"";
 
 /// Where a `Sender` writes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +83,10 @@ pub struct Sender<'a> {
     next: Option<String>,
     /// Files of this size or more do not go through tar.
     too_large: u64,
+    /// `tar` on Android 9 and 10 reads a name that has a record of its own with one `read`. If
+    /// only a part of it is there yet, it goes on in the wrong place, and ends with 0 before
+    /// the end. So such names must not go through it.
+    needs_short_names: bool,
 }
 
 /// Takes a stream's place in a `tar::Builder`, which writes the end of an archive when it is
@@ -206,6 +218,7 @@ impl<'a> Sender<'a> {
             } else {
                 u64::MAX
             },
+            needs_short_names: dev.info().sdk < 30,
         }
     }
 
@@ -287,7 +300,9 @@ impl<'a> Sender<'a> {
             .take(START as u64)
             .read_to_end(&mut start)
             .map_err(|e| self.stop(e.into()))?;
-        let alone = size >= self.too_large || may_hide_entries(&start, size);
+        let alone = size >= self.too_large
+            || may_hide_entries(&start, size)
+            || self.needs_short_names && !fits_in_ustar(entry);
         let mut data = start.as_slice().chain(data);
         if alone {
             self.write_alone(entry, &mut data)
@@ -305,12 +320,15 @@ impl<'a> Sender<'a> {
                     .insert(tar::Builder::new(self.dev.write_stream(&cmd)?))
             }
         };
-        append_entry(tar, entry, data)
-            .map(|_| ())
-            .map_err(|e| self.stop(e.into()))
+        let appended = if self.needs_short_names {
+            append_ustar_entry(tar, entry, data)
+        } else {
+            append_entry(tar, entry, data)
+        };
+        appended.map(|_| ()).map_err(|e| self.stop(e.into()))
     }
 
-    /// Writes a file with its own command, between two tars.
+    /// Writes an entry with its own command, between two tars.
     fn write_alone(&mut self, entry: &EntryMeta, data: &mut dyn Read) -> Result<()> {
         self.end_tar()?;
         let file = format!("{}/{}", self.folder, entry.path);
@@ -321,14 +339,19 @@ impl<'a> Sender<'a> {
             String::new()
         };
         let time = utc_iso(entry.mtime);
-        let args = ["-c", WRITE_ONE_SCRIPT, "sh", &file, folder, &time, &mode];
-        let mut cmd = Cmd::new("sh").args(args);
+        let args = match &entry.kind {
+            EntryKind::File { .. } => vec![WRITE_ONE_SCRIPT, "sh", &file, folder, &time, &mode],
+            // Its date changes anyway as soon as something is put into it.
+            EntryKind::Dir => vec![MAKE_FOLDER_SCRIPT, "sh", &file, &mode],
+            EntryKind::Symlink { target } => vec![MAKE_LINK_SCRIPT, "sh", &file, folder, target],
+        };
+        let mut cmd = Cmd::new("sh").arg("-c").args(args);
         if self.target.needs_root() {
             cmd = cmd.root();
         }
         let mut sink = self.dev.write_stream(&cmd.clone().confirmed())?;
         let sent = io::copy(data, &mut sink).map(|_| ()).map_err(Error::from);
-        self.judge(sent, sink, format!("cat > {file}"))
+        self.judge(sent, sink, format!("write {file}"))
     }
 
     fn tar_cmd(&self) -> Cmd {
@@ -671,6 +694,74 @@ mod tests {
                 let alone = log.iter().filter(|c| c.contains("cat > ")).count();
                 assert_eq!(alone, if sdk < 30 { 2 } else { 1 }, "{sdk}: {log:?}");
                 assert!(log.iter().all(|c| c.contains("&& echo @ok")), "{log:?}");
+            }
+        }
+    }
+
+    /// tar on Android 9 and 10 reads a long name with a single `read`. When only a part of it
+    /// is there yet, it loses its place in the archive, and ends as if all was well.
+    #[test]
+    fn long_names_arrive_on_every_android() {
+        let part = |c: &str, len: usize| c.repeat(len);
+        let a_file = |path: String| file(&path, 3);
+        let a_folder = |path: String| EntryMeta {
+            kind: EntryKind::Dir,
+            ..file(&path, 0)
+        };
+        let a_link = |path: String, target: String| EntryMeta {
+            kind: EntryKind::Symlink { target },
+            ..file(&path, 0)
+        };
+        for sdk in SDKS {
+            for (folder, target) in [(R, Target::SharedStorage), (APP, Target::AppFolder)] {
+                let mut entries = vec![
+                    a_file("a.jpg".into()),
+                    a_file(part("b", 100)),
+                    a_file(part("c", 101)),
+                    a_folder(format!("{}/{}", part("d", 60), part("e", 60))),
+                    a_file(format!("{0}/{1}/{1}", part("d", 60), part("e", 60))),
+                    // The longest name for one header, and two that are one byte longer.
+                    a_file(format!("{}/{}", part("f", 154), part("g", 100))),
+                    a_file(format!("{}/{}", part("f", 155), part("g", 100))),
+                    a_file(format!("{}/{}", part("f", 154), part("g", 101))),
+                    a_folder(part("h", 200)),
+                    a_file(format!("{0}/{0}/{0}", part("h", 200))),
+                    a_file("ü".repeat(127)),
+                ];
+                if target == Target::AppFolder {
+                    entries.push(a_link("short".into(), part("i", 100)));
+                    entries.push(a_link("to a long name".into(), part("i", 101)));
+                    entries.push(a_link(part("k", 101), "a.jpg".into()));
+                }
+                entries.push(a_file("z.jpg".into()));
+                let d = rooted(sdk);
+                d.long_names_arrive_in_pieces();
+                let mut s = Sender::new(&d, folder, target);
+                for e in &entries {
+                    s.send(e, &mut &b"abc"[..e.kind.file_size().unwrap_or(0) as usize])
+                        .unwrap();
+                }
+                s.finish().unwrap();
+                for e in &entries {
+                    let path = format!("{folder}/{}", e.path);
+                    let there = match &e.kind {
+                        EntryKind::File { .. } => {
+                            d.file(&path) == Some((b"abc".to_vec(), 1_600_000_001))
+                        }
+                        EntryKind::Dir => d.exists(&path),
+                        EntryKind::Symlink { target } => d.link(&path).as_ref() == Some(target),
+                    };
+                    assert!(there, "{sdk} {target:?}: {}", e.path);
+                }
+                // Most long names fit into one header, so tar can still take them.
+                let tars = d.log().iter().filter(|c| c.contains("tar -x")).count();
+                let alone = d.log().len() - tars;
+                let expected = match (sdk < 30, target) {
+                    (false, _) => 0,
+                    (true, Target::AppFolder) => 8,
+                    (true, _) => 6,
+                };
+                assert_eq!(alone, expected, "{sdk} {target:?}: {:#?}", d.log());
             }
         }
     }

@@ -52,6 +52,8 @@ pub(super) struct Faults {
     pub(super) tar_exit: i32,
     /// Files that `tar -c` finds but cannot open.
     pub(super) unopenable: BTreeSet<String>,
+    /// `tar -x` on Android 9 and 10 gets only the first piece of a long name.
+    pub(super) names_in_pieces: bool,
     /// Files whose data is lost at the end of the next restore that writes them.
     pub(super) emptied: BTreeSet<String>,
     /// Files that an app adds a byte to when the next restore wrote them.
@@ -209,6 +211,12 @@ impl FakeDevice {
     pub fn empty_after_restore(&self, path: &str) {
         let faults = &mut self.state.lock().unwrap().faults;
         faults.emptied.insert(path.into());
+    }
+
+    /// From now on names in a record of their own (over 100 bytes) reach the phone without
+    /// their last byte at first. `tar -x` on Android 9 and 10 does not wait for the rest.
+    pub fn long_names_arrive_in_pieces(&self) {
+        self.state.lock().unwrap().faults.names_in_pieces = true;
     }
 
     /// An app adds something to this file right after the next restore wrote it.

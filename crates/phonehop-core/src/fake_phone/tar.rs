@@ -9,7 +9,7 @@ use std::io::{Cursor, Read, Write};
 use super::FakeDevice;
 use super::faults::{Cut, End};
 use super::tree::{Last, Node, Tree};
-use crate::category::phone_tar::WRITE_ONE_SCRIPT;
+use crate::category::phone_tar::{MAKE_FOLDER_SCRIPT, MAKE_LINK_SCRIPT, WRITE_ONE_SCRIPT};
 use crate::device::cmd::CONFIRMATION;
 use crate::device::{CmdOutput, STORAGE_ROOT, SinkStream, SourceStream};
 use crate::{Error, Result};
@@ -130,6 +130,8 @@ struct Extract<'a> {
     sdk: u32,
     /// See `FakeDevice::tar_miscounts_from`.
     int_limit: u64,
+    /// See `FakeDevice::long_names_arrive_in_pieces`.
+    names_in_pieces: bool,
     /// The folder of `-C`.
     root: String,
     input: &'a [u8],
@@ -279,6 +281,9 @@ impl Extract<'_> {
                     if (data.len() as u64) < size {
                         return Err("short read".into());
                     }
+                    if self.old() && self.names_in_pieces && block[156] != b'x' && size > 0 {
+                        self.at -= 1; // it counts the byte that it did not get
+                    }
                     match block[156] {
                         b'L' => long_name = Some(name_in(&data)),
                         b'K' => long_link = Some(name_in(&data)),
@@ -313,6 +318,9 @@ impl Extract<'_> {
                 .take()
                 .unwrap_or_else(|| name_in(&block[157..257]));
             let mtime = header.mtime().unwrap_or(0);
+            if self.old() && block[345] != 0 && name.len() > 255 {
+                return Err("filename too long".into());
+            }
             let name = name.trim_end_matches('/');
             if self.extract(kind, name, &link, understood, mtime)? == Data::Read {
                 let whole = self.take(size).len() as u64 == size;
@@ -453,6 +461,7 @@ impl Extract<'_> {
 fn extract(dev: &FakeDevice, root: &str, input: &[u8]) -> Option<CmdOutput> {
     let mut st = dev.state.lock().unwrap();
     let int_limit = st.faults.tar_int_limit.unwrap_or(INT_LIMIT);
+    let names_in_pieces = st.faults.names_in_pieces;
     let root = match st.fs.look(root) {
         Ok((real, Node::Dir { .. })) => real,
         other => {
@@ -465,6 +474,7 @@ fn extract(dev: &FakeDevice, root: &str, input: &[u8]) -> Option<CmdOutput> {
         fs: &mut st.fs,
         sdk: dev.info.sdk,
         int_limit,
+        names_in_pieces,
         root,
         input,
         at: 0,
@@ -541,6 +551,16 @@ pub(super) fn write_stream(dev: &FakeDevice, a: &[&str], confirmed: bool) -> Box
                 mtime: seconds(time),
             })
         }
+        ["sh", "-c", script, "sh", path, _mode] if *script == MAKE_FOLDER_SCRIPT => {
+            Ok(Job::MakeFolder(path.to_string()))
+        }
+        ["sh", "-c", script, "sh", path, folder, target] if *script == MAKE_LINK_SCRIPT => {
+            Ok(Job::MakeLink {
+                path: path.to_string(),
+                folder: folder.to_string(),
+                target: target.to_string(),
+            })
+        }
         _ => Err((127, "fake: unknown command")),
     };
     let faults = &mut dev.state.lock().unwrap().faults;
@@ -584,15 +604,41 @@ fn seconds(time: &str) -> u64 {
     ((days * 24 + next()) * 60 + next()) * 60 + next()
 }
 
-/// `cat` into one file. A file that did not arrive whole keeps the time of the last write.
-fn write_one(dev: &FakeDevice, path: &str, folder: &str, data: &[u8], mtime: u64) -> CmdOutput {
-    let fs = &mut dev.state.lock().unwrap().fs;
-    let made = match fs.look(folder) {
+/// `mkdir -p`.
+fn make_folder(fs: &mut Tree, folder: &str) -> std::result::Result<(), &'static str> {
+    match fs.look(folder) {
         Ok((_, Node::Dir { .. })) => Ok(()),
         Ok(_) => Err("File exists"),
         Err(super::tree::NOT_FOUND) => fs.put(folder, Node::Dir { mtime: 0 }),
         Err(why) => Err(why),
-    };
+    }
+}
+
+fn done(path: &str, result: std::result::Result<(), &'static str>) -> CmdOutput {
+    match result {
+        Ok(()) => FakeDevice::out(0, "", ""),
+        Err(why) => FakeDevice::out(1, "", &format!("sh: {path}: {why}")),
+    }
+}
+
+/// `mkdir -p`, `rm -f` and `ln -s`.
+fn make_link(dev: &FakeDevice, path: &str, folder: &str, target: &str) -> CmdOutput {
+    let fs = &mut dev.state.lock().unwrap().fs;
+    let made = make_folder(fs, folder).and_then(|()| {
+        if let Some(Node::Dir { .. }) = fs.get(path) {
+            return Err("Is a directory");
+        }
+        fs.remove(path);
+        let target = target.to_string();
+        fs.put(path, Node::Link { target, mtime: 0 })
+    });
+    done(path, made)
+}
+
+/// `cat` into one file. A file that did not arrive whole keeps the time of the last write.
+fn write_one(dev: &FakeDevice, path: &str, folder: &str, data: &[u8], mtime: u64) -> CmdOutput {
+    let fs = &mut dev.state.lock().unwrap().fs;
+    let made = make_folder(fs, folder);
     let there = fs.look(path).ok().map(|(real, node)| (real, node.clone()));
     let written = made.and_then(|()| match there {
         Some((_, Node::Dir { .. })) => Err("Is a directory"),
@@ -603,10 +649,7 @@ fn write_one(dev: &FakeDevice, path: &str, folder: &str, data: &[u8], mtime: u64
             fs.put(&path, Node::File { data, mtime })
         }
     });
-    match written {
-        Ok(()) => FakeDevice::out(0, "", ""),
-        Err(why) => FakeDevice::out(1, "", &format!("sh: {path}: {why}")),
-    }
+    done(path, written)
 }
 
 /// A `tar -c` that the phone refuses to run.
@@ -695,6 +738,12 @@ enum Job {
         folder: String,
         mtime: u64,
     },
+    MakeFolder(String),
+    MakeLink {
+        path: String,
+        folder: String,
+        target: String,
+    },
 }
 
 struct FakeSink {
@@ -745,6 +794,15 @@ impl SinkStream for FakeSink {
                 let mtime = if lost { PARTIAL_MTIME } else { *mtime };
                 Some(write_one(&self.dev, path, folder, &self.buf, mtime))
             }
+            Ok(Job::MakeFolder(path)) => {
+                let made = make_folder(&mut self.dev.state.lock().unwrap().fs, path);
+                Some(done(path, made))
+            }
+            Ok(Job::MakeLink {
+                path,
+                folder,
+                target,
+            }) => Some(make_link(&self.dev, path, folder, target)),
             Err((code, why)) => return Ok(FakeDevice::out(*code, "", why)),
         };
         match self.cut.map(|cut| cut.end) {

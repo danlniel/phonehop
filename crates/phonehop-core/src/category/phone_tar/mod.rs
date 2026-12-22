@@ -14,7 +14,7 @@ mod send;
 
 pub use check::{BrokenFile, READ_SIZES_SCRIPT, SizeCheck, check_sizes, name_broken};
 pub use copy::{Copied, copy};
-pub use send::{Sender, Target, WRITE_ONE_SCRIPT};
+pub use send::{MAKE_FOLDER_SCRIPT, MAKE_LINK_SCRIPT, Sender, Target, WRITE_ONE_SCRIPT};
 
 /// What an entry from the phone is stored as. None, with a warning, for what no backup holds:
 /// links out of their folder and the app's `own_folders`, and special files.
