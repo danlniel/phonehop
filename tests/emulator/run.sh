@@ -50,6 +50,10 @@ wait_for_media() {
   exit 1
 }
 
+# 120 letters: tar puts a name over 100 bytes into a record of its own, or a path into two
+# halves of its header, and Android 9 and 10 do not read such a record safely.
+LONG="$(printf 'n%.0s' $(seq 1 120))"
+
 seed() {
   sh_phone "rm -rf '$R/DCIM/Camera' '$R/Download/ph e2e' '$R/Pictures/.thumbnails'"
   sh_phone "mkdir -p '$R/DCIM/Camera' '$R/Download/ph e2e' '$R/Pictures/.thumbnails'"
@@ -59,6 +63,7 @@ seed() {
   "$ADB" -s "$S" push "$OUT/big.bin" "$R/Download/ph e2e/big file.bin" >/dev/null
   "$ADB" -s "$S" push "$OUT/a.jpg" "$R/Pictures/.thumbnails/t.jpg" >/dev/null
   sh_phone "touch -d 2020-01-02T03:04:05 '$R/DCIM/Camera/e2e photo.jpg' '$R/Download/ph e2e/big file.bin'"
+  sh_phone "cd '$R/Download/ph e2e' && mkdir -p '${LONG:0:60}/${LONG:0:70}' && echo deep > '${LONG:0:60}/${LONG:0:70}/deep.txt' && echo long > '$LONG.txt'"
 }
 
 # Size, date and name of each file, then what is in it.
