@@ -133,6 +133,26 @@ exclude_round_trip() {
   echo "exclude round trip OK"
 }
 
+# Runs phonehop with a lot of data. An emulator can lose its connection under that load, even
+# twice in a row, so then it may try again. What phonehop does with a lost phone is tested
+# elsewhere. The logs of both sides say why it was lost.
+heavy() { # heavy ARGUMENTS…
+  local try code
+  for try in 1 2 3; do
+    code=0
+    "$PH" "$@" > "$OUT/heavy.log" 2>&1 || code=$?
+    cat "$OUT/heavy.log"
+    grep -q "disconnected" "$OUT/heavy.log" || return "$code"
+    echo "--- the emulator was lost (try $try, exit $code). adb's log on this computer:"
+    tail -n 25 "${TMPDIR:-/tmp}/adb.$(id -u).log" || true
+    echo "--- adbd and crashes on the phone:"
+    sh_phone "uptime; logcat -d -v time -s adbd:V lmkd:V lowmemorykiller:V init:V | tail -n 25; logcat -d -b crash | tail -n 40" || true
+    echo "---"
+    [ "$code" != 0 ] || return 0
+  done
+  return "$code"
+}
+
 # A file of more than 2 GiB, where sizes no longer fit into 32 bits. It is nearly all zeros, so
 # it takes no space on the computer. Marks at its start, at 2 GiB and at its end show whether
 # every byte is in its place.
@@ -146,10 +166,10 @@ big_file_round_trip() {
   sh_phone "cd '$D' && echo start > big && echo '2 GiB' | dd of=big bs=1048576 seek=2048 conv=notrunc 2>/dev/null && echo end | dd of=big bs=1048576 seek=2100 conv=notrunc 2>/dev/null && echo small > small"
   before="$(sh_phone "cd '$D' && stat -c '%s %n' big small && sha256sum big small")"
   grep -q '^2202009604 big' <<<"$before" || { echo "FAIL: could not make the big file: $before"; exit 1; }
-  "$PH" backup -d "$S" --to "$OUT/big" --only files --no-encrypt
-  B="$(ls -d "$OUT/big"/phonehop_*)"
+  heavy backup -d "$S" --to "$OUT/big" --only files --no-encrypt
+  B="$(ls -d "$OUT/big"/phonehop_* | tail -1)"
   sh_phone "rm -rf '$D'"
-  "$PH" restore -d "$S" --yes "$B"
+  heavy restore -d "$S" --yes "$B"
   after="$(sh_phone "cd '$D' && stat -c '%s %n' big small && sha256sum big small")"
   diff <(echo "$before") <(echo "$after")
   sh_phone "rm -rf '$D'"
