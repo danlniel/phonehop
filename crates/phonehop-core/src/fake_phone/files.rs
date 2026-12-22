@@ -37,6 +37,9 @@ impl FakeDevice {
     pub fn exists(&self, path: &str) -> bool {
         self.state.lock().unwrap().fs.get(path).is_some()
     }
+    fn is_locked(&self) -> bool {
+        self.state.lock().unwrap().fs.locked
+    }
     pub fn set_free_kb(&self, kb: u64) {
         self.state.lock().unwrap().free_kb = kb;
     }
@@ -129,6 +132,20 @@ fn missing(program: &str, path: &str, why: &str) -> CmdOutput {
 
 pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
     let out = match a {
+        // Before the first unlock the storage is an empty folder that nobody may write to
+        // (Android 17 emulator with a PIN, 2026-12-23).
+        ["ls", "-1a", STORAGE_ROOT] if dev.is_locked() => FakeDevice::out(0, ".\n..\n", ""),
+        ["du", "-s", "-k", STORAGE_ROOT] if dev.is_locked() => {
+            FakeDevice::out(0, format!("0\t{STORAGE_ROOT}\n"), "")
+        }
+        ["df", "-k", STORAGE_ROOT] if dev.is_locked() => FakeDevice::out(
+            0,
+            "Filesystem 1K-blocks Used Available Use% Mounted on\ntmpfs 2004252 0 2004252 0% /storage\n",
+            "",
+        ),
+        ["mkdir", "-p", dir] if dev.is_locked() && dir.starts_with(STORAGE_ROOT) => {
+            missing("mkdir", dir, "Permission denied")
+        }
         ["ls", "-1a", dir] => {
             let st = dev.state.lock().unwrap();
             let real = match st.fs.look(dir) {

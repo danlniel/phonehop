@@ -14,6 +14,8 @@ pub enum Error {
     },
     Parse(String),
     DeviceGone(String),
+    /// The phone answers, but cannot be used yet: it is still starting, or locked since then.
+    PhoneNotReady(String),
     WrongPassword,
     Format(String),
     UnsafePath(String),
@@ -40,7 +42,10 @@ impl Error {
     pub fn ends_job(&self) -> bool {
         matches!(
             self,
-            Error::WrongPassword | Error::NoSpace { .. } | Error::DeviceGone(_)
+            Error::WrongPassword
+                | Error::NoSpace { .. }
+                | Error::DeviceGone(_)
+                | Error::PhoneNotReady(_)
         ) || matches!(self, Error::Io(e) if e.kind() == std::io::ErrorKind::StorageFull)
     }
 }
@@ -78,7 +83,7 @@ impl fmt::Display for Error {
             ),
             Error::Download(m) => write!(f, "download failed: {m}"),
             Error::Usage(m) => write!(f, "{m}"),
-            Error::Phone(m) => write!(f, "{m}"),
+            Error::Phone(m) | Error::PhoneNotReady(m) => write!(f, "{m}"),
             Error::JournalDamaged(p) => write!(
                 f,
                 "phonehop's cleanup journal {} is damaged, so changes an earlier run made to a phone cannot be undone; look at it, then move it away to continue",

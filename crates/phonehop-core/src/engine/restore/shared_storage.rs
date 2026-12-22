@@ -110,7 +110,7 @@ impl Folders {
         let mut failed_mid_stream = false;
         for (item, parts) in &self.items {
             let category = parts[0].category;
-            if run.stopped_before_folder(item, category) {
+            if run.stopped_before(item, category) {
                 continue;
             }
             let total = size_of(parts);
@@ -208,7 +208,14 @@ fn size_of(parts: &[PartInfo]) -> u64 {
 }
 
 fn refresh_gallery(run: &mut JobRun, restored: &[String]) {
-    let outcome = match shared_storage::gallery::refresh(run.dev, restored) {
+    let dev = run.dev;
+    let scanned = run.retry("media-scan", || {
+        shared_storage::gallery::refresh(dev, restored)
+    });
+    if let Some(e) = scanned.as_ref().err().filter(|e| e.ends_job()) {
+        run.stop(e.to_string());
+    }
+    let outcome = match scanned {
         Ok(()) => Outcome::Done {
             detail: "gallery and file apps will show the restored files".into(),
         },

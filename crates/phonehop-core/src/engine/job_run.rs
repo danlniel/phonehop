@@ -1,8 +1,9 @@
-//! A running job: its items, its events, and the one retry after a pulled cable.
+//! A running job: its items, its events, and the retries after a pulled cable.
 
 use std::time::Duration;
 
 use crate::device::Device;
+use crate::device::framework::{Usable, wait_until_usable};
 use crate::journal::{self, Journal};
 use crate::model::category::CategoryId;
 use crate::model::event::{Event, EventSink, StepProgress};
@@ -14,6 +15,10 @@ use crate::{Error, Result};
 /// Progress events go out once per this many bytes: about 10 000 for a 10 GB job, not one
 /// per read (`--json` prints every event).
 const PROGRESS_STEP: u64 = 1024 * 1024;
+
+/// How often a step is tried when the phone is lost while it runs. Before each new try
+/// phonehop waits for the phone.
+pub(crate) const MAX_TRIES_PER_ITEM: u32 = 4;
 
 pub(crate) fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_048_576.0)
@@ -31,7 +36,17 @@ pub(crate) struct JobRun<'a, 's> {
     items: Vec<ItemReport>,
     stopped: Option<String>,
     reconnect_timeout: Duration,
+    root: Root,
     started_at: String,
+}
+
+/// Root, as this job sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Root {
+    NotNeeded,
+    Needed,
+    /// It was needed, and did not come back after a restart.
+    Gone,
 }
 
 impl<'a, 's> JobRun<'a, 's> {
@@ -48,6 +63,7 @@ impl<'a, 's> JobRun<'a, 's> {
             items: Vec::new(),
             stopped: None,
             reconnect_timeout,
+            root: Root::NotNeeded,
             started_at: utc_iso(now_secs()),
         }
     }
@@ -132,7 +148,7 @@ impl<'a, 's> JobRun<'a, 's> {
         warnings: Vec<String>,
     ) {
         if e.ends_job() {
-            self.stopped = Some(e.to_string());
+            self.stop(e.to_string());
         }
         self.finish(ItemReport {
             warnings,
@@ -140,9 +156,9 @@ impl<'a, 's> JobRun<'a, 's> {
         });
     }
 
-    /// No later item is started.
+    /// No later item is started. The first reason is the one the user gets.
     pub fn stop(&mut self, reason: String) {
-        self.stopped = Some(reason);
+        self.stopped.get_or_insert(reason);
     }
 
     pub fn has_stopped(&self) -> bool {
@@ -158,17 +174,64 @@ impl<'a, 's> JobRun<'a, 's> {
         true
     }
 
-    /// Like `stopped_before`, for photos and files: the report names those that were not
-    /// reached, but no event does.
-    pub fn stopped_before_folder(&mut self, item: &str, category: CategoryId) -> bool {
-        if self.stopped.is_none() {
-            return false;
+    fn needs_root(&self, category: CategoryId) -> bool {
+        if self.job == "restore" {
+            category.restore_needs_root()
+        } else {
+            category.needs_root()
         }
-        self.items.push(ItemReport::not_reached(item, category));
-        true
     }
 
-    /// Runs one step, retrying it once from its start after a disconnect (spec §10).
+    /// The categories this job works on: whether it has to wait for root, too.
+    pub fn works_on(&mut self, categories: impl IntoIterator<Item = CategoryId>) {
+        if categories.into_iter().any(|c| self.needs_root(c)) {
+            self.root = Root::Needed;
+        }
+    }
+
+    /// Before the job does anything: a phone that is still starting or locked would look
+    /// like an empty one.
+    pub fn wait_for_ready_phone(&mut self) -> Result<()> {
+        self.wait_until_usable().map_err(|e| match e {
+            Error::PhoneNotReady(why) => {
+                Error::PhoneNotReady(format!("{why}. Nothing was copied."))
+            }
+            e => e,
+        })
+    }
+
+    fn wait_until_usable(&mut self) -> Result<()> {
+        let sink = &mut *self.sink;
+        let usable = wait_until_usable(
+            self.dev,
+            self.root == Root::Needed,
+            self.reconnect_timeout,
+            &mut |reason| sink.emit(&Event::Waiting { reason }),
+        )?;
+        if usable == Usable::WithoutRoot {
+            self.root = Root::Gone;
+            self.notice(
+                "The phone gives no root access any more. What needs it fails; the rest goes on."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// This item (`appdata:com.example.chat`) cannot work, because root is gone.
+    fn lacks_root(&self, item: &str) -> bool {
+        let category = item.split(':').next().and_then(CategoryId::from_id);
+        self.root == Root::Gone && category.is_some_and(|c| self.needs_root(c))
+    }
+
+    /// Runs a short step of an item (or of the whole job), with the same retries as a copy.
+    /// It must do no harm when it runs twice: the phone may have done it before it was lost.
+    pub fn retry<T>(&mut self, item: &str, mut body: impl FnMut() -> Result<T>) -> Result<T> {
+        self.with_retry(item, 0, |_| body())
+    }
+
+    /// Runs one step. After a disconnect it waits for the phone and runs the step again from
+    /// its start (spec §10), `MAX_TRIES_PER_ITEM` times in all.
     pub fn with_retry<T>(
         &mut self,
         item: &str,
@@ -180,16 +243,21 @@ impl<'a, 's> JobRun<'a, 's> {
         })
     }
 
-    /// `with_retry` for a step that may also wait for the user; said once, retry included.
+    /// `with_retry` for a step that may also wait for the user; said once, retries included.
     pub fn with_retry_steps<T>(
         &mut self,
         item: &str,
         bytes_total: u64,
         mut body: impl FnMut(&mut dyn FnMut(StepProgress)) -> Result<T>,
     ) -> Result<T> {
-        let mut retried = false;
+        let mut tries = 1;
         let mut said_waiting = false;
         loop {
+            if self.lacks_root(item) {
+                return Err(Error::Phone(
+                    "the phone gives no root access any more since it was restarted".into(),
+                ));
+            }
             let (mut done, mut shown) = (0u64, 0u64);
             let result = {
                 let sink = &mut *self.sink;
@@ -222,16 +290,21 @@ impl<'a, 's> JobRun<'a, 's> {
                 });
             }
             match result {
-                Err(Error::DeviceGone(serial)) if !retried => {
-                    retried = true;
-                    self.sink.emit(&Event::Waiting {
-                        reason: format!(
-                            "Phone {serial} disconnected. Plug it back in; waiting up to {} seconds.",
-                            self.reconnect_timeout.as_secs()
-                        ),
-                    });
-                    // It fails only with `DeviceGone`, and that error stops the job.
+                Err(Error::DeviceGone(serial)) if tries < MAX_TRIES_PER_ITEM => {
+                    tries += 1;
+                    self.waiting(format!(
+                        "Phone {serial} disconnected. Plug it back in; waiting up to {} seconds. Then try {tries} of {MAX_TRIES_PER_ITEM}.",
+                        self.reconnect_timeout.as_secs()
+                    ));
+                    // Both fail only with an error that stops the job.
                     self.dev.wait_until_back(self.reconnect_timeout)?;
+                    self.wait_until_usable()?;
+                }
+                Err(Error::DeviceGone(serial)) => {
+                    self.stop(format!(
+                        "phone {serial} was disconnected {MAX_TRIES_PER_ITEM} times during the same step: check the cable and the port, then run this again"
+                    ));
+                    return Err(Error::DeviceGone(serial));
                 }
                 other => return other,
             }

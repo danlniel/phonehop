@@ -646,6 +646,7 @@ mod tests {
     use super::*;
     use crate::device::Device;
     use crate::device::cmd::Cmd;
+    use crate::model::phone::RootMode;
     use std::collections::BTreeMap;
 
     const R: &str = "/storage/emulated/0";
@@ -687,7 +688,7 @@ mod tests {
     }
 
     fn phone(sdk: u32) -> FakeDevice {
-        let d = FakeDevice::android(sdk);
+        let d = FakeDevice::android(sdk).with_root(RootMode::Adbd);
         d.put_dir(APP, 0);
         d
     }

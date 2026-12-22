@@ -37,7 +37,8 @@ pub enum Change {
     PhoneTemp { path: String },
     /// An app install session that is not committed yet.
     InstallSession { session: u32 },
-    /// The Android framework was stopped (`stop`) and must be started again.
+    /// The Android framework was stopped (`stop`) and must be started again. Recorded before
+    /// the new file with device IDs is written, which is removed too.
     FrameworkStopped,
     /// A restore of `backup` is sending files; `log` (in the journal folder) lists them.
     RestoreFiles { backup: String, log: String },

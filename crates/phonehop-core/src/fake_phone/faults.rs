@@ -38,14 +38,20 @@ pub(super) struct Faults {
     pub(super) fail_next_run: Option<(i32, String)>,
     /// (start of the command line, exit code, stderr)
     fail_next: Option<(String, i32, String)>,
+    /// The phone runs this command line, and is gone before it can answer.
+    lost_answer: Option<String>,
     /// (start of the command line, bytes of its answer that arrive, exit code)
     cut_answer: Option<(String, usize, i32)>,
     pub(super) tar_int_limit: Option<u64>,
     pub(super) stays_gone: bool,
     /// The next disconnect is a restart.
     pub(super) restarts: bool,
+    /// So often `sys.boot_completed` is still empty after the restart.
+    pub(super) starting_for: u32,
     /// `adb root` is over: root commands run as the shell user.
     pub(super) adb_root_lost: bool,
+    /// So many root commands still work, then no more.
+    root_commands_left: Option<u32>,
     /// An old toybox: its tar does not know `--exclude`.
     pub(super) no_tar_exclude: bool,
     /// See `FakeDevice::has_the_kernel_of_android_9`.
@@ -77,6 +83,12 @@ impl FakeDevice {
         self.state.lock().unwrap().faults.gone_on = Some((command.into(), times));
     }
 
+    /// The phone does what the next command that starts with `command` says, and is gone
+    /// before it can answer.
+    pub fn lose_the_answer_to(&self, command: &str) {
+        self.state.lock().unwrap().faults.lost_answer = Some(command.into());
+    }
+
     /// After a disconnect the phone does not come back within the wait.
     pub fn stay_gone(&self) {
         self.state.lock().unwrap().faults.stays_gone = true;
@@ -88,9 +100,37 @@ impl FakeDevice {
         self.state.lock().unwrap().faults.restarts = true;
     }
 
+    /// The phone was restarted some time ago, and nobody has unlocked it.
+    pub fn lock(&self) {
+        self.state.lock().unwrap().fs.locked = true;
+    }
+
+    /// After the next restart, the first `looks` looks find Android still starting.
+    pub fn starts_slowly(&self, looks: u32) {
+        self.state.lock().unwrap().faults.starting_for = looks;
+    }
+
     /// The user enters the PIN. A test can do this when a `Waiting` event asks for it.
     pub fn unlock(&self) {
         self.state.lock().unwrap().fs.locked = false;
+    }
+
+    /// The next `commands` root commands work. Then the user takes root away.
+    pub fn root_ends_after(&self, commands: u32) {
+        self.state.lock().unwrap().faults.root_commands_left = Some(commands);
+    }
+
+    /// Counts a root command; says whether it comes too late.
+    pub(super) fn root_has_ended(&self) -> bool {
+        let left = &mut self.state.lock().unwrap().faults.root_commands_left;
+        match left {
+            Some(0) => true,
+            Some(n) => {
+                *n -= 1;
+                false
+            }
+            None => false,
+        }
     }
 
     /// Someone runs `adb root` again after a restart.
@@ -261,8 +301,12 @@ impl FakeDevice {
     }
 
     /// What arrives of the phone's answer.
-    pub(super) fn cut_answer(&self, line: &str, mut out: CmdOutput) -> CmdOutput {
+    pub(super) fn cut_answer(&self, line: &str, mut out: CmdOutput) -> Result<CmdOutput> {
         let faults = &mut self.state.lock().unwrap().faults;
+        let lost = faults.lost_answer.take_if(|c| line.starts_with(c.as_str()));
+        if lost.is_some() {
+            return Err(Error::DeviceGone(self.info.serial.clone()));
+        }
         if let Some((_, bytes, code)) = faults
             .cut_answer
             .take_if(|(command, ..)| line.starts_with(command.as_str()))
@@ -270,7 +314,7 @@ impl FakeDevice {
             out.stdout.truncate(bytes);
             out.code = code;
         }
-        out
+        Ok(out)
     }
 
     pub(super) fn enter_stream(&self, cmd: &Cmd) -> Result<()> {
@@ -412,7 +456,8 @@ mod tests {
             d.install_app(FakeApp::new("com.x", 1));
             let ls = |path: &str| {
                 let cmd = Cmd::new("ls").args(["-1a", path]);
-                d.run(&if path == R { cmd } else { cmd.root() }).unwrap()
+                d.run(&if path.starts_with(R) { cmd } else { cmd.root() })
+                    .unwrap()
             };
             d.come_back_locked();
             d.disconnect_next(1);
@@ -420,14 +465,20 @@ mod tests {
             d.wait_until_back(Duration::ZERO).unwrap();
 
             // What is encrypted with the PIN is not there, whoever asks.
-            assert_eq!(ls(R).code, 1);
-            assert!(ls(R).stderr.contains("No such file or directory"));
+            // The storage itself looks empty, and nothing can be put there.
+            assert_eq!((ls(R).code, ls(R).text().as_str()), (0, ".\n..\n"));
+            let photos = ls(&format!("{R}/DCIM"));
+            assert_eq!(photos.code, 1);
+            assert!(photos.stderr.contains("No such file or directory"));
+            let mkdir = Cmd::new("mkdir").args(["-p", &format!("{R}/new")]);
+            assert!(d.run(&mkdir).unwrap().stderr.contains("Permission denied"));
+            assert_eq!(user_state(&d), "RUNNING_LOCKED");
             assert_ne!(ls("/data/data/com.x").code, 0);
             let (bytes, end) = read_photos(&d);
             assert_eq!((bytes.len(), end.unwrap().code), (0, 1));
             assert_eq!(send_photos(&d).1.unwrap().code, 1);
             let du = Cmd::new("du").args(["-s", "-k", R]);
-            assert_eq!(d.run(&du).unwrap().text(), "");
+            assert_eq!(d.run(&du).unwrap().text(), format!("0\t{R}\n"));
             // The rest is.
             assert_eq!(ls("/data/user_de/0/com.x").code == 0, keeps_root);
             let list = Cmd::new("pm").args(["list", "packages"]);
@@ -436,12 +487,18 @@ mod tests {
             assert!(id.contains("uid=2000"), "{id}");
 
             d.unlock();
-            assert_eq!(ls(R).code, 0);
+            assert_eq!(user_state(&d), "RUNNING_UNLOCKED");
+            assert!(ls(R).text().contains("DCIM"));
             assert_eq!(photo_bytes(&d), 2_000, "nothing was lost");
             assert_eq!(ls("/data/data/com.x").code == 0, keeps_root);
             d.adb_root_again();
             assert_eq!(ls("/data/data/com.x").code, 0);
         }
+    }
+
+    fn user_state(d: &FakeDevice) -> String {
+        let cmd = Cmd::new("am").args(["get-started-user-state", "0"]);
+        d.run(&cmd).unwrap().text().trim().to_string()
     }
 
     #[test]

@@ -4,14 +4,17 @@ use std::time::Duration;
 
 use crate::category::apps::PLAY_PROTECT_KEY;
 use crate::category::device_id::SSAID_PATH;
+use crate::device::STORAGE_ROOT as R;
 use crate::engine::{RestoreJob, run_backup, run_restore};
 use crate::fake_phone::{FakeApp, FakeDevice};
+use crate::format::Password;
 use crate::model::category::CategoryId;
 use crate::model::event::Event;
+use crate::model::phone::RootMode;
 use crate::model::report::Outcome;
 use crate::test_support::{
-    CAMERA, CHAT, apps_restore, confirmed, full_backup, job, restore_job, rooted_target,
-    source_phone, store,
+    CAMERA, CHAT, EVERYTHING, app_phone, apps_restore, confirmed, full_backup, job, restore_job,
+    rooted_target, source_phone, store,
 };
 
 /// The reasons of a restore's Waiting events.
@@ -300,7 +303,7 @@ fn app_data_and_device_ids_need_confirmation() {
             "{i:?}"
         );
     }
-    assert!(!target.log().iter().any(|c| c == "stop"));
+    assert_eq!(target.framework_stops(), 0);
 }
 
 #[test]
@@ -331,4 +334,28 @@ fn play_protect_is_paused_only_when_asked_and_always_put_back() {
             .iter()
             .any(|c| c.starts_with("settings put"))
     );
+}
+
+/// With `su`, only the commands that ask for root have it.
+#[test]
+fn a_phone_rooted_with_su_gets_everything_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = app_phone().with_root(RootMode::Su);
+    let mut b = job(&source, tmp.path());
+    b.only = Some(EVERYTHING.to_vec());
+    b.password = Some(Password::new("pw"));
+    b.work_factor = Some(1);
+    let (backup, report) = run_backup(b, &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    let target = rooted_target().with_root(RootMode::Su);
+    let report = run_restore(confirmed(&target, &backup), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    for item in ["apps", "permissions", "appdata"] {
+        let item = format!("{item}:{CHAT}");
+        let done = report.items.iter().find(|i| i.item == item).unwrap();
+        assert!(matches!(done.outcome, Outcome::Done { .. }), "{done:?}");
+    }
+    let ssaid = String::from_utf8(target.file(SSAID_PATH).unwrap().0).unwrap();
+    assert!(ssaid.contains("abcdef0123456789"), "{ssaid}");
+    assert!(target.exists(&format!("{R}/DCIM/Camera/a.jpg")));
 }

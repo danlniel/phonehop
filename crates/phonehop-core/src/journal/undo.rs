@@ -1,6 +1,7 @@
 //! Undoes what an earlier run left on a phone (spec §10).
 
 use crate::device::cmd::Cmd;
+use crate::device::root_shell::run_root;
 use crate::device::settings::put_setting;
 use crate::device::{Device, framework};
 use crate::journal::phone_lock::PHONE_BUSY;
@@ -50,8 +51,8 @@ pub fn undo(dev: &dyn Device, change: &Change) -> Result<Option<String>> {
             Ok(Some("cancelled an unfinished app install".into()))
         }
         Change::FrameworkStopped => {
-            let cmd = Cmd::new("start").root();
-            dev.run(&cmd)?.check(&cmd)?;
+            run_root(dev, &["start"])?;
+            run_root(dev, &["rm", "-f", framework::SSAID_NEW])?;
             Ok(Some("started the phone's Android framework again".into()))
         }
         Change::RestoreFiles { .. } | Change::AppDataRestore { .. } => Ok(None),

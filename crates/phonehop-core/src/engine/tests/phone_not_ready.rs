@@ -1,0 +1,467 @@
+//! A phone that answers adb but is of no use yet: it restarted, and is still starting, locked
+//! or without root. And how often a lost phone is waited for.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::Error;
+use crate::category::permissions::GRANT_SCRIPT;
+use crate::device::STORAGE_ROOT as R;
+use crate::device::cmd::Cmd;
+use crate::device::framework::SSAID_NEW;
+use crate::engine::{BackupJob, run_backup, run_restore};
+use crate::fake_phone::{FakeApp, FakeDevice};
+use crate::format::{BackupDir, Password, verify::verify};
+use crate::model::category::CategoryId;
+use crate::model::event::Event;
+use crate::model::phone::RootMode;
+use crate::model::report::{ItemReport, Outcome, Report};
+use crate::test_support::{
+    CAMERA, CHAT, EVERYTHING, app_phone, backup_of, confirmed, full_backup, job, restore_job,
+    rooted_target, source_phone,
+};
+
+/// What a job said while it ran.
+#[derive(Default)]
+struct Said {
+    waiting: Vec<String>,
+    notices: Vec<String>,
+    started: Vec<String>,
+    finished: Vec<String>,
+}
+
+impl Said {
+    fn note(&mut self, e: &Event) {
+        match e {
+            Event::Waiting { reason } => self.waiting.push(reason.clone()),
+            Event::Notice { message } => self.notices.push(message.clone()),
+            Event::Started { items, .. } => self.started.clone_from(items),
+            Event::ItemFinished { report } => self.finished.push(report.item.clone()),
+            _ => {}
+        }
+    }
+
+    fn asked_to_unlock(&self) -> usize {
+        self.waiting.iter().filter(|w| w.contains("Unlock")).count()
+    }
+}
+
+/// Everything, encrypted; the phone gets enough time for a few looks.
+fn everything<'a>(dev: &'a FakeDevice, dest: &Path) -> BackupJob<'a> {
+    let mut j = job(dev, dest);
+    j.only = Some(EVERYTHING.to_vec());
+    j.password = Some(Password::new("pw"));
+    j.work_factor = Some(1);
+    j.reconnect_timeout = Duration::from_millis(300);
+    j
+}
+
+fn item<'a>(report: &'a Report, name: &str) -> &'a ItemReport {
+    let found = report.items.iter().find(|i| i.item == name);
+    found.unwrap_or_else(|| panic!("{name} in {report:?}"))
+}
+
+fn error_of(item: &ItemReport) -> &str {
+    match &item.outcome {
+        Outcome::Failed { error } => error,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn detail_of(item: &ItemReport) -> &str {
+    match &item.outcome {
+        Outcome::Done { detail } => detail,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn backups_in(dir: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+    entries
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("phonehop_")
+        })
+        .collect()
+}
+
+/// Its photos look like an empty folder, so the backup would be empty, and "OK".
+#[test]
+fn a_locked_phone_is_not_backed_up_as_an_empty_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = source_phone();
+    dev.lock();
+    let mut said = Said::default();
+    let mut j = job(&dev, tmp.path());
+    j.reconnect_timeout = Duration::from_millis(50);
+    let err = run_backup(j, &mut |e: &Event| said.note(e)).unwrap_err();
+    assert!(matches!(err, Error::PhoneNotReady(_)), "{err:?}");
+    let err = err.to_string();
+    assert!(
+        err.contains("locked") && err.contains("Nothing was copied"),
+        "{err}"
+    );
+    assert_eq!(said.asked_to_unlock(), 1, "{:?}", said.waiting);
+    assert_eq!(backups_in(tmp.path()), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_backup_starts_as_soon_as_the_phone_is_unlocked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = source_phone();
+    dev.lock();
+    let mut said = Said::default();
+    let mut j = job(&dev, tmp.path());
+    j.reconnect_timeout = Duration::from_secs(5);
+    let (_, report) = run_backup(j, &mut |e: &Event| {
+        said.note(e);
+        if matches!(e, Event::Waiting { .. }) {
+            dev.unlock();
+        }
+    })
+    .unwrap();
+    assert_eq!((report.exit_code(), said.waiting.len()), (0, 1));
+    assert!(detail_of(item(&report, "photos:DCIM")).starts_with("1 files"));
+}
+
+#[test]
+fn a_locked_phone_gets_no_restore() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&source_phone(), tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.lock();
+    let mut said = Said::default();
+    let mut j = restore_job(&target, &backup, None);
+    j.reconnect_timeout = Duration::from_millis(50);
+    let err = run_restore(j, &mut |e: &Event| said.note(e)).unwrap_err();
+    assert!(matches!(err, Error::PhoneNotReady(_)), "{err:?}");
+    assert_eq!(said.asked_to_unlock(), 1);
+
+    let mut j = restore_job(&target, &backup, None);
+    j.reconnect_timeout = Duration::from_secs(5);
+    let report = run_restore(j, &mut |e: &Event| {
+        if matches!(e, Event::Waiting { .. }) {
+            target.unlock();
+        }
+    })
+    .unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert!(target.exists(&format!("{R}/DCIM/Camera/a.jpg")));
+}
+
+/// The phone restarts while its photos are read. adb is back long before the user has entered
+/// the PIN.
+#[test]
+fn a_backup_goes_on_when_a_restarted_phone_is_unlocked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = app_phone().with_root(RootMode::Su);
+    dev.cut_next_backup_after(1_540);
+    dev.come_back_locked();
+    dev.starts_slowly(3);
+    let mut said = Said::default();
+    let mut j = everything(&dev, tmp.path());
+    j.reconnect_timeout = Duration::from_secs(5);
+    let (dir, report) = run_backup(j, &mut |e: &Event| {
+        said.note(e);
+        if matches!(e, Event::Waiting { reason } if reason.contains("Unlock")) {
+            dev.unlock();
+        }
+    })
+    .unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    // Unplugged, starting, locked: each said once.
+    assert_eq!(
+        (said.waiting.len(), said.asked_to_unlock()),
+        (3, 1),
+        "{:?}",
+        said.waiting
+    );
+    assert!(said.waiting[1].contains("starting"), "{:?}", said.waiting);
+    assert!(detail_of(item(&report, "photos:DCIM")).starts_with("1 files"));
+    assert!(detail_of(item(&report, "appdata:com.example.chat")).starts_with("1 files"));
+    let dir = BackupDir::open(&dir, Some(Password::new("pw"))).unwrap();
+    assert!(verify(&dir).unwrap().ok());
+}
+
+#[test]
+fn a_backup_stops_when_nobody_unlocks_the_restarted_phone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = app_phone().with_root(RootMode::Su);
+    dev.cut_next_backup_after(1_540);
+    dev.come_back_locked();
+    let mut said = Said::default();
+    let (dir, report) =
+        run_backup(everything(&dev, tmp.path()), &mut |e: &Event| said.note(e)).unwrap();
+    assert_eq!(report.exit_code(), 1);
+    assert_eq!(said.asked_to_unlock(), 1, "{:?}", said.waiting);
+    let stopped = report.stopped.as_deref().unwrap();
+    assert!(
+        stopped.contains("locked") && stopped.contains("run this again"),
+        "{stopped}"
+    );
+    assert_eq!(error_of(item(&report, "photos:DCIM")), stopped);
+    for i in &report.items[1..] {
+        assert!(matches!(i.outcome, Outcome::Skipped { .. }), "{i:?}");
+    }
+    let dir = BackupDir::open(&dir, Some(Password::new("pw"))).unwrap();
+    assert!(!verify(&dir).unwrap().ok());
+}
+
+/// `adb root` ends with a restart. Photos do not need it.
+#[test]
+fn without_root_a_backup_goes_on_with_what_needs_none() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = app_phone();
+    dev.cut_next_backup_after(1_540);
+    dev.come_back_locked();
+    let mut said = Said::default();
+    let (_, report) = run_backup(everything(&dev, tmp.path()), &mut |e: &Event| {
+        said.note(e);
+        if matches!(e, Event::Waiting { reason } if reason.contains("Unlock")) {
+            dev.unlock();
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        (report.exit_code(), &report.stopped),
+        (2, &None),
+        "{report:?}"
+    );
+    for name in ["photos:DCIM", "files:Download", "apps:com.example.chat"] {
+        detail_of(item(&report, name));
+    }
+    for name in ["appdata:com.example.chat", "wifi", "deviceid"] {
+        let error = error_of(item(&report, name));
+        assert!(error.contains("root"), "{name}: {error}");
+    }
+    let about_root = |texts: &[String]| texts.iter().filter(|t| t.contains("root")).count();
+    assert_eq!(about_root(&said.waiting), 1, "{:?}", said.waiting);
+    assert_eq!(about_root(&said.notices), 1, "{:?}", said.notices);
+}
+
+#[test]
+fn a_backup_waits_for_root_and_only_if_it_needs_it() {
+    for (only, asks) in [(EVERYTHING.to_vec(), 1), (vec![CategoryId::Photos], 0)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = app_phone();
+        dev.cut_next_backup_after(1_540);
+        dev.come_back_locked();
+        let mut j = everything(&dev, tmp.path());
+        j.only = Some(only);
+        j.reconnect_timeout = Duration::from_secs(5);
+        let mut asked = 0;
+        let (_, report) = run_backup(j, &mut |e: &Event| {
+            if let Event::Waiting { reason } = e {
+                if reason.contains("Unlock") {
+                    dev.unlock();
+                } else if reason.contains("root") {
+                    asked += 1;
+                    dev.adb_root_again();
+                }
+            }
+        })
+        .unwrap();
+        assert_eq!((report.exit_code(), asked), (0, asks), "{report:?}");
+    }
+}
+
+/// App data on the phone is deleted before the backup's arrives: not without root.
+#[test]
+fn a_restore_without_root_says_so_and_leaves_app_data_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = full_backup(tmp.path());
+    let target = rooted_target();
+    target.install_app(FakeApp::new(CHAT, 7));
+    target.put_file(&format!("/data/data/{CHAT}/files/mine.txt"), b"mine", 1);
+    target.disconnect_on("pm list packages --show-versioncode", 1);
+    target.come_back_locked();
+    let mut j = confirmed(&target, &backup);
+    j.reconnect_timeout = Duration::from_millis(300);
+    let report = run_restore(j, &mut |e: &Event| {
+        if matches!(e, Event::Waiting { .. }) {
+            target.unlock();
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        (report.exit_code(), &report.stopped),
+        (2, &None),
+        "{report:?}"
+    );
+    for name in ["appdata:com.example.chat", "deviceid"] {
+        let error = error_of(item(&report, name));
+        assert!(error.contains("root"), "{name}: {error}");
+    }
+    assert!(target.exists(&format!("/data/data/{CHAT}/files/mine.txt")));
+    assert!(target.exists(&format!("{R}/DCIM/Camera/a.jpg")));
+    assert_eq!(target.framework_stops(), 0);
+}
+
+#[test]
+fn a_phone_may_be_lost_three_times_during_an_item() {
+    for (losses, exit) in [(3, 0), (4, 1)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = source_phone();
+        dev.disconnect_next_stream(losses);
+        let mut said = Said::default();
+        let (_, report) = run_backup(job(&dev, tmp.path()), &mut |e: &Event| said.note(e)).unwrap();
+        assert_eq!(report.exit_code(), exit, "{losses}: {report:?}");
+        let tries: Vec<bool> = (2..=4)
+            .map(|n| said.waiting[n - 2].contains(&format!("try {n} of 4")))
+            .collect();
+        assert_eq!(
+            (said.waiting.len(), tries),
+            (3, vec![true; 3]),
+            "{:?}",
+            said.waiting
+        );
+        if losses == 4 {
+            let stopped = report.stopped.as_deref().unwrap();
+            assert!(stopped.contains("disconnected 4 times"), "{stopped}");
+            assert!(matches!(
+                item(&report, "files:Download").outcome,
+                Outcome::Skipped { .. }
+            ));
+        }
+    }
+}
+
+/// Between two streams phonehop sends short commands. The cable does not care.
+#[test]
+fn a_cable_pulled_between_two_streams_of_a_backup_is_waited_for() {
+    let dump = format!("dumpsys package {CHAT}");
+    for command in [
+        "ls -1a /storage/emulated/0",
+        "du -s -k /storage/emulated/0/DCIM /storage/emulated/0/Download",
+        "pm list packages -3 -i -U --show-versioncode",
+        dump.as_str(),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = app_phone();
+        dev.disconnect_on(command, 1);
+        let mut said = Said::default();
+        let j = everything(&dev, tmp.path());
+        let (_, report) = run_backup(j, &mut |e: &Event| said.note(e)).unwrap();
+        assert!(
+            dev.log().iter().any(|c| c == command),
+            "{command}: {:#?}",
+            dev.log()
+        );
+        assert_eq!(
+            (report.exit_code(), said.waiting.len()),
+            (0, 1),
+            "{command}: {report:?}"
+        );
+    }
+}
+
+/// Restores everything to a phone that is lost once, when this command is sent.
+fn restore_with_a_cable_pulled_at(commands: &[&str]) {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = full_backup(tmp.path());
+    let play_protect = "verifier_verify_adb_installs";
+    for command in commands {
+        let target = rooted_target();
+        target.set_setting("global", play_protect, "1");
+        target.disconnect_on(command, 1);
+        let mut j = confirmed(&target, &backup);
+        j.pause_play_protect = true;
+        let journal = j.journal.clone();
+        let mut said = Said::default();
+        let report = run_restore(j, &mut |e: &Event| said.note(e)).unwrap();
+        assert!(
+            target.log().iter().any(|c| c == command),
+            "{command}: {:#?}",
+            target.log()
+        );
+        assert_eq!(
+            (report.exit_code(), said.waiting.len()),
+            (0, 1),
+            "{command}: {report:?}"
+        );
+        let after = target.setting("global", play_protect);
+        assert_eq!(after.as_deref(), Some("1"), "{command}");
+        assert_eq!(journal.pending("NEW01").unwrap(), vec![], "{command}");
+    }
+}
+
+#[test]
+fn a_cable_pulled_around_the_installs_is_waited_for() {
+    restore_with_a_cable_pulled_at(&[
+        "df -k /storage/emulated/0",
+        "pm list packages --show-versioncode",
+        "settings get global verifier_verify_adb_installs",
+        "settings put global verifier_verify_adb_installs 0",
+        "settings put global verifier_verify_adb_installs 1",
+    ]);
+}
+
+#[test]
+fn a_cable_pulled_between_the_other_steps_of_a_restore_is_waited_for() {
+    let grant = Cmd::new("sh")
+        .args(["-c", GRANT_SCRIPT, "sh", CHAT, CAMERA])
+        .render();
+    restore_with_a_cable_pulled_at(&[
+        &format!("dumpsys package {CHAT}"),
+        &grant,
+        "content call --uri content://media --method scan_volume --arg external_primary",
+        "sh", // it reads the Wi-Fi networks from its input
+        "pm list packages -U",
+        &format!("restorecon {SSAID_NEW}"),
+    ]);
+}
+
+/// The photos are there, the phone is not: Wi-Fi and the rest have nowhere to go.
+#[test]
+fn a_phone_that_stays_away_during_the_gallery_scan_stops_the_job() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = full_backup(tmp.path());
+    let target = rooted_target();
+    let scan = "content call --uri content://media --method scan_volume --arg external_primary";
+    target.disconnect_on(scan, 1);
+    target.stay_gone();
+    let report = run_restore(confirmed(&target, &backup), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 1, "{report:?}");
+    assert!(report.stopped.is_some());
+    assert!(error_of(item(&report, "media-scan")).contains("restart the phone"));
+    for name in ["wifi", "deviceid"] {
+        assert!(matches!(
+            item(&report, name).outcome,
+            Outcome::Skipped { .. }
+        ));
+    }
+}
+
+/// Whoever reads the events can tick off every item, also in a job that stopped.
+#[test]
+fn every_item_of_a_job_gets_one_event_at_its_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = full_backup(tmp.path());
+    for stops in [false, true] {
+        let dest = tempfile::tempdir().unwrap();
+        let (source, target) = (app_phone(), rooted_target());
+        if stops {
+            for dev in [&source, &target] {
+                dev.disconnect_next_stream(1);
+                dev.stay_gone();
+            }
+        }
+        let (mut of_backup, mut of_restore) = (Said::default(), Said::default());
+        let j = everything(&source, dest.path());
+        let backed_up = run_backup(j, &mut |e: &Event| of_backup.note(e)).unwrap().1;
+        let j = confirmed(&target, &backup);
+        let restored = run_restore(j, &mut |e: &Event| of_restore.note(e)).unwrap();
+        for (said, report) in [(of_backup, backed_up), (of_restore, restored)] {
+            assert_eq!(report.stopped.is_some(), stops);
+            assert!(!said.started.is_empty());
+            for name in &said.started {
+                let ends = said.finished.iter().filter(|f| *f == name).count();
+                assert_eq!(ends, 1, "{name}: {:?}", said.finished);
+            }
+            let reported: Vec<&String> = report.items.iter().map(|i| &i.item).collect();
+            assert_eq!(said.finished.iter().collect::<Vec<_>>(), reported);
+        }
+    }
+}

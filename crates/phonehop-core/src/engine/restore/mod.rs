@@ -106,7 +106,9 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
             warnings: Vec::new(),
         });
     }
-    let folders = Folders::check(dev, &plan, job.space_reserve)?;
+    run.works_on(plan.items().into_iter().map(|(_, category)| category));
+    run.wait_for_ready_phone()?;
+    let folders = run.retry("", || Folders::check(dev, &plan, job.space_reserve))?;
     let app_bytes: u64 = plan.apps.iter().map(|a| a.apk_bytes + a.data_bytes).sum();
     let items = plan.items().into_iter().map(|(item, _)| item).collect();
     run.announce(items, folders.bytes() + app_bytes, left_out);

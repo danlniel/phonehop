@@ -5,6 +5,7 @@ mod disk_full;
 mod integrity;
 mod interrupted;
 mod newer_backup;
+mod phone_not_ready;
 #[cfg(unix)]
 mod private_files;
 mod restore_apps;
