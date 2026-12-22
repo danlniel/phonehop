@@ -1,0 +1,362 @@
+//! Undoes what an earlier run left on a phone (spec §10).
+
+use crate::device::cmd::Cmd;
+use crate::device::settings::put_setting;
+use crate::device::{Device, framework};
+use crate::journal::phone_lock::PHONE_BUSY;
+use crate::journal::{Change, Entry, Journal, PHONE_TEMP_ROOT};
+use crate::{Error, Result};
+
+/// Undoes one change. Ok(Some(what was done)); Ok(None) for the kinds a later restore
+/// finishes instead (`restore_files`, `app_data_restore`).
+pub fn undo(dev: &dyn Device, change: &Change) -> Result<Option<String>> {
+    match change {
+        Change::Setting {
+            namespace,
+            key,
+            old,
+        } => {
+            put_setting(dev, namespace, key, old.as_deref())?;
+            Ok(Some(format!(
+                "set {namespace} setting {key} back to {}",
+                old.as_deref().unwrap_or("its default")
+            )))
+        }
+        Change::PhoneTemp { path } => {
+            let inside =
+                path.starts_with(&format!("{PHONE_TEMP_ROOT}/")) || path == PHONE_TEMP_ROOT;
+            if !inside || path.contains("/../") || path.ends_with("/..") {
+                return Err(Error::UnsafePath(path.clone()));
+            }
+            let cmd = Cmd::new("rm").args(["-rf", path.as_str()]);
+            dev.run(&cmd)?.check(&cmd)?;
+            Ok(Some(
+                "removed phonehop's temporary files from the phone".into(),
+            ))
+        }
+        Change::InstallSession { session } => {
+            let cmd = Cmd::new("pm").args(["install-abandon".to_string(), session.to_string()]);
+            let out = dev.run(&cmd)?;
+            // The session may be gone already (committed, or failed): fine. But a phone that
+            // has just restarted may not have its package service yet, or never answer (-1).
+            let unheard = |text: &str| text.contains("Can't find service");
+            if out.code == -1 || unheard(&out.stderr) || unheard(&out.text()) {
+                return Err(Error::Command {
+                    cmd: cmd.render(),
+                    code: out.code,
+                    stderr: format!("{}{}", out.text(), out.stderr),
+                });
+            }
+            Ok(Some("cancelled an unfinished app install".into()))
+        }
+        Change::FrameworkStopped => {
+            let cmd = Cmd::new("start").root();
+            dev.run(&cmd)?.check(&cmd)?;
+            Ok(Some("started the phone's Android framework again".into()))
+        }
+        Change::RestoreFiles { .. } | Change::AppDataRestore { .. } => Ok(None),
+    }
+}
+
+fn still_open(change: &Change) -> String {
+    match change {
+        Change::RestoreFiles { .. } => {
+            "an earlier restore to this phone was cut short; restoring the same backup again finishes it"
+                .into()
+        }
+        Change::AppDataRestore { package } => format!(
+            "the app data of {package} was being replaced when phonehop stopped; restore it again or clear the app's data"
+        ),
+        other => format!("an earlier change is still open ({})", other.kind()),
+    }
+}
+
+/// The step that made change `id` is finished: undo it now and forget it.
+pub fn undo_now(dev: &dyn Device, journal: &Journal, id: u64) -> Result<()> {
+    if let Some(e) = journal.get(id)? {
+        undo(dev, &e.change)?;
+        journal.clear(id)?;
+    }
+    Ok(())
+}
+
+fn recover_entry(
+    dev: &dyn Device,
+    journal: &Journal,
+    e: &Entry,
+    notices: &mut Vec<String>,
+) -> Result<()> {
+    match undo(dev, &e.change) {
+        Ok(Some(done)) => {
+            journal.clear(e.id)?;
+            notices.push(format!("An earlier run was interrupted: {done}."));
+        }
+        Ok(None) => notices.push(still_open(&e.change)),
+        Err(Error::DeviceGone(s)) => return Err(Error::DeviceGone(s)),
+        Err(err) => notices.push(format!(
+            "could not undo an earlier change ({}): {err}",
+            e.change.kind()
+        )),
+    }
+    Ok(())
+}
+
+/// Start of every job (spec §10): undo what an earlier run left on this phone, before
+/// anything else. One notice per entry; an undo that fails keeps its entry and says so.
+/// A stopped framework is started first, and waited for: settings cannot be put back
+/// while it is down. Entries this version cannot read are left alone, with a notice.
+pub fn recover(dev: &dyn Device, journal: &Journal) -> Result<Vec<String>> {
+    let mut notices = Vec::new();
+    let (stopped, rest): (Vec<Entry>, Vec<Entry>) = journal
+        .pending(&dev.info().serial)?
+        .into_iter()
+        .partition(|e| matches!(e.change, Change::FrameworkStopped));
+    for e in &stopped {
+        recover_entry(dev, journal, e, &mut notices)?;
+    }
+    if !stopped.is_empty() {
+        match framework::wait_for_framework(dev, framework::FRAMEWORK_TIMEOUT) {
+            Ok(()) => {}
+            Err(Error::DeviceGone(s)) => return Err(Error::DeviceGone(s)),
+            Err(err) => notices.push(err.to_string()),
+        }
+    }
+    for e in &rest {
+        recover_entry(dev, journal, e, &mut notices)?;
+    }
+    notices.extend(journal.unknown_notices(&dev.info().serial)?);
+    Ok(notices)
+}
+
+/// `recover` for a command that takes no part in the one-job-per-phone rule (`check`):
+/// while a job runs on this phone, its open changes are its own and stay. A damaged journal
+/// is a notice here: `check` changes nothing on the phone, so it can still run.
+pub fn recover_unless_busy(dev: &dyn Device, journal: &Journal) -> Result<Vec<String>> {
+    let serial = &dev.info().serial;
+    if !journal.file().exists() && !journal.phone_lock_path(serial).exists() {
+        return Ok(Vec::new()); // nothing to undo, no job ever ran: create nothing
+    }
+    let Some(_lock) = journal.lock_phone(serial)? else {
+        return Ok(vec![format!(
+            "{PHONE_BUSY}; unfinished changes of earlier runs were not looked at"
+        )]);
+    };
+    match recover(dev, journal) {
+        Err(e @ Error::JournalDamaged(_)) => Ok(vec![e.to_string()]),
+        r => r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake_phone::FakeDevice;
+    use crate::journal::tests::{KEY, raw, unknown_entries, write_raw};
+    use crate::model::phone::RootMode;
+
+    fn setting_change(old: Option<&str>) -> Change {
+        Change::Setting {
+            namespace: "global".into(),
+            key: KEY.into(),
+            old: old.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn recover_undoes_settings_temp_files_and_a_stopped_framework() {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::new(tmp.path());
+        let dev = FakeDevice::android(34).with_root(RootMode::Adbd);
+        let s = dev.info().serial.clone();
+        dev.set_setting("global", KEY, "0");
+        dev.put_file(&format!("{PHONE_TEMP_ROOT}/job1/a.apk"), b"x", 1);
+        j.record(&s, setting_change(Some("1"))).unwrap();
+        j.record(
+            &s,
+            Change::PhoneTemp {
+                path: format!("{PHONE_TEMP_ROOT}/job1"),
+            },
+        )
+        .unwrap();
+        dev.run(&Cmd::new("stop").root()).unwrap();
+        assert!(!dev.framework_running());
+        j.record(&s, Change::FrameworkStopped).unwrap();
+        j.record("OTHER", Change::FrameworkStopped).unwrap();
+
+        let notices = recover(&dev, &j).unwrap();
+        assert_eq!(notices.len(), 3, "{notices:?}");
+        assert_eq!(dev.setting("global", KEY).as_deref(), Some("1"));
+        assert!(!dev.exists(&format!("{PHONE_TEMP_ROOT}/job1/a.apk")));
+        assert!(dev.framework_running());
+        assert!(j.pending(&s).unwrap().is_empty());
+        assert_eq!(
+            j.pending("OTHER").unwrap().len(),
+            1,
+            "other phones keep theirs"
+        );
+    }
+
+    /// Settings come back a moment after the framework (see `framework::wait_for_framework`):
+    /// the setting is put back only once they answer, not lost with a "could not undo".
+    #[test]
+    fn recover_waits_for_settings_after_starting_the_framework() {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::new(tmp.path());
+        let dev = FakeDevice::android(34).with_root(RootMode::Adbd);
+        let s = dev.info().serial.clone();
+        dev.set_setting("global", KEY, "0");
+        j.record(&s, setting_change(Some("1"))).unwrap();
+        dev.run(&Cmd::new("stop").root()).unwrap();
+        j.record(&s, Change::FrameworkStopped).unwrap();
+        dev.settings_late_after_start(3);
+
+        let notices = recover(&dev, &j).unwrap();
+        assert_eq!(
+            dev.setting("global", KEY).as_deref(),
+            Some("1"),
+            "{notices:?}"
+        );
+        assert!(j.pending(&s).unwrap().is_empty(), "{notices:?}");
+        assert!(
+            notices.iter().all(|n| !n.contains("could not")),
+            "{notices:?}"
+        );
+    }
+
+    #[test]
+    fn an_unset_setting_is_deleted_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::new(tmp.path());
+        let dev = FakeDevice::android(34);
+        dev.set_setting("global", KEY, "0");
+        let id = j.record(&dev.info().serial, setting_change(None)).unwrap();
+        undo_now(&dev, &j, id).unwrap();
+        assert_eq!(dev.setting("global", KEY), None);
+        assert!(j.get(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn entries_a_later_run_finishes_stay_and_are_explained() {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::new(tmp.path());
+        let dev = FakeDevice::android(34);
+        let s = dev.info().serial.clone();
+        j.record(
+            &s,
+            Change::RestoreFiles {
+                backup: "b".into(),
+                log: "restore-1.log".into(),
+            },
+        )
+        .unwrap();
+        j.record(
+            &s,
+            Change::AppDataRestore {
+                package: "com.example.chat".into(),
+            },
+        )
+        .unwrap();
+        let notices = recover(&dev, &j).unwrap();
+        assert!(notices[0].contains("cut short"), "{notices:?}");
+        assert!(notices[1].contains("com.example.chat"), "{notices:?}");
+        assert_eq!(j.pending(&s).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn recover_skips_unknown_entries_with_a_notice_and_undoes_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::new(tmp.path());
+        let dev = FakeDevice::android(34);
+        let s = dev.info().serial.clone();
+        dev.set_setting("global", KEY, "0");
+        dev.put_file(&format!("{PHONE_TEMP_ROOT}/job1/a.apk"), b"x", 1);
+        j.record(&s, setting_change(Some("1"))).unwrap();
+        let mut entries = raw(tmp.path());
+        let unknown = unknown_entries(&s);
+        entries.extend(unknown.clone());
+        let other = serde_json::json!({"id": 9, "serial": "OTHER", "kind": "sms_role"});
+        entries.push(other.clone());
+        write_raw(tmp.path(), &entries);
+        j.record(
+            &s,
+            Change::PhoneTemp {
+                path: format!("{PHONE_TEMP_ROOT}/job1"),
+            },
+        )
+        .unwrap();
+
+        let notices = recover(&dev, &j).unwrap();
+        assert_eq!(dev.setting("global", KEY).as_deref(), Some("1"));
+        assert!(!dev.exists(&format!("{PHONE_TEMP_ROOT}/job1/a.apk")));
+        let path = tmp.path().join("journal.json");
+        let left: Vec<&String> = notices
+            .iter()
+            .filter(|n| n.contains("was left as it is"))
+            .collect();
+        let expected: Vec<String> = ["sms_role", "phone_temp", "setting", "unknown", "unknown"]
+            .iter()
+            .map(|kind| {
+                format!(
+                    "an entry from a newer phonehop ({kind}) in {} was left as it is; run that version to undo it",
+                    path.display()
+                )
+            })
+            .collect();
+        assert_eq!(left, expected.iter().collect::<Vec<_>>());
+        assert_eq!(notices.len(), 7, "{notices:?}");
+        let mut kept = unknown;
+        kept.push(other);
+        assert_eq!(raw(tmp.path()), kept);
+    }
+
+    #[test]
+    fn a_temp_path_outside_phonehops_folder_is_never_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::new(tmp.path());
+        let dev = FakeDevice::android(34);
+        dev.put_file("/storage/emulated/0/DCIM/a.jpg", b"a", 1);
+        j.record(
+            &dev.info().serial,
+            Change::PhoneTemp {
+                path: "/storage/emulated/0/DCIM".into(),
+            },
+        )
+        .unwrap();
+        let notices = recover(&dev, &j).unwrap();
+        assert!(notices[0].starts_with("could not undo"), "{notices:?}");
+        assert!(dev.exists("/storage/emulated/0/DCIM/a.jpg"));
+        assert_eq!(j.pending(&dev.info().serial).unwrap().len(), 1);
+    }
+
+    /// The running job's changes look like leftovers to anyone else.
+    #[test]
+    fn check_leaves_a_running_jobs_changes_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::new(tmp.path());
+        let dev = FakeDevice::android(34);
+        let s = dev.info().serial.clone();
+        dev.set_setting("global", KEY, "0");
+        let held = j.lock_phone(&s).unwrap();
+        j.record(&s, setting_change(Some("1"))).unwrap();
+        let notices = recover_unless_busy(&dev, &j).unwrap();
+        assert!(
+            notices.len() == 1 && notices[0].contains("another phonehop is working"),
+            "{notices:?}"
+        );
+        assert_eq!(j.pending(&s).unwrap().len(), 1);
+        assert_eq!(dev.setting("global", KEY).as_deref(), Some("0"));
+        drop(held);
+        recover_unless_busy(&dev, &j).unwrap();
+        assert!(j.pending(&s).unwrap().is_empty());
+        assert_eq!(dev.setting("global", KEY).as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn a_check_with_nothing_to_undo_creates_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::new(tmp.path().join("state"));
+        let dev = FakeDevice::android(34);
+        assert!(recover_unless_busy(&dev, &j).unwrap().is_empty());
+        assert!(!tmp.path().join("state").exists());
+    }
+}
