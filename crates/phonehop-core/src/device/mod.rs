@@ -14,6 +14,7 @@ pub mod parse;
 pub mod quote;
 pub mod root_shell;
 pub mod settings;
+pub mod storage;
 
 pub const STORAGE_ROOT: &str = "/storage/emulated/0";
 

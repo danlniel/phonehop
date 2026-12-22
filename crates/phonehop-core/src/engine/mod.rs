@@ -5,9 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::category::shared_storage::{self, Conflict, PhoneSkips, TopEntry};
-use crate::device::cmd::Cmd;
-use crate::device::parse::parse_df_available_kb;
-use crate::device::{Device, STORAGE_ROOT};
+use crate::device::Device;
+use crate::device::storage::{RESTORE_RESERVE_BYTES, free_space, free_space_if_told};
 use crate::format::header::FORMAT_VERSION;
 use crate::format::manifest::{AppRecord, BackupOptions, CategoryRecord, Manifest, SeriesKind};
 use crate::format::part::{DEFAULT_SPLIT_BYTES, PartSeriesWriter};
@@ -35,10 +34,6 @@ pub const RECONNECT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Progress events go out once per this many bytes: about 10 000 for a 10 GB job, not one
 /// per read (`--json` prints every event).
 pub const PROGRESS_STEP: u64 = 1024 * 1024;
-
-/// Space a restore leaves free on the phone: Android slows down and apps fail when storage
-/// is nearly full, and folders and file system overhead are not counted per file.
-pub const RESTORE_RESERVE_BYTES: u64 = 100 * 1024 * 1024;
 
 pub fn disk_free(path: &Path) -> Result<u64> {
     Ok(fs4::available_space(path)?)
@@ -865,8 +860,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     } else {
         shared_storage::existing_files(dev, &tops)?
     };
-    let df = Cmd::new("df").args(["-k", STORAGE_ROOT]);
-    let free = parse_df_available_kb(&dev.run(&df)?.check(&df)?.text())? * 1024;
+    let free = free_space(dev)?;
     // The backup's total is what gets written only when the phone has none of these files;
     // otherwise the guard in the stream decides, file by file.
     let up_front = needed.saturating_add(job.space_reserve);
@@ -950,10 +944,10 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     }
     // App installs took space since `free` was measured.
     let free_now = if plan.installs() > 0 && !series.is_empty() {
-        dev.run(&df)
+        free_space_if_told(dev)
             .ok()
-            .and_then(|o| parse_df_available_kb(&o.text()).ok())
-            .map_or(free, |kb| (kb * 1024).min(free))
+            .flatten()
+            .map_or(free, |now| now.min(free))
     } else {
         free
     };

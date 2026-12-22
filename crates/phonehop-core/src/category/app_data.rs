@@ -6,8 +6,9 @@ use std::path::Path;
 
 use crate::counting_reader::Counting;
 use crate::device::cmd::Cmd;
-use crate::device::parse::{parse_df_available_kb, parse_du_k, parse_ls};
+use crate::device::parse::{parse_du_k, parse_ls};
 use crate::device::root_shell::{root_cmd, run_ok};
+use crate::device::storage::{RESTORE_RESERVE_BYTES, free_space_if_told};
 use crate::device::{CmdOutput, Device, STORAGE_ROOT, SinkStream};
 use crate::format::part::{
     EntryKind, EntryMeta, PartSeriesWriter, append_entry, open_part, verify_checksum,
@@ -495,8 +496,6 @@ fn send_entries(
     Ok(())
 }
 
-/// Left free on the phone, as for photos and files: Android slows down when it is full.
-const RESERVE: u64 = 100 * 1024 * 1024;
 const BLOCK: u64 = 4096;
 
 /// Space the backup's entries take on the phone (whole blocks) and the locations they are in.
@@ -534,12 +533,10 @@ fn check_space(
     parts: &[PartInfo],
     password: Option<&Password>,
 ) -> Result<()> {
-    let df = dev.run(&Cmd::new("df").args(["-k", STORAGE_ROOT]))?;
-    let Ok(free_kb) = parse_df_available_kb(&df.text()) else {
+    let Some(free) = free_space_if_told(dev)? else {
         return Ok(());
     };
-    let free = free_kb.saturating_mul(1024);
-    let at_most = parts.iter().fold(RESERVE, |n, p| {
+    let at_most = parts.iter().fold(RESTORE_RESERVE_BYTES, |n, p| {
         n.saturating_add(p.uncompressed_bytes)
             .saturating_add(p.entries.saturating_mul(BLOCK))
     });
@@ -557,12 +554,14 @@ fn check_space(
         }
     }
     let available = free.saturating_add(freed);
-    if needed <= freed || needed.saturating_add(RESERVE) <= available {
+    if needed <= freed || needed.saturating_add(RESTORE_RESERVE_BYTES) <= available {
         return Ok(());
     }
     Err(Error::Phone(format!(
         "not enough free space on the phone for this app's data (need {} MB, have {} MB); it was left as it is",
-        needed.saturating_add(RESERVE).div_ceil(1_048_576),
+        needed
+            .saturating_add(RESTORE_RESERVE_BYTES)
+            .div_ceil(1_048_576),
         available / 1_048_576
     )))
 }
