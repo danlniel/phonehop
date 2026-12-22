@@ -74,7 +74,7 @@ It compares whole commands, word by word. A command it does not know fails with 
 | `fail_next_restore_exit(1)` | The next `tar -x` ends with an error |
 | `lose_next_install_commit()` | The cable is out while an app installs |
 
-`set_free_kb` in `files.rs` makes a phone nearly full.
+`set_free_kb` in `files.rs` makes a phone nearly full. For the computer's disk, tests in the library have `SmallDisk` in `atomic_file.rs`.
 
 ### By hand
 

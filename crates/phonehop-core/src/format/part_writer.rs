@@ -1,11 +1,11 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::PathBuf;
 
 use super::crypto::{Password, encrypt_writer};
 use super::manifest::PartInfo;
 use crate::Result;
-use crate::atomic_file::{self, partial_path};
+use crate::atomic_file::{self, AtomicFile, partial_path};
 use crate::checksum::HashWriter;
 use crate::format::tar_entry::{EntryKind, EntryMeta, append_entry};
 use crate::model::category::CategoryId;
@@ -42,7 +42,7 @@ pub struct PartSpec {
     pub work_factor: Option<u8>,
 }
 
-type FileSink = HashWriter<BufWriter<File>>;
+type FileSink = HashWriter<BufWriter<AtomicFile>>;
 
 enum PartOutput {
     Plain(FileSink),
@@ -75,12 +75,13 @@ impl PartOutput {
 
 struct OpenPart {
     rel: String,
-    fin: PathBuf,
     tar: tar::Builder<zstd::stream::write::Encoder<'static, PartOutput>>,
     entries: u64,
     uncompressed: u64,
 }
 
+/// Writes one series. Unless it is finished, all its parts are removed: half a series is of
+/// no use, and on a full disk it takes the room of what is needed.
 pub struct PartSeriesWriter {
     spec: PartSpec,
     /// File name stem of this series' parts, chosen when the first part opens.
@@ -132,7 +133,7 @@ impl PartSeriesWriter {
         if let Some(parent) = fin.parent() {
             fs::create_dir_all(parent)?;
         }
-        let hw = HashWriter::new(BufWriter::new(File::create(partial_path(&fin))?));
+        let hw = HashWriter::new(BufWriter::new(AtomicFile::create(&fin)?));
         let sealed = match &self.spec.password {
             Some(pw) => PartOutput::Age(encrypt_writer(hw, pw, self.spec.work_factor)?),
             None => PartOutput::Plain(hw),
@@ -140,7 +141,6 @@ impl PartSeriesWriter {
         let z = zstd::stream::write::Encoder::new(sealed, self.spec.level)?;
         self.open = Some(OpenPart {
             rel,
-            fin,
             tar: tar::Builder::new(z),
             entries: 0,
             uncompressed: 0,
@@ -156,7 +156,7 @@ impl PartSeriesWriter {
         let z = p.tar.into_inner()?;
         let sealed = z.finish()?;
         let (out, sha256, bytes) = sealed.finish()?.finish();
-        atomic_file::commit(out, &p.fin)?;
+        atomic_file::commit(out)?;
         self.done.push(PartInfo {
             path: p.rel,
             series: self.spec.series.clone(),
@@ -187,16 +187,19 @@ impl PartSeriesWriter {
 
     pub fn finish(mut self) -> Result<Vec<PartInfo>> {
         self.close_open()?;
-        Ok(self.done)
+        Ok(std::mem::take(&mut self.done))
     }
 
-    pub fn abort(mut self) {
-        if let Some(p) = self.open.take() {
-            drop(p.tar);
-            let _ = fs::remove_file(partial_path(&p.fin));
-        }
-        for d in &self.done {
-            let _ = fs::remove_file(self.spec.root.join(&d.path));
+    /// Removes what was written. The same happens to a writer that is dropped, also when
+    /// `finish` fails.
+    pub fn abort(self) {}
+}
+
+impl Drop for PartSeriesWriter {
+    fn drop(&mut self) {
+        for part in &self.done {
+            // A part that stays is not in the manifest, so nothing reads it.
+            let _ = fs::remove_file(self.spec.root.join(&part.path));
         }
     }
 }
@@ -223,6 +226,8 @@ pub fn append_json_entry<T: serde::Serialize>(
 mod tests {
     use super::*;
     use crate::Error;
+    use crate::atomic_file::noise;
+    use crate::atomic_file::small_disk::SmallDisk;
     use crate::checksum::sha256_file;
     use crate::format::crypto::Password;
     use crate::format::part_reader::{SeriesReader, open_part, verify_checksum};
@@ -481,6 +486,38 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
         assert!(err.to_string().contains("10485760"), "{err}");
+    }
+
+    /// Small files are still in the buffers when the last part is closed, so that is where a
+    /// full disk shows. The part before was already finished.
+    #[test]
+    fn a_disk_full_while_the_last_part_is_closed_leaves_nothing_of_the_series() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _disk = SmallDisk::new(tmp.path(), 7000);
+        let mut w = PartSeriesWriter::new(spec(tmp.path(), 1024, None));
+        for name in ["DCIM/a.jpg", "DCIM/b.jpg"] {
+            let (meta, data) = file(name, &noise(5000), 1);
+            w.append(&meta, &mut data.as_slice()).unwrap();
+        }
+        assert!(tmp.path().join("media/DCIM.0001.tar.zst").is_file());
+        let err = w.finish().unwrap_err();
+        assert!(err.ends_job(), "{err}");
+        assert_eq!(walk(tmp.path()), Vec::<String>::new());
+    }
+
+    /// The same when a part in the middle is closed because the next one starts.
+    #[test]
+    fn a_disk_full_while_a_part_is_split_leaves_nothing_of_the_series() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _disk = SmallDisk::new(tmp.path(), 7000);
+        let mut w = PartSeriesWriter::new(spec(tmp.path(), 1024, Some("pw")));
+        let (meta, data) = file("DCIM/a.jpg", &noise(5000), 1);
+        w.append(&meta, &mut data.as_slice()).unwrap();
+        w.append(&meta, &mut data.as_slice()).unwrap();
+        let err = w.append(&meta, &mut data.as_slice()).unwrap_err();
+        assert!(err.ends_job(), "{err}");
+        w.abort();
+        assert_eq!(walk(tmp.path()), Vec::<String>::new());
     }
 
     #[test]

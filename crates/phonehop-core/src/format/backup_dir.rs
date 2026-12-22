@@ -9,13 +9,14 @@ use super::crypto::{Password, decrypt_reader, encrypt_writer};
 use super::header::Header;
 use super::manifest::PartInfo;
 use super::part_writer::PartSpec;
+use crate::atomic_file::{self, AtomicFile, noise};
 use crate::format::Manifest;
 use crate::format::part_reader::SeriesReader;
 use crate::model::category::CategoryId;
 use crate::model::phone::DeviceInfo;
 use crate::model::report::Report;
 use crate::time::utc_stamp;
-use crate::{Error, Result, atomic_file};
+use crate::{Error, Result};
 
 pub const README_TXT: &str = "\
 This folder is a phonehop backup of an Android phone.
@@ -117,6 +118,24 @@ impl BackupDir {
     }
     pub fn password(&self) -> Option<&Password> {
         self.password.as_ref()
+    }
+
+    /// Takes `bytes` of the disk until the result is dropped, so that the files a backup
+    /// writes last still fit when its parts have filled the disk.
+    #[must_use = "the space is given back when this is dropped"]
+    pub fn reserve_space(&self, bytes: u64) -> Result<AtomicFile> {
+        const BLOCK: usize = 1024 * 1024;
+        let mut reserve = AtomicFile::create(&self.root.join("reserve"))?;
+        // Real bytes: many file systems give an empty file no space, or compress zeros away.
+        let block = noise(BLOCK.min(usize::try_from(bytes).unwrap_or(BLOCK)));
+        let mut left = bytes;
+        while left > 0 {
+            let n = left.min(block.len() as u64);
+            reserve.write_all(&block[..n as usize])?;
+            left -= n;
+        }
+        reserve.sync()?;
+        Ok(reserve)
     }
 
     /// The file name of a JSON file in this backup (`.age` added when encrypted).

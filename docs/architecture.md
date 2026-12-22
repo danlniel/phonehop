@@ -55,7 +55,7 @@ crates/phonehop-core/src/
   error.rs            the one error type
   time.rs             UTC timestamps
   state_dir.rs        phonehop's own folder on the computer
-  atomic_file.rs      write to .partial, sync, rename
+  atomic_file.rs      write to .partial, sync, rename; remove what is not finished
   checksum.rs         SHA-256
   counting_reader.rs  a reader that reports progress
   xml.rs              a small XML reader and writer
@@ -153,7 +153,7 @@ crates/phonehop/src/
 | 2. Lock the phone; undo what an interrupted job left on it | `journal` |
 | 3. Decide which categories run, and why others do not | `engine/selection`, `model/capability` |
 | 4. List folders and apps, with sizes | `category`, `device/packages` |
-| 5. Check the free space, create the backup folder | `engine/backup`, `format/backup_dir` |
+| 5. Check the free space, create the backup folder, reserve room for step 9 | `engine/backup`, `format/backup_dir` |
 | 6. Photos and files: one series per top-level folder | `engine/backup/shared_storage` |
 | 7. Each app: APK files, permissions, data | `engine/backup/apps` |
 | 8. Wi-Fi networks, then device IDs | `engine/backup/wifi`, `device_id` |

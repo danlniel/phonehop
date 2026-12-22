@@ -26,7 +26,9 @@ phonehop_20260102-030405Z_Pixel-7/
 
 The files are written in this order: `header.json`, `README.txt`, the parts, `manifest.json`, `checksums.sha256`, `report.json`. **A backup without a report was interrupted.**
 
-Every file except `README.txt` is first written under a name that ends in `.partial`, then synced to the disk, then renamed. A file with its final name is a whole file.
+Every file except `README.txt` is first written under a name that ends in `.partial`, then synced to the disk, then renamed. A file with its final name is a whole file. When a series cannot be finished, for example because the disk is full, all its parts are removed.
+
+While a backup runs, `reserve.partial` takes 16 MB of the disk. It is deleted before the manifest is written, so that the last files still fit when the parts have filled the disk. A backup that was killed may still have it, or another `.partial` file; no reader needs them.
 
 ## `header.json`
 
