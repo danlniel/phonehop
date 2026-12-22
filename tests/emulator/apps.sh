@@ -118,6 +118,9 @@ wait_for_framework() {
 # Same steps as phonehop's own restore, done here with the phone's tools (root).
 set_device_id() {
   local out
+  # `stop` loses what the package manager has not written yet (a grant made a few seconds
+  # earlier was gone on API 31): let it settle first, as phonehop's restore does.
+  sleep 15
   out=$("$ADB" -s "$S" shell -T "sh -s" <<EOF | tr -d '\r'
 f=$SSAID_FILE
 t=/data/local/tmp/phonehop-e2e-ssaid.xml
