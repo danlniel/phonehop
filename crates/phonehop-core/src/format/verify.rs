@@ -2,8 +2,10 @@ use serde::Serialize;
 
 use super::backup_dir::BackupDir;
 use super::manifest::{Manifest, PartInfo};
-use super::part_writer::{open_part, part_file, sha256_file, verify_checksum};
 use super::safe_path::safe_rel_path;
+use crate::checksum::sha256_file;
+use crate::format::part_reader::{open_part, verify_checksum};
+use crate::format::safe_path::part_file;
 use crate::model::category::CategoryId;
 use crate::model::report::{ItemReport, Outcome, Report};
 use crate::{Error, Result};
@@ -206,7 +208,8 @@ mod tests {
     use super::*;
     use crate::format::Password;
     use crate::format::manifest::{BackupOptions, Manifest};
-    use crate::format::part_writer::{DEFAULT_SPLIT_BYTES, EntryKind, EntryMeta, PartSeriesWriter};
+    use crate::format::part_writer::{DEFAULT_SPLIT_BYTES, PartSeriesWriter};
+    use crate::format::tar_entry::{EntryKind, EntryMeta};
     use crate::model::category::CategoryId;
     use crate::test_support::device_info;
 

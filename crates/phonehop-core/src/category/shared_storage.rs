@@ -9,10 +9,10 @@ use crate::device::cmd::Cmd;
 use crate::device::parse::{parse_du_k, parse_ls, parse_stat_listing};
 use crate::device::quote::sh_quote;
 use crate::device::{CmdOutput, Device, STORAGE_ROOT};
-use crate::format::part_writer::{
-    EntryKind, EntryMeta, PartSeriesWriter, append_entry, open_part, verify_checksum,
-};
+use crate::format::part_reader::{open_part, verify_checksum};
+use crate::format::part_writer::PartSeriesWriter;
 use crate::format::safe_path::{check_link_target, safe_rel_path};
+use crate::format::tar_entry::{EntryKind, EntryMeta, append_entry};
 use crate::format::{PartInfo, Password};
 use crate::model::category::{CategoryId, classify};
 use crate::{Error, Result};
@@ -642,7 +642,8 @@ mod tests {
     use super::*;
     use crate::fake_phone::FakeDevice;
     use crate::format::PartInfo;
-    use crate::format::part_writer::{PartSeriesWriter as Writer, open_part};
+    use crate::format::part_reader::open_part;
+    use crate::format::part_writer::PartSeriesWriter as Writer;
     use crate::test_support::part_spec;
     use std::collections::HashMap;
     use std::io::Read;

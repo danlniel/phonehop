@@ -1,0 +1,109 @@
+//! Part series: their names, and what each one holds.
+
+use crate::model::category::CategoryId;
+use crate::model::package_name::valid_package;
+
+/// What a part series holds, read from its name (spec §7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeriesKind {
+    Media {
+        top: String,
+    },
+    AppApk {
+        key: String,
+    },
+    AppData {
+        key: String,
+    },
+    Wifi,
+    DeviceId,
+    /// From a newer phonehop, or damaged: skipped with a warning.
+    Unknown,
+}
+
+impl SeriesKind {
+    pub fn parse(series: &str) -> SeriesKind {
+        if let Some(top) = series.strip_prefix("media/") {
+            return if top.is_empty() || top.contains('/') {
+                SeriesKind::Unknown
+            } else {
+                SeriesKind::Media { top: top.into() }
+            };
+        }
+        if let Some(rest) = series.strip_prefix("apps/") {
+            if let Some((key, what)) = rest.split_once('/') {
+                if valid_key(key) {
+                    match what {
+                        "apk" => return SeriesKind::AppApk { key: key.into() },
+                        "data" => return SeriesKind::AppData { key: key.into() },
+                        _ => {}
+                    }
+                }
+            }
+            return SeriesKind::Unknown;
+        }
+        match series {
+            "wifi" => SeriesKind::Wifi,
+            "deviceid" => SeriesKind::DeviceId,
+            _ => SeriesKind::Unknown,
+        }
+    }
+
+    /// Parts of this series may say they belong to `c` (any, for a series only a newer
+    /// phonehop knows).
+    pub fn allows(&self, c: CategoryId) -> bool {
+        match self {
+            SeriesKind::Media { top } => crate::model::category::classify(top) == Some(c),
+            SeriesKind::AppApk { .. } => c == CategoryId::Apps,
+            SeriesKind::AppData { .. } => c == CategoryId::AppData,
+            SeriesKind::Wifi => c == CategoryId::Wifi,
+            SeriesKind::DeviceId => c == CategoryId::DeviceId,
+            SeriesKind::Unknown => true,
+        }
+    }
+
+    pub fn series(&self) -> String {
+        match self {
+            SeriesKind::Media { top } => format!("media/{top}"),
+            SeriesKind::AppApk { key } => format!("apps/{key}/apk"),
+            SeriesKind::AppData { key } => format!("apps/{key}/data"),
+            SeriesKind::Wifi => "wifi".into(),
+            SeriesKind::DeviceId => "deviceid".into(),
+            SeriesKind::Unknown => String::new(),
+        }
+    }
+}
+
+fn valid_key(k: &str) -> bool {
+    valid_package(k) || (k.len() >= 4 && k.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The `apps/<key>/` folder of the `index`-th app: its package name, or a number when the
+/// backup is encrypted (part names must not leak which apps someone has).
+pub fn app_key(package: &str, index: usize, encrypted: bool) -> String {
+    if encrypted {
+        format!("{:04}", index + 1)
+    } else {
+        package.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_names_and_keys() {
+        for ok in ["com.example.chat", "org.phonehop.e2e", "a.b_c.D9"] {
+            assert!(valid_package(ok), "{ok}");
+        }
+        for bad in [
+            "", "chat", "../x.y", "com.x/y", "1com.x", "com..x", "com.x y", "com.é.x",
+        ] {
+            assert!(!valid_package(bad), "{bad}");
+        }
+        assert_eq!(app_key("com.example.chat", 0, false), "com.example.chat");
+        assert_eq!(app_key("com.example.chat", 0, true), "0001");
+        assert_eq!(app_key("com.example.chat", 41, true), "0042");
+    }
+}

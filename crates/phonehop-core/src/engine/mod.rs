@@ -8,8 +8,9 @@ use crate::category::shared_storage::{self, Conflict, PhoneSkips, TopEntry};
 use crate::device::Device;
 use crate::device::storage::{RESTORE_RESERVE_BYTES, free_space, free_space_if_told};
 use crate::format::header::FORMAT_VERSION;
-use crate::format::manifest::{AppRecord, BackupOptions, CategoryRecord, Manifest, SeriesKind};
+use crate::format::manifest::{AppRecord, BackupOptions, CategoryRecord, Manifest};
 use crate::format::part_writer::{DEFAULT_SPLIT_BYTES, PartSeriesWriter};
+use crate::format::series::SeriesKind;
 use crate::format::{BackupDir, PartInfo, Password};
 use crate::journal::{self, Change, Journal, RestoreLog};
 use crate::model::capability::{

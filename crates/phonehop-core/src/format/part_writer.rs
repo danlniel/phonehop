@@ -1,13 +1,15 @@
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use super::crypto::{Password, decrypt_reader, encrypt_writer};
+use super::crypto::{Password, encrypt_writer};
 use super::manifest::PartInfo;
+use crate::Result;
+use crate::checksum::hex;
+use crate::format::tar_entry::{EntryKind, EntryMeta, append_entry};
 use crate::model::category::CategoryId;
-use crate::{Error, Result};
 
 pub const DEFAULT_SPLIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -41,21 +43,6 @@ pub struct PartSpec {
     pub work_factor: Option<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EntryKind {
-    Dir,
-    File { size: u64 },
-    Symlink { target: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EntryMeta {
-    pub path: String,
-    pub mtime: u64,
-    pub mode: u32,
-    pub kind: EntryKind,
-}
-
 struct HashWriter<W: Write> {
     inner: W,
     hasher: Sha256,
@@ -72,10 +59,6 @@ impl<W: Write> Write for HashWriter<W> {
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 type FileSink = HashWriter<BufWriter<File>>;
@@ -256,40 +239,6 @@ impl PartSeriesWriter {
     }
 }
 
-/// Append one entry with a fresh header: keeps path, mtime, mode and type; drops uid/gid.
-/// Returns the file size (0 for directories and links). Shared by backup and restore.
-pub fn append_entry<W: Write>(
-    b: &mut tar::Builder<W>,
-    entry: &EntryMeta,
-    data: &mut dyn Read,
-) -> io::Result<u64> {
-    let mut h = tar::Header::new_gnu();
-    h.set_mtime(entry.mtime);
-    h.set_mode(entry.mode);
-    h.set_uid(0);
-    h.set_gid(0);
-    match &entry.kind {
-        EntryKind::Dir => {
-            h.set_entry_type(tar::EntryType::Directory);
-            h.set_size(0);
-            b.append_data(&mut h, &entry.path, io::empty())?;
-            Ok(0)
-        }
-        EntryKind::File { size } => {
-            h.set_entry_type(tar::EntryType::Regular);
-            h.set_size(*size);
-            b.append_data(&mut h, &entry.path, data)?;
-            Ok(*size)
-        }
-        EntryKind::Symlink { target } => {
-            h.set_entry_type(tar::EntryType::Symlink);
-            h.set_size(0);
-            b.append_link(&mut h, &entry.path, target)?;
-            Ok(0)
-        }
-    }
-}
-
 /// Writes one small JSON file as an entry (Wi-Fi networks, device IDs).
 pub fn append_json_entry<T: serde::Serialize>(
     w: &mut PartSeriesWriter,
@@ -308,100 +257,13 @@ pub fn append_json_entry<T: serde::Serialize>(
     w.append(&meta, &mut json.as_slice())
 }
 
-/// Largest JSON entry `read_json_entry` reads (a hand-made backup may claim anything).
-pub const MAX_JSON_ENTRY: u64 = 16 * 1024 * 1024;
-
-/// Reads the JSON entry `name` from a series (checksums first; at most 16 MiB).
-pub fn read_json_entry<T: serde::de::DeserializeOwned>(
-    root: &Path,
-    parts: &[PartInfo],
-    password: Option<&Password>,
-    name: &str,
-) -> Result<T> {
-    for p in parts {
-        verify_checksum(root, p)?;
-    }
-    for part in parts {
-        let mut ar = open_part(root, part, password)?;
-        for entry in ar.entries()? {
-            let mut e = entry?;
-            if e.path()?.to_string_lossy() != name {
-                continue;
-            }
-            if e.size() > MAX_JSON_ENTRY {
-                return Err(Error::Format(format!("{name} is too big")));
-            }
-            let mut buf = Vec::new();
-            e.read_to_end(&mut buf)?;
-            return Ok(serde_json::from_slice(&buf)?);
-        }
-    }
-    Err(Error::Format(format!("the backup part has no {name}")))
-}
-
-pub fn sha256_file(path: &Path) -> Result<String> {
-    let mut f = BufReader::new(File::open(path)?);
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(hex(&h.finalize()))
-}
-
-/// The file of a part a backup lists: only a plain relative path inside the backup folder
-/// (no `..`, no root, no drive), since the backup may come from anyone.
-pub fn part_file(root: &Path, rel: &str) -> Result<PathBuf> {
-    let p = Path::new(rel);
-    let plain = !rel.is_empty()
-        && p.components()
-            .all(|c| matches!(c, std::path::Component::Normal(_)));
-    if plain {
-        Ok(root.join(p))
-    } else {
-        Err(Error::UnsafePath(rel.to_string()))
-    }
-}
-
-pub fn verify_checksum(root: &Path, part: &PartInfo) -> Result<()> {
-    let path = part_file(root, &part.path)?;
-    let ok = path.is_file()
-        && fs::metadata(&path)?.len() == part.bytes
-        && sha256_file(&path)? == part.sha256;
-    if ok {
-        Ok(())
-    } else {
-        Err(Error::Checksum(part.path.clone()))
-    }
-}
-
-pub fn open_part(
-    root: &Path,
-    part: &PartInfo,
-    password: Option<&Password>,
-) -> Result<tar::Archive<Box<dyn Read>>> {
-    let f = BufReader::new(File::open(part_file(root, &part.path)?)?);
-    let plain: Box<dyn Read> = if part.path.ends_with(".age") {
-        let pw = password
-            .ok_or_else(|| Error::Usage("this backup is encrypted; a password is needed".into()))?;
-        Box::new(decrypt_reader(f, pw)?)
-    } else {
-        Box::new(f)
-    };
-    let z: Box<dyn Read> = Box::new(super::tar_guard::TarGuard::new(
-        zstd::stream::read::Decoder::new(plain)?,
-    ));
-    Ok(tar::Archive::new(z))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Error;
+    use crate::checksum::sha256_file;
     use crate::format::crypto::Password;
+    use crate::format::part_reader::{open_part, read_json_entry, verify_checksum};
     use crate::model::category::CategoryId;
 
     fn spec(root: &Path, split: u64, pw: Option<&str>) -> PartSpec {

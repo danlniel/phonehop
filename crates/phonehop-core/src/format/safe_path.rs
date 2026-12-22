@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 use crate::{Error, Result};
 
 /// Normalize a tar entry path and refuse anything that could escape the restore folder.
@@ -39,6 +41,20 @@ pub fn check_link_target(entry: &str, target: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The file of a part a backup lists: only a plain relative path inside the backup folder
+/// (no `..`, no root, no drive), since the backup may come from anyone.
+pub fn part_file(root: &Path, rel: &str) -> Result<PathBuf> {
+    let p = Path::new(rel);
+    let plain = !rel.is_empty()
+        && p.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+    if plain {
+        Ok(root.join(p))
+    } else {
+        Err(Error::UnsafePath(rel.to_string()))
+    }
 }
 
 #[cfg(test)]

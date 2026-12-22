@@ -10,10 +10,10 @@ use crate::device::parse::{parse_du_k, parse_ls};
 use crate::device::root_shell::{root_cmd, run_ok};
 use crate::device::storage::{RESTORE_RESERVE_BYTES, free_space_if_told};
 use crate::device::{CmdOutput, Device, STORAGE_ROOT, SinkStream};
-use crate::format::part_writer::{
-    EntryKind, EntryMeta, PartSeriesWriter, append_entry, open_part, verify_checksum,
-};
+use crate::format::part_reader::{open_part, verify_checksum};
+use crate::format::part_writer::PartSeriesWriter;
 use crate::format::safe_path::{check_link_target, safe_rel_path};
+use crate::format::tar_entry::{EntryKind, EntryMeta, append_entry};
 use crate::format::{PartInfo, Password};
 use crate::journal::{Change, Journal};
 use crate::{Error, Result};
@@ -685,7 +685,7 @@ mod tests {
     }
 
     fn names(root: &Path, parts: &[PartInfo]) -> Vec<String> {
-        let mut ar = crate::format::part_writer::open_part(root, &parts[0], None).unwrap();
+        let mut ar = crate::format::part_reader::open_part(root, &parts[0], None).unwrap();
         ar.entries()
             .unwrap()
             .map(|e| e.unwrap().path().unwrap().to_string_lossy().to_string())

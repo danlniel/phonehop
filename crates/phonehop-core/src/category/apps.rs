@@ -10,9 +10,9 @@ use crate::device::cmd::Cmd;
 use crate::device::packages::{PackageDetails, PhoneApp};
 use crate::device::settings::{get_setting, put_setting};
 use crate::device::{CmdOutput, Device};
-use crate::format::part_writer::{
-    EntryKind, EntryMeta, PartSeriesWriter, open_part, verify_checksum,
-};
+use crate::format::part_reader::{open_part, verify_checksum};
+use crate::format::part_writer::PartSeriesWriter;
+use crate::format::tar_entry::{EntryKind, EntryMeta};
 use crate::format::{AppRecord, PartInfo, Password};
 use crate::journal::{Change, Journal, undo_now};
 use crate::model::event::InstallStep;
@@ -408,7 +408,8 @@ mod tests {
     use super::*;
     use crate::device::packages::{list_apps, package_details};
     use crate::fake_phone::{FakeApp, FakeDevice};
-    use crate::format::part_writer::{PartSeriesWriter, open_part};
+    use crate::format::part_reader::open_part;
+    use crate::format::part_writer::PartSeriesWriter;
     use crate::format::{AppRecord, PartInfo};
     use crate::journal::Journal;
     use crate::model::category::CategoryId;
