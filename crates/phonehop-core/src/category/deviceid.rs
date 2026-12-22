@@ -151,6 +151,12 @@ fn write_file(dev: &dyn Device, path: &str, data: &[u8]) -> Result<()> {
 /// much slower than emulators).
 pub const FRAMEWORK_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// How long to let the phone settle before stopping its framework. The package manager
+/// writes what just changed some seconds later (package restrictions 10 s after a change;
+/// a grant was still lost ~3 s after `pm grant` on API 31), and `stop` loses what it
+/// holds only in memory. There is no shell command that writes it now.
+pub const SETTLE_BEFORE_STOP: Duration = Duration::from_secs(15);
+
 /// Waits until `sys.boot_completed` is 1, the package manager answers and the settings
 /// provider is installed (after `stop` the property stays 1, so the services are what
 /// tell). The package manager answers a moment before settings do; until then
@@ -188,10 +194,13 @@ pub struct DeviceIdStats {
 
 /// Spec §8.6: the settings provider rewrites this file from memory while it runs, so the
 /// framework is stopped (journaled first), the file replaced, the framework started.
+/// `settle` passes first, so the installs and grants just made are written to disk before
+/// the stop (see `SETTLE_BEFORE_STOP`); `wait` bounds the framework's return.
 pub fn restore(
     dev: &dyn Device,
     journal: &Journal,
     ids: &[Ssaid],
+    settle: Duration,
     wait: Duration,
 ) -> Result<DeviceIdStats> {
     let uids = apps::uids(dev)?;
@@ -205,6 +214,7 @@ pub fn restore(
         });
     }
     let new_path = format!("{SSAID_PATH}.phonehop-new");
+    std::thread::sleep(settle);
     let id = journal.record(&dev.info().serial, Change::FrameworkStopped)?;
     run_root(dev, &["stop"])?;
     let written = write_file(dev, &new_path, xml::write(&doc).as_bytes())
@@ -382,7 +392,7 @@ mod tests {
         dev.put_file(SSAID_PATH, &abx(&provider()), 1);
         let journal = Journal::new(tmp.path());
         let ids = vec![id(E2E, "0123456789abcdef")];
-        let st = restore(&dev, &journal, &ids, Duration::from_secs(1)).unwrap();
+        let st = restore(&dev, &journal, &ids, Duration::ZERO, Duration::from_secs(1)).unwrap();
         assert_eq!((st.restored, st.not_installed.len()), (1, 0));
         let (data, _) = dev.file(SSAID_PATH).unwrap();
         assert!(data.starts_with(b"ABX\0"), "binary again");
@@ -424,7 +434,7 @@ mod tests {
         dev.fail_next_xml2abx();
         let journal = Journal::new(tmp.path());
         let ids = vec![id(E2E, "0123456789abcdef")];
-        assert!(restore(&dev, &journal, &ids, Duration::from_secs(1)).is_err());
+        assert!(restore(&dev, &journal, &ids, Duration::ZERO, Duration::from_secs(1)).is_err());
         assert!(dev.framework_running());
         assert_eq!(dev.file(SSAID_PATH).map(|f| f.0), Some(old));
         assert!(!dev.exists(&format!("{SSAID_PATH}.phonehop-new")));
@@ -441,6 +451,7 @@ mod tests {
             &dev,
             &Journal::new(tmp.path()),
             &ids,
+            Duration::ZERO,
             Duration::from_secs(1),
         )
         .unwrap();
@@ -449,6 +460,46 @@ mod tests {
             (0, vec!["com.not.here".to_string()])
         );
         assert!(!dev.log().iter().any(|c| c == "stop"));
+    }
+
+    /// The package manager writes a fresh grant to disk only some seconds later, and `stop`
+    /// loses what is not written yet (API 31 on CI: a restart ~3 s after the grants left
+    /// the app with none). The restore runs right after installs and grants, so it lets
+    /// the phone settle before it stops the framework.
+    #[test]
+    fn fresh_grants_survive_the_framework_restart() {
+        const CAMERA: &str = "android.permission.CAMERA";
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = FakeDevice::android(34).with_root(RootMode::Adbd);
+        dev.grants_written_after(Duration::from_millis(150));
+        dev.install_app(FakeApp::new(E2E, 1).requesting(&[CAMERA]));
+        dev.put_file(SSAID_PATH, &abx(&provider()), 1);
+        let grant = || {
+            crate::category::permissions::grant_all(
+                &dev,
+                E2E,
+                &[CAMERA.to_string()],
+                &[CAMERA.to_string()],
+            )
+            .unwrap()
+        };
+        // The phone's behaviour, as the fake models it: a stop right after a grant loses it.
+        grant();
+        dev.run(&Cmd::new("stop").root()).unwrap();
+        dev.run(&Cmd::new("start").root()).unwrap();
+        assert!(dev.app(E2E).unwrap().granted.is_empty());
+
+        grant();
+        let ids = vec![id(E2E, "0123456789abcdef")];
+        restore(
+            &dev,
+            &Journal::new(tmp.path()),
+            &ids,
+            Duration::from_millis(300),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(dev.app(E2E).unwrap().granted, vec![CAMERA.to_string()]);
     }
 
     /// After `start` the package manager answers a moment before the settings provider is

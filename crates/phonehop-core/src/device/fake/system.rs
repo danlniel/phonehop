@@ -129,7 +129,10 @@ pub(super) fn run(dev: &FakeDevice, cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> 
             FakeDevice::out(0, "", "")
         }
         ["stop"] if cmd.is_root() => {
-            dev.state.lock().unwrap().sys.framework_running = false;
+            let mut st = dev.state.lock().unwrap();
+            st.sys.framework_running = false;
+            st.pkg.drop_unwritten_grants();
+            drop(st);
             FakeDevice::out(0, "", "")
         }
         ["start"] if cmd.is_root() => {

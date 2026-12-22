@@ -131,8 +131,16 @@ pub(crate) fn restore_system(
             return;
         }
         ctx.started("deviceid", 0);
-        let result = deviceid::read_backup(dir.root(), &plan.deviceid, dir.password())
-            .and_then(|ids| deviceid::restore(dev, &job.journal, &ids, job.framework_timeout));
+        let result =
+            deviceid::read_backup(dir.root(), &plan.deviceid, dir.password()).and_then(|ids| {
+                deviceid::restore(
+                    dev,
+                    &job.journal,
+                    &ids,
+                    job.framework_settle,
+                    job.framework_timeout,
+                )
+            });
         match result {
             Ok(s) => {
                 let detail = if s.restored > 0 {

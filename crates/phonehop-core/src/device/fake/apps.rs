@@ -129,6 +129,26 @@ pub(super) struct PkgState {
     next_uid: u32,
     pub(super) owners: BTreeMap<String, (u32, u32)>,
     pub(super) labels: BTreeMap<String, String>,
+    /// See `FakeDevice::grants_written_after`.
+    grant_write_delay: Option<std::time::Duration>,
+    recent_grants: Vec<(String, String, std::time::Instant)>,
+}
+
+impl PkgState {
+    /// `stop` kills the framework without writing what it holds only in memory: grants
+    /// younger than the write delay are lost.
+    pub(super) fn drop_unwritten_grants(&mut self) {
+        let Some(delay) = self.grant_write_delay else {
+            return;
+        };
+        for (pkg, perm, at) in std::mem::take(&mut self.recent_grants) {
+            if at.elapsed() < delay {
+                if let Some(a) = self.apps.get_mut(&pkg) {
+                    a.granted.retain(|g| *g != perm);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -139,6 +159,13 @@ struct Session {
 }
 
 impl FakeDevice {
+    /// The package manager writes a grant to disk `delay` after it is made, and `stop`
+    /// loses grants not written yet (API 31 on CI, API 37 emulator, 2026-12-22: a restart
+    /// a few seconds after `pm grant` left the app with no granted permission).
+    pub fn grants_written_after(&self, delay: std::time::Duration) {
+        self.state.lock().unwrap().pkg.grant_write_delay = Some(delay);
+    }
+
     /// Installs `app` as if from a store (test setup and the end of a fake install):
     /// APK files, data folders owned by its uid, a uid kept across updates.
     pub fn install_app(&self, mut app: FakeApp) -> FakeApp {
@@ -443,11 +470,15 @@ fn install_abandon(dev: &FakeDevice, sid: &str) -> CmdOutput {
 fn grant(dev: &FakeDevice, pkg: &str, perms: &[&str]) -> CmdOutput {
     let mut out = String::new();
     let mut st = dev.state.lock().unwrap();
+    let pkgs = &mut st.pkg;
     for p in perms {
-        match st.pkg.apps.get_mut(pkg) {
+        match pkgs.apps.get_mut(pkg) {
             Some(a) => {
                 if a.requested.iter().any(|r| r == p) && !a.granted.iter().any(|g| g == p) {
                     a.granted.push(p.to_string());
+                    let now = std::time::Instant::now();
+                    pkgs.recent_grants
+                        .push((pkg.to_string(), p.to_string(), now));
                 }
                 out.push_str(&format!("@ok {p}\n"));
             }
