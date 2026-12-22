@@ -1,7 +1,7 @@
 //! Fake phone: its `tar`, which clashes, miscounts and gives up like the real one.
 //!
 //! What it does with an entry that does not fit follows the source of toybox `tar` in Android
-//! 9, 10, 11, 12, 13, 14 and 16. `the_fakes_tar_does_what_the_phones_does` compares both.
+//! 9, 10, 11, 12, 13, 14 and 16. `real_device_tar_does_what_the_fakes_does` compares both.
 
 use std::io::{Cursor, Read, Write};
 
@@ -569,6 +569,7 @@ mod tests {
     use super::*;
     use crate::device::Device;
     use crate::device::cmd::Cmd;
+    use std::collections::BTreeMap;
 
     const R: &str = "/storage/emulated/0";
     /// Names in app data are compared byte for byte.
@@ -580,7 +581,7 @@ mod tests {
     fn entry(kind: tar::EntryType, name: &str, link: &str, size: u64, data: &[u8]) -> Vec<u8> {
         let mut h = tar::Header::new_gnu();
         h.set_entry_type(kind);
-        h.set_mode(0o660);
+        h.set_mode(if kind.is_dir() { 0o771 } else { 0o660 });
         h.set_mtime(5);
         h.set_size(size);
         let old = h.as_old_mut();
@@ -820,5 +821,230 @@ mod tests {
         send(&d, APP, &archive(&[file("a", b"theirs")]));
         assert_eq!(text(&d, &format!("{APP}/A")).unwrap(), "mine");
         assert_eq!(text(&d, &format!("{APP}/a")).unwrap(), "theirs");
+    }
+
+    /// Everything below `root`, as the phone's own `tar -c` sends it: name → what it is.
+    fn tree(d: &dyn Device, root: &str) -> BTreeMap<String, String> {
+        let cmd = Cmd::new("tar").args(["-c", "-f", "-", "-C", root, "."]);
+        let mut s = d.read_stream(&cmd).unwrap();
+        let mut bytes = Vec::new();
+        s.read_to_end(&mut bytes).unwrap();
+        assert_eq!(s.finish().unwrap().code, 0, "{root}");
+        let (mut found, mut hard) = (BTreeMap::new(), Vec::new());
+        for e in tar::Archive::new(bytes.as_slice()).entries().unwrap() {
+            let mut e = e.unwrap();
+            let name = |p: std::borrow::Cow<std::path::Path>| {
+                let p = p.to_string_lossy().to_string();
+                p.trim_start_matches("./").trim_end_matches('/').to_string()
+            };
+            let path = name(e.path().unwrap());
+            let link = e.link_name().unwrap();
+            let what = match e.header().entry_type() {
+                tar::EntryType::Directory => "folder".to_string(),
+                tar::EntryType::Symlink => format!("link to {}", link.unwrap().display()),
+                tar::EntryType::Link => {
+                    hard.push((path, name(link.unwrap())));
+                    continue;
+                }
+                _ => {
+                    let mut data = Vec::new();
+                    e.read_to_end(&mut data).unwrap();
+                    let start = String::from_utf8_lossy(&data[..data.len().min(12)]).to_string();
+                    format!("file, {} bytes: {start:?}", data.len())
+                }
+            };
+            found.insert(path, what);
+        }
+        for (path, target) in hard {
+            let what = found[&target].clone();
+            found.insert(path, what);
+        }
+        found
+    }
+
+    /// (name, the entries the phone already has, what `tar -x` gets in the folder `in`)
+    type HardCase = (&'static str, Vec<Vec<u8>>, Vec<u8>);
+
+    fn hard_cases() -> Vec<HardCase> {
+        let planted = file("planted", b"p");
+        let after = || file("after", b"a");
+        let complete = archive(&[file("f", &[b'f'; 5_000]), after()]);
+        let mut long = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(1);
+        h.set_mode(0o660);
+        long.append_data(&mut h, format!("{}/f", "n".repeat(150)), &b"l"[..])
+            .unwrap();
+        vec![
+            (
+                "data below a file",
+                vec![],
+                archive(&[file("f", b"x"), file("f/x/y", &planted), after()]),
+            ),
+            (
+                "a file right below a file",
+                vec![],
+                archive(&[file("f", b"x"), file("f/x", &planted), after()]),
+            ),
+            (
+                "a file onto a full folder",
+                vec![dir("in/d"), file("in/d/own", b"o")],
+                archive(&[file("d", &planted), after()]),
+            ),
+            (
+                "a file onto an empty folder",
+                vec![dir("in/d")],
+                archive(&[file("d", &planted), after()]),
+            ),
+            (
+                "a folder onto a file",
+                vec![file("in/f", b"own")],
+                archive(&[dir("f"), file("f/x", b"x"), after()]),
+            ),
+            (
+                "a file onto a file",
+                vec![file("in/f", b"own, longer")],
+                archive(&[file("f", b"new")]),
+            ),
+            (
+                "a file onto a link",
+                vec![file("in/t", b"own"), link("in/l", "t")],
+                archive(&[file("l", b"new"), after()]),
+            ),
+            (
+                "a link onto a file",
+                vec![file("in/f", b"own")],
+                archive(&[link("f", "after"), after()]),
+            ),
+            (
+                "a name out of the folder",
+                vec![],
+                archive(&[file("../out", b"o"), after()]),
+            ),
+            (
+                "a link out of the folder",
+                vec![dir("outside")],
+                archive(&[link("l", "../outside"), file("l/x", &planted), after()]),
+            ),
+            (
+                "a link inside the folder",
+                vec![],
+                archive(&[dir("d"), link("l", "d"), file("l/x", b"x"), after()]),
+            ),
+            (
+                "hard links",
+                vec![],
+                archive(&[
+                    file("f", b"x"),
+                    entry(tar::EntryType::Link, "h", "f", 0, b""),
+                    entry(tar::EntryType::Link, "none", "not there", 0, b""),
+                    after(),
+                ]),
+            ),
+            (
+                "a size of 2 GiB",
+                vec![],
+                archive(&[entry(tar::EntryType::Regular, "f", "", 1 << 31, &planted)]),
+            ),
+            (
+                "a size of 4 GiB and 5 bytes",
+                vec![],
+                archive(&[
+                    entry(tar::EntryType::Regular, "f", "", (1 << 32) + 5, b"12345"),
+                    after(),
+                ]),
+            ),
+            ("a long name", vec![], long.into_inner().unwrap()),
+            ("cut in a header", vec![], complete[..300].to_vec()),
+            ("cut in a file", vec![], complete[..512 + 700].to_vec()),
+            (
+                "cut between files",
+                vec![],
+                complete[..512 + 5_120].to_vec(),
+            ),
+            (
+                "cut in the end",
+                vec![],
+                complete[..complete.len() - 600].to_vec(),
+            ),
+            ("nothing at all", vec![], vec![]),
+        ]
+    }
+
+    /// The fake is worth something only if it is as strict as a phone.
+    #[test]
+    #[ignore = "needs an emulator with adb root: set PHONEHOP_TEST_SERIAL"]
+    fn real_device_tar_does_what_the_fakes_does() {
+        let serial = std::env::var("PHONEHOP_TEST_SERIAL").expect("PHONEHOP_TEST_SERIAL");
+        let adb = std::env::var("PHONEHOP_ADB").unwrap_or_else(|_| "adb".into());
+        let real = crate::device::adb::Adb::new(adb.into())
+            .open(&serial)
+            .unwrap();
+        let fake = FakeDevice::android(real.info().sdk);
+        let phones: [&dyn Device; 2] = [&real, &fake];
+        let run = |d: &dyn Device, program: &str, args: &[&str]| {
+            d.run(&Cmd::new(program).args(args.iter().copied()))
+                .unwrap()
+        };
+        let send = |d: &dyn Device, root: &str, bytes: &[u8]| {
+            let cmd = Cmd::new("tar").args(["-x", "-f", "-", "-C", root]);
+            let mut s = d.write_stream(&cmd).unwrap();
+            let _ = s.write_all(bytes); // a tar that gave up does not read the rest
+            s.finish().unwrap()
+        };
+        let mut differences = Vec::new();
+        let mut compare = |name: &str, results: Vec<(bool, BTreeMap<String, String>)>| {
+            if results[0] != results[1] {
+                differences.push(format!(
+                    "{name}:\n  phone {:?}\n  fake  {:?}",
+                    results[0], results[1]
+                ));
+            }
+        };
+
+        let base = "/data/local/tmp/phonehop-tar";
+        run(&real, "rm", &["-rf", base]);
+        for (n, (name, before, sent)) in hard_cases().into_iter().enumerate() {
+            let root = format!("{base}/{n}");
+            let results = phones.map(|d| {
+                assert_eq!(run(d, "mkdir", &["-p", &format!("{root}/in")]).code, 0);
+                assert_eq!(send(d, &root, &archive(&before)).code, 0, "{name}");
+                let out = send(d, &format!("{root}/in"), &sent);
+                (out.code == 0, tree(d, &root))
+            });
+            compare(name, results.into());
+        }
+        run(&real, "rm", &["-rf", base]);
+
+        let base = format!("{R}/Download/phonehop-tar");
+        run(&real, "rm", &["-rf", &base]);
+        let mut folds = false;
+        for (n, (first, second)) in [
+            ("a.txt", "A.TXT"),
+            ("é.txt", "É.txt"),
+            ("é.txt", "e\u{301}.txt"),
+            ("weiß.txt", "WEISS.txt"),
+            ("ς.txt", "σ.txt"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = format!("{base}/{n}");
+            let results = phones.map(|d| {
+                assert_eq!(run(d, "mkdir", &["-p", &root]).code, 0);
+                let sent = archive(&[file(first, b"first"), file(second, b"second")]);
+                (send(d, &root, &sent).code == 0, tree(d, &root))
+            });
+            if n == 0 {
+                // Not every emulator image has a shared storage like a phone's.
+                folds = results[0].1.len() == 2; // the folder and one file
+                println!("shared storage ignores case: {folds}");
+            }
+            if folds {
+                compare(&format!("{first} and {second}"), results.into());
+            }
+        }
+        run(&real, "rm", &["-rf", &base]);
+        assert!(differences.is_empty(), "\n{}", differences.join("\n"));
     }
 }
