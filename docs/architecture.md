@@ -42,11 +42,11 @@ The rules:
 3. `model` holds data and simple rules. It opens no file and sends no command.
 4. Only `device`, `journal` and `category` build phone commands. `engine` calls them.
 5. A category never uses another category. What two of them need goes one layer down.
-6. The command line does not use `category`. It asks `engine` or `survey`.
+6. The command line does not use `category`. It asks `engine` or `survey`. The compiler sees to this one: `category` is private to the library.
 7. No released code uses the fake phone.
 8. New texts in the library do not name commands or options, because another face may not have them. A few older texts still do.
 
-The test `crates/phonehop-core/tests/layers.rs` fails when a module breaks a layer rule.
+The test `crates/phonehop-core/tests/layers.rs` checks rules 1, 2, 4, 5 and 7, and which modules `model` may use.
 
 ## The library, module by module
 
@@ -124,7 +124,7 @@ crates/phonehop-core/src/
 ```
 crates/phonehop/src/
   main.rs         parse, run, exit code
-  cli.rs          commands and options
+  cli.rs          commands and options, and the lists of `--only` and `--apps`
   phones.rs       list phones and pick one
   adb_setup.rs    find adb, or ask to download it
   fake_setup.rs   use a folder as the phone (feature `fake`)
@@ -281,5 +281,7 @@ Every item ends as **done**, **skipped** (with a reason) or **failed** (with an 
 | `crates/phonehop-core/tests/compat.rs` | Backups made by older versions still open |
 | `crates/phonehop-core/tests/layers.rs` | The layer rules on this page |
 | `tests/emulator/` | The real program with a real Android |
+
+How to run them is in [development.md](development.md).
 
 Test data comes from emulators only, never from a real phone.

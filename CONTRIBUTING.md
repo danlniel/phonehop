@@ -33,6 +33,11 @@ cargo build --release
 
 The code has two parts: `crates/phonehop-core` does the work, and `crates/phonehop` is the command line on top of it.
 
+Two pages help you find your way:
+
+- [docs/architecture.md](docs/architecture.md): where things are, and where new code goes.
+- [docs/development.md](docs/development.md): how to test a change, with the fake phone and with emulators.
+
 ## Testing
 
 Most tests run against a fake phone, so you need no real one:
