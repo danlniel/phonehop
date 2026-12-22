@@ -29,16 +29,17 @@ pub fn shell_args(serial: &str, remote: &str) -> Vec<String> {
 }
 
 /// Is this line adb's own word that it has no phone (any more)? adb starts its messages with
-/// `error: ` or `adb: ` in small letters. What a program on the phone writes comes the same
-/// way, but looks different.
-fn says_phone_is_gone(line: &str) -> bool {
-    let line = line.trim();
-    let Some(says) = ["error: ", "adb: "]
-        .iter()
-        .find_map(|start| line.strip_prefix(start))
-    else {
+/// `error: ` in small letters or with the name of its file: `adb: `, on Windows `adb.exe: `.
+/// What a program on the phone writes comes the same way, but looks different.
+fn says_phone_is_gone(adb: &Path, line: &str) -> bool {
+    let Some((who, says)) = line.trim().split_once(": ") else {
         return false;
     };
+    let is_adb =
+        who.to_ascii_lowercase().contains("adb") || adb.file_name().is_some_and(|name| name == who);
+    if who != "error" && !is_adb {
+        return false;
+    }
     (says.contains("device '") && says.contains("not found"))
         || says == "closed"
         || [
@@ -53,8 +54,9 @@ fn says_phone_is_gone(line: &str) -> bool {
         .any(|text| says.contains(text))
 }
 
-pub fn classify_failure(serial: &str, stderr: &str) -> Option<Error> {
-    let gone = stderr.lines().any(says_phone_is_gone);
+/// `adb` is the program that wrote it.
+pub fn classify_failure(adb: &Path, serial: &str, stderr: &str) -> Option<Error> {
+    let gone = stderr.lines().any(|line| says_phone_is_gone(adb, line));
     gone.then(|| Error::DeviceGone(serial.to_string()))
 }
 
@@ -189,7 +191,7 @@ impl Running {
         let stderr = String::from_utf8_lossy(&stderr).to_string();
         let code = status.code().unwrap_or(-1);
         if code != 0 {
-            if let Some(e) = classify_failure(&self.serial, &stderr) {
+            if let Some(e) = classify_failure(self.adb.path(), &self.serial, &stderr) {
                 return Err(e);
             }
         }
@@ -418,9 +420,17 @@ mod tests {
             "adb: failed to get feature set: device offline",
             "error: cannot connect to daemon at tcp:5037: Connection refused",
             "tar: DCIM/a.jpg: Permission denied\nerror: closed\r\n",
+            // adb starts with the name of its own file: on Windows, wrapped, or renamed.
+            "adb.exe: device 'ABC' not found\r\n",
+            "adb.exe: device offline\r\n",
+            "adb.exe: no devices/emulators found\r\n",
+            "ADB.EXE: device unauthorized.\r\n",
+            ".adb-wrapped: device offline",
+            "bridge-34: device offline",
         ] {
+            let found = classify_failure(Path::new("/opt/bridge-34"), "ABC", msg);
             assert!(
-                matches!(classify_failure("ABC", msg), Some(Error::DeviceGone(s)) if s == "ABC"),
+                matches!(found, Some(Error::DeviceGone(s)) if s == "ABC"),
                 "{msg}"
             );
         }
@@ -431,9 +441,11 @@ mod tests {
             "tar: device offline.jpg: Permission denied",
             "cat: protocol fault: No such file or directory",
             "ls: /data/data/com.x: Permission denied",
+            "tar: adb.exe: device offline: Permission denied",
             "",
         ] {
-            assert!(classify_failure("ABC", msg).is_none(), "{msg}");
+            let found = classify_failure(Path::new("/usr/bin/adb"), "ABC", msg);
+            assert!(found.is_none(), "{msg}");
         }
     }
 
