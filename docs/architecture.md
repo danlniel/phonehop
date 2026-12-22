@@ -58,6 +58,7 @@ crates/phonehop-core/src/
   atomic_file.rs      write to .partial, sync, rename; remove what is not finished
   checksum.rs         SHA-256
   counting_reader.rs  a reader that reports progress
+  private.rs          files and folders only their owner can open
   xml.rs              a small XML reader and writer
 
   model/

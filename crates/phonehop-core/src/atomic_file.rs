@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use crate::Result;
+use crate::{Result, private};
 
 /// Where `path` is written until it is complete.
 pub fn partial_path(path: &Path) -> PathBuf {
@@ -26,7 +26,13 @@ impl AtomicFile {
     pub fn create(path: &Path) -> Result<AtomicFile> {
         Ok(AtomicFile {
             path: path.into(),
-            file: Some(File::create(partial_path(path))?),
+            file: Some(
+                private::file_options()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(partial_path(path))?,
+            ),
             committed: false,
         })
     }

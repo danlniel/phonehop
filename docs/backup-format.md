@@ -22,6 +22,8 @@ phonehop_20260102-030405Z_Pixel-7/
   report.json[.age]                         the result of every item
 ```
 
+On macOS and Linux, only the owner of a new backup can open its folder (mode 700) and its files (600).
+
 `.age` is there only in an encrypted backup. App data, Wi-Fi networks and device IDs hold passwords and logins, so they are only ever written to an encrypted backup.
 
 The files are written in this order: `header.json`, `README.txt`, the parts, `manifest.json`, `checksums.sha256`, `report.json`. **A backup without a report was interrupted.**

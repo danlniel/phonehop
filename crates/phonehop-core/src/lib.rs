@@ -12,6 +12,7 @@ pub mod fake_phone;
 pub mod format;
 pub mod journal;
 pub mod model;
+pub mod private;
 pub mod state_dir;
 pub mod survey;
 #[cfg(test)]

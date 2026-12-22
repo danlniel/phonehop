@@ -16,7 +16,7 @@ use crate::model::category::CategoryId;
 use crate::model::phone::DeviceInfo;
 use crate::model::report::Report;
 use crate::time::utc_stamp;
-use crate::{Error, Result};
+use crate::{Error, Result, private};
 
 pub const README_TXT: &str = "\
 This folder is a phonehop backup of an Android phone.
@@ -72,7 +72,7 @@ impl BackupDir {
     ) -> Result<Self> {
         fs::create_dir_all(parent)?;
         let root = parent.join(Self::folder_name(info, now));
-        fs::create_dir(&root)?;
+        private::create_dir(&root)?;
         let header = Header::new(password.is_some());
         let json = serde_json::to_vec_pretty(&header)?;
         atomic_file::write(&root.join("header.json"), |mut w| {
@@ -272,6 +272,20 @@ mod tests {
             BackupDir::create(tmp.path(), &info(), 1_577_934_245, None).is_err(),
             "never reuse a folder"
         );
+    }
+
+    /// Moved out of its folder, a file is still for its owner only.
+    #[cfg(unix)]
+    #[test]
+    fn the_files_of_a_backup_are_for_their_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let d = BackupDir::create(tmp.path(), &info(), 1, None).unwrap();
+        d.write_json("manifest.json", &1).unwrap();
+        for name in ["header.json", "manifest.json"] {
+            let meta = std::fs::metadata(d.root().join(name)).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{name}");
+        }
     }
 
     /// Spec §7: a backup stays usable without phonehop, apps included.
