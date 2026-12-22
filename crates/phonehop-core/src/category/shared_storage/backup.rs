@@ -115,7 +115,8 @@ fn stream_top(
         .arg(operand);
     let mut stats = BackupStats::default();
     let copied = phone_tar::copy(dev, &cmd, writer, progress, |entry| {
-        let raw = entry.path()?.to_string_lossy().to_string();
+        let path = entry.path_bytes();
+        let raw = String::from_utf8_lossy(&path);
         let Ok(rel) = safe_rel_path(&raw) else {
             stats
                 .warnings
@@ -131,6 +132,9 @@ fn stream_top(
         let Some(kind) = phone_tar::entry_kind(entry, &rel, &[], &mut stats.warnings)? else {
             return Ok(None);
         };
+        stats
+            .warnings
+            .extend(phone_tar::changed_name(&path, "", &rel));
         if let Some(size) = kind.file_size() {
             stats.files += 1;
             stats.bytes += size;
@@ -306,6 +310,50 @@ mod tests {
 
     /// Three photos; tar finds the one in the middle but cannot open it. On Android 9 and 10
     /// the photo after it is then read as the middle one's data.
+    #[test]
+    fn a_name_that_is_no_text_is_stored_changed_and_named() {
+        for sdk in [28, 34] {
+            let dev = FakeDevice::android(sdk);
+            for path in ["a.jpg", "b.jpg", "dir/c.jpg", "z.jpg", "out/d.jpg"] {
+                dev.put_file(&format!("{R}/DCIM/{path}"), b"1234", 1);
+            }
+            dev.name_is_no_text(&format!("{R}/DCIM/b.jpg"), b"b\xe4\xff.jpg");
+            dev.name_is_no_text(&format!("{R}/DCIM/dir"), b"d\xfcr");
+            dev.name_is_no_text(&format!("{R}/DCIM/out/d.jpg"), b"\xfc");
+            let tmp = tempfile::tempdir().unwrap();
+            let mut w =
+                PartSeriesWriter::new(part_spec(tmp.path(), "media/DCIM", CategoryId::Photos));
+            let top = TopFolder {
+                name: "DCIM".into(),
+                category: CategoryId::Photos,
+                bytes: 0,
+            };
+            let out = ["DCIM/out".to_string()];
+            let skips = PhoneSkips::default();
+            let stats = backup(&dev, &top, &mut w, &out, &skips, &mut |_| {}).unwrap();
+            assert_eq!(stats.files, 4, "{stats:?}");
+            let expected = [
+                "DCIM/b\\xe4\\xff.jpg: its name is not valid text, so a restore will write it as DCIM/b\u{fffd}\u{fffd}.jpg",
+                "DCIM/d\\xfcr: its name is not valid text, so a restore will write it as DCIM/d\u{fffd}r",
+            ];
+            assert_eq!(stats.warnings, expected, "{sdk}");
+            let parts = w.finish().unwrap();
+            let mut ar = open_part(tmp.path(), &parts[0], None).unwrap();
+            let names = ar.entries().unwrap().map(|e| {
+                let e = e.unwrap();
+                String::from_utf8(e.path_bytes().to_vec()).unwrap()
+            });
+            let names: Vec<String> = names.collect();
+            for name in [
+                "DCIM/b\u{fffd}\u{fffd}.jpg",
+                "DCIM/d\u{fffd}r/c.jpg",
+                "DCIM/z.jpg",
+            ] {
+                assert!(names.iter().any(|n| n == name), "{names:?}");
+            }
+        }
+    }
+
     fn phone_with_a_photo_it_cannot_open(sdk: u32, name: &str) -> FakeDevice {
         let dev = FakeDevice::android(sdk);
         dev.put_file(&format!("{R}/DCIM/a.jpg"), &[1; 700], 1);

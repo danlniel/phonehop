@@ -3,7 +3,7 @@
 //! What it does with an entry that does not fit follows the source of toybox `tar` in Android
 //! 9, 10, 11, 12, 13, 14 and 16. `real_device_tar_does_what_the_fakes_does` compares both.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
 
 use super::FakeDevice;
@@ -31,6 +31,7 @@ fn create(
     names: &[&str],
     skips: &[String],
     unopenable: &BTreeSet<String>,
+    raw_names: &BTreeMap<String, Vec<u8>>,
     old: bool,
 ) -> (Vec<u8>, Vec<String>) {
     let mut b = tar::Builder::new(Vec::new());
@@ -55,6 +56,21 @@ fn create(
                 continue;
             }
             let mut h = tar::Header::new_gnu();
+            if let Some(raw) = raw_path(path, rel, raw_names) {
+                let (kind, data, mtime) = match node {
+                    Node::Dir { mtime } => (tar::EntryType::Directory, &[][..], mtime),
+                    Node::File { data, mtime } => (tar::EntryType::Regular, &data[..], mtime),
+                    Node::Link { .. } => panic!("not needed so far"),
+                };
+                h.as_old_mut().name[..raw.len()].copy_from_slice(&raw);
+                h.set_entry_type(kind);
+                h.set_size(data.len() as u64);
+                h.set_mode(0o660);
+                h.set_mtime(*mtime);
+                h.set_cksum();
+                b.append(&h, data).unwrap();
+                continue;
+            }
             match node {
                 Node::Dir { mtime } => {
                     h.set_entry_type(tar::EntryType::Directory);
@@ -90,6 +106,25 @@ fn create(
         }
     }
     (b.into_inner().unwrap(), errors)
+}
+
+/// `rel`, which is the end of `path`, with the real bytes of its names; None when all of them
+/// are text.
+fn raw_path(path: &str, rel: &str, raw_names: &BTreeMap<String, Vec<u8>>) -> Option<Vec<u8>> {
+    let mut found = false;
+    let mut at = path.len() - rel.trim_start_matches("./").len();
+    let mut raw = b"./".to_vec();
+    for name in path[at..].split('/') {
+        if raw.len() > 2 {
+            raw.push(b'/');
+            at += 1;
+        }
+        at += name.len();
+        let real = raw_names.get(&path[..at]);
+        found |= real.is_some();
+        raw.extend_from_slice(real.map_or(name.as_bytes(), Vec::as_slice));
+    }
+    found.then_some(raw)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -510,8 +545,8 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream>
             if st.fs.look(root).is_ok() {
                 let old = dev.info.sdk < 30;
                 let bytes;
-                let unopenable = &st.faults.unopenable;
-                (bytes, errors) = create(&st.fs, root, names, &skips, unopenable, old);
+                let (unopenable, raw) = (&st.faults.unopenable, &st.faults.raw_names);
+                (bytes, errors) = create(&st.fs, root, names, &skips, unopenable, raw, old);
                 let code = if errors.is_empty() {
                     st.faults.tar_exit
                 } else {

@@ -54,6 +54,8 @@ pub(super) struct Faults {
     pub(super) unopenable: BTreeSet<String>,
     /// `tar -x` on Android 9 and 10 gets only the first piece of a long name.
     pub(super) names_in_pieces: bool,
+    /// (path, what its last name really is)
+    pub(super) raw_names: BTreeMap<String, Vec<u8>>,
     /// Files whose data is lost at the end of the next restore that writes them.
     pub(super) emptied: BTreeSet<String>,
     /// Files that an app adds a byte to when the next restore wrote them.
@@ -217,6 +219,12 @@ impl FakeDevice {
     /// their last byte at first. `tar -x` on Android 9 and 10 does not wait for the rest.
     pub fn long_names_arrive_in_pieces(&self) {
         self.state.lock().unwrap().faults.names_in_pieces = true;
+    }
+
+    /// The last name of this path is no valid text: `tar -c` sends these bytes for it.
+    pub fn name_is_no_text(&self, path: &str, name: &[u8]) {
+        let faults = &mut self.state.lock().unwrap().faults;
+        faults.raw_names.insert(path.into(), name.into());
     }
 
     /// An app adds something to this file right after the next restore wrote it.

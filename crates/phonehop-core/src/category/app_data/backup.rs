@@ -42,7 +42,8 @@ pub fn backup(
             .root();
         let own = loc.targets_of_links(pkg);
         let copied = phone_tar::copy(dev, &cmd, writer, progress, |entry| {
-            let raw = entry.path()?.to_string_lossy().to_string();
+            let path = entry.path_bytes();
+            let raw = String::from_utf8_lossy(&path);
             let Ok(rel) = safe_rel_path(&raw) else {
                 stats.warnings.push(format!("skipped unsafe path {raw}"));
                 return Ok(None);
@@ -50,6 +51,10 @@ pub fn backup(
             let Some(kind) = phone_tar::entry_kind(entry, &rel, &own, &mut stats.warnings)? else {
                 return Ok(None);
             };
+            let folder = format!("{}/", loc.prefix());
+            stats
+                .warnings
+                .extend(phone_tar::changed_name(&path, &folder, &rel));
             if let Some(size) = kind.file_size() {
                 stats.files += 1;
                 stats.bytes += size;
@@ -77,7 +82,9 @@ pub fn backup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::category::app_data::tests::{P, backed_up, names, rooted, seed, writer};
+    use crate::category::app_data::tests::{
+        P, backed_up, backup_of, names, rooted, seed, seeded, writer,
+    };
 
     #[test]
     fn backs_up_four_locations_without_caches_or_lib() {
@@ -104,6 +111,26 @@ mod tests {
                 .iter()
                 .any(|p| n.starts_with(p))
         }));
+    }
+
+    #[test]
+    fn a_name_that_is_no_text_is_stored_changed_and_named() {
+        let phone = seeded();
+        phone.put_file(&format!("/data/data/{P}/files/bad"), b"1", 1);
+        phone.name_is_no_text(&format!("/data/data/{P}/files/bad"), b"b\xe4d");
+        let tmp = tempfile::tempdir().unwrap();
+        let (stats, parts) = backup_of(&phone, tmp.path());
+        assert_eq!(
+            stats.warnings,
+            [
+                "ce/files/b\\xe4d: its name is not valid text, so a restore will write it as ce/files/b\u{fffd}d"
+            ]
+        );
+        let names = names(tmp.path(), &parts);
+        assert!(
+            names.contains(&"ce/files/b\u{fffd}d".to_string()),
+            "{names:?}"
+        );
     }
 
     #[test]
