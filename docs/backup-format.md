@@ -18,7 +18,7 @@ phonehop_20260102-030405Z_Pixel-7/
   wifi.0001.tar.zst.age                     Wi-Fi networks
   deviceid.0001.tar.zst.age                 device IDs
   manifest.json[.age]                       what the backup holds
-  checksums.sha256                          a checksum for every part
+  checksums.sha256                          a checksum for every part, the manifest and the report
   report.json[.age]                         the result of every item
 ```
 
@@ -155,13 +155,15 @@ The result of the backup, item by item.
 
 ## Checksums
 
-`checksums.sha256` has one line per part, in the format of `sha256sum`. The checksum is made over the file on disk, so anyone can check a backup without its password:
+`checksums.sha256` has one line per part, one for the manifest and one for the report, in the format of `sha256sum`. The checksum is made over the file on disk, so anyone can check a backup without its password:
 
 ```bash
 sha256sum -c checksums.sha256
 ```
 
-It lists the parts only. The manifest and the report are not in it.
+The report is listed before it has its final name. If the list names a report that is not there, the backup was interrupted at that moment; it is not damaged.
+
+phonehop 0.2.0 and older listed the parts only. For such a backup, `verify` without the password says that the manifest and the report were not checked.
 
 A restore does not use this file. It checks each part against the `sha256` in the manifest before it opens it. In an encrypted backup nobody can change the manifest without the password.
 

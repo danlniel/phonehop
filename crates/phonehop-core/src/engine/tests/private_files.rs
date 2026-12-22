@@ -35,7 +35,7 @@ fn only_the_owner_can_open_a_backup_and_the_state_folder() {
     assert_ne!(open_to_others(&dest), Vec::<String>::new());
 }
 
-/// Versions up to 0.2.1 made a state folder that others can enter.
+/// Versions up to 0.2.0 made a state folder that others can enter.
 #[test]
 fn in_an_older_state_folder_the_files_are_private() {
     let tmp = tempfile::tempdir().unwrap();

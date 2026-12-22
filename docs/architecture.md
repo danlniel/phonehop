@@ -158,7 +158,7 @@ crates/phonehop/src/
 | 6. Photos and files: one series per top-level folder | `engine/backup/shared_storage` |
 | 7. Each app: APK files, permissions, data | `engine/backup/apps` |
 | 8. Wi-Fi networks, then device IDs | `engine/backup/wifi`, `device_id` |
-| 9. Write the manifest, the checksums, the report | `format/backup_dir` |
+| 9. Give the reserved room back; write the manifest, the checksums, the report | `format/backup_dir` |
 
 The bytes flow through memory in small pieces. No copy is made on the phone:
 

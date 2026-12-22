@@ -174,7 +174,7 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
         tool_version: crate::VERSION.into(),
         source: info.clone(),
         categories,
-        parts: parts.clone(),
+        parts,
         options: BackupOptions {
             compression_level: job.level,
             excludes: job.excludes.clone(),
@@ -182,10 +182,8 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
         apps: records,
     };
     drop(reserve);
-    dir.write_json("manifest.json", &manifest)?;
-    dir.write_checksums(&parts)?;
     let report = run.into_report();
-    dir.write_json("report.json", &report)?;
+    dir.finish(&manifest, &report)?;
     sink.emit(&Event::Finished {
         report: report.clone(),
         backup: Some(dir.root().display().to_string()),

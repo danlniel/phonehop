@@ -2,6 +2,7 @@
 
 mod backup;
 mod disk_full;
+mod integrity;
 mod interrupted;
 #[cfg(unix)]
 mod private_files;

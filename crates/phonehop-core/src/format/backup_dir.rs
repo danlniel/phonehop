@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -10,6 +10,7 @@ use super::header::Header;
 use super::manifest::PartInfo;
 use super::part_writer::PartSpec;
 use crate::atomic_file::{self, AtomicFile, noise};
+use crate::checksum::HashWriter;
 use crate::format::Manifest;
 use crate::format::part_reader::SeriesReader;
 use crate::model::category::CategoryId;
@@ -162,23 +163,45 @@ impl BackupDir {
             .ok_or_else(|| Error::Usage("this backup is encrypted; a password is needed".into()))
     }
 
+    /// Writes the files that end a backup: the manifest, the checksums of every part, of the
+    /// manifest and of the report, and the report. The report gets its name last: a backup
+    /// without one was interrupted.
+    pub fn finish(&self, manifest: &Manifest, report: &Report) -> Result<()> {
+        let (manifest_file, manifest_sha) = self.prepare_json("manifest.json", manifest)?;
+        atomic_file::commit(manifest_file)?;
+        let (report_file, report_sha) = self.prepare_json("report.json", report)?;
+        let parts = manifest.parts.iter();
+        let mut listed: Vec<(String, String)> =
+            parts.map(|p| (p.sha256.clone(), p.path.clone())).collect();
+        listed.push((manifest_sha, self.json_name("manifest.json")));
+        listed.push((report_sha, self.json_name("report.json")));
+        self.write_checksums(&listed)?;
+        atomic_file::commit(report_file)
+    }
+
+    #[cfg(test)]
     pub fn write_json<T: Serialize>(&self, name: &str, v: &T) -> Result<()> {
+        atomic_file::commit(self.prepare_json(name, v)?.0)
+    }
+
+    /// Writes a JSON file that only needs its name (`atomic_file::commit`), and its SHA-256.
+    fn prepare_json<T: Serialize>(
+        &self,
+        name: &str,
+        v: &T,
+    ) -> Result<(BufWriter<AtomicFile>, String)> {
         let bytes = serde_json::to_vec_pretty(v)?;
-        let path = self.sealed(name);
+        let file = BufWriter::new(AtomicFile::create(&self.sealed(name))?);
+        let mut out = HashWriter::new(file);
         if self.header.encrypted {
-            let pw = self.need_password()?.clone();
-            let wf = self.work_factor;
-            atomic_file::write(&path, |out| {
-                let mut w = encrypt_writer(out, &pw, wf)?;
-                w.write_all(&bytes)?;
-                Ok(w.finish()?)
-            })
+            let mut sealed = encrypt_writer(out, self.need_password()?, self.work_factor)?;
+            sealed.write_all(&bytes)?;
+            out = sealed.finish()?;
         } else {
-            atomic_file::write(&path, |mut out| {
-                out.write_all(&bytes)?;
-                Ok(out)
-            })
+            out.write_all(&bytes)?;
         }
+        let (file, sha256, _) = out.finish();
+        Ok((file, sha256))
     }
 
     pub fn read_json<T: DeserializeOwned>(&self, name: &str) -> Result<T> {
@@ -224,10 +247,11 @@ impl BackupDir {
         }
     }
 
-    pub fn write_checksums(&self, parts: &[PartInfo]) -> Result<()> {
-        let text: String = parts
+    /// `files`: SHA-256 and path, as `read_checksums` returns them.
+    fn write_checksums(&self, files: &[(String, String)]) -> Result<()> {
+        let text: String = files
             .iter()
-            .map(|p| format!("{}  {}\n", p.sha256, p.path))
+            .map(|(sha256, path)| format!("{sha256}  {path}\n"))
             .collect();
         atomic_file::write(&self.root.join("checksums.sha256"), |mut w| {
             w.write_all(text.as_bytes())?;

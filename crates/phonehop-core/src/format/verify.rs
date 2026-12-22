@@ -25,6 +25,9 @@ pub struct VerifyReport {
     pub entries_checked: u64,
     pub damaged: Vec<String>,
     pub missing: Vec<String>,
+    /// Files that could not be checked: an encrypted manifest or report, without the password,
+    /// in a backup of phonehop 0.2.0 or older, which has no checksum for them.
+    pub unchecked: Vec<String>,
     pub deep: bool,
     /// Whether the backup finished with every chosen item done; `None` when that could not be
     /// read (no password given, or a damaged report).
@@ -150,7 +153,23 @@ pub fn verify(dir: &BackupDir) -> Result<VerifyReport> {
     };
     let has_checksums = checksums.is_some();
     let listed = checksums.unwrap_or_default();
+    let ends = ["manifest.json", "report.json"].map(|name| dir.json_name(name));
+    for name in &ends {
+        let present = dir.root().join(name).is_file();
+        if present && !r.deep && !listed.iter().any(|(_, path)| path == name) {
+            r.unchecked.push(name.clone());
+        }
+    }
     for (sha, path) in &listed {
+        if ends.contains(path) {
+            // One that is not there was dealt with above: without a report the backup was
+            // interrupted.
+            let file = dir.root().join(path);
+            if file.is_file() && !r.damaged.contains(path) && &sha256_file(&file)? != sha {
+                r.damaged.push(path.clone());
+            }
+            continue;
+        }
         r.parts_checked += 1;
         let Ok(full) = part_file(dir.root(), path) else {
             r.damaged.push(path.clone()); // points outside the backup: never read
@@ -263,7 +282,6 @@ mod tests {
         };
         w.append(&meta, &mut b"abc".as_slice()).unwrap();
         let parts = w.finish().unwrap();
-        d.write_checksums(&parts).unwrap();
         let m = Manifest {
             format_version: 1,
             created_at: "x".into(),
@@ -277,8 +295,7 @@ mod tests {
             },
             apps: vec![],
         };
-        d.write_json("manifest.json", &m).unwrap();
-        d.write_json("report.json", &report(vec![item("photos:DCIM", done())]))
+        d.finish(&m, &report(vec![item("photos:DCIM", done())]))
             .unwrap();
         (tmp, d)
     }
@@ -290,7 +307,11 @@ mod tests {
         assert!(r.ok() && r.deep);
         assert_eq!((r.parts_checked, r.entries_checked), (1, 1));
         let text = std::fs::read_to_string(d.root().join("checksums.sha256")).unwrap();
-        assert!(text.ends_with("  media/DCIM.0001.tar.zst\n"));
+        let names: Vec<&str> = text.lines().map(|l| &l[66..]).collect();
+        assert_eq!(
+            names,
+            ["media/DCIM.0001.tar.zst", "manifest.json", "report.json"]
+        );
     }
 
     #[test]
@@ -313,7 +334,7 @@ mod tests {
             item("files:Download", skipped("left out by the exclude rules")),
             item("appdata", skipped("Needs a rooted phone")),
         ]);
-        d.write_json("report.json", &r).unwrap();
+        d.finish(&d.manifest().unwrap(), &r).unwrap();
         assert!(verify(&d).unwrap().ok());
     }
 
@@ -328,7 +349,7 @@ mod tests {
             item("wifi", skipped("Needs a rooted phone")),
         ]);
         r.stopped = Some("gone".into());
-        d.write_json("report.json", &r).unwrap();
+        d.finish(&d.manifest().unwrap(), &r).unwrap();
         let v = verify(&d).unwrap();
         assert_eq!(
             v.gaps,
@@ -430,7 +451,12 @@ mod tests {
         let (_t, d) = make(None);
         let mut m: Manifest = d.read_json("manifest.json").unwrap();
         m.parts[0].sha256 = "0".repeat(64);
-        d.write_json("manifest.json", &m).unwrap();
+        d.finish(&m, &d.report().unwrap()).unwrap();
+        // The list has the wrong checksum now too, so put the part's real one back.
+        let list = d.root().join("checksums.sha256");
+        let real = sha256_file(&d.root().join("media/DCIM.0001.tar.zst")).unwrap();
+        let text = std::fs::read_to_string(&list).unwrap();
+        std::fs::write(&list, text.replace(&"0".repeat(64), &real)).unwrap();
         assert_eq!(verify(&d).unwrap().damaged, vec!["media/DCIM.0001.tar.zst"]);
     }
 

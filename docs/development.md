@@ -36,6 +36,7 @@ Every test keeps its state in a temporary folder of its own, so several checkout
 | Next to the code | One module | `cargo test -p phonehop-core --lib format::` |
 | `crates/phonehop-core/src/engine/tests/` | Whole jobs on the fake phone | `cargo test -p phonehop-core --lib engine::tests` |
 | `crates/phonehop/tests/cli.rs` | The program: options, texts, JSON, exit codes | `cargo test -p phonehop --features fake --test cli` |
+| `crates/phonehop/tests/backup_checks.rs` | What the program says about old, newer and swapped backups | `cargo test -p phonehop --test backup_checks` |
 | `crates/phonehop-core/tests/compat.rs` | A backup made by 0.1.0 still opens | `cargo test -p phonehop-core --all-features --test compat` |
 | `crates/phonehop-core/tests/layers.rs` | The layer rules | `cargo test -p phonehop-core --test layers` |
 | `tests/emulator/` | The program with a real Android | see below |
