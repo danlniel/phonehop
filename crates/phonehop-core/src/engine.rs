@@ -67,6 +67,16 @@ pub struct Report {
 }
 
 impl Report {
+    /// Chosen items that were not done: failed, or not reached before the job stopped. Items
+    /// skipped on purpose (locked, left out by a rule) are not among them.
+    pub fn not_done(&self) -> impl Iterator<Item = &ItemReport> {
+        self.items.iter().filter(|i| match &i.outcome {
+            Outcome::Failed { .. } => true,
+            Outcome::Skipped { reason } => reason == NOT_REACHED,
+            Outcome::Done { .. } => false,
+        })
+    }
+
     pub fn exit_code(&self) -> i32 {
         if self.stopped.is_some() {
             1
@@ -186,12 +196,16 @@ fn failed_with_cut(
     r
 }
 
+/// Why an item a stopped job never got to was skipped. `verify` finds those items by this
+/// text (0.1.0 and 0.2.0 wrote the same), so it must not change.
+pub(crate) const NOT_REACHED: &str = "the job stopped before this item";
+
 pub(crate) fn not_reached(item: &str, category: CategoryId) -> ItemReport {
     ItemReport {
         item: item.into(),
         category,
         outcome: Outcome::Skipped {
-            reason: "the job stopped before this item".into(),
+            reason: NOT_REACHED.into(),
         },
         warnings: vec![],
     }

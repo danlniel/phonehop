@@ -39,7 +39,7 @@ pub enum Cmd {
     Backup(BackupArgs),
     /// Restore a backup to a phone
     Restore(RestoreArgs),
-    /// Check a backup's checksums (and contents, when the password is given)
+    /// Check that a backup is intact and that it finished (encrypted: needs the password)
     Verify {
         backup: PathBuf,
         #[arg(long)]

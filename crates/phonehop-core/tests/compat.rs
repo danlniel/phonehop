@@ -73,7 +73,7 @@ fn v010_backups_verify() {
     let r = verify(&open("encrypted", Some(PASSWORD))).unwrap();
     assert!(r.ok() && r.deep, "{r:?}");
     let r = verify(&open("encrypted", None)).unwrap();
-    assert!(r.ok() && !r.deep, "{r:?}");
+    assert!(r.intact() && !r.deep && r.complete.is_none(), "{r:?}");
 }
 
 #[test]
