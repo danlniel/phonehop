@@ -255,18 +255,21 @@ fn the_attempt_that_wrote_most_counts_for_the_space_left() {
     let src = camera_phone(&[("f1.jpg", 6_000), ("f2.jpg", 6_000)]);
     src.put_file(&format!("{R}/Download/d.pdf"), &[1u8; 6_000], 1);
     let backup = backup_of(&src, tmp.path(), None);
-    let target = FakeDevice::android(34);
-    target.put_file(&format!("{R}/DCIM/other.jpg"), b"o", 1);
     // Every file takes 8 KiB. The first try sends both photos, the retry gives up in the
-    // first one: 16 KiB may be used, and d.pdf no longer fits.
-    target.set_free_kb(20);
-    target.cut_next_restore_after(3 * 512 + 6_144 + 512 + 1_000);
-    target.end_next_restore_after(3 * 512 + 1_000, 1);
-    let mut j = restore_job(&target, &backup, None);
-    j.space_reserve = 0;
-    let report = run_restore(j, &mut |_: &Event| {}).unwrap();
-    assert!(!target.exists(&format!("{R}/Download/d.pdf")), "{report:?}");
-    assert_eq!(report.stopped.as_deref(), Some("the phone is full"));
+    // first one: 16 KiB may be used, not 8 and not 24. d.pdf needs 8 more.
+    for (free_kb, fits) in [(20, false), (28, true)] {
+        let target = FakeDevice::android(34).with_serial(&format!("FREE{free_kb}"));
+        target.put_file(&format!("{R}/DCIM/other.jpg"), b"o", 1);
+        target.set_free_kb(free_kb);
+        target.cut_next_restore_after(3 * 512 + 6_144 + 512 + 1_000);
+        target.end_next_restore_after(3 * 512 + 1_000, 1);
+        let mut j = restore_job(&target, &backup, None);
+        j.space_reserve = 0;
+        let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+        let arrived = target.exists(&format!("{R}/Download/d.pdf"));
+        assert_eq!(arrived, fits, "{free_kb} {report:?}");
+        assert_eq!(report.stopped.is_none(), fits, "{free_kb} {report:?}");
+    }
 }
 
 #[test]
