@@ -1,6 +1,5 @@
 //! Copies an app's data folders into the backup.
 
-use crate::Result;
 use crate::category::app_data::long_links::LongLinks;
 use crate::category::app_data::{DataFolder, DataStats, force_stop, need_root};
 use crate::category::phone_tar::{self, StoredNames};
@@ -11,6 +10,7 @@ use crate::device::root_shell::root_cmd;
 use crate::format::part_writer::PartSeriesWriter;
 use crate::format::safe_path::safe_rel_path;
 use crate::format::tar_entry::{EntryKind, EntryMeta};
+use crate::{Error, Result};
 
 /// The app is force-stopped, then each existing location is read with one root `tar -c`.
 pub fn backup(
@@ -23,6 +23,7 @@ pub fn backup(
     force_stop(dev, pkg)?;
     let sdk = dev.info().sdk;
     let mut stats = DataStats::default();
+    let mut unreadable = Vec::new();
     for loc in DataFolder::ALL {
         let folder = loc.folder(pkg, sdk);
         let ls = dev.run(&root_cmd("ls", &["-1a", &folder]))?;
@@ -73,6 +74,10 @@ pub fn backup(
         let out = copied.end?;
         long_links.store(writer, loc, &own, &mut stats.warnings)?;
         if out.code != 0 {
+            match phone_tar::unopened(&out.stderr) {
+                Some(files) => unreadable.extend(files),
+                None => unreadable.push(out.stderr.trim().to_string()),
+            }
             stats.warnings.push(format!(
                 "some {} files could not be read (tar exit {}): {}",
                 loc.prefix(),
@@ -81,16 +86,22 @@ pub fn backup(
             ));
         }
     }
+    if stats.files == 0 && !unreadable.is_empty() {
+        return Err(Error::Phone(format!(
+            "the phone could not read any file of {pkg}: {}",
+            phone_tar::name_some(&unreadable)
+        )));
+    }
     Ok(stats)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Error;
     use crate::category::app_data::tests::{
         P, backed_up, backup_of, names, rooted, seed, seeded, writer,
     };
+    use crate::fake_phone::FakeApp;
     use crate::format::part_reader::open_part;
 
     #[test]
@@ -138,6 +149,38 @@ mod tests {
             names.contains(&"ce/files/b\u{fffd}d".to_string()),
             "{names:?}"
         );
+    }
+
+    #[test]
+    fn an_app_of_which_no_file_could_be_read_is_an_error() {
+        let files = format!("/data/data/{P}/files");
+        for sdk in [30, 34] {
+            let phone = |unreadable: &[&str]| {
+                let dev = rooted(sdk);
+                dev.install_app(FakeApp::new(P, 7));
+                for name in ["a", "b", "c\nd"] {
+                    dev.put_file(&format!("{files}/{name}"), b"1", 1);
+                }
+                for name in unreadable {
+                    dev.tar_cannot_open(&format!("{files}/{name}"));
+                }
+                let tmp = tempfile::tempdir().unwrap();
+                let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
+                backup(&dev, P, &mut w, &mut |_| {})
+            };
+            let error = phone(&["a", "b", "c\nd"]).unwrap_err().to_string();
+            assert!(error.contains("could not read any file"), "{sdk}: {error}");
+            let stats = phone(&["a", "b"]).unwrap();
+            assert_eq!((stats.files, stats.warnings.len()), (1, 1), "{stats:?}");
+        }
+        // A folder can hold nothing but a socket: an error for tar, but no file is missing.
+        let dev = rooted(34);
+        dev.install_app(FakeApp::new(P, 7));
+        dev.put_dir(&files, 1);
+        dev.set_tar_exit(1);
+        let tmp = tempfile::tempdir().unwrap();
+        let (stats, _) = backup_of(&dev, tmp.path());
+        assert_eq!((stats.files, stats.warnings.len()), (0, 1), "{stats:?}");
     }
 
     /// tar on Android 9 and 10 stops at a link to a name of 100 bytes or more.

@@ -97,7 +97,10 @@ fn why_nothing_came(
     excluded: u64,
 ) -> Option<String> {
     let mut named = unreadable.to_vec();
-    named.extend(phone_tar::unopened(&out.stderr).unwrap_or_default());
+    match phone_tar::unopened(&out.stderr) {
+        Some(files) => named.extend(files),
+        None => return Some(out.stderr.trim().to_string()),
+    }
     if named.is_empty() {
         return (out.code != 0 && excluded == 0).then(|| out.stderr.trim().to_string());
     }
@@ -414,6 +417,29 @@ mod tests {
             stats.warnings[1].ends_with(" as DCIM/�A (2).jpg"),
             "{stats:?}"
         );
+    }
+
+    /// tar names it in two lines. It is a photo that is not in the backup, whatever its name.
+    #[test]
+    fn a_line_break_in_the_name_of_the_only_photo_hides_nothing() {
+        for sdk in [30, 34] {
+            let dev = FakeDevice::android(sdk);
+            dev.put_file(&format!("{R}/DCIM/big.mp4"), &[1; 700], 1);
+            dev.put_file(&format!("{R}/DCIM/b\nx.jpg"), &[1; 700], 1);
+            dev.tar_cannot_open(&format!("{R}/DCIM/b\nx.jpg"));
+            let top = TopFolder {
+                name: "DCIM".into(),
+                category: CategoryId::Photos,
+                bytes: 0,
+            };
+            let tmp = tempfile::tempdir().unwrap();
+            let mut w = PartSeriesWriter::new(part_spec(tmp.path(), "media/DCIM", top.category));
+            let rules = ["*.mp4".to_string()];
+            let skips = PhoneSkips::default();
+            let result = backup(&dev, &top, &mut w, &rules, &skips, &mut |_| {});
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("x.jpg"), "{sdk}: {error}");
+        }
     }
 
     /// Killed right after its last byte. Files that it could not read would not be named.
