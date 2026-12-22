@@ -14,11 +14,8 @@ pub type FakeWifi = (String, String, Option<String>, bool);
 pub(super) struct SysState {
     settings: BTreeMap<String, String>,
     framework_running: bool,
-    /// After the next `start`, this many `settings` calls find no settings service yet.
-    settings_late: u32,
     settings_down: u32,
     wifi: Vec<FakeWifi>,
-    fail_xml2abx: bool,
 }
 
 impl Default for SysState {
@@ -26,10 +23,8 @@ impl Default for SysState {
         SysState {
             settings: BTreeMap::new(),
             framework_running: true,
-            settings_late: 0,
             settings_down: 0,
             wifi: Vec::new(),
-            fail_xml2abx: false,
         }
     }
 }
@@ -59,21 +54,8 @@ impl FakeDevice {
         self.state.lock().unwrap().sys.wifi.clone()
     }
 
-    /// The next `xml2abx -i` fails (and leaves its file as it was).
-    pub fn fail_next_xml2abx(&self) {
-        self.state.lock().unwrap().sys.fail_xml2abx = true;
-    }
-
     pub fn framework_running(&self) -> bool {
         self.state.lock().unwrap().sys.framework_running
-    }
-
-    /// After the next `start`, the package manager answers before the settings provider is
-    /// installed: the first `calls` settings commands find no settings service (API 37
-    /// emulator, 2026-12-22: `pm path android` worked while `settings` said "Can't find
-    /// service: settings" and `dumpsys package` printed only an exception).
-    pub fn settings_late_after_start(&self, calls: u32) {
-        self.state.lock().unwrap().sys.settings_late = calls;
     }
 
     /// No settings service: the framework is stopped, or just started (see above).
@@ -87,16 +69,6 @@ impl FakeDevice {
             return true;
         }
         false
-    }
-
-    /// Removes `path` and everything under it.
-    pub(super) fn remove_tree(&self, path: &str) {
-        let prefix = format!("{path}/");
-        self.state
-            .lock()
-            .unwrap()
-            .fs
-            .retain(|p, _| p != path && !p.starts_with(&prefix));
     }
 }
 
@@ -131,14 +103,15 @@ pub(super) fn run(dev: &FakeDevice, cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> 
         ["stop"] if cmd.is_root() => {
             let mut st = dev.state.lock().unwrap();
             st.sys.framework_running = false;
-            st.pkg.drop_unwritten_grants();
+            let delay = st.faults.grant_write_delay;
+            st.pkg.drop_unwritten_grants(delay);
             drop(st);
             FakeDevice::out(0, "", "")
         }
         ["start"] if cmd.is_root() => {
             let mut st = dev.state.lock().unwrap();
             st.sys.framework_running = true;
-            st.sys.settings_down = std::mem::take(&mut st.sys.settings_late);
+            st.sys.settings_down = std::mem::take(&mut st.faults.settings_late);
             drop(st);
             FakeDevice::out(0, "", "")
         }
@@ -158,7 +131,7 @@ pub(super) fn run(dev: &FakeDevice, cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> 
         },
         ["cmd", "wifi", ..] => return wifi(dev, a),
         ["xml2abx", "-i", path] if cmd.is_root() => {
-            let fail = std::mem::take(&mut dev.state.lock().unwrap().sys.fail_xml2abx);
+            let fail = std::mem::take(&mut dev.state.lock().unwrap().faults.fail_xml2abx);
             match dev.file(path) {
                 Some(_) if fail => FakeDevice::out(1, "", "xml2abx: java.io.IOException"),
                 Some((data, mtime)) => {
@@ -170,7 +143,7 @@ pub(super) fn run(dev: &FakeDevice, cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> 
                 None => FakeDevice::out(1, "", "xml2abx: no such file"),
             }
         }
-        // `chown` (which sets owners) is in fake/apps.rs.
+        // `chown` (which sets owners) is in packages.rs.
         ["chmod", _, path] | ["restorecon", path] if cmd.is_root() => {
             FakeDevice::out(if dev.exists(path) { 0 } else { 1 }, "", "")
         }

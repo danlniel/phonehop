@@ -129,19 +129,14 @@ pub(super) struct PkgState {
     next_uid: u32,
     pub(super) owners: BTreeMap<String, (u32, u32)>,
     pub(super) labels: BTreeMap<String, String>,
-    /// See `FakeDevice::grants_written_after`.
-    grant_write_delay: Option<std::time::Duration>,
-    write_stops: Option<String>,
-    commit_takes: std::time::Duration,
-    commit_lost: bool,
     recent_grants: Vec<(String, String, std::time::Instant)>,
 }
 
 impl PkgState {
     /// `stop` kills the framework without writing what it holds only in memory: grants
     /// younger than the write delay are lost.
-    pub(super) fn drop_unwritten_grants(&mut self) {
-        let Some(delay) = self.grant_write_delay else {
+    pub(super) fn drop_unwritten_grants(&mut self, delay: Option<std::time::Duration>) {
+        let Some(delay) = delay else {
             return;
         };
         for (pkg, perm, at) in std::mem::take(&mut self.recent_grants) {
@@ -162,39 +157,20 @@ struct Session {
 }
 
 impl FakeDevice {
-    /// The package manager writes a grant to disk `delay` after it is made, and `stop`
-    /// loses grants not written yet (API 31 on CI, API 37 emulator, 2026-12-22: a restart
-    /// a few seconds after `pm grant` left the app with no granted permission).
-    pub fn grants_written_after(&self, delay: std::time::Duration) {
-        self.state.lock().unwrap().pkg.grant_write_delay = Some(delay);
-    }
-
-    /// Every `install-commit` answers only after `time`, like a phone that asks its user.
-    pub fn install_commits_take(&self, time: std::time::Duration) {
-        self.state.lock().unwrap().pkg.commit_takes = time;
-    }
-
-    /// The phone is lost while the next `install-commit` runs, after its time.
-    pub fn lose_next_install_commit(&self) {
-        self.state.lock().unwrap().pkg.commit_lost = true;
-    }
-
     /// The wait of an `install-commit`, without holding the state's lock.
     pub(super) fn commit_wait(&self) -> Result<()> {
         let (takes, lost) = {
             let mut st = self.state.lock().unwrap();
-            (st.pkg.commit_takes, std::mem::take(&mut st.pkg.commit_lost))
+            (
+                st.faults.commit_takes,
+                std::mem::take(&mut st.faults.commit_lost),
+            )
         };
         std::thread::sleep(takes);
         if lost {
             return Err(crate::Error::DeviceGone(self.info.serial.clone()));
         }
         Ok(())
-    }
-
-    /// The next `install-write` stops reading at once and answers this.
-    pub fn stop_next_install_write(&self, answer: &str) {
-        self.state.lock().unwrap().pkg.write_stops = Some(answer.into());
     }
 
     /// Installs `app` as if from a store (test setup and the end of a fake install):
@@ -743,7 +719,7 @@ pub(super) fn write_stream(dev: &FakeDevice, a: &[&str]) -> Option<Box<dyn SinkS
             name: name.to_string(),
             size: size.parse().ok()?,
             buf: Vec::new(),
-            stops: dev.state.lock().unwrap().pkg.write_stops.take(),
+            stops: dev.state.lock().unwrap().faults.write_stops.take(),
         })),
         _ => None,
     }
