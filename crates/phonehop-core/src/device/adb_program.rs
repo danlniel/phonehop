@@ -5,8 +5,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sha2::{Digest, Sha256};
-
+use crate::checksum::sha256;
 use crate::state_dir::state_dir;
 use crate::{Error, Result};
 
@@ -87,10 +86,6 @@ pub fn locate_from_env(explicit: Option<&Path>) -> Result<Option<PathBuf>> {
     )
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Its own staging folder per download, so two first runs at once never delete each
@@ -109,7 +104,7 @@ pub fn install(
     fetch: &dyn Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<PathBuf> {
     let bytes = fetch(pinned.url)?;
-    let got = hex(&Sha256::digest(&bytes));
+    let got = sha256(&bytes);
     if got != pinned.sha256 {
         return Err(Error::Download(format!(
             "checksum mismatch for {} (expected {}, got {got})",
@@ -200,7 +195,7 @@ mod tests {
     }
 
     fn sha(b: &[u8]) -> String {
-        hex(&Sha256::digest(b))
+        sha256(b)
     }
 
     #[test]

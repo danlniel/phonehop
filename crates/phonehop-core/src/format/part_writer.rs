@@ -1,13 +1,12 @@
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
-
-use sha2::{Digest, Sha256};
+use std::path::PathBuf;
 
 use super::crypto::{Password, encrypt_writer};
 use super::manifest::PartInfo;
 use crate::Result;
-use crate::checksum::hex;
+use crate::atomic_file::{self, partial_path};
+use crate::checksum::HashWriter;
 use crate::format::tar_entry::{EntryKind, EntryMeta, append_entry};
 use crate::model::category::CategoryId;
 
@@ -43,24 +42,6 @@ pub struct PartSpec {
     pub work_factor: Option<u8>,
 }
 
-struct HashWriter<W: Write> {
-    inner: W,
-    hasher: Sha256,
-    bytes: u64,
-}
-
-impl<W: Write> Write for HashWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.hasher.update(&buf[..n]);
-        self.bytes += n as u64;
-        Ok(n)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
 type FileSink = HashWriter<BufWriter<File>>;
 
 enum Sealed {
@@ -94,7 +75,6 @@ impl Sealed {
 
 struct OpenPart {
     rel: String,
-    tmp: PathBuf,
     fin: PathBuf,
     tar: tar::Builder<zstd::stream::write::Encoder<'static, Sealed>>,
     entries: u64,
@@ -135,9 +115,7 @@ impl PartSeriesWriter {
                 let base = file_safe(&self.spec.series);
                 let taken = |stem: &str| {
                     let first = self.spec.root.join(format!("{stem}.0001.tar.zst{suffix}"));
-                    let mut partial = first.clone().into_os_string();
-                    partial.push(".partial");
-                    first.exists() || Path::new(&partial).exists()
+                    first.exists() || partial_path(&first).exists()
                 };
                 let mut stem = base.clone();
                 let mut n = 2;
@@ -154,14 +132,7 @@ impl PartSeriesWriter {
         if let Some(parent) = fin.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut tmp = fin.clone().into_os_string();
-        tmp.push(".partial");
-        let tmp = PathBuf::from(tmp);
-        let hw = HashWriter {
-            inner: BufWriter::new(File::create(&tmp)?),
-            hasher: Sha256::new(),
-            bytes: 0,
-        };
+        let hw = HashWriter::new(BufWriter::new(File::create(partial_path(&fin))?));
         let sealed = match &self.spec.password {
             Some(pw) => Sealed::Age(encrypt_writer(hw, pw, self.spec.work_factor)?),
             None => Sealed::Plain(hw),
@@ -169,7 +140,6 @@ impl PartSeriesWriter {
         let z = zstd::stream::write::Encoder::new(sealed, self.spec.level)?;
         self.open = Some(OpenPart {
             rel,
-            tmp,
             fin,
             tar: tar::Builder::new(z),
             entries: 0,
@@ -185,21 +155,13 @@ impl PartSeriesWriter {
         };
         let z = p.tar.into_inner()?;
         let sealed = z.finish()?;
-        let hw = sealed.finish()?;
-        let HashWriter {
-            inner,
-            hasher,
-            bytes,
-        } = hw;
-        let file = inner.into_inner().map_err(|e| e.into_error())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&p.tmp, &p.fin)?;
+        let (out, sha256, bytes) = sealed.finish()?.finish();
+        atomic_file::commit(out, &p.fin)?;
         self.done.push(PartInfo {
             path: p.rel,
             series: self.spec.series.clone(),
             category: self.spec.category,
-            sha256: hex(&hasher.finalize()),
+            sha256,
             bytes,
             entries: p.entries,
             uncompressed_bytes: p.uncompressed,
@@ -231,7 +193,7 @@ impl PartSeriesWriter {
     pub fn abort(mut self) {
         if let Some(p) = self.open.take() {
             drop(p.tar);
-            let _ = fs::remove_file(&p.tmp);
+            let _ = fs::remove_file(partial_path(&p.fin));
         }
         for d in &self.done {
             let _ = fs::remove_file(self.spec.root.join(&d.path));
@@ -265,6 +227,7 @@ mod tests {
     use crate::format::crypto::Password;
     use crate::format::part_reader::{open_part, read_json_entry, verify_checksum};
     use crate::model::category::CategoryId;
+    use std::path::Path;
 
     fn spec(root: &Path, split: u64, pw: Option<&str>) -> PartSpec {
         PartSpec {

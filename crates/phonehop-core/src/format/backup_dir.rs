@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -9,10 +9,12 @@ use super::crypto::{Password, decrypt_reader, encrypt_writer};
 use super::header::Header;
 use super::manifest::PartInfo;
 use super::part_writer::PartSpec;
+use crate::format::Manifest;
 use crate::model::category::CategoryId;
 use crate::model::phone::DeviceInfo;
+use crate::model::report::Report;
 use crate::time::utc_stamp;
-use crate::{Error, Result};
+use crate::{Error, Result, atomic_file};
 
 pub const README_TXT: &str = "\
 This folder is a phonehop backup of an Android phone.
@@ -44,21 +46,6 @@ pub struct BackupDir {
     work_factor: Option<u8>,
 }
 
-fn write_atomic(
-    path: &Path,
-    write: impl FnOnce(BufWriter<File>) -> Result<BufWriter<File>>,
-) -> Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".partial");
-    let tmp = PathBuf::from(tmp);
-    let out = write(BufWriter::new(File::create(&tmp)?))?;
-    let f = out.into_inner().map_err(|e| e.into_error())?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, path)?;
-    Ok(())
-}
-
 impl BackupDir {
     pub fn folder_name(info: &DeviceInfo, now: u64) -> String {
         let model: String = info
@@ -86,7 +73,7 @@ impl BackupDir {
         fs::create_dir(&root)?;
         let header = Header::new(password.is_some());
         let json = serde_json::to_vec_pretty(&header)?;
-        write_atomic(&root.join("header.json"), |mut w| {
+        atomic_file::write(&root.join("header.json"), |mut w| {
             w.write_all(&json)?;
             Ok(w)
         })?;
@@ -161,13 +148,13 @@ impl BackupDir {
         if self.header.encrypted {
             let pw = self.need_password()?.clone();
             let wf = self.work_factor;
-            write_atomic(&path, |out| {
+            atomic_file::write(&path, |out| {
                 let mut w = encrypt_writer(out, &pw, wf)?;
                 w.write_all(&bytes)?;
                 Ok(w.finish()?)
             })
         } else {
-            write_atomic(&path, |mut out| {
+            atomic_file::write(&path, |mut out| {
                 out.write_all(&bytes)?;
                 Ok(out)
             })
@@ -184,6 +171,14 @@ impl BackupDir {
         } else {
             Ok(serde_json::from_reader(f)?)
         }
+    }
+
+    pub fn manifest(&self) -> Result<Manifest> {
+        self.read_json("manifest.json")
+    }
+
+    pub fn report(&self) -> Result<Report> {
+        self.read_json("report.json")
     }
 
     pub fn part_spec(
@@ -209,7 +204,7 @@ impl BackupDir {
             .iter()
             .map(|p| format!("{}  {}\n", p.sha256, p.path))
             .collect();
-        write_atomic(&self.root.join("checksums.sha256"), |mut w| {
+        atomic_file::write(&self.root.join("checksums.sha256"), |mut w| {
             w.write_all(text.as_bytes())?;
             Ok(w)
         })

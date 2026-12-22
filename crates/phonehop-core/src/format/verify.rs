@@ -1,7 +1,7 @@
 use serde::Serialize;
 
 use super::backup_dir::BackupDir;
-use super::manifest::{Manifest, PartInfo};
+use super::manifest::PartInfo;
 use super::safe_path::safe_rel_path;
 use crate::checksum::sha256_file;
 use crate::format::part_reader::{open_part, verify_checksum};
@@ -128,8 +128,8 @@ pub fn verify(dir: &BackupDir) -> Result<VerifyReport> {
     };
     r.has_report = dir.has_json("report.json");
     let has_manifest = dir.has_json("manifest.json");
-    let report = (r.deep && r.has_report).then(|| dir.read_json::<Report>("report.json"));
-    let manifest = (r.deep && has_manifest).then(|| dir.read_json::<Manifest>("manifest.json"));
+    let report = (r.deep && r.has_report).then(|| dir.report());
+    let manifest = (r.deep && has_manifest).then(|| dir.manifest());
     let password_ok = matches!(report, Some(Ok(_))) || matches!(manifest, Some(Ok(_)));
     if let Some(report) = r.take(dir, "report.json", report, password_ok)? {
         r.read_outcome(report);

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::atomic_file;
 use crate::device::cmd::Cmd;
 use crate::device::settings::put_setting;
 use crate::device::{Device, framework};
@@ -96,13 +97,10 @@ impl Journal {
     }
 
     fn save(&self, entries: &[Value]) -> Result<()> {
-        let tmp = self.dir.join("journal.json.partial");
-        let mut f = File::create(&tmp)?;
-        f.write_all(&serde_json::to_vec_pretty(entries)?)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, self.file())?;
-        Ok(())
+        atomic_file::write(&self.file(), |mut out| {
+            out.write_all(&serde_json::to_vec_pretty(entries)?)?;
+            Ok(out)
+        })
     }
 
     /// Runs `f` on the entries under the journal's lock, and saves them if `f` changed them.

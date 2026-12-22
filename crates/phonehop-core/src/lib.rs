@@ -1,5 +1,6 @@
 //! phonehop core: device access, capability model, backup format, engine.
 
+pub mod atomic_file;
 pub mod category;
 pub mod checksum;
 pub mod counting_reader;

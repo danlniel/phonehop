@@ -820,7 +820,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         sink.emit(&Event::Notice { message });
     }
     let dir = BackupDir::open(&job.backup, job.password.clone())?;
-    let manifest: Manifest = dir.read_json("manifest.json")?;
+    let manifest = dir.manifest()?;
     let plan = plan_restore(
         &info,
         &manifest,
