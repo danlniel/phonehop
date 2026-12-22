@@ -1,8 +1,11 @@
-use std::io::IsTerminal;
+//! Where the password comes from.
+
 use std::path::Path;
 
 use phonehop_core::format::Password;
 use phonehop_core::{Error, Result};
+
+use crate::prompt;
 
 pub fn read_file(path: &Path) -> Result<Password> {
     let text = std::fs::read_to_string(path)?;
@@ -36,9 +39,8 @@ pub fn for_reading(encrypted: bool, file: Option<&Path>) -> Result<Option<Passwo
     if let Some(p) = from_file_or_env(file)? {
         return Ok(Some(p));
     }
-    if std::io::stdin().is_terminal() {
-        let s = rpassword::prompt_password("Backup password: ")?;
-        return Ok(Some(Password::new(s)));
+    if prompt::can_ask() {
+        return Ok(Some(prompt::backup_password()?));
     }
     Err(Error::Usage(
         "This backup is encrypted. Use --password-file FILE or set PHONEHOP_PASSWORD.".into(),
@@ -78,35 +80,12 @@ pub fn decide_backup(
     ))
 }
 
-fn prompt_new() -> Result<Option<Password>> {
-    loop {
-        let a =
-            rpassword::prompt_password("Password to protect the backup (leave empty for none): ")?;
-        if a.is_empty() {
-            eprint!(
-                "Save the backup WITHOUT a password? Anyone with the files can read them. [y/N] "
-            );
-            let mut line = String::new();
-            std::io::stdin().read_line(&mut line)?;
-            if line.trim().eq_ignore_ascii_case("y") {
-                return Ok(None);
-            }
-            continue;
-        }
-        let b = rpassword::prompt_password("Type it again: ")?;
-        if a == b {
-            return Ok(Some(Password::new(a)));
-        }
-        eprintln!("The passwords don't match. Try again.");
-    }
-}
-
 pub fn for_backup(no_encrypt: bool, file: Option<&Path>) -> Result<Option<Password>> {
     let env = std::env::var("PHONEHOP_PASSWORD").ok();
-    match decide_backup(no_encrypt, file, env, std::io::stdin().is_terminal())? {
+    match decide_backup(no_encrypt, file, env, prompt::can_ask())? {
         BackupPassword::Plain => Ok(None),
         BackupPassword::Use(p) => Ok(Some(p)),
-        BackupPassword::Prompt => prompt_new(),
+        BackupPassword::Prompt => prompt::new_password(),
     }
 }
 

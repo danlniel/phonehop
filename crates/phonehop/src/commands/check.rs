@@ -8,7 +8,8 @@ use phonehop_core::model::capability::{Availability, CategoryState, Reason, back
 use phonehop_core::model::category::CategoryId;
 
 use crate::cli::Cli;
-use crate::phones::{open_phone, save_fake_phone};
+use crate::fake_setup::save_fake_phone;
+use crate::phones::open_phone;
 use crate::render::{AppRow, app_table, category_lines, human_bytes};
 
 /// The "needs a rooted phone" hint only helps when some row is locked for that reason.
