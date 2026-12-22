@@ -1,0 +1,120 @@
+name: release
+# A pushed version tag builds every download and adds them to the tag's release.
+# A pull request that touches the build only proves that every target still builds.
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - Cargo.toml
+      - Cargo.lock
+      - 'crates/*/Cargo.toml'
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          # musl: one static file that runs on any distribution, whatever its glibc
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            # no Visual C++ runtime to install
+            rustflags: -C target-feature=+crt-static
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      COPYFILE_DISABLE: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: version
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+          echo "NAME=phonehop-$version-$TARGET" >> "$GITHUB_ENV"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: install the musl C compiler
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: build
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo build --release --locked -p phonehop --target "$TARGET"
+      - name: package
+        run: |
+          bin="target/$TARGET/release/phonehop"
+          if [ "$RUNNER_OS" = Windows ]; then bin="$bin.exe"; fi
+          mkdir -p "dist/$NAME"
+          cp "$bin" README.md LICENSE "dist/$NAME/"
+          cd dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a "$NAME.zip" "$NAME"
+          else
+            tar -czf "$NAME.tar.gz" "$NAME"
+          fi
+      - name: the packaged program runs
+        # the Intel Mac build is made on an Apple silicon runner
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: |
+          out="$("dist/$NAME/phonehop" --version | tr -d '\r')"
+          echo "$out"
+          [ "$out" = "phonehop $VERSION" ]
+      - name: the Linux program is static
+        if: runner.os == 'Linux'
+        run: |
+          readelf -d "dist/$NAME/phonehop" > dynamic.txt
+          if grep NEEDED dynamic.txt; then exit 1; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+  upload:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: collect the downloads and their checksums
+        run: |
+          gh run download "$GITHUB_RUN_ID" --dir downloads
+          mkdir files
+          mv downloads/*/* files/
+          cd files
+          [ "$(ls | wc -l)" -eq 5 ]
+          sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          cat SHA256SUMS
+      - name: add them to the release
+        # Without a release for the tag yet, make a draft: publishing stays a person's step.
+        run: |
+          gh release view "$GITHUB_REF_NAME" > /dev/null ||
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --prerelease \
+              --title "phonehop $GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" files/* --clobber
