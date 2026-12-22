@@ -1,10 +1,15 @@
 //! Pulled cables, stopped jobs, and what the next run finishes.
 
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
 use crate::Error;
 use crate::device::{Device, STORAGE_ROOT as R};
 use crate::engine::{run_backup, run_restore};
 use crate::fake_phone::{FakeApp, FakeDevice};
-use crate::format::Manifest;
+use crate::format::part_reader::open_part;
+use crate::format::{BackupDir, Manifest, Password};
 use crate::journal::Change;
 use crate::model::category::CategoryId;
 use crate::model::event::Event;
@@ -58,6 +63,128 @@ fn a_second_disconnect_stops_the_job_with_a_report() {
     ));
 }
 
+/// Path, data and time of every entry in a backup, by series.
+type Contents = BTreeMap<String, Vec<(String, Vec<u8>, u64)>>;
+
+fn contents(backup: &Path) -> Contents {
+    let pw = Password::new("pw");
+    let dir = BackupDir::open(backup, Some(pw.clone())).unwrap();
+    let mut all = Contents::new();
+    for part in &dir.manifest().unwrap().parts {
+        let mut tar = open_part(backup, part, Some(&pw)).unwrap();
+        for entry in tar.entries().unwrap() {
+            let mut e = entry.unwrap();
+            let mut data = Vec::new();
+            e.read_to_end(&mut data).unwrap();
+            let path = e.path().unwrap().to_string_lossy().to_string();
+            let entries = all.entry(part.series.clone()).or_default();
+            entries.push((path, data, e.header().mtime().unwrap()));
+        }
+    }
+    all
+}
+
+/// Every file in a backup's folder that holds data of the phone.
+fn part_files(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            found.extend(part_files(&p));
+        } else if p.to_string_lossy().contains(".tar.") {
+            found.push(p);
+        }
+    }
+    found
+}
+
+/// Every category that is read as a stream, each with a phone that has it.
+fn streams() -> [(CategoryId, FakeDevice); 3] {
+    [CategoryId::Photos, CategoryId::Apps, CategoryId::AppData].map(|c| (c, app_phone()))
+}
+
+fn backup_one(dev: &FakeDevice, dest: &Path, category: CategoryId) -> (PathBuf, Report, usize) {
+    let mut j = job(dev, dest);
+    j.only = Some(vec![category]);
+    j.password = Some(Password::new("pw"));
+    j.work_factor = Some(1);
+    let mut waited = 0;
+    let (dir, report) = run_backup(j, &mut |e: &Event| {
+        waited += usize::from(matches!(e, Event::Waiting { .. }));
+    })
+    .unwrap();
+    (dir, report, waited)
+}
+
+#[test]
+fn a_backup_cut_at_any_byte_is_whole_after_the_retry() {
+    for (category, dev) in streams() {
+        let clean = tempfile::tempdir().unwrap();
+        let (clean, report, _) = backup_one(&dev, clean.path(), category);
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        let clean = contents(&clean);
+        assert!(clean.values().flatten().count() > 0);
+        // In a header, between entries, in a file, and in the end of the archive.
+        for at in [0, 1, 300, 512, 1_024, 1_540, 2_049] {
+            let tmp = tempfile::tempdir().unwrap();
+            dev.cut_next_backup_after(at);
+            let (dir, report, waited) = backup_one(&dev, tmp.path(), category);
+            assert_eq!((report.exit_code(), waited), (0, 1), "{category:?} {at}");
+            assert!(contents(&dir) == clean, "{category:?} {at}");
+            assert_eq!(part_files(&dir).len(), clean.len(), "{category:?} {at}");
+        }
+    }
+}
+
+#[test]
+fn a_backup_cut_twice_stops_and_leaves_no_parts() {
+    for (category, dev) in streams() {
+        let tmp = tempfile::tempdir().unwrap();
+        dev.cut_next_backup_after(1_540);
+        dev.cut_next_backup_after(700);
+        let (dir, report, _) = backup_one(&dev, tmp.path(), category);
+        assert_eq!(report.exit_code(), 1, "{category:?}");
+        assert!(report.stopped.is_some(), "{category:?}");
+        assert_eq!(part_files(&dir), Vec::<PathBuf>::new(), "{category:?}");
+        assert!(contents(&dir).is_empty());
+    }
+}
+
+#[test]
+fn folders_that_were_not_reached_are_reported_without_an_event() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&source_phone(), tmp.path(), None);
+    let dest = tempfile::tempdir().unwrap();
+    let (source, target) = (source_phone(), FakeDevice::android(34));
+    let mut finished = Vec::new();
+    let mut sink = |e: &Event| {
+        if let Event::ItemFinished { report } = e {
+            finished.push(report.item.clone());
+        }
+    };
+    for dev in [&source, &target] {
+        dev.disconnect_next_stream(1);
+        dev.stay_gone();
+    }
+    let reports = [
+        run_backup(job(&source, dest.path()), &mut sink).unwrap().1,
+        run_restore(restore_job(&target, &backup, None), &mut sink).unwrap(),
+    ];
+    for report in reports {
+        let last = report.items.last().unwrap();
+        assert_eq!(last.item, "files:Download");
+        assert!(
+            matches!(&last.outcome, Outcome::Skipped { reason } if reason.contains("stopped before")),
+            "{last:?}"
+        );
+    }
+    assert!(finished.contains(&"photos:DCIM".to_string()));
+    assert!(
+        !finished.contains(&"files:Download".to_string()),
+        "{finished:?}"
+    );
+}
+
 #[test]
 fn restore_retries_once_after_disconnect() {
     let tmp = tempfile::tempdir().unwrap();
@@ -101,6 +228,60 @@ fn every_file_a_broken_stream_may_have_cut_is_named() {
     for f in ["DCIM/Camera/a.mp4", "DCIM/Camera/b.mp4"] {
         assert!(w.iter().any(|x| x.contains(f)), "{f}: {w:?}");
     }
+}
+
+#[test]
+fn a_file_the_retry_finished_is_not_named() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = camera_phone(&[("a.mp4", 20_000), ("b.mp4", 20_000)]);
+    let backup = backup_of(&src, tmp.path(), None);
+    // The first try breaks inside a.mp4; the retry finishes it.
+    let whole = FakeDevice::android(34);
+    whole.cut_next_restore_after(3 * 512 + 8_000);
+    let report = run_restore(restore_job(&whole, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.items[0].warnings, Vec::<String>::new());
+    // The same, but the retry breaks inside b.mp4.
+    let target = FakeDevice::android(34).with_serial("NEW01");
+    target.cut_next_restore_after(3 * 512 + 8_000);
+    target.cut_next_restore_after(3 * 512 + 20_480 + 512 + 8_000);
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    let w = &report.items[0].warnings;
+    assert!(w.len() == 1 && w[0].contains("DCIM/Camera/b.mp4"), "{w:?}");
+}
+
+#[test]
+fn the_attempt_that_wrote_most_counts_for_the_space_left() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = camera_phone(&[("f1.jpg", 6_000), ("f2.jpg", 6_000)]);
+    src.put_file(&format!("{R}/Download/d.pdf"), &[1u8; 6_000], 1);
+    let backup = backup_of(&src, tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.put_file(&format!("{R}/DCIM/other.jpg"), b"o", 1);
+    // Every file takes 8 KiB. The first try sends both photos, the retry gives up in the
+    // first one: 16 KiB may be used, and d.pdf no longer fits.
+    target.set_free_kb(20);
+    target.cut_next_restore_after(3 * 512 + 6_144 + 512 + 1_000);
+    target.end_next_restore_after(3 * 512 + 1_000, 1);
+    let mut j = restore_job(&target, &backup, None);
+    j.space_reserve = 0;
+    let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+    assert!(!target.exists(&format!("{R}/Download/d.pdf")), "{report:?}");
+    assert_eq!(report.stopped.as_deref(), Some("the phone is full"));
+}
+
+#[test]
+fn the_gallery_is_not_refreshed_without_a_phone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&source_phone(), tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.cut_next_restore_after(usize::MAX); // DCIM goes through
+    target.cut_next_restore_after(600);
+    target.stay_gone();
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert!(matches!(report.items[0].outcome, Outcome::Done { .. }));
+    assert_eq!(report.items.last().unwrap().item, "files:Download");
+    let log = target.log();
+    assert!(log.iter().all(|c| !c.starts_with("content ")), "{log:?}");
 }
 
 #[test]
@@ -179,8 +360,7 @@ fn a_series_that_failed_mid_stream_is_finished_by_the_next_run() {
     let backup = backup_of(&src, tmp.path(), None);
     let target = FakeDevice::android(34);
     // tar on the phone gives up inside v.mp4 and exits with an error; the phone stays.
-    target.cut_next_restore_after(3 * 512 + 8_000);
-    target.fail_next_restore_exit(2);
+    target.end_next_restore_after(3 * 512 + 8_000, 2);
     let first = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
     assert_eq!(first.exit_code(), 2, "{first:?}");
     assert!(
@@ -209,6 +389,43 @@ fn a_series_that_failed_mid_stream_is_finished_by_the_next_run() {
         20_000
     );
     assert!(j.pending(&target.info().serial).unwrap().is_empty());
+}
+
+/// Journal entries for the next restore of the same backup.
+fn left_to_finish(target: &FakeDevice, backup: &Path) -> usize {
+    let j = crate::journal::Journal::new(backup.parent().unwrap().join(".state"));
+    j.pending(&target.info().serial).unwrap().len()
+}
+
+#[test]
+fn a_file_only_the_first_attempt_sent_is_left_to_finish() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = camera_phone(&[("v.mp4", 20_000)]);
+    let backup = backup_of(&src, tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.cut_next_restore_after(3 * 512 + 8_000);
+    target.end_next_restore_after(0, 1);
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!((report.exit_code(), &report.stopped), (2, &None));
+    assert_eq!(left_to_finish(&target, &backup), 1);
+}
+
+#[test]
+fn a_job_that_stopped_is_left_to_finish() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = camera_phone(&[("f.jpg", 3_000)]);
+    src.put_file(&format!("{R}/Download/d.pdf"), &[1u8; 6_000], 1);
+    let backup = backup_of(&src, tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.put_file(&format!("{R}/DCIM/other.jpg"), b"o", 1);
+    // f.jpg fits. d.pdf does not, and none of it is sent: no file is cut short.
+    target.set_free_kb(8);
+    let mut j = restore_job(&target, &backup, None);
+    j.space_reserve = 0;
+    let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+    assert!(matches!(report.items[0].outcome, Outcome::Done { .. }));
+    assert_eq!(report.stopped.as_deref(), Some("the phone is full"));
+    assert_eq!(left_to_finish(&target, &backup), 1);
 }
 
 #[test]
