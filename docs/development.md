@@ -146,7 +146,7 @@ tests/emulator/run.sh emulator-5554 ./target/release/phonehop    # files
 tests/emulator/apps.sh emulator-5554 ./target/release/phonehop   # apps; set ANDROID_HOME first
 ```
 
-The library's own tests with a real Android are ignored elsewhere. One of them sends the same difficult archives to a real `tar` and to the fake phone's, and compares what they leave behind. They need `adb root`:
+The library's own tests with a real Android are ignored elsewhere. One of them sends the same difficult archives to a real `tar` and to the fake phone's, and compares what they leave behind. CI does not run them. They need `adb root`:
 
 ```bash
 adb -s emulator-5554 root
@@ -169,6 +169,6 @@ A push to a branch without a pull request runs nothing. Open a draft pull reques
 
 When `advisories.yml` finds something, look whether phonehop uses the affected part. If it does, update the crate. If it does not, add the entry to `.cargo/audit.toml` with the reason.
 
-Actions are pinned to a commit, with the version in a comment. Change both together.
+Actions are pinned to a commit, with the version in a comment. Change both together. `release.yml` still names versions only.
 
 What to check before a release is in [release-checklist.md](release-checklist.md).
