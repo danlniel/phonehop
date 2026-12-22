@@ -22,6 +22,16 @@ struct ApkInfo {
     target_sdk: u32,
     signer: String,
     requested: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_user: Option<String>,
+}
+
+fn owner_only() -> Vec<u32> {
+    vec![0]
+}
+
+fn is_owner_only(users: &[u32]) -> bool {
+    users == [0]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +55,12 @@ pub struct FakeApp {
     pub splits: Vec<String>,
     #[serde(default)]
     pub system: bool,
+    /// The users that have it. 0 is the phone's owner.
+    #[serde(default = "owner_only", skip_serializing_if = "is_owner_only")]
+    pub users: Vec<u32>,
+    /// `android:sharedUserId`: apps with the same one have one uid and one set of permissions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_user: Option<String>,
 }
 
 impl FakeApp {
@@ -62,7 +78,17 @@ impl FakeApp {
             granted: Vec::new(),
             splits: Vec::new(),
             system: false,
+            users: owner_only(),
+            shared_user: None,
         }
+    }
+    pub fn for_users(mut self, users: &[u32]) -> Self {
+        self.users = users.to_vec();
+        self
+    }
+    pub fn sharing_user(mut self, name: &str) -> Self {
+        self.shared_user = Some(name.to_string());
+        self
     }
     pub fn with_split(mut self, split: &str) -> Self {
         self.splits.push(split.to_string());
@@ -96,6 +122,7 @@ impl FakeApp {
             target_sdk: self.target_sdk,
             signer: self.signer.clone(),
             requested: self.requested.clone(),
+            shared_user: self.shared_user.clone(),
         })
         .expect("json")
     }
@@ -130,9 +157,21 @@ pub(super) struct PkgState {
     pub(super) owners: BTreeMap<String, (u32, u32)>,
     pub(super) labels: BTreeMap<String, String>,
     recent_grants: Vec<(String, String, std::time::Instant)>,
+    /// Users besides the owner, and whether they are private.
+    more_users: Vec<(u32, bool)>,
+}
+
+/// The uid of an app for one user.
+fn uid_of(app: &FakeApp, user: u32) -> u32 {
+    user * 100_000 + app.uid
 }
 
 impl PkgState {
+    fn users(&self) -> Vec<u32> {
+        let more = self.more_users.iter().map(|(user, _)| *user);
+        std::iter::once(0).chain(more).collect()
+    }
+
     /// `stop` kills the framework without writing what it holds only in memory: grants
     /// younger than the write delay are lost.
     pub(super) fn drop_unwritten_grants(&mut self, delay: Option<std::time::Duration>) {
@@ -153,6 +192,8 @@ impl PkgState {
 struct Session {
     installer: Option<String>,
     bypass_low_target: bool,
+    /// None: for every user.
+    user: Option<u32>,
     files: Vec<(String, Vec<u8>)>,
 }
 
@@ -179,7 +220,11 @@ impl FakeDevice {
         let uid = {
             let mut st = self.state.lock().unwrap();
             let p = &mut st.pkg;
-            match p.apps.get(&app.package) {
+            let shared = p
+                .apps
+                .values()
+                .find(|a| a.shared_user.is_some() && a.shared_user == app.shared_user);
+            match p.apps.get(&app.package).or(shared) {
                 Some(old) => old.uid,
                 None if app.uid != 0 => app.uid,
                 None => {
@@ -195,6 +240,9 @@ impl FakeDevice {
             self.put_file(&format!("{dir}/{name}"), &data, 1_700_000_000);
         }
         for root in [CE, DE] {
+            if !app.users.contains(&0) {
+                break; // the data of other users is not under these folders
+            }
             let d = format!("{root}/{}", app.package);
             let fresh = !self.exists(&d);
             if fresh {
@@ -213,6 +261,19 @@ impl FakeDevice {
             .apps
             .insert(app.package.clone(), app.clone());
         app
+    }
+
+    /// A second user of the phone, like a work profile, that the shell may ask about.
+    pub fn add_user(&self, id: u32) {
+        let mut st = self.state.lock().unwrap();
+        st.pkg.more_users.push((id, false));
+    }
+
+    /// A user the shell may not ask about: Samsung's Secure Folder (150), or a work profile
+    /// whose company does not allow debugging.
+    pub fn add_private_user(&self, id: u32) {
+        let mut st = self.state.lock().unwrap();
+        st.pkg.more_users.push((id, true));
     }
 
     pub fn app(&self, package: &str) -> Option<FakeApp> {
@@ -271,17 +332,54 @@ fn fail(code: &str, msg: &str) -> CmdOutput {
     FakeDevice::out(1, format!("Failure [{code}: {msg}]\n"), "")
 }
 
+/// `--user N` in `flags`, and the other flags.
+fn take_user<'a>(flags: &[&'a str]) -> (Option<u32>, Vec<&'a str>) {
+    let Some(at) = flags.iter().position(|f| *f == "--user") else {
+        return (None, flags.to_vec());
+    };
+    let user = flags.get(at + 1).and_then(|u| u.parse().ok());
+    (
+        Some(user.expect("--user needs a number")),
+        [&flags[..at], &flags[at + 2..]].concat(),
+    )
+}
+
+/// Without `--user`: the owner's apps, and from Android 13 on those of every user
+/// (`runListPackages` in PackageManagerShellCommand).
 fn list_packages(dev: &FakeDevice, flags: &[&str]) -> CmdOutput {
+    let (user, flags) = take_user(flags);
     if flags
         .iter()
         .any(|f| !matches!(*f, "-3" | "-i" | "-U" | "--show-versioncode"))
     {
         return FakeDevice::out(1, "", "fake: unknown pm list flag");
     }
+    let (all, private) = {
+        let st = dev.state.lock().unwrap();
+        let private = st.pkg.more_users.iter().filter(|(_, private)| *private);
+        let private: Vec<u32> = private.map(|(user, _)| *user).collect();
+        (st.pkg.users(), private)
+    };
+    let users = match user {
+        Some(user) => vec![user],
+        None if dev.info.sdk >= 33 => all,
+        None => owner_only(),
+    };
+    if let Some(user) = users.iter().find(|u| private.contains(u)) {
+        return FakeDevice::out(
+            255,
+            "",
+            &format!(
+                "\nException occurred while executing 'list':\njava.lang.SecurityException: Shell does not have permission to access user {user}\n"
+            ),
+        );
+    }
     let has = |f: &str| flags.contains(&f);
     let mut s = String::new();
     for a in dev.apps() {
-        if has("-3") && a.system {
+        let of = users.iter().filter(|u| a.users.contains(u));
+        let uids: Vec<String> = of.map(|u| uid_of(&a, *u).to_string()).collect();
+        if uids.is_empty() || has("-3") && a.system {
             continue;
         }
         s.push_str(&format!("package:{}", a.package));
@@ -295,18 +393,19 @@ fn list_packages(dev: &FakeDevice, flags: &[&str]) -> CmdOutput {
             ));
         }
         if has("-U") {
-            s.push_str(&format!(" uid:{}", a.uid));
+            s.push_str(&format!(" uid:{}", uids.join(",")));
         }
         s.push('\n');
     }
     FakeDevice::out(0, s, "")
 }
 
+/// `pm path` asks for the owner.
 fn apk_paths(dev: &FakeDevice, pkgs: &[&str]) -> CmdOutput {
     let mut s = String::new();
     for p in pkgs {
         s.push_str(&format!("@pkg {p}\n"));
-        if let Some(a) = dev.app(p) {
+        if let Some(a) = dev.app(p).filter(|a| a.users.contains(&0)) {
             for (name, _) in a.apk_files() {
                 s.push_str(&format!("package:{}/{name}\n", apk_dir(p)));
             }
@@ -326,15 +425,37 @@ fn stat_files(dev: &FakeDevice, paths: &[&str]) -> CmdOutput {
     FakeDevice::out(i32::from(!err.is_empty()), out, &err)
 }
 
+/// The runtime permissions of apps with one uid. phonehop grants to the owner only.
+fn runtime_permissions(apps: &[&FakeApp], user: u32) -> String {
+    let mut s = String::from("      runtime permissions:\n");
+    let mut asked: Vec<&String> = apps.iter().flat_map(|a| &a.requested).collect();
+    let mut seen = std::collections::BTreeSet::new();
+    asked.retain(|p| seen.insert(*p));
+    for p in asked {
+        let granted = user == 0 && apps.iter().any(|a| a.granted.contains(p));
+        s.push_str(&format!(
+            "        {p}: granted={granted}, flags=[ USER_SENSITIVE_WHEN_GRANTED|USER_SENSITIVE_WHEN_DENIED ]\n"
+        ));
+    }
+    s
+}
+
 fn dumpsys(dev: &FakeDevice, pkg: &str) -> CmdOutput {
     let Some(a) = dev.app(pkg) else {
         return FakeDevice::out(0, format!("Unable to find package: {pkg}\n"), "");
     };
     let splits: String = a.splits.iter().map(|s| format!(", {s}")).collect();
+    let shared = a.shared_user.as_ref().map(|name| {
+        format!(
+            "    sharedUser=SharedUserSetting{{f00d {name}/{uid}}}\n",
+            uid = a.uid
+        )
+    });
     let mut s = format!(
-        "Activity Resolver Table:\n  Non-Data Actions:\n\nPackages:\n  Package [{p}] (f00d):\n    userId={uid}\n    pkg=Package{{beef {p}}}\n    codePath={dir}\n    versionCode={vc} minSdk={min} targetSdk={target}\n    versionName={vn}\n    splits=[base{splits}]\n    installerPackageName={inst}\n    requested permissions:\n",
+        "Activity Resolver Table:\n  Non-Data Actions:\n\nPackages:\n  Package [{p}] (f00d):\n    userId={uid}\n{shared}    pkg=Package{{beef {p}}}\n    codePath={dir}\n    versionCode={vc} minSdk={min} targetSdk={target}\n    versionName={vn}\n    splits=[base{splits}]\n    installerPackageName={inst}\n    requested permissions:\n",
         p = a.package,
         uid = a.uid,
+        shared = shared.unwrap_or_default(),
         dir = apk_dir(&a.package),
         vc = a.version_code,
         min = a.min_sdk,
@@ -346,20 +467,47 @@ fn dumpsys(dev: &FakeDevice, pkg: &str) -> CmdOutput {
         s.push_str(&format!("      {r}\n"));
     }
     s.push_str("    install permissions:\n      android.permission.INTERNET: granted=true\n");
-    s.push_str("    User 0: ceDataInode=4242 installed=true hidden=false suspended=false stopped=false notLaunched=false enabled=0 instant=false virtual=false\n");
-    s.push_str("      runtime permissions:\n");
-    for r in &a.requested {
-        let g = a.granted.contains(r);
+    let users = dev.state.lock().unwrap().pkg.users();
+    let apps = dev.apps(); // takes the lock itself
+    for user in &users {
+        let installed = a.users.contains(user);
+        let inode = if installed { 4242 } else { 0 };
+        s.push_str(&format!("    User {user}: ceDataInode={inode} installed={installed} hidden=false suspended=false stopped=false notLaunched=false enabled=0 instant=false virtual=false\n"));
+        if a.shared_user.is_none() {
+            s.push_str(&runtime_permissions(&[&a], *user));
+        }
+    }
+    // Android prints the permissions of a shared user ID there, not with the app.
+    if let Some(name) = &a.shared_user {
         s.push_str(&format!(
-            "        {r}: granted={g}, flags=[ USER_SENSITIVE_WHEN_GRANTED|USER_SENSITIVE_WHEN_DENIED ]\n"
+            "\nShared users:\n  SharedUser [{name}] (f00d):\n    userId={}\n    Packages\n",
+            a.uid
         ));
+        let sharing: Vec<&FakeApp> = apps
+            .iter()
+            .filter(|other| other.shared_user == a.shared_user)
+            .collect();
+        for app in &sharing {
+            s.push_str(&format!(
+                "      PackageSetting{{f00d {}/{}}}\n",
+                app.package, a.uid
+            ));
+        }
+        for user in &users {
+            s.push_str(&format!("    User {user}: \n"));
+            s.push_str(&runtime_permissions(&sharing, *user));
+        }
     }
     s.push_str(&format!("\nDexopt state:\n  [{}]\n", a.package));
     FakeDevice::out(0, s, "")
 }
 
 fn install_create(dev: &FakeDevice, flags: &[&str]) -> CmdOutput {
-    let mut s = Session::default();
+    let (user, flags) = take_user(flags);
+    let mut s = Session {
+        user,
+        ..Session::default()
+    };
     let mut i = 0;
     while i < flags.len() {
         match flags[i] {
@@ -435,6 +583,13 @@ fn install_commit(dev: &FakeDevice, sid: &str) -> CmdOutput {
         .filter_map(|(n, _)| n.strip_prefix("split_")?.strip_suffix(".apk"))
         .map(str::to_string)
         .collect();
+    let mut users = match s.user {
+        Some(user) => vec![user],
+        None => dev.state.lock().unwrap().pkg.users(),
+    };
+    users.extend(old.iter().flat_map(|o| &o.users));
+    users.sort();
+    users.dedup();
     dev.install_app(FakeApp {
         package: apk.package,
         version_code: apk.version_code,
@@ -448,6 +603,8 @@ fn install_commit(dev: &FakeDevice, sid: &str) -> CmdOutput {
         granted: old.map(|o| o.granted).unwrap_or_default(),
         splits,
         system: false,
+        users,
+        shared_user: apk.shared_user,
     });
     FakeDevice::out(0, "Success\n", "")
 }
@@ -804,6 +961,118 @@ mod tests {
             st.text()
         );
         assert_eq!(d.owner("/data/data/com.example.chat"), Some((10101, 10101)));
+    }
+
+    /// An app of the phone's owner, one of both users, one of the second user alone.
+    fn phone_with_users(sdk: u32) -> FakeDevice {
+        let d = FakeDevice::android(sdk);
+        d.add_user(10);
+        d.install_app(FakeApp::new("com.own", 1));
+        d.install_app(FakeApp::new("com.both", 2).for_users(&[0, 10]));
+        d.install_app(FakeApp::new("com.work", 3).for_users(&[10]));
+        d
+    }
+
+    #[test]
+    fn a_list_without_a_user_is_for_everyone_from_android_13_on() {
+        let list = |sdk: u32, user: &[&str]| {
+            let args = [&["list", "packages", "-U"], user].concat();
+            pm(&phone_with_users(sdk), &args).text()
+        };
+        let owner = "package:com.both uid:10102\npackage:com.own uid:10101\n";
+        let everyone = "package:com.both uid:10102,1010102\npackage:com.own uid:10101\npackage:com.work uid:1010103\n";
+        assert_eq!(list(31, &[]), owner);
+        assert_eq!(list(33, &[]), everyone);
+        assert_eq!(list(34, &[]), everyone);
+        assert_eq!(list(34, &["--user", "0"]), owner);
+        assert_eq!(
+            list(31, &["--user", "10"]),
+            "package:com.both uid:1010102\npackage:com.work uid:1010103\n"
+        );
+    }
+
+    #[test]
+    fn a_private_user_makes_the_list_for_everyone_fail() {
+        for sdk in [31, 33, 34] {
+            let d = FakeDevice::android(sdk);
+            d.install_app(FakeApp::new("com.own", 1));
+            d.add_private_user(150);
+            let out = pm(&d, &["list", "packages", "-3"]);
+            assert_eq!(out.code, if sdk >= 33 { 255 } else { 0 }, "{sdk}");
+            if sdk >= 33 {
+                assert_eq!(out.text(), "");
+                assert!(out.stderr.contains(
+                    "java.lang.SecurityException: Shell does not have permission to access user 150"
+                ));
+            }
+            let out = pm(&d, &["list", "packages", "-3", "--user", "0"]);
+            assert_eq!(out.text(), "package:com.own\n");
+        }
+    }
+
+    #[test]
+    fn an_app_of_another_user_has_no_path_and_no_data_here() {
+        let d = phone_with_users(34);
+        let cmd = Cmd::new("sh").args(["-c", APK_PATHS_SCRIPT, "sh", "com.work", "com.own"]);
+        let own = apk_dir("com.own");
+        assert_eq!(
+            d.run(&cmd).unwrap().text(),
+            format!("@pkg com.work\n@pkg com.own\npackage:{own}/base.apk\n")
+        );
+        assert!(!d.exists("/data/data/com.work"));
+        let dump = d
+            .run(&Cmd::new("dumpsys").args(["package", "com.work"]))
+            .unwrap()
+            .text();
+        assert!(
+            dump.contains("User 0: ceDataInode=0 installed=false"),
+            "{dump}"
+        );
+        assert!(
+            dump.contains("User 10: ceDataInode=4242 installed=true"),
+            "{dump}"
+        );
+    }
+
+    #[test]
+    fn an_install_without_a_user_is_for_everyone() {
+        for (flags, users) in [
+            (&["-r"][..], vec![0, 10]),
+            (&["-r", "--user", "0"][..], vec![0]),
+        ] {
+            let d = phone_with_users(34);
+            session_install(&d, &FakeApp::new("com.new", 1), flags);
+            assert_eq!(d.app("com.new").unwrap().users, users);
+        }
+        // An update keeps the users that had it.
+        let d = phone_with_users(34);
+        session_install(&d, &FakeApp::new("com.work", 4), &["-r", "--user", "0"]);
+        assert_eq!(d.app("com.work").unwrap().users, [0, 10]);
+    }
+
+    #[test]
+    fn apps_that_share_a_user_id_share_their_permissions() {
+        let d = FakeDevice::android(34);
+        let one = FakeApp::new("com.one", 1)
+            .granted_now(&["android.permission.CAMERA"])
+            .sharing_user("com.shared");
+        let two = FakeApp::new("com.two", 1).sharing_user("com.shared");
+        let (one, two) = (d.install_app(one), d.install_app(two));
+        assert_eq!(one.uid, two.uid);
+        let dump = d
+            .run(&Cmd::new("dumpsys").args(["package", "com.two"]))
+            .unwrap()
+            .text();
+        let (package, shared) = dump.split_once("Shared users:\n").unwrap();
+        assert!(package.contains(&format!(
+            "sharedUser=SharedUserSetting{{f00d com.shared/{}}}",
+            two.uid
+        )));
+        assert!(!package.contains("runtime permissions:"), "{package}");
+        assert!(shared.starts_with("  SharedUser [com.shared] (f00d):\n"));
+        assert!(shared.contains(
+            "    User 0: \n      runtime permissions:\n        android.permission.CAMERA: granted=true"
+        ), "{shared}");
     }
 
     #[test]
