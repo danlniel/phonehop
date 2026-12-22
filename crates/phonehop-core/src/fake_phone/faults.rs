@@ -132,7 +132,9 @@ impl FakeDevice {
     }
 
     // Streams. Calls queue up: the second one is for the stream after. They apply to every
-    // `tar`, so to photos, APK files (backup only) and app data alike.
+    // `tar`, so to photos, APK files (backup only) and app data alike. A restore stream that is
+    // not longer than `bytes` goes through whole, without a fault: check in the test that the
+    // fault did happen. `usize::MAX` lets one stream pass on purpose.
 
     /// The next `tar -c` stream breaks after `bytes` bytes: the phone drops off.
     pub fn cut_next_backup_after(&self, bytes: usize) {

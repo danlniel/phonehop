@@ -79,7 +79,23 @@ enum Kind {
     HardLink,
     Link,
     Dir,
+    /// Devices and pipes. phonehop never sends one; here they always fail.
     Special,
+}
+
+/// Why tar ends before the end of the archive.
+enum Stop {
+    /// It says so and exits with 1.
+    Error(&'static str),
+    /// It waits for bytes that do not come. Android 9 and 10 do this when the input ends in the
+    /// zeros that fill up a file's last block (`tar_skip` in its source).
+    Never,
+}
+
+impl From<&'static str> for Stop {
+    fn from(why: &'static str) -> Stop {
+        Stop::Error(why)
+    }
 }
 
 /// What became of an entry's data. Data that nobody read is taken for the next header.
@@ -99,12 +115,20 @@ struct Extract<'a> {
     root: String,
     input: &'a [u8],
     at: usize,
+    /// Where Android 9 and 10 think they are: a size they take for negative moves them back.
+    count: i64,
     errors: Vec<String>,
 }
 
 fn name_in(field: &[u8]) -> String {
     let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
     String::from_utf8_lossy(&field[..end]).to_string()
+}
+
+/// Does the old tar fail to read this size? It reads block by block, and takes a last block
+/// of less than nothing for a very large one. (By chance it does not notice −1.)
+fn misread(understood: i64) -> bool {
+    (1 - BLOCK as i64..-1).contains(&understood)
 }
 
 fn is_header(block: &[u8]) -> bool {
@@ -137,13 +161,17 @@ impl Extract<'_> {
         self.sdk < 30
     }
 
-    /// The size this phone's tar understands.
-    fn counted(&self, size: u64) -> u64 {
+    /// The size this phone's tar understands. It can be negative.
+    fn understood(&self, size: u64) -> i64 {
         if !self.old() {
-            return size;
+            return size as i64;
         }
-        let low = size % (2 * self.int_limit);
-        if low >= self.int_limit { 0 } else { low }
+        let low = (size % (2 * self.int_limit)) as i64;
+        if low >= self.int_limit as i64 {
+            low - 2 * self.int_limit as i64
+        } else {
+            low
+        }
     }
 
     /// The next `size` bytes; fewer when the input ends before.
@@ -151,28 +179,46 @@ impl Extract<'_> {
         let from = self.at;
         let left = self.input.len() - from;
         self.at += usize::try_from(size).map_or(left, |n| n.min(left));
+        self.count += (self.at - from) as i64;
         &self.input[from..self.at]
     }
 
+    /// Reads over `size` bytes.
+    fn skip(&mut self, size: u64) -> std::result::Result<(), Stop> {
+        if self.take(size).len() as u64 == size {
+            Ok(())
+        } else if self.old() {
+            Err(Stop::Never)
+        } else {
+            Err(Stop::Error("EOF"))
+        }
+    }
+
     /// To the end of the archive; an Err ends tar at once.
-    fn run(&mut self) -> std::result::Result<(), &'static str> {
+    fn run(&mut self) -> std::result::Result<(), Stop> {
         let (mut long_name, mut long_link) = (None, None);
         let (mut size, mut blank) = (0u64, false);
         loop {
             // The old tar counts the bytes it read; the new one goes by the last header's
             // size, whether it read that data or not.
-            let read = if self.old() { self.at as u64 } else { size };
-            let pad = read.next_multiple_of(BLOCK as u64) - read;
-            if (self.take(pad).len() as u64) < pad {
-                return Err("EOF");
-            }
+            let read = if self.old() { self.count } else { size as i64 };
+            // After a negative count this is more than one block.
+            let pad = match read % BLOCK as i64 {
+                0 => 0,
+                rest => BLOCK as i64 - rest,
+            };
+            self.skip(pad as u64)?;
+            let first = self.at == 0;
             let block = self.take(BLOCK as u64).to_vec();
+            if first && !self.old() && (block.len() < BLOCK || !is_header(&block)) {
+                return Err("Not tar".into()); // an archive without entries, too
+            }
             match block.len() {
-                0 if self.old() => return Err("read error"),
+                0 if self.old() => return Err("read error".into()),
                 0 => return Ok(()),
                 BLOCK => {}
-                _ if self.old() => return Err("invalid tar format"),
-                _ => return Err("short header"),
+                _ if self.old() => return Err("invalid tar format".into()),
+                _ => return Err("short header".into()),
             }
             if block[0] == 0 {
                 if blank {
@@ -182,29 +228,33 @@ impl Extract<'_> {
                 continue;
             }
             if !is_header(&block) {
-                return Err(if self.old() {
+                return Err(Stop::Error(if self.old() {
                     "invalid tar format"
                 } else {
                     "bad header"
-                });
+                }));
             }
             if !self.old() {
                 blank = false;
             }
             let header = tar::Header::from_byte_slice(&block);
             if self.old() && block[124] & 0x80 != 0 {
-                return Err("invalid param"); // a size of 8 GiB or more is not in octal
+                return Err("invalid param".into()); // a size of 8 GiB or more is not in octal
             }
-            size = self.counted(header.entry_size().map_err(|_| "bad header")?);
+            let understood = self.understood(header.entry_size().map_err(|_| "bad header")?);
+            // Nothing is copied for a negative size.
+            size = understood.max(0) as u64;
             let kind = match block[156] {
                 b'L' | b'K' | b'x' => {
                     let data = self.take(size).to_vec();
                     if (data.len() as u64) < size {
-                        return Err("short read");
+                        return Err("short read".into());
                     }
                     match block[156] {
                         b'L' => long_name = Some(name_in(&data)),
                         b'K' => long_link = Some(name_in(&data)),
+                        // Android 11 ignores this path, a mistake of its own. phonehop never
+                        // sends one, so the fake does not tell the versions apart.
                         _ => long_name = pax_path(&data).or(long_name),
                     }
                     continue;
@@ -215,7 +265,7 @@ impl Extract<'_> {
                 b'5' => Kind::Dir,
                 b'3' | b'4' | b'6' => Kind::Special,
                 _ => {
-                    self.take(size);
+                    self.skip(size)?;
                     continue;
                 }
             };
@@ -234,11 +284,12 @@ impl Extract<'_> {
                 .take()
                 .unwrap_or_else(|| name_in(&block[157..257]));
             let mtime = header.mtime().unwrap_or(0);
-            if self.extract(kind, name.trim_end_matches('/'), &link, size, mtime)? == Data::Read {
-                let left = (self.input.len() - self.at) as u64;
-                self.take(size);
-                if left < size {
-                    return Err("short read");
+            let name = name.trim_end_matches('/');
+            if self.extract(kind, name, &link, understood, mtime)? == Data::Read {
+                let whole = self.take(size).len() as u64 == size;
+                self.count += understood.min(0);
+                if !whole || misread(understood) {
+                    return Err("short read".into());
                 }
             }
         }
@@ -253,12 +304,16 @@ impl Extract<'_> {
         kind: Kind,
         name: &str,
         link: &str,
-        size: u64,
+        understood: i64,
         mtime: u64,
     ) -> std::result::Result<Data, &'static str> {
+        let size = understood.max(0) as u64;
         let full = format!("{}/{name}", self.root);
         let (above, last) = full.rsplit_once('/').expect("root is absolute");
         if self.old() {
+            if name.contains("/../") || name.ends_with("/..") {
+                self.error(name, "drop"); // but it goes on, and writes the file
+            }
             // A folder that cannot be made ends the entry, and nobody reads its data. A file
             // right above it is not noticed here (`mkdir` says "exists"), only below.
             if self.fs.walk(above, Last::Follow).is_err() {
@@ -287,6 +342,17 @@ impl Extract<'_> {
                     }
                 }
                 Ok(_) => {}
+            }
+        }
+        match self.fs.below_a_dead_link(&full) {
+            None => {}
+            Some(1) => {
+                self.error(name, "can't create");
+                return Ok(Data::Read);
+            }
+            Some(_) => {
+                self.error(name, "can't mkdir");
+                return Ok(Data::Unread);
             }
         }
         let Ok(place) = self.fs.walk(&full, Last::Keep) else {
@@ -320,9 +386,12 @@ impl Extract<'_> {
         let node = match kind {
             Kind::File => {
                 let left = &self.input[self.at..];
-                let data = left[..left.len().min(size as usize)].to_vec();
+                let mut data = left[..left.len().min(size as usize)].to_vec();
                 // Input that ends inside a file leaves it cut short, stamped "now".
-                let whole = data.len() as u64 == size;
+                let whole = data.len() as u64 == size && !misread(understood);
+                if !whole && self.old() {
+                    data.truncate(data.len() / BLOCK * BLOCK); // it writes block by block
+                }
                 let mtime = if whole { mtime } else { PARTIAL_MTIME };
                 Node::File { data, mtime }
             }
@@ -351,14 +420,16 @@ impl Extract<'_> {
     }
 }
 
-fn extract(dev: &FakeDevice, root: &str, input: &[u8]) -> CmdOutput {
+/// `tar -x`. None: it would never end.
+fn extract(dev: &FakeDevice, root: &str, input: &[u8]) -> Option<CmdOutput> {
     let mut st = dev.state.lock().unwrap();
     let int_limit = st.faults.tar_int_limit.unwrap_or(INT_LIMIT);
     let root = match st.fs.look(root) {
         Ok((real, Node::Dir { .. })) => real,
         other => {
             let why = other.err().unwrap_or(super::tree::NOT_A_FOLDER);
-            return FakeDevice::out(1, "", &format!("tar: chdir '{root}': {why}\n"));
+            let why = format!("tar: chdir '{root}': {why}\n");
+            return Some(FakeDevice::out(1, "", &why));
         }
     };
     let mut tar = Extract {
@@ -368,13 +439,16 @@ fn extract(dev: &FakeDevice, root: &str, input: &[u8]) -> CmdOutput {
         root,
         input,
         at: 0,
+        count: 0,
         errors: Vec::new(),
     };
-    if let Err(why) = tar.run() {
-        tar.errors.push(format!("tar: {why}"));
+    match tar.run() {
+        Ok(()) => {}
+        Err(Stop::Error(why)) => tar.errors.push(format!("tar: {why}")),
+        Err(Stop::Never) => return None,
     }
     let code = i32::from(!tar.errors.is_empty());
-    FakeDevice::out(code, "", &tar.errors.join("\n"))
+    Some(FakeDevice::out(code, "", &tar.errors.join("\n")))
 }
 
 /// `tar -c`.
@@ -545,7 +619,7 @@ impl SinkStream for FakeSink {
             Ok(root) => root,
             Err((code, why)) => return Ok(FakeDevice::out(*code, "", why)),
         };
-        let mut out = extract(&self.dev, root, &self.buf);
+        let out = extract(&self.dev, root, &self.buf);
         match self.cut.map(|cut| cut.end) {
             Some(End::Gone) if self.broken => {
                 return Err(Error::DeviceGone(self.dev.info.serial.clone()));
@@ -556,6 +630,9 @@ impl SinkStream for FakeSink {
             Some(End::Unnoticed) => return Ok(FakeDevice::out(0, "", "")),
             _ => {}
         }
+        let mut out = out.expect(
+            "the archive ended in the zeros after a file: tar on Android 9 and 10 would wait for ever",
+        );
         if let Some(code) = self.exit {
             out.code = code;
             out.stderr = "tar: had errors".into();
@@ -726,9 +803,29 @@ mod tests {
         let huge = entry(tar::EntryType::Regular, "v.mp4", "", 3 << 30, &inner);
         for sdk in OLD {
             let d = phone(sdk);
-            assert_eq!(send(&d, APP, &archive(std::slice::from_ref(&huge))).code, 0);
+            assert_eq!(send(&d, APP, &archive(std::slice::from_ref(&huge))).code, 1);
             assert_eq!(text(&d, &format!("{APP}/v.mp4")).unwrap(), "", "{sdk}");
             assert!(d.exists(&format!("{APP}/evil")), "{sdk}");
+            // It also loses count of where it is, and misses what comes next
+            // without a word.
+            let d = phone(sdk);
+            let odd = entry(
+                tar::EntryType::Regular,
+                "v.mp4",
+                "",
+                (2 << 30) + 100,
+                &inner,
+            );
+            assert_eq!(send(&d, APP, &archive(&[odd, file("next", b"n")])).code, 0);
+            assert!(!d.exists(&format!("{APP}/next")), "{sdk}");
+            // Zeros look like the end of the archive: nothing says that `next` is lost.
+            let d = phone(sdk);
+            let zeros = entry(tar::EntryType::Regular, "v.mp4", "", 3 << 30, &[0; 2_048]);
+            assert_eq!(
+                send(&d, APP, &archive(&[zeros, file("next", b"n")])).code,
+                0
+            );
+            assert!(!d.exists(&format!("{APP}/next")), "{sdk}");
         }
         // From 4 GiB on only the low 32 bits count.
         let wrapped = entry(tar::EntryType::Regular, "v.mp4", "", (4 << 30) + 3, b"abc");
@@ -763,6 +860,16 @@ mod tests {
     }
 
     #[test]
+    fn a_name_with_dots_in_the_middle_is_written_and_reported_on_android_9_and_10() {
+        for sdk in OLD.into_iter().chain(NEW) {
+            let d = phone(sdk);
+            let tar = archive(&[dir("a"), file("a/../b", b"b")]);
+            assert_eq!(send(&d, APP, &tar).code, i32::from(sdk < 30), "{sdk}");
+            assert_eq!(text(&d, &format!("{APP}/b")).unwrap(), "b", "{sdk}");
+        }
+    }
+
+    #[test]
     fn a_hard_link_gets_the_data_of_its_target() {
         let hard = entry(tar::EntryType::Link, "b", "a", 0, b"");
         let lost = entry(tar::EntryType::Link, "c", "nothing", 0, b"");
@@ -784,6 +891,78 @@ mod tests {
             assert_eq!(code, i32::from(sdk < 30), "{sdk}");
             assert!(d.exists(&format!("{APP}/a")));
         }
+    }
+
+    #[test]
+    fn an_archive_without_entries_is_refused_from_android_11_on() {
+        for sdk in OLD.into_iter().chain(NEW) {
+            let empty = archive(&[]);
+            let out = send(&phone(sdk), APP, &empty);
+            assert_eq!(out.code, i32::from(sdk >= 30), "{sdk}");
+            assert_eq!(out.stderr.contains("Not tar"), sdk >= 30, "{sdk}");
+            assert_eq!(send(&phone(sdk), APP, b"").code, 1, "{sdk}");
+        }
+    }
+
+    #[test]
+    fn a_file_cut_short_has_whole_blocks_on_android_9_and_10() {
+        let tar = archive(&[file("f", &[b'f'; 5_000])]);
+        for sdk in OLD.into_iter().chain(NEW) {
+            let d = phone(sdk);
+            assert_eq!(send(&d, APP, &tar[..512 + 700]).code, 1);
+            let len = d.file(&format!("{APP}/f")).unwrap().0.len();
+            assert_eq!(len, if sdk < 30 { 512 } else { 700 }, "{sdk}");
+        }
+    }
+
+    #[test]
+    fn an_archive_cut_in_the_padding_after_a_file() {
+        let tar = archive(&[file("f", &[b'f'; 5_000])]);
+        let cut = 512 + 5_050;
+        for sdk in OLD.into_iter().chain(NEW) {
+            // When the phone is lost, its tar is gone too.
+            let d = phone(sdk);
+            d.cut_next_restore_after(cut);
+            let cmd = Cmd::new("tar").args(["-x", "-f", "-", "-C", APP]);
+            let mut s = d.write_stream(&cmd).unwrap();
+            assert!(s.write_all(&tar).is_err());
+            assert!(matches!(s.finish(), Err(Error::DeviceGone(_))), "{sdk}");
+            assert_eq!(d.file(&format!("{APP}/f")).unwrap().0.len(), 5_000);
+        }
+        for sdk in NEW {
+            assert_eq!(send(&phone(sdk), APP, &tar[..cut]).code, 1, "{sdk}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "would wait for ever")]
+    fn a_tar_that_never_ends_stops_the_test() {
+        let tar = archive(&[file("f", &[b'f'; 5_000])]);
+        send(&phone(29), APP, &tar[..512 + 5_000]);
+    }
+
+    #[test]
+    fn nothing_is_made_below_a_link_that_leads_nowhere() {
+        for sdk in OLD.into_iter().chain(NEW) {
+            for name in ["l/x", "l/y/x"] {
+                let d = phone(sdk);
+                d.put_link(&format!("{APP}/l"), "nowhere");
+                let tar = archive(&[file(name, b"x"), file("after", b"a")]);
+                assert_eq!(send(&d, APP, &tar).code, 1, "{sdk} {name}");
+                assert!(!d.exists(&format!("{APP}/nowhere")), "{sdk} {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn root_is_needed_to_read_as_root() {
+        let d = FakeDevice::android(34);
+        d.put_file(&format!("{APP}/f"), b"x", 1);
+        let cmd = Cmd::new("tar").args(["-c", "-f", "-", "-C", APP, "f"]);
+        let mut s = d.read_stream(&cmd.root()).unwrap();
+        let mut bytes = Vec::new();
+        s.read_to_end(&mut bytes).unwrap();
+        assert_eq!((bytes.len(), s.finish().unwrap().code), (0, 1));
     }
 
     #[test]

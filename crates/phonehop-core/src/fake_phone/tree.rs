@@ -208,6 +208,21 @@ impl Tree {
         Ok(Place { path: at, missing })
     }
 
+    /// How many names of `path` come after a link that leads nowhere, if there is such a link.
+    /// `mkdir -p` takes the link for a folder that exists, and fails below it.
+    pub fn below_a_dead_link(&self, path: &str) -> Option<usize> {
+        let slashes: Vec<usize> = path.match_indices('/').map(|(i, _)| i).skip(1).collect();
+        slashes.iter().enumerate().find_map(|(n, end)| {
+            let above = &path[..*end];
+            let place = self.walk(above, Last::Keep).ok()?;
+            let is_link = matches!(self.nodes.get(&place.path), Some(Node::Link { .. }));
+            let leads_nowhere = self
+                .walk(above, Last::Follow)
+                .is_ok_and(|place| place.missing > 0);
+            (place.missing == 0 && is_link && leads_nowhere).then(|| slashes.len() - n)
+        })
+    }
+
     /// What `path` leads to, links followed.
     pub fn look(&self, path: &str) -> Result<(String, &Node), &'static str> {
         if self.locked && needs_unlock(path) {
