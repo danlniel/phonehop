@@ -1,10 +1,10 @@
 //! Restores photos and files, one top-level folder at a time (spec §8.2 step 4, §8.5).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
-use crate::category::shared_storage::{self, RestoreRules, RestoreStats};
+use crate::category::shared_storage::{self, PhoneFiles, RestoreRules, RestoreStats};
 use crate::device::Device;
-use crate::device::storage::{free_space, free_space_if_told};
+use crate::device::storage::{free_space, free_space_if_told, storage_key};
 use crate::engine::job_run::{JobRun, megabytes};
 use crate::engine::{RestoreJob, RestorePlan};
 use crate::format::{BackupDir, PartInfo};
@@ -38,7 +38,7 @@ pub(super) struct Folders {
     items: Vec<(String, Vec<PartInfo>)>,
     /// Identical files are skipped, others are kept or replaced. Also for a retry: a file a
     /// broken stream left half-written is ours to replace, not the phone's own version.
-    on_phone: HashMap<String, (u64, u64)>,
+    on_phone: PhoneFiles,
     free: u64,
 }
 
@@ -50,11 +50,7 @@ impl Folders {
             .iter()
             .map(|(s, _)| s.strip_prefix("media/").unwrap_or(s).to_string())
             .collect();
-        let on_phone = if names.is_empty() {
-            HashMap::new()
-        } else {
-            shared_storage::list_files(dev, &names)?
-        };
+        let on_phone = shared_storage::list_files(dev, &names)?;
         let items = plan.media.iter().zip(&names).map(|((_, parts), name)| {
             let item = parts[0].category.item(name);
             (item, parts.clone())
@@ -67,7 +63,7 @@ impl Folders {
         // The backup's total is what gets written only when the phone has none of these
         // files; otherwise the guard in the stream decides, file by file.
         let needed = folders.bytes().saturating_add(space_reserve);
-        if !folders.is_empty() && folders.on_phone.is_empty() && needed > folders.free {
+        if !folders.is_empty() && folders.on_phone.files.is_empty() && needed > folders.free {
             return Err(Error::NoSpace {
                 needed,
                 available: folders.free,
@@ -230,7 +226,7 @@ struct WrittenFiles {
     log: RestoreLog,
     /// Journal entry and log file of each of those restores; this one is the last.
     entries: Vec<(u64, String)>,
-    /// What the earlier ones were writing, in lower case: ours to replace (spec §8.5).
+    /// What the earlier ones were writing, by `storage_key`: ours to replace (spec §8.5).
     cut_short: HashSet<String>,
 }
 
@@ -238,14 +234,15 @@ impl WrittenFiles {
     /// Reads the earlier logs and starts this job's. Only when the restore really starts: a
     /// refused one leaves nothing to finish.
     fn open(run: &mut JobRun, journal: &Journal, backup_id: String) -> Result<WrittenFiles> {
-        let serial = &run.dev.info().serial;
+        let info = run.dev.info();
+        let serial = &info.serial;
         let mut cut_short: HashSet<String> = HashSet::new();
         let mut entries: Vec<(u64, String)> = Vec::new();
         for e in journal.pending(serial)? {
             if let Change::RestoreFiles { backup, log } = &e.change {
                 if *backup == backup_id {
                     for p in journal::read_log(&journal.log_path(log))? {
-                        cut_short.insert(p.to_lowercase());
+                        cut_short.insert(storage_key(&p, info.sdk));
                     }
                     entries.push((e.id, log.clone()));
                 }

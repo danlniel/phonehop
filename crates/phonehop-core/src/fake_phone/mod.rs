@@ -210,7 +210,7 @@ impl Device for FakeDevice {
         {
             return Ok(sink);
         }
-        Ok(tar::write_stream(self, &a))
+        Ok(tar::write_stream(self, &a, cmd.wants_confirmation()))
     }
 
     fn wait_until_back(&self, _timeout: Duration) -> Result<()> {

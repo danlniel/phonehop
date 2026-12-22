@@ -1,14 +1,15 @@
 //! Sends photos and files from the backup to the phone.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashSet};
 
-use crate::category::phone_tar;
+use crate::category::phone_tar::{Sender, Target};
+use crate::category::shared_storage::PhoneFiles;
 use crate::counting_reader::CountingReader;
-use crate::device::cmd::Cmd;
+use crate::device::storage::storage_key;
 use crate::device::{Device, STORAGE_ROOT};
 use crate::format::part_reader::SeriesReader;
 use crate::format::safe_path::safe_rel_path;
-use crate::format::tar_entry::{EntryKind, EntryMeta, append_entry};
+use crate::format::tar_entry::{EntryKind, EntryMeta};
 use crate::model::category::classify;
 use crate::{Error, Result};
 
@@ -21,15 +22,17 @@ pub enum Conflict {
 /// How a restore treats the phone: what it already has, and what to do about it.
 #[derive(Debug, Clone, Copy)]
 pub struct RestoreRules<'a> {
-    /// Files on the phone before the job (rel path → size, mtime).
-    pub on_phone: &'a HashMap<String, (u64, u64)>,
+    /// What the phone had before the job. Its folders, and its files where the backup has a
+    /// folder, always stay.
+    pub on_phone: &'a PhoneFiles,
+    /// What to do with a file that differs.
     pub conflict: Conflict,
     /// Bytes the files may take on the phone, each rounded up to 4 KiB. Before a file would
     /// go past it, the stream ends at that file's boundary and nothing more is sent.
     pub space_left: u64,
-    /// Lower-case paths an interrupted earlier restore of this backup was writing: they are
-    /// phonehop's own, so a different version on the phone is replaced, not kept.
-    pub cut_short: &'a std::collections::HashSet<String>,
+    /// Files (by `storage_key`) an interrupted earlier restore of this backup was writing:
+    /// they are phonehop's own, so a different version on the phone is replaced, not kept.
+    pub cut_short: &'a HashSet<String>,
 }
 
 const BLOCK: u64 = 4096;
@@ -59,21 +62,51 @@ fn series_top(series: &str) -> Result<&str> {
         .ok_or_else(|| Error::UnsafePath(series.to_string()))
 }
 
-fn send_parts<W: std::io::Write>(
-    out: W,
+/// Files of the phone where the backup has a folder, each with the number of files in that
+/// folder that were not restored.
+#[derive(Default)]
+struct BlockedFolders(BTreeMap<String, u64>);
+
+impl BlockedFolders {
+    /// Is a file of the phone at the place of this entry's folder, or above it? Then the
+    /// entry is not sent: from Android 11 on, tar would delete that file.
+    fn block(&mut self, on_phone: &PhoneFiles, key: &str, rel: &str, is_file: bool) -> bool {
+        let ends = key.match_indices('/').map(|(i, _)| i);
+        let ends = ends.chain((!is_file).then_some(key.len()));
+        let Some(names) = ends
+            .enumerate()
+            .find(|(_, end)| on_phone.files.contains_key(&key[..*end]))
+            .map(|(n, _)| n + 1)
+        else {
+            return false;
+        };
+        let folder: Vec<&str> = rel.split('/').take(names).collect();
+        *self.0.entry(folder.join("/")).or_default() += u64::from(is_file);
+        true
+    }
+
+    fn warnings(self) -> impl Iterator<Item = String> {
+        self.0.into_iter().map(|(folder, files)| {
+            let lost = match files {
+                0 => String::new(),
+                1 => "; 1 file in it was not restored".into(),
+                n => format!("; {n} files in it were not restored"),
+            };
+            format!("kept the phone's own file {folder}: the backup has a folder there{lost}")
+        })
+    }
+}
+
+fn send_parts(
+    sender: &mut Sender,
+    sdk: u32,
     series: SeriesReader,
     rules: &RestoreRules,
     stats: &mut RestoreStats,
     progress: &mut dyn FnMut(u64),
     log: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<()> {
-    // Shared storage ignores case: Report.pdf on the phone is the same file as report.pdf.
-    let on_phone: HashMap<String, (u64, u64)> = rules
-        .on_phone
-        .iter()
-        .map(|(k, v)| (k.to_lowercase(), *v))
-        .collect();
-    let mut b = tar::Builder::new(out);
+    let mut blocked = BlockedFolders::default();
     for part in series.parts() {
         let top = series_top(&part.series)?;
         let mut ar = series.open(part)?;
@@ -101,14 +134,30 @@ fn send_parts<W: std::io::Write>(
                     continue;
                 }
             };
+            let is_file = kind != EntryKind::Dir;
+            let key = storage_key(&rel, sdk);
+            if blocked.block(rules.on_phone, &key, &rel, is_file) {
+                stats.conflicts += u64::from(is_file);
+                continue;
+            }
+            if let Some(why) = sender.refuses(&rel, !is_file)? {
+                stats.warnings.push(format!("skipped {rel}: {why}"));
+                continue;
+            }
             if let EntryKind::File { size } = kind {
-                let lower = rel.to_lowercase();
-                if let Some(&(have_size, have_mtime)) = on_phone.get(&lower) {
+                if rules.on_phone.folders.contains(&key) {
+                    stats.conflicts += 1;
+                    stats.warnings.push(format!(
+                        "kept the phone's own folder {rel}: the backup has a file there, which was not restored"
+                    ));
+                    continue;
+                }
+                if let Some(&(have_size, have_mtime)) = rules.on_phone.files.get(&key) {
                     if have_size == size && have_mtime == mtime {
                         stats.identical += 1;
                         continue;
                     }
-                    if rules.conflict == Conflict::KeepPhone && !rules.cut_short.contains(&lower) {
+                    if rules.conflict == Conflict::KeepPhone && !rules.cut_short.contains(&key) {
                         stats.conflicts += 1;
                         // A file an interrupted restore cut short looks like this, too.
                         stats.warnings.push(format!(
@@ -131,7 +180,6 @@ fn send_parts<W: std::io::Write>(
             if stats.full {
                 continue; // no folders either once the phone is full
             }
-            let is_file = matches!(kind, EntryKind::File { .. });
             if is_file {
                 log(&rel)?;
                 stats.being_written = Some(rel.clone());
@@ -146,13 +194,13 @@ fn send_parts<W: std::io::Write>(
                 inner: &mut e,
                 progress: &mut *progress,
             };
-            append_entry(&mut b, &meta, &mut counted)?;
+            sender.send(&meta, &mut counted)?;
             if is_file {
                 stats.being_written = None;
             }
         }
     }
-    b.finish()?;
+    stats.warnings.extend(blocked.warnings());
     Ok(())
 }
 
@@ -167,10 +215,10 @@ pub fn restore(
     log: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<()> {
     series.verify()?;
-    let cmd = Cmd::new("tar").args(["-x", "-f", "-", "-C", STORAGE_ROOT]);
-    let mut sink = dev.write_stream(&cmd)?;
-    let sent = send_parts(&mut *sink, series, rules, stats, progress, log);
-    phone_tar::end_extract(sent, sink, cmd.render())
+    let mut sender = Sender::new(dev, STORAGE_ROOT, Target::SharedStorage);
+    let sdk = dev.info().sdk;
+    send_parts(&mut sender, sdk, series, rules, stats, progress, log)?;
+    sender.finish()
 }
 
 #[cfg(test)]
@@ -190,7 +238,7 @@ mod tests {
         root: &Path,
         parts: &[PartInfo],
         pw: Option<&Password>,
-        existing: &HashMap<String, (u64, u64)>,
+        existing: &PhoneFiles,
         conflict: Conflict,
     ) -> Result<RestoreStats> {
         let none = std::collections::HashSet::new();
@@ -237,7 +285,7 @@ mod tests {
             tmp.path(),
             &parts,
             None,
-            &HashMap::new(),
+            &PhoneFiles::default(),
             Conflict::KeepPhone,
         )
         .unwrap_err()
@@ -289,7 +337,7 @@ mod tests {
         let parts = backup_of(&phone(), tmp.path(), "DCIM");
         let target = FakeDevice::android(34);
         let existing = list_files(&target, &["DCIM".into()]).unwrap();
-        assert!(existing.is_empty());
+        assert_eq!(existing, PhoneFiles::default());
         let s = restore(
             &target,
             tmp.path(),
@@ -406,7 +454,7 @@ mod tests {
         target.put_file(&format!("{R}/DCIM/Camera/same.jpg"), b"same", 5);
         target.put_file(&format!("{R}/DCIM/Camera/diff.jpg"), b"phone-own", 9);
         let existing = list_files(&target, &["DCIM".into(), "Missing".into()]).unwrap();
-        assert_eq!(existing.get("DCIM/Camera/same.jpg"), Some(&(4, 5)));
+        assert_eq!(existing.files.get("dcim/camera/same.jpg"), Some(&(4, 5)));
 
         let s = restore(
             &target,
@@ -453,10 +501,171 @@ mod tests {
             tmp.path(),
             &parts,
             None,
-            &HashMap::new(),
+            &PhoneFiles::default(),
             Conflict::KeepPhone,
         );
         assert!(matches!(r, Err(Error::Checksum(_))));
         assert!(target.log().iter().all(|c| !c.starts_with("tar -x")));
+    }
+    /// A tar archive with one file, as the data of a file: a phone's tar that reads on where
+    /// this data starts takes it for the next entry.
+    fn archive_inside(path: &str) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(4);
+        h.set_mode(0o660);
+        b.append_data(&mut h, path, &b"evil"[..]).unwrap();
+        b.into_inner().unwrap()
+    }
+
+    /// Parts as a hand-made backup could hold them.
+    fn hand_made(root: &Path, entries: &[(&str, Option<&[u8]>)]) -> Vec<PartInfo> {
+        let mut w = PartSeriesWriter::new(part_spec(root, "media/DCIM", CategoryId::Photos));
+        for (path, data) in entries {
+            let kind = data.map_or(EntryKind::Dir, |d| EntryKind::File {
+                size: d.len() as u64,
+            });
+            let meta = EntryMeta {
+                path: path.to_string(),
+                mtime: 5,
+                mode: 0o660,
+                kind,
+            };
+            w.append(&meta, &mut data.unwrap_or_default()).unwrap();
+        }
+        w.finish().unwrap()
+    }
+
+    /// Restores what `parts` hold of DCIM to a phone that is looked at first, as a job does.
+    fn restore_dcim(
+        dev: &FakeDevice,
+        root: &Path,
+        parts: &[PartInfo],
+        conflict: Conflict,
+    ) -> Result<RestoreStats> {
+        let on_phone = list_files(dev, &["DCIM".into()]).unwrap();
+        restore(dev, root, parts, None, &on_phone, conflict)
+    }
+
+    #[test]
+    fn nothing_to_send_starts_no_tar() {
+        // A file in the storage itself, not in a folder: its series has no other entry.
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = phone();
+        let parts = backup_of(&dev, tmp.path(), "notes.txt");
+        let on_phone = list_files(&dev, &["notes.txt".into()]).unwrap();
+        let s = restore(
+            &dev,
+            tmp.path(),
+            &parts,
+            None,
+            &on_phone,
+            Conflict::KeepPhone,
+        )
+        .unwrap();
+        assert_eq!((s.files, s.identical), (0, 1));
+        assert!(dev.log().iter().all(|c| !c.starts_with("tar -x")));
+    }
+
+    #[test]
+    fn a_restore_the_phone_does_not_confirm_is_a_lost_phone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = backup_of(&phone(), tmp.path(), "DCIM");
+        let target = FakeDevice::android(34);
+        target.lose_next_restore_after(0);
+        let r = restore_dcim(&target, tmp.path(), &parts, Conflict::KeepPhone);
+        assert!(matches!(r, Err(Error::DeviceGone(_))), "{r:?}");
+    }
+
+    #[test]
+    fn a_hand_made_backup_cannot_pass_a_files_data_off_as_entries() {
+        let inside = archive_inside("Android/data/com.x/evil");
+        for sdk in [28, 29, 30, 34] {
+            for entries in [
+                // Below a file sent before, and a file where a folder was sent before.
+                &[
+                    ("DCIM/f", Some(&b"1"[..])),
+                    ("DCIM/f/x/y", Some(inside.as_slice())),
+                ][..],
+                &[
+                    ("DCIM/f/x", Some(&b"1"[..])),
+                    ("DCIM/f", Some(inside.as_slice())),
+                ],
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let parts = hand_made(tmp.path(), entries);
+                let target = FakeDevice::android(sdk);
+                let r = restore_dcim(&target, tmp.path(), &parts, Conflict::KeepPhone);
+                assert!(matches!(r, Err(Error::Format(_))), "{sdk}: {r:?}");
+                let evil = format!("{R}/Android/data/com.x/evil");
+                assert!(!target.exists(&evil), "{sdk}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_never_takes_the_place_of_a_folder_on_the_phone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = hand_made(
+            tmp.path(),
+            &[
+                ("DCIM", None),
+                ("DCIM/plan", Some(b"a file")),
+                ("DCIM/z.jpg", Some(b"photo")),
+            ],
+        );
+        for sdk in [28, 30, 31, 34] {
+            for conflict in [Conflict::KeepPhone, Conflict::Overwrite] {
+                for in_it in [None, Some("DCIM/PLAN/mine.txt")] {
+                    let target = FakeDevice::android(sdk);
+                    target.put_dir(&format!("{R}/DCIM/PLAN"), 1);
+                    if let Some(file) = in_it {
+                        target.put_file(&format!("{R}/{file}"), b"mine", 1);
+                    }
+                    let s = restore_dcim(&target, tmp.path(), &parts, conflict).unwrap();
+                    assert_eq!((s.files, s.conflicts), (1, 1), "{sdk} {in_it:?}");
+                    assert_eq!(s.warnings.len(), 1, "{:?}", s.warnings);
+                    assert!(s.warnings[0].contains("DCIM/plan"), "{:?}", s.warnings);
+                    assert!(target.exists(&format!("{R}/DCIM/PLAN")));
+                    assert!(target.exists(&format!("{R}/DCIM/z.jpg")));
+                    if let Some(file) = in_it {
+                        assert!(target.exists(&format!("{R}/{file}")));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_folder_never_deletes_a_file_on_the_phone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = hand_made(
+            tmp.path(),
+            &[
+                ("DCIM", None),
+                ("DCIM/plan", None),
+                ("DCIM/plan/sub", None),
+                ("DCIM/plan/sub/a.jpg", Some(b"a")),
+                ("DCIM/plan/b.jpg", Some(b"b")),
+                ("DCIM/z.jpg", Some(b"photo")),
+            ],
+        );
+        for sdk in [28, 30, 34] {
+            for conflict in [Conflict::KeepPhone, Conflict::Overwrite] {
+                let target = FakeDevice::android(sdk);
+                target.put_file(&format!("{R}/DCIM/Plan"), b"mine", 1);
+                let s = restore_dcim(&target, tmp.path(), &parts, conflict).unwrap();
+                assert_eq!((s.files, s.conflicts), (1, 2), "{sdk}");
+                assert_eq!(s.warnings.len(), 1, "{:?}", s.warnings);
+                assert!(
+                    s.warnings[0].contains("DCIM/plan") && s.warnings[0].contains("2 files"),
+                    "{:?}",
+                    s.warnings
+                );
+                let mine = target.file(&format!("{R}/DCIM/Plan"));
+                assert_eq!(mine, Some((b"mine".to_vec(), 1)), "{sdk}");
+                assert!(target.exists(&format!("{R}/DCIM/z.jpg")));
+            }
+        }
     }
 }

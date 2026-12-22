@@ -2,6 +2,6 @@ pub mod app_data;
 pub mod apps;
 pub mod device_id;
 pub mod permissions;
-mod phone_tar;
+pub(crate) mod phone_tar;
 pub mod shared_storage;
 pub mod wifi;

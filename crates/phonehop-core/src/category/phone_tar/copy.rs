@@ -1,45 +1,13 @@
-//! The phone's own tar, both ways: `tar -c` into the backup, and the end of a `tar -x`.
+//! Reads the phone's `tar -c` into the backup.
 
 use std::io::{self, Read};
 
 use crate::counting_reader::CountingReader;
 use crate::device::cmd::Cmd;
-use crate::device::{CmdOutput, Device, SinkStream};
+use crate::device::{CmdOutput, Device};
 use crate::format::part_writer::PartSeriesWriter;
-use crate::format::safe_path::check_link_target;
-use crate::format::tar_entry::{EntryKind, EntryMeta};
+use crate::format::tar_entry::EntryMeta;
 use crate::{Error, Result};
-
-/// What an entry from the phone is stored as. None, with a warning, for what no backup holds:
-/// links out of their folder, and special files.
-pub fn entry_kind<R: Read>(
-    e: &tar::Entry<'_, R>,
-    rel: &str,
-    warnings: &mut Vec<String>,
-) -> Result<Option<EntryKind>> {
-    Ok(match e.header().entry_type() {
-        tar::EntryType::Directory => Some(EntryKind::Dir),
-        tar::EntryType::Regular | tar::EntryType::Continuous => {
-            Some(EntryKind::File { size: e.size() })
-        }
-        tar::EntryType::Symlink => {
-            let target = e
-                .link_name()?
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if check_link_target(rel, &target).is_err() {
-                warnings.push(format!("skipped link pointing outside: {rel} -> {target}"));
-                None
-            } else {
-                Some(EntryKind::Symlink { target })
-            }
-        }
-        other => {
-            warnings.push(format!("skipped special file {rel} ({other:?})"));
-            None
-        }
-    })
-}
 
 /// The stream of a `tar -c` on the phone.
 struct Incoming<'a> {
@@ -197,25 +165,5 @@ fn failed(cmd: &Cmd, out: CmdOutput) -> Error {
         } else {
             said.into()
         },
-    }
-}
-
-/// Ends a `tar -x` when everything is `sent`, or when sending failed. The phone's own
-/// answer says more than our failed write: a lost phone or a full disk both reach us as a
-/// broken pipe first. `cmd` names the command in the error.
-pub fn end_extract(sent: Result<()>, sink: Box<dyn SinkStream>, cmd: String) -> Result<()> {
-    match (sent, sink.finish()) {
-        (_, Err(e @ Error::DeviceGone(_))) => Err(e),
-        (sent, Ok(out))
-            if out.code != 0 && sent.as_ref().err().is_none_or(Error::is_broken_pipe) =>
-        {
-            Err(Error::Command {
-                cmd,
-                code: out.code,
-                stderr: out.stderr,
-            })
-        }
-        (Err(e), _) | (Ok(()), Err(e)) => Err(e),
-        (Ok(()), Ok(_)) => Ok(()),
     }
 }

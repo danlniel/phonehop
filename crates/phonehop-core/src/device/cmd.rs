@@ -6,7 +6,11 @@ pub struct Cmd {
     argv: Vec<String>,
     as_root: bool,
     quiet: bool,
+    confirmed: bool,
 }
+
+/// What the phone answers after a confirmed command: see `Cmd::confirmed`.
+pub const CONFIRMATION: &str = "@ok";
 
 impl Cmd {
     pub fn new(program: &str) -> Self {
@@ -14,6 +18,7 @@ impl Cmd {
             argv: vec![program.to_string()],
             as_root: false,
             quiet: false,
+            confirmed: false,
         }
     }
     pub fn arg(mut self, a: impl Into<String>) -> Self {
@@ -36,6 +41,12 @@ impl Cmd {
         self.quiet = true;
         self
     }
+    /// The phone says so when the command ended well. An exit code of 0 is not enough: adb
+    /// before 35.0.1 also ends with 0 when it loses the phone.
+    pub fn confirmed(mut self) -> Self {
+        self.confirmed = true;
+        self
+    }
     pub fn argv(&self) -> &[String] {
         &self.argv
     }
@@ -44,6 +55,9 @@ impl Cmd {
     }
     pub fn is_root(&self) -> bool {
         self.as_root
+    }
+    pub fn wants_confirmation(&self) -> bool {
+        self.confirmed
     }
     pub fn render(&self) -> String {
         let mut s = self
@@ -54,6 +68,10 @@ impl Cmd {
             .join(" ");
         if self.quiet {
             s.push_str(" 2>/dev/null");
+        }
+        if self.confirmed {
+            s.push_str(" && echo ");
+            s.push_str(CONFIRMATION);
         }
         s
     }
@@ -81,6 +99,17 @@ mod tests {
     #[test]
     fn quiet_appends_stderr_redirect() {
         assert_eq!(Cmd::new("ls").arg("x").quiet().render(), "ls x 2>/dev/null");
+    }
+
+    #[test]
+    fn a_confirmed_command_answers_only_when_it_ended_well() {
+        let c = Cmd::new("tar").args(["-x", "-C", "a b"]).confirmed();
+        assert_eq!(c.render(), "tar -x -C 'a b' && echo @ok");
+        assert_eq!(
+            c.clone().root().render_for(RootMode::Su),
+            "su -c 'tar -x -C '\\''a b'\\'' && echo @ok'"
+        );
+        assert_eq!(c.argv().len(), 4, "not an argument");
     }
 
     #[test]

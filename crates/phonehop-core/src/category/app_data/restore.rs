@@ -1,20 +1,17 @@
 //! Replaces an app's data with the backup's.
 
-use std::collections::BTreeSet;
-use std::io::Write;
-
 use crate::category::app_data::{
     DataFolder, DataStats, NEVER_TOUCHED, find_replaceable, force_stop, need_root,
 };
-use crate::category::phone_tar;
+use crate::category::phone_tar::{self, Sender, Target};
 use crate::counting_reader::CountingReader;
+use crate::device::Device;
 use crate::device::parse::parse_du_k;
 use crate::device::root_shell::{root_cmd, run_ok};
 use crate::device::storage::{RESTORE_RESERVE_BYTES, free_space_if_told};
-use crate::device::{CmdOutput, Device, SinkStream};
 use crate::format::part_reader::SeriesReader;
 use crate::format::safe_path::safe_rel_path;
-use crate::format::tar_entry::{EntryKind, EntryMeta, append_entry};
+use crate::format::tar_entry::{EntryKind, EntryMeta};
 use crate::journal::{Change, Journal};
 use crate::{Error, Result};
 
@@ -33,62 +30,19 @@ fn owner_of(dev: &dyn Device, path: &str) -> Result<Option<(u32, u32)>> {
     })
 }
 
-/// Takes a stream's place in a `tar::Builder` once the stream itself is finished.
-struct ClosedStream;
-
-impl Write for ClosedStream {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl SinkStream for ClosedStream {
-    fn finish(self: Box<Self>) -> Result<CmdOutput> {
-        Err(Error::Format("the stream is closed".into()))
-    }
-}
-
-struct OpenFolder {
+struct OpenFolder<'a> {
     loc: DataFolder,
     folder: String,
     owner: String,
-    tar: tar::Builder<Box<dyn SinkStream>>,
-    /// Links this restore sent: root's tar would follow them, so nothing goes below one.
-    links: BTreeSet<String>,
+    sender: Sender<'a>,
 }
 
-impl OpenFolder {
-    /// `rel` is one of the links sent before, or lies below one.
-    fn through_link(&self, rel: &str) -> bool {
-        let mut p = rel;
-        loop {
-            if self.links.contains(p) {
-                return true;
-            }
-            match p.rsplit_once('/') {
-                Some((up, _)) => p = up,
-                None => return false,
-            }
-        }
-    }
-
-    /// Ends the stream, also after an entry could not be sent.
-    fn close(&mut self, sent: Result<()>) -> Result<()> {
-        let sent = sent.and_then(|()| Ok(self.tar.finish()?));
-        let sink = std::mem::replace(self.tar.get_mut(), Box::new(ClosedStream));
-        phone_tar::end_extract(sent, sink, format!("tar -x -f - -C {}", self.folder))
-    }
-}
-
-fn start_location(
-    dev: &dyn Device,
+fn start_location<'a>(
+    dev: &'a dyn Device,
     pkg: &str,
     app_uid: u32,
     loc: DataFolder,
-) -> Result<OpenFolder> {
+) -> Result<OpenFolder<'a>> {
     let folder = loc.folder(pkg, dev.info().sdk);
     if let Some(view) = loc.view(pkg) {
         run_ok(dev, &root_cmd("mkdir", &["-p", &view]))?;
@@ -110,19 +64,26 @@ fn start_location(
             .args(["-exec", "rm", "-rf", "{}", "+"])
             .root(),
     )?;
-    let sink = dev.write_stream(&root_cmd("tar", &["-x", "-f", "-", "-C", &folder]))?;
+    let target = match loc {
+        DataFolder::Ce | DataFolder::De => Target::AppFolder,
+        DataFolder::Ext | DataFolder::Obb => Target::AppFolderInSharedStorage,
+    };
     Ok(OpenFolder {
         loc,
+        sender: Sender::new(dev, &folder, target),
         folder,
         owner,
-        tar: tar::Builder::new(sink),
-        links: BTreeSet::new(),
     })
 }
 
-fn finish_location(dev: &dyn Device, mut t: OpenFolder) -> Result<()> {
-    t.close(Ok(()))?;
-    let OpenFolder { folder, owner, .. } = t;
+fn finish_location(dev: &dyn Device, t: OpenFolder) -> Result<()> {
+    let OpenFolder {
+        folder,
+        owner,
+        sender,
+        ..
+    } = t;
+    sender.finish()?;
     run_ok(dev, &root_cmd("chown", &[&owner, &folder]))?;
     run_ok(
         dev,
@@ -146,24 +107,22 @@ fn restore_locations(
     force_stop(dev, pkg)?;
     let mut stats = DataStats::default();
     let mut open: Option<OpenFolder> = None;
-    let sent = send_entries(dev, pkg, app_uid, series, &mut open, &mut stats, progress);
-    match (sent, open.take()) {
-        (Ok(()), Some(t)) => finish_location(dev, t)?,
-        (Err(e), Some(mut t)) => t.close(Err(e))?,
-        (sent, None) => sent?,
+    send_entries(dev, pkg, app_uid, series, &mut open, &mut stats, progress)?;
+    if let Some(last) = open {
+        finish_location(dev, last)?;
     }
     force_stop(dev, pkg)?;
     Ok(stats)
 }
 
 /// Streams the entries into the phone, one location after the other; the last one stays
-/// in `open`, also when an entry fails.
-fn send_entries(
-    dev: &dyn Device,
+/// in `open`.
+fn send_entries<'a>(
+    dev: &'a dyn Device,
     pkg: &str,
     app_uid: u32,
     series: SeriesReader,
-    open: &mut Option<OpenFolder>,
+    open: &mut Option<OpenFolder<'a>>,
     stats: &mut DataStats,
     progress: &mut dyn FnMut(u64),
 ) -> Result<()> {
@@ -199,25 +158,21 @@ fn send_entries(
                 *open = Some(start_location(dev, pkg, app_uid, loc)?);
             }
             let t = open.as_mut().expect("opened above");
-            if t.through_link(rel) {
-                stats
-                    .warnings
-                    .push(format!("skipped {full}: it would go through a link"));
+            let is_folder = e.header().entry_type().is_dir();
+            if let Some(why) = t.sender.refuses(rel, is_folder)? {
+                stats.warnings.push(format!("skipped {full}: {why}"));
                 continue;
             }
             let Some(kind) = phone_tar::entry_kind(&e, rel, &mut stats.warnings)? else {
                 continue;
             };
             if matches!(kind, EntryKind::Symlink { .. }) {
-                // Shared storage holds none, and it folds names (case, accents) in ways
-                // `through_link` could not follow.
                 if matches!(loc, DataFolder::Ext | DataFolder::Obb) {
                     stats
                         .warnings
                         .push(format!("skipped {full}: shared storage holds no links"));
                     continue;
                 }
-                t.links.insert(rel.to_string());
             }
             let size = kind.file_size();
             let meta = EntryMeta {
@@ -226,8 +181,7 @@ fn send_entries(
                 mode: e.header().mode().unwrap_or(0o600),
                 kind,
             };
-            append_entry(
-                &mut t.tar,
+            t.sender.send(
                 &meta,
                 &mut CountingReader {
                     inner: &mut e,
@@ -715,5 +669,52 @@ mod tests {
         assert!(err.contains("part of Android"), "{err}");
         assert!(target.exists(&old));
         assert!(journal.pending(&target.info().serial).unwrap().is_empty());
+    }
+    #[test]
+    fn a_restore_the_phone_does_not_confirm_is_a_lost_phone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = backed_up(tmp.path());
+        let target = rooted(34);
+        target.install_app(FakeApp::new(P, 7));
+        target.lose_next_restore_after(0);
+        let journal = Journal::new(tmp.path().join(".state"));
+        let r = restored(&target, &journal, tmp.path(), &parts);
+        assert!(matches!(r, Err(Error::DeviceGone(_))), "{r:?}");
+        assert_eq!(journal.pending(&target.info().serial).unwrap().len(), 1);
+    }
+
+    /// Android 9 and 10 write such an entry wherever root may write.
+    #[test]
+    fn a_hand_made_backup_cannot_pass_a_files_data_off_as_entries() {
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        let name = b"../../local/tmp/x/evil";
+        h.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name);
+        h.set_size(4);
+        h.set_mode(0o600);
+        h.set_cksum();
+        b.append(&h, &b"evil"[..]).unwrap();
+        let inside = b.into_inner().unwrap();
+        let file = |d: &[u8]| EntryKind::File {
+            size: d.len() as u64,
+        };
+        for sdk in [28, 29, 30, 34] {
+            for (first, second) in [("ce/f", "ce/f/x/y"), ("ext/F", "ext/f/x/y")] {
+                let tmp = tempfile::tempdir().unwrap();
+                let parts = hand_made(
+                    tmp.path(),
+                    &[(first, file(b"1"), b"1"), (second, file(&inside), &inside)],
+                );
+                let target = rooted(sdk);
+                target.install_app(FakeApp::new(P, 7));
+                let journal = Journal::new(tmp.path().join(".state"));
+                let r = restored(&target, &journal, tmp.path(), &parts);
+                let refused = matches!(&r, Err(Error::Format(_)));
+                let left_out = matches!(&r, Ok(st) if st.files == 1 && st.warnings.len() == 1);
+                assert!(refused || left_out, "{sdk} {second}: {r:?}");
+                let evil: Vec<String> = target.log();
+                assert!(!target.exists("/data/local/tmp/x/evil"), "{sdk} {evil:?}");
+            }
+        }
     }
 }

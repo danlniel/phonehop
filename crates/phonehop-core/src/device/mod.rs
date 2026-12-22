@@ -29,6 +29,10 @@ impl CmdOutput {
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).replace('\r', "")
     }
+    /// The phone said that a `Cmd::confirmed` command ended well.
+    pub fn is_confirmed(&self) -> bool {
+        self.code == 0 && self.text().trim_end().ends_with(cmd::CONFIRMATION)
+    }
     pub fn check(self, cmd: &Cmd) -> Result<CmdOutput> {
         if self.code == 0 {
             Ok(self)

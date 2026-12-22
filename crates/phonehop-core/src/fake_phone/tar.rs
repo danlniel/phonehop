@@ -9,6 +9,8 @@ use std::io::{Cursor, Read, Write};
 use super::FakeDevice;
 use super::faults::{Cut, End};
 use super::tree::{Last, Node, Tree};
+use crate::category::phone_tar::WRITE_ONE_SCRIPT;
+use crate::device::cmd::CONFIRMATION;
 use crate::device::{CmdOutput, STORAGE_ROOT, SinkStream, SourceStream};
 use crate::{Error, Result};
 
@@ -518,21 +520,83 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream>
     })
 }
 
-/// `tar -x`, and a command nobody knows.
-pub(super) fn write_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SinkStream> {
-    let root = match a {
-        ["tar", "-x", "-f", "-", "-C", root] => Ok(root.to_string()),
+/// `tar -x`, one file written by its own command, and a command nobody knows.
+pub(super) fn write_stream(dev: &FakeDevice, a: &[&str], confirmed: bool) -> Box<dyn SinkStream> {
+    let job = match a {
+        ["tar", "-x", "-f", "-", "-C", root] => Ok(Job::Extract(root.to_string())),
+        ["sh", "-c", script, "sh", path, folder, time, _mode] if *script == WRITE_ONE_SCRIPT => {
+            Ok(Job::WriteOne {
+                path: path.to_string(),
+                folder: folder.to_string(),
+                mtime: seconds(time),
+            })
+        }
         _ => Err((127, "fake: unknown command")),
     };
     let faults = &mut dev.state.lock().unwrap().faults;
     Box::new(FakeSink {
         dev: dev.clone(),
-        root,
+        job,
+        confirmed,
         buf: Vec::new(),
         cut: faults.restore_cuts.pop_front(),
         broken: false,
         exit: faults.restore_exit.take(),
     })
+}
+
+/// `2026-12-21T14:30:00Z` as seconds. Every Android's `touch -d` reads this form.
+fn seconds(time: &str) -> u64 {
+    let mut n = time
+        .strip_suffix('Z')
+        .expect("in UTC")
+        .split(['-', 'T', ':'])
+        .map(|n| n.parse::<u64>().expect("a number"));
+    let mut next = || n.next().expect("six numbers");
+    let (y, m, d) = (next(), next(), next());
+    let leap = |y: u64| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let months = [
+        31,
+        28 + u64::from(leap(y)),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let years: u64 = (1970..y).map(|y| 365 + u64::from(leap(y))).sum();
+    let days = years + months[..m as usize - 1].iter().sum::<u64>() + d - 1;
+    ((days * 24 + next()) * 60 + next()) * 60 + next()
+}
+
+/// `cat` into one file. A file that did not arrive whole keeps the time of the last write.
+fn write_one(dev: &FakeDevice, path: &str, folder: &str, data: &[u8], mtime: u64) -> CmdOutput {
+    let fs = &mut dev.state.lock().unwrap().fs;
+    let made = match fs.look(folder) {
+        Ok((_, Node::Dir { .. })) => Ok(()),
+        Ok(_) => Err("File exists"),
+        Err(super::tree::NOT_FOUND) => fs.put(folder, Node::Dir { mtime: 0 }),
+        Err(why) => Err(why),
+    };
+    let there = fs.look(path).ok().map(|(real, node)| (real, node.clone()));
+    let written = made.and_then(|()| match there {
+        Some((_, Node::Dir { .. })) => Err("Is a directory"),
+        // An existing file keeps its name; only its content changes.
+        there => {
+            let path = there.map_or(path.to_string(), |(real, _)| real);
+            let data = data.to_vec();
+            fs.put(&path, Node::File { data, mtime })
+        }
+    });
+    match written {
+        Ok(()) => FakeDevice::out(0, "", ""),
+        Err(why) => FakeDevice::out(1, "", &format!("sh: {path}: {why}")),
+    }
 }
 
 /// A `tar -c` that the phone refuses to run.
@@ -549,7 +613,8 @@ pub(super) fn no_source() -> Box<dyn SourceStream> {
 pub(super) fn no_sink(dev: &FakeDevice, why: &'static str) -> Box<dyn SinkStream> {
     Box::new(FakeSink {
         dev: dev.clone(),
-        root: Err((1, why)),
+        job: Err((1, why)),
+        confirmed: false,
         buf: Vec::new(),
         cut: None,
         broken: false,
@@ -612,10 +677,22 @@ impl SourceStream for FakeSource {
     }
 }
 
+enum Job {
+    /// `tar -x` in this folder.
+    Extract(String),
+    WriteOne {
+        path: String,
+        folder: String,
+        mtime: u64,
+    },
+}
+
 struct FakeSink {
     dev: FakeDevice,
-    /// The folder to extract to, or why nothing runs: exit code and stderr.
-    root: std::result::Result<String, (i32, &'static str)>,
+    /// What to do with the input, or why nothing runs: exit code and stderr.
+    job: std::result::Result<Job, (i32, &'static str)>,
+    /// See `Cmd::confirmed`.
+    confirmed: bool,
     /// What reached the phone.
     buf: Vec<u8>,
     cut: Option<Cut>,
@@ -647,11 +724,19 @@ impl Write for FakeSink {
 
 impl SinkStream for FakeSink {
     fn finish(self: Box<Self>) -> Result<CmdOutput> {
-        let root = match &self.root {
-            Ok(root) => root,
+        let lost = matches!(self.cut, Some(cut) if self.broken || cut.end == End::Unnoticed);
+        let out = match &self.job {
+            Ok(Job::Extract(root)) => extract(&self.dev, root, &self.buf),
+            Ok(Job::WriteOne {
+                path,
+                folder,
+                mtime,
+            }) => {
+                let mtime = if lost { PARTIAL_MTIME } else { *mtime };
+                Some(write_one(&self.dev, path, folder, &self.buf, mtime))
+            }
             Err((code, why)) => return Ok(FakeDevice::out(*code, "", why)),
         };
-        let out = extract(&self.dev, root, &self.buf);
         match self.cut.map(|cut| cut.end) {
             Some(End::Gone) if self.broken => {
                 return Err(Error::DeviceGone(self.dev.info.serial.clone()));
@@ -668,6 +753,9 @@ impl SinkStream for FakeSink {
         if let Some(code) = self.exit {
             out.code = code;
             out.stderr = "tar: had errors".into();
+        }
+        if self.confirmed && out.code == 0 {
+            out.stdout = format!("{CONFIRMATION}\n").into_bytes();
         }
         Ok(out)
     }

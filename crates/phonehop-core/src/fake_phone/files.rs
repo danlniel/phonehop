@@ -207,6 +207,19 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
             }
             FakeDevice::out(0, s, "")
         }
+        ["find", dir, "-type", "d"] => {
+            let st = dev.state.lock().unwrap();
+            let real = match st.fs.look(dir) {
+                Ok((real, _)) => real,
+                Err(why) => return Some(missing("find", dir, why)),
+            };
+            let folders = st
+                .fs
+                .under(&real)
+                .filter(|(_, n)| matches!(n, Node::Dir { .. }));
+            let lines = folders.map(|(p, _)| format!("{dir}{}\n", &p[real.len()..]));
+            FakeDevice::out(0, lines.collect::<String>(), "")
+        }
         ["mkdir", "-p", dir] => {
             let made = {
                 let mut st = dev.state.lock().unwrap();
