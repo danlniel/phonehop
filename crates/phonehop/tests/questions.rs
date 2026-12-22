@@ -71,7 +71,7 @@ fn backup(cmd: &mut Command) -> (Output, Option<bool>) {
     let dest = tempfile::tempdir().unwrap();
     let out = within_time(
         fake(cmd, phone.path())
-            .env("PHONEHOP_TEST_WORK_FACTOR", "10")
+            .env("PHONEHOP_TEST_WORK_FACTOR", "1")
             .args(["backup", "--to"])
             .arg(dest.path()),
     );

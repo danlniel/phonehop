@@ -25,15 +25,22 @@ pub fn fake_phone() -> Option<Phone> {
             d.install_app(app);
         }
     }
-    // An app whose APK is no plain file, so its backup fails.
+    // An app whose APKs are no plain files, so its backup fails.
     if let Ok(package) = std::env::var("PHONEHOP_FAKE_BROKEN_APP") {
-        let apks = phonehop_core::fake_phone::apk_dir(&package);
-        d.put_link(&format!("{apks}/base.apk"), "/nowhere");
+        let app = d.app(&package).expect("the broken app is installed");
+        for (name, _) in app.apk_files() {
+            let apks = phonehop_core::fake_phone::apk_dir(&package);
+            d.put_link(&format!("{apks}/{name}"), "/nowhere");
+        }
     }
-    // `com.a.b/files/x=text`: one file in an app's private folder.
-    if let Ok(file) = std::env::var("PHONEHOP_FAKE_APP_FILE") {
-        let (path, content) = file.split_once('=').expect("path=text");
-        d.put_file(&format!("/data/data/{path}"), content.as_bytes(), 1);
+    // {"/data/data/com.a.b/files/x": "text"}: files outside the shared storage.
+    if let Some(f) = std::env::var_os("PHONEHOP_FAKE_FILES") {
+        let files: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(f).expect("fake files file"))
+                .expect("fake files json");
+        for (path, content) in files {
+            d.put_file(&path, content.as_bytes(), 1);
+        }
     }
     // The cable is pulled at the first stream, for good.
     if std::env::var_os("PHONEHOP_FAKE_STAYS_GONE").is_some() {

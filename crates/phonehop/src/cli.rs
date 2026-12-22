@@ -33,7 +33,7 @@ pub enum Command {
     Devices,
     /// Show what can be backed up from a phone, with sizes and reasons
     Check {
-        /// Phone serial (see `phonehop devices`)
+        /// Phone serial (see `phonehop devices`); needed when several phones are connected
         #[arg(short = 'd', long)]
         device: Option<String>,
         /// Also list every app, with its version and sizes
@@ -46,13 +46,17 @@ pub enum Command {
     Restore(RestoreArgs),
     /// Check that a backup is intact and that it finished (encrypted: needs the password)
     Verify {
+        /// The backup: the folder that `phonehop backup` made
         backup: PathBuf,
+        /// Read the password from the first line of this file (UTF-8)
         #[arg(long)]
         password_file: Option<PathBuf>,
     },
     /// Show what is inside a backup
     Inspect {
+        /// The backup: the folder that `phonehop backup` made
         backup: PathBuf,
+        /// Read the password from the first line of this file (UTF-8)
         #[arg(long)]
         password_file: Option<PathBuf>,
     },
@@ -60,12 +64,14 @@ pub enum Command {
 
 #[derive(Args, Debug)]
 pub struct BackupArgs {
+    /// Phone serial (see `phonehop devices`); needed when several phones are connected
     #[arg(short = 'd', long)]
     pub device: Option<String>,
     /// Folder to create the backup in
     #[arg(long, default_value = ".")]
     pub to: PathBuf,
-    /// Comma-separated categories, e.g. photos,files
+    /// Only these categories (comma-separated): photos, files, apps, permissions, appdata,
+    /// wifi, deviceid
     #[arg(long)]
     pub only: Option<String>,
     /// Only these apps (comma-separated package names), for apps, permissions and app data
@@ -77,7 +83,7 @@ pub struct BackupArgs {
     /// Store the backup without encryption
     #[arg(long, conflicts_with = "password_file")]
     pub no_encrypt: bool,
-    /// Read the password from the first line of this file
+    /// Read the password from the first line of this file (UTF-8)
     #[arg(long)]
     pub password_file: Option<PathBuf>,
     /// zstd compression level, 1 (fast) to 19 (small)
@@ -87,9 +93,13 @@ pub struct BackupArgs {
 
 #[derive(Args, Debug)]
 pub struct RestoreArgs {
+    /// The backup: the folder that `phonehop backup` made
     pub backup: PathBuf,
+    /// Phone serial (see `phonehop devices`); needed when several phones are connected
     #[arg(short = 'd', long)]
     pub device: Option<String>,
+    /// Only these categories (comma-separated): photos, files, apps, permissions, appdata,
+    /// wifi, deviceid
     #[arg(long)]
     pub only: Option<String>,
     /// Only these apps (comma-separated package names), for apps, permissions and app data
@@ -101,9 +111,10 @@ pub struct RestoreArgs {
     /// Replace files the phone already has with the backup's version (in scripts: with --yes)
     #[arg(long)]
     pub overwrite: bool,
+    /// Read the password from the first line of this file (UTF-8)
     #[arg(long)]
     pub password_file: Option<PathBuf>,
-    /// Don't ask for confirmation
+    /// Answer yes to the questions of a restore, also to replace app data and restore device IDs
     #[arg(long, short = 'y')]
     pub yes: bool,
 }
@@ -166,6 +177,20 @@ mod tests {
         assert!(err.contains("photo") && err.contains("photos"), "{err}");
         for c in CategoryId::ALL {
             assert_eq!(CategoryId::from_id(c.id()), Some(c));
+        }
+    }
+
+    /// `phonehop COMMAND --help` lists every option, and each says what it does.
+    #[test]
+    fn every_command_and_option_has_a_help_text() {
+        use clap::CommandFactory;
+        let mut program = Cli::command();
+        program.build();
+        for c in program.get_subcommands().filter(|c| c.get_name() != "help") {
+            assert!(c.get_about().is_some(), "{}", c.get_name());
+            for a in c.get_arguments() {
+                assert!(a.get_help().is_some(), "{} {}", c.get_name(), a.get_id());
+            }
         }
     }
 

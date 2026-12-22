@@ -462,7 +462,7 @@ mod with_fake_phone {
         let pwf = secrets.path().join("pw");
         std::fs::write(&pwf, "correct horse\n").unwrap();
         let out = fake(&mut bin(), phone.path())
-            .env("PHONEHOP_TEST_WORK_FACTOR", "10")
+            .env("PHONEHOP_TEST_WORK_FACTOR", "1")
             .args(["backup", "--password-file"])
             .arg(&pwf)
             .arg("--to")

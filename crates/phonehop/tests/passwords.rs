@@ -37,7 +37,7 @@ fn read_with(cmd: &str, backup: &Path, file: &Path) -> Output {
 fn back_up_with(dest: &Path, file: &Path) -> (Output, Option<PathBuf>) {
     let phone = phone_dir();
     let out = fake(&mut bin(), phone.path())
-        .env("PHONEHOP_TEST_WORK_FACTOR", "10")
+        .env("PHONEHOP_TEST_WORK_FACTOR", "1")
         .args(["backup", "--password-file"])
         .arg(file)
         .arg("--to")
@@ -217,7 +217,7 @@ fn a_space_around_a_new_password_from_the_environment_gets_a_warning() {
     for (password, warns) in [("secret ", true), ("se cret", false)] {
         let dest = tempfile::tempdir().unwrap();
         let out = fake(&mut bin(), phone.path())
-            .env("PHONEHOP_TEST_WORK_FACTOR", "10")
+            .env("PHONEHOP_TEST_WORK_FACTOR", "1")
             .env("PHONEHOP_PASSWORD", password)
             .args(["backup", "--to"])
             .arg(dest.path())

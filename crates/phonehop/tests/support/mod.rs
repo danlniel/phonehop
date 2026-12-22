@@ -77,20 +77,70 @@ pub fn make_backup(dest: &Path, password: Option<&str>, unplug: bool) -> PathBuf
     job.free_space = |_| Ok(u64::MAX);
     job.reconnect_timeout = std::time::Duration::from_millis(10);
     job.password = password.map(phonehop_core::format::Password::new);
-    job.work_factor = Some(10);
+    job.work_factor = Some(1);
     job.journal = phonehop_core::journal::Journal::new(dest.join(".state"));
     let (backup, report) = run_backup(job, &mut |_: &Event| {}).unwrap();
     assert_eq!(report.stopped.is_some(), unplug, "{report:?}");
     backup
 }
 
-const APPS_JSON: &str = r#"[{"package":"com.example.chat","version_code":7,"version_name":"1.7","min_sdk":28,"target_sdk":34,"installer":null,"signer":"dev","requested":["android.permission.CAMERA"],"granted":["android.permission.CAMERA"],"splits":["config.de"]}]"#;
+pub const CHAT: &str = "com.example.chat";
+
+fn app(package: &str) -> serde_json::Value {
+    serde_json::json!({
+        "package": package, "version_code": 7, "version_name": "1.7", "min_sdk": 28,
+        "target_sdk": 34, "signer": "dev", "splits": ["config.de"],
+        "requested": ["android.permission.CAMERA"], "granted": ["android.permission.CAMERA"],
+    })
+}
+
+fn json_file(dir: &Path, name: &str, v: &serde_json::Value) -> PathBuf {
+    let f = dir.join(name);
+    std::fs::write(&f, v.to_string()).unwrap();
+    f
+}
 
 /// One app for `PHONEHOP_FAKE_APPS`.
 pub fn apps_file(dir: &Path) -> PathBuf {
-    let f = dir.join("apps.json");
-    std::fs::write(&f, APPS_JSON).unwrap();
-    f
+    json_file(dir, "apps.json", &serde_json::json!([app(CHAT)]))
+}
+
+/// The chat app and a second one, `com.example.mail`.
+pub fn two_apps_file(dir: &Path) -> PathBuf {
+    let apps = serde_json::json!([app(CHAT), app("com.example.mail")]);
+    json_file(dir, "apps.json", &apps)
+}
+
+/// A rooted phone with the chat app, a file of its data and its device ID.
+pub fn rooted<'a>(cmd: &'a mut Command, phone: &Path, extra: &Path) -> &'a mut Command {
+    let ssaid = r#"<settings version="-1">
+<setting id="1" name="10102" value="abcdef0123456789" package="com.example.chat" defaultValue="abcdef0123456789" defaultSysSet="false" tag="null" />
+</settings>
+"#;
+    let files = serde_json::json!({
+        "/data/data/com.example.chat/files/hello.txt": "hello",
+        "/data/system/users/0/settings_ssaid.xml": ssaid,
+    });
+    fake(cmd, phone)
+        .env("PHONEHOP_FAKE_ROOT", "adbd")
+        .env("PHONEHOP_FAKE_APPS", apps_file(extra))
+        .env(
+            "PHONEHOP_FAKE_FILES",
+            json_file(extra, "files.json", &files),
+        )
+}
+
+/// How each item of a job with `--json` ended: `appdata:com.example.chat` -> `done`.
+pub fn outcomes(o: &Output) -> std::collections::BTreeMap<String, String> {
+    let events = events(o);
+    let last = events.last().unwrap_or_else(|| panic!("{}", text(o)));
+    assert_eq!(last["event"], "finished", "{}", text(o));
+    let word = |v: &serde_json::Value| v.as_str().unwrap().to_string();
+    let items = last["report"]["items"].as_array().unwrap();
+    items
+        .iter()
+        .map(|i| (word(&i["item"]), word(&i["outcome"])))
+        .collect()
 }
 
 /// The only backup in `dir`.
