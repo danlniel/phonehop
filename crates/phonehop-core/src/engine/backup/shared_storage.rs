@@ -8,14 +8,21 @@ use crate::engine::job_run::megabytes;
 use crate::model::category::CategoryId;
 use crate::model::report::{ItemReport, Outcome};
 
-/// The folders to back up, with the size the exclude rules leave of them, and the exclude
-/// rules that leave nothing out. A folder that is left out altogether goes to `left_out`.
+pub(super) struct FolderPlan {
+    /// The folders to back up, with the size the exclude rules leave of them.
+    pub folders: Vec<(TopFolder, PhoneSkips)>,
+    /// The exclude rules that leave nothing out.
+    pub idle_rules: Vec<String>,
+}
+
+/// What to back up of photos and files. A folder that is left out altogether goes to
+/// `left_out`.
 pub(super) fn plan_folders(
     dev: &dyn Device,
     selected: &[CategoryId],
     excludes: &[String],
     left_out: &mut Vec<ItemReport>,
-) -> Result<(Vec<(TopFolder, PhoneSkips)>, Vec<String>)> {
+) -> Result<FolderPlan> {
     let wants_media = selected
         .iter()
         .any(|c| matches!(c, CategoryId::Photos | CategoryId::Files));
@@ -46,7 +53,10 @@ pub(super) fn plan_folders(
             folders.push((top, skips));
         }
     }
-    Ok((folders, idle_rules))
+    Ok(FolderPlan {
+        folders,
+        idle_rules,
+    })
 }
 
 pub(super) fn backup_folders(backup: &mut BackupRun, folders: &[(TopFolder, PhoneSkips)]) {

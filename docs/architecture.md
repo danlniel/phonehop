@@ -129,10 +129,17 @@ crates/phonehop/src/
   adb_setup.rs    find adb, or ask to download it
   fake_setup.rs   use a folder as the phone (feature `fake`)
   prompt.rs       every question
+  output.rs       the only place that writes to stdout and stderr
   password.rs     where the password comes from
-  render.rs       text and JSON output
+  render.rs       what the output looks like, as text and as JSON
   commands/       one file per command
 ```
+
+Three rules hold for everything it prints and asks:
+
+- **Names are not trusted.** An app, a file or a backup can carry characters that a terminal acts on. `output.rs` shows control characters as text, such as `\u{1b}`. A lint refuses `println!` and `eprintln!` elsewhere.
+- **Nobody has to read the output.** When its reader has gone, a job goes on to its end: stopping there would leave a broken backup or a changed phone. A command that only prints ends quietly. Both keep their normal exit code.
+- **Only a clear yes is a yes.** `prompt.rs` takes `y`, `yes`, `n`, `no` or an empty line, which means the default. It asks again after anything else. The end of the input (Ctrl-D) means no. With `--json`, or without a terminal, nothing is asked.
 
 ## Words used in the code
 

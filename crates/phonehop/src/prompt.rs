@@ -34,7 +34,10 @@ fn read_password(question: &str) -> Result<Option<String>> {
     }
     match rpassword::prompt_password(question) {
         Ok(typed) => Ok(Some(typed)),
-        Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(None),
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+            output::say(""); // Ctrl-D leaves the cursor behind the question
+            Ok(None)
+        }
         Err(e) => Err(e.into()),
     }
 }
