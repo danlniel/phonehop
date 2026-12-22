@@ -139,7 +139,7 @@ fn send_parts(
                 stats.conflicts += u64::from(is_file);
                 continue;
             }
-            if let Some(why) = sender.accept(&rel, &kind)? {
+            if let Some(why) = sender.accept(&rel, &kind) {
                 stats.warnings.push(format!("skipped {rel}: {why}"));
                 continue;
             }
@@ -328,6 +328,35 @@ mod tests {
         assert!(file("a") == (vec![1; 3_000], 1));
         assert_eq!(file("b"), (b"new".to_vec(), 9));
         assert!(file("c") == (vec![3; 3_000], 1));
+    }
+
+    #[test]
+    fn of_a_name_that_comes_twice_the_first_is_restored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut w = PartSeriesWriter::new(part_spec(tmp.path(), "media/DCIM", CategoryId::Photos));
+        for (path, data) in [
+            ("DCIM/\u{fffd}", b"1"),
+            ("DCIM/\u{fffd}", b"2"),
+            ("DCIM/z", b"3"),
+        ] {
+            let entry = EntryMeta {
+                path: path.into(),
+                mtime: 1,
+                mode: 0o660,
+                kind: EntryKind::File { size: 1 },
+            };
+            w.append(&entry, &mut &data[..]).unwrap();
+        }
+        let parts = w.finish().unwrap();
+        let dev = FakeDevice::android(34);
+        let stats = one_try(&dev, tmp.path(), &parts, &mut SentFiles::default()).unwrap();
+        assert_eq!((stats.files, stats.warnings.len()), (2, 1), "{stats:?}");
+        assert!(stats.warnings[0].contains("twice"), "{stats:?}");
+        let file = |name: &str| dev.file(&format!("{R}/DCIM/{name}")).unwrap().0;
+        assert_eq!(
+            (file("\u{fffd}"), file("z")),
+            (b"1".to_vec(), b"3".to_vec())
+        );
     }
 
     /// adb took every file, but only the first one arrived.
@@ -686,8 +715,8 @@ mod tests {
                 let tmp = tempfile::tempdir().unwrap();
                 let parts = hand_made(tmp.path(), entries);
                 let target = FakeDevice::android(sdk);
-                let r = restore_dcim(&target, tmp.path(), &parts, Conflict::KeepPhone);
-                assert!(matches!(r, Err(Error::Format(_))), "{sdk}: {r:?}");
+                let stats = restore_dcim(&target, tmp.path(), &parts, Conflict::KeepPhone).unwrap();
+                assert_eq!((stats.files, stats.warnings.len()), (1, 1), "{stats:?}");
                 let evil = format!("{R}/Android/data/com.x/evil");
                 assert!(!target.exists(&evil), "{sdk}");
             }

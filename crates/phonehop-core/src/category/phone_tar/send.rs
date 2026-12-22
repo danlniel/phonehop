@@ -232,13 +232,14 @@ impl<'a> Sender<'a> {
     }
 
     /// The next entry of the backup: why the phone cannot have it together with those before
-    /// it; None when it can. A backup that contradicts itself is an error: phonehop never
-    /// writes one. Ask for every entry, also for one that is then not sent because the phone
-    /// has it: a later one could take its place.
-    pub fn accept(&mut self, path: &str, kind: &EntryKind) -> Result<Option<String>> {
+    /// it; None when it can. Never an error: by now the app's old data may be gone. An honest
+    /// backup can hold a name twice, when two names on the phone were no valid text. Ask for
+    /// every entry, also for one that is then not sent because the phone has it: a later one
+    /// could take its place.
+    pub fn accept(&mut self, path: &str, kind: &EntryKind) -> Option<String> {
         let full = self.folder.len() + 1 + path.len();
         if full > MAX_PATH || path.split('/').any(|name| name.len() > MAX_NAME) {
-            return Ok(Some("its name is too long for Android".into()));
+            return Some("its name is too long for Android".into());
         }
         let key = self.key(path);
         let is_folder = *kind == EntryKind::Dir;
@@ -252,19 +253,16 @@ impl<'a> Sender<'a> {
             });
         match blocked {
             None => {}
-            Some((_, Accepted::Link)) => return Ok(Some("it would go through a link".into())),
+            Some((_, Accepted::Link)) => return Some("it would go through a link".into()),
+            Some((other, _)) if path == other => {
+                return Some("the backup has this name twice, and the first one counts".into());
+            }
             Some((other, _)) => {
-                let same_name = path == other
-                    || path.starts_with(&format!("{other}/"))
-                    || other.starts_with(&format!("{path}/"));
-                if same_name {
-                    return Err(Error::Format(format!(
-                        "{path} does not fit with {other}, which is in this backup, too"
-                    )));
-                }
-                return Ok(Some(format!(
-                    "for this phone its name is the same as {other}"
-                )));
+                return Some(if path.starts_with(&format!("{other}/")) {
+                    format!("the backup has {other} as a file")
+                } else {
+                    format!("for this phone its name is the same as {other}")
+                });
             }
         }
         for (key, path) in above(&key).zip(above(path)) {
@@ -280,13 +278,13 @@ impl<'a> Sender<'a> {
         };
         self.accepted.insert(key, (path.to_string(), kind));
         self.next = Some(path.to_string());
-        Ok(None)
+        None
     }
 
     /// Sends one entry, usually the one just accepted. After an error nothing more can be sent.
     pub fn send(&mut self, entry: &EntryMeta, data: &mut dyn Read) -> Result<()> {
         if self.next.take().as_ref() != Some(&entry.path) {
-            if let Some(why) = self.accept(&entry.path, &entry.kind)? {
+            if let Some(why) = self.accept(&entry.path, &entry.kind) {
                 return Err(Error::Format(format!("{}: {why}", entry.path)));
             }
         }
@@ -865,19 +863,19 @@ mod tests {
             s.accept(path, &kind)
         };
         for target in [Target::SharedStorage, Target::AppFolder] {
-            for (sent, path, is_folder) in [
-                ("f", "f/x", false),
-                ("f", "f/x/y", true),
-                ("f/x", "f", false),
-                ("f", "f", false),
-                ("f", "f", true),
+            for (sent, path, is_folder, says) in [
+                ("f", "f/x", false, "has f as a file"),
+                ("f", "f/x/y", true, "has f as a file"),
+                ("f/x", "f", false, "twice"),
+                ("f", "f", false, "twice"),
+                ("f", "f", true, "twice"),
             ] {
-                let r = refuses(target, sent, path, is_folder);
-                assert!(matches!(r, Err(Error::Format(_))), "{sent} {path}: {r:?}");
+                let why = refuses(target, sent, path, is_folder).unwrap();
+                assert!(why.contains(says), "{sent} {path}: {why}");
             }
             for (sent, path, is_folder) in [("f/x", "f", true), ("f", "fx", false)] {
-                let r = refuses(target, sent, path, is_folder);
-                assert!(matches!(r, Ok(None)), "{sent} {path}: {r:?}");
+                let why = refuses(target, sent, path, is_folder);
+                assert_eq!(why, None, "{sent} {path}");
             }
         }
         // Two files on the old phone, one on this one: the first stays.
@@ -886,13 +884,13 @@ mod tests {
             ("F/x", "f", "F"),
             ("Ä.jpg", "ä.JPG", "Ä.jpg"),
         ] {
-            let why = refuses(Target::SharedStorage, sent, path, false).unwrap();
+            let why = refuses(Target::SharedStorage, sent, path, false);
             assert!(why.is_some_and(|w| w.ends_with(names)), "{sent} {path}");
-            let why = refuses(Target::AppFolder, sent, path, false).unwrap();
+            let why = refuses(Target::AppFolder, sent, path, false);
             assert_eq!(why, None, "{sent} {path}");
         }
         for path in ["n".repeat(256), "d/".repeat(2_100)] {
-            let why = refuses(Target::AppFolder, "f", &path, false).unwrap();
+            let why = refuses(Target::AppFolder, "f", &path, false);
             assert!(why.is_some_and(|w| w.contains("too long")));
         }
     }

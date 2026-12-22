@@ -201,7 +201,7 @@ fn send_entries<'a>(
                     .push(format!("skipped {full}: shared storage holds no links"));
                 continue;
             }
-            if let Some(why) = t.sender.accept(rel, &kind)? {
+            if let Some(why) = t.sender.accept(rel, &kind) {
                 stats.warnings.push(format!("skipped {full}: {why}"));
                 continue;
             }
@@ -699,6 +699,42 @@ mod tests {
                 assert!(!target.exists(&format!("{ext}/stolen")), "{sdk} {pad}");
                 assert!(target.exists(&format!("{ext}/cache/t.tmp")), "{sdk} {pad}");
             }
+        }
+    }
+
+    /// Two names that are no valid text become one in the backup. By the time the second one
+    /// comes, the app's old data is gone: this must not end the restore.
+    #[test]
+    fn a_name_that_comes_twice_does_not_end_the_restore() {
+        let (one, dir) = (EntryKind::File { size: 1 }, EntryKind::Dir);
+        for sdk in [28, 30, 34] {
+            let tmp = tempfile::tempdir().unwrap();
+            let parts = hand_made(
+                tmp.path(),
+                &[
+                    ("ce/files/\u{fffd}", one.clone(), b"1"),
+                    ("ce/files/\u{fffd}", one.clone(), b"2"),
+                    ("ce/files/\u{fffd}", dir.clone(), b""),
+                    ("ce/files/\u{fffd}/x", one.clone(), b"3"),
+                    ("ce/files/d/x", one.clone(), b"4"),
+                    ("ce/files/d", one.clone(), b"5"),
+                    ("ce/files/z", one.clone(), b"6"),
+                ],
+            );
+            let target = rooted(sdk);
+            target.install_app(FakeApp::new(P, 7));
+            let journal = Journal::new(tmp.path().join(".state"));
+            let stats = restored(&target, &journal, tmp.path(), &parts).unwrap();
+            assert_eq!((stats.files, stats.warnings.len()), (3, 4), "{stats:#?}");
+            for w in &stats.warnings[..3] {
+                assert!(w.starts_with("skipped ce/files/\u{fffd}"), "{w}");
+            }
+            let folder = DataFolder::Ce.folder(P, sdk);
+            for (name, data) in [("\u{fffd}", b"1"), ("d/x", b"4"), ("z", b"6")] {
+                let there = target.file(&format!("{folder}/files/{name}"));
+                assert_eq!(there.unwrap().0, data, "{sdk} {name}");
+            }
+            assert!(journal.pending("FAKE01").unwrap().is_empty());
         }
     }
 

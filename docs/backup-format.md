@@ -192,7 +192,7 @@ A backup may come from anyone, or be damaged. phonehop's reader follows these ru
 - The same goes for every path inside a tar.
 - A link must not lead outside its folder. In its target, `..` may only come first, before any name, and may not go above the folder. An absolute target must be in the app's own folders, `/data/data/<package>`, `/data/user/0/<package>` or `/data/user_de/0/<package>`, without any `..`. phonehop skips other links with a warning. (Versions up to 0.2.0 skip every absolute link.)
 - Nothing goes through a link: an entry below or in the place of a link of the same backup is skipped.
-- Entries must fit together. A backup in which a file is also a folder, or comes twice, is refused.
+- When a path comes twice, or below or above a file of the same backup, the first entry counts. The later one is skipped with a warning.
 - Extended (`x`, `g`) and sparse (`S`) tar headers are refused: phonehop never writes them. `L` and `K` headers may hold at most 64 KiB.
 - Package names go into commands on the phone, so an app whose `package` or `installer` is not a valid package name is not restored.
 - The parts of a series must name the category that belongs to the series.
