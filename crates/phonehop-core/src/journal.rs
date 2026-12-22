@@ -200,7 +200,15 @@ const PHONE_BUSY: &str = "another phonehop is working on this phone";
 /// Held for a whole backup or restore. Dropping it, or a crash, releases it.
 #[derive(Debug)]
 pub struct PhoneLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for PhoneLock {
+    /// Closing the file is not enough while a child process just being started still has a
+    /// copy of it.
+    fn drop(&mut self) {
+        let _ = fs4::fs_std::FileExt::unlock(&self.file);
+    }
 }
 
 impl Journal {
@@ -220,7 +228,7 @@ impl Journal {
             .open(&path)
             .map_err(named)?;
         let locked = fs4::fs_std::FileExt::try_lock_exclusive(&file).map_err(named)?;
-        Ok(locked.then_some(PhoneLock { _file: file }))
+        Ok(locked.then_some(PhoneLock { file }))
     }
 
     /// The lock a backup or restore holds from before its first phone command to its end.
@@ -791,6 +799,20 @@ mod tests {
         recover_unless_busy(&dev, &j).unwrap();
         assert!(j.pending(&s).unwrap().is_empty());
         assert_eq!(dev.setting("global", KEY).as_deref(), Some("1"));
+    }
+
+    /// A child process started at the wrong moment holds a copy of the lock's file for an
+    /// instant; the lock must end with the job all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_phone_lock_is_free_even_if_its_file_was_inherited() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = Journal::new(tmp.path());
+        let lock = journal.lock_phone("S1").unwrap().unwrap();
+        let _inherited = lock.file.try_clone().unwrap();
+        assert!(journal.lock_phone("S1").unwrap().is_none());
+        drop(lock);
+        assert!(journal.lock_phone("S1").unwrap().is_some());
     }
 
     #[test]
