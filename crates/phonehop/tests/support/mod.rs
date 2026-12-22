@@ -111,7 +111,7 @@ pub fn two_apps_file(dir: &Path) -> PathBuf {
     json_file(dir, "apps.json", &apps)
 }
 
-/// A rooted phone with the chat app, a file of its data and its device ID.
+/// A rooted phone with two apps, a file of the data of each, and the device ID of the chat app.
 pub fn rooted<'a>(cmd: &'a mut Command, phone: &Path, extra: &Path) -> &'a mut Command {
     let ssaid = r#"<settings version="-1">
 <setting id="1" name="10102" value="abcdef0123456789" package="com.example.chat" defaultValue="abcdef0123456789" defaultSysSet="false" tag="null" />
@@ -119,11 +119,12 @@ pub fn rooted<'a>(cmd: &'a mut Command, phone: &Path, extra: &Path) -> &'a mut C
 "#;
     let files = serde_json::json!({
         "/data/data/com.example.chat/files/hello.txt": "hello",
+        "/data/data/com.example.mail/files/hello.txt": "hello",
         "/data/system/users/0/settings_ssaid.xml": ssaid,
     });
     fake(cmd, phone)
         .env("PHONEHOP_FAKE_ROOT", "adbd")
-        .env("PHONEHOP_FAKE_APPS", apps_file(extra))
+        .env("PHONEHOP_FAKE_APPS", two_apps_file(extra))
         .env(
             "PHONEHOP_FAKE_FILES",
             json_file(extra, "files.json", &files),

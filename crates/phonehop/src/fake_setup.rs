@@ -42,6 +42,10 @@ pub fn fake_phone() -> Option<Phone> {
             d.put_file(&path, content.as_bytes(), 1);
         }
     }
+    // From here on the file shows that a command got as far as the phone.
+    if let Some(f) = std::env::var_os("PHONEHOP_FAKE_DUMP_COMMANDS") {
+        std::fs::write(f, "").expect("fake commands file");
+    }
     // The cable is pulled at the first stream, for good.
     if std::env::var_os("PHONEHOP_FAKE_STAYS_GONE").is_some() {
         d.disconnect_next_stream(1);

@@ -92,7 +92,7 @@ With the feature `fake`, the program takes a phone from environment variables:
 | `PHONEHOP_FAKE_BROKEN_APP` | An installed app whose APK files cannot be read |
 | `PHONEHOP_FAKE_STAYS_GONE=1` | The cable is pulled at the first copy, for good |
 | `PHONEHOP_FAKE_ANSWERS` | A text file with one answer per line. phonehop then asks as in a terminal |
-| `PHONEHOP_FAKE_DUMP`, `PHONEHOP_FAKE_DUMP_APPS`, `PHONEHOP_FAKE_DUMP_COMMANDS` | A folder and two files for what the phone holds afterwards, and which commands it was sent |
+| `PHONEHOP_FAKE_DUMP`, `PHONEHOP_FAKE_DUMP_APPS`, `PHONEHOP_FAKE_DUMP_COMMANDS` | A folder and two files for what the phone holds afterwards, and which commands it was sent. The last file is there as soon as a command opens the phone |
 | `PHONEHOP_TEST_WORK_FACTOR=1` | Makes encryption fast, and weak. For tests only |
 
 Always set `PHONEHOP_STATE_DIR` as well. Otherwise phonehop uses your real state folder with its journal.

@@ -65,6 +65,38 @@ fn the_end_of_input_starts_no_restore() {
     assert_eq!(restore_after(&["cancel"]), (Some(1), false, 2));
 }
 
+#[test]
+fn overwriting_needs_a_yes_and_says_what_it_does() {
+    let dest = tempfile::tempdir().unwrap();
+    let backup = make_backup(dest.path(), None, false);
+    let phone = phone_dir();
+    std::fs::write(phone.path().join("DCIM/Camera/a.jpg"), b"mine").unwrap();
+    let restore = |answers: &[&str], args: &[&str]| {
+        let dump = tempfile::tempdir().unwrap();
+        let out = within_time(
+            fake(&mut answering(answers), phone.path())
+                .env("PHONEHOP_FAKE_DUMP", dump.path())
+                .arg("restore")
+                .args(args)
+                .arg(&backup),
+        );
+        let warned = asked(&out, "Files the phone already has will be REPLACED.") > 0;
+        let after = std::fs::read(dump.path().join("DCIM/Camera/a.jpg"));
+        (out.status.code(), warned, after.ok().map(|a| a == b"mine"))
+    };
+    for no in [&[""][..], &["n"], &[]] {
+        assert_eq!(
+            restore(no, &["--overwrite"]),
+            (Some(1), true, None),
+            "{no:?}"
+        );
+    }
+    let (code, warned, kept) = restore(&["y"], &["--overwrite"]);
+    assert_eq!((code, warned, kept), (Some(0), true, Some(false)));
+    let (code, warned, _) = restore(&[""], &[]);
+    assert_eq!((code, warned), (Some(0), false));
+}
+
 /// `backup` in a terminal: the exit code, and the backup if there is one.
 fn backup(cmd: &mut Command) -> (Output, Option<bool>) {
     let phone = phone_dir();
@@ -129,6 +161,8 @@ fn without_adb(cmd: &mut Command) -> Output {
     within_time(
         cmd.env_remove("PHONEHOP_ADB")
             .env("PATH", nothing.path())
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
             .env("HTTPS_PROXY", "http://127.0.0.1:9")
             .env("ALL_PROXY", "http://127.0.0.1:9"),
     )

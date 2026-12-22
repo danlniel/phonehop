@@ -81,7 +81,7 @@ fn a_list_with_nothing_in_it_is_a_usage_error() {
                     "{cmd:?} {option} {list:?}: {t}"
                 );
                 assert!(t.contains(option) && t.contains("empty"), "{option}: {t}");
-                assert!(!commands.exists(), "{cmd:?} {option} used the phone");
+                assert!(!commands.exists(), "{cmd:?} {option} opened the phone");
             }
         }
     }
@@ -290,13 +290,27 @@ fn app_data_and_device_ids_need_a_yes() {
     assert_eq!(items["deviceid"], "skipped", "{items:?}");
     let items = outcomes(&restore(bin(), &["--json", "--yes", "--only", "appdata"]));
     assert_eq!(items["appdata:com.example.chat"], "done", "{items:?}");
+    // Without the app there: giving an ID to one stops the phone's screen and takes a while.
+    let out = rooted(&mut bin(), phone.path(), extra.path())
+        .env_remove("PHONEHOP_FAKE_APPS")
+        .env("PHONEHOP_PASSWORD", "pw")
+        .args(["restore", "--json", "--yes", "--only", "deviceid"])
+        .arg(only_entry(dest.path()))
+        .output()
+        .unwrap();
+    assert_eq!(outcomes(&out)["deviceid"], "done", "{}", text(&out));
+
+    // The question is about the picked apps only.
+    let out = restore(answering(&["y"]), &["--only", "appdata", "--apps", CHAT]);
+    let t = text(&out);
+    assert!(t.contains("Replace the app data of 1 app(s)"), "{t}");
 
     // In a terminal: restore, app data, device IDs.
     let ends = |answers: &[&str]| {
         let out = restore(answering(answers), &both);
         let t = text(&out);
         assert_eq!(out.status.code(), Some(0), "{answers:?}: {t}");
-        assert!(t.contains("Replace the app data of 1 app(s)"), "{t}");
+        assert!(t.contains("Replace the app data of 2 app(s)"), "{t}");
         assert!(t.contains("Restoring device IDs restarts"), "{t}");
         let word = |item: &str| {
             let line = |l: &&str| l.split_whitespace().nth(1) == Some(item);

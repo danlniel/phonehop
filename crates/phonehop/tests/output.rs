@@ -211,6 +211,24 @@ fn names_from_a_phone_or_a_backup_cannot_drive_the_terminal() {
     run(bin().arg("restore").arg(&backup));
 }
 
+/// Windows allows no such folder.
+#[cfg(unix)]
+#[test]
+fn a_question_cannot_drive_the_terminal() {
+    let phone = phone_dir();
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = make_backup(&tmp.path().join("odd\u{1b}[2J"), None, false);
+    let out = within_time(
+        fake(&mut answering(&["n"]), phone.path())
+            .arg("restore")
+            .arg(&backup),
+    );
+    let t = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{t}");
+    assert!(t.contains(r"odd\u{1b}[2J"), "{t}");
+    assert_eq!(control_bytes(&out.stderr), [], "{t:?}");
+}
+
 #[test]
 fn a_stopped_backup_is_not_called_saved() {
     let phone = phone_dir();
