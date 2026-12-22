@@ -19,8 +19,10 @@ use crate::model::report::{ItemReport, Outcome, Report, failed, not_reached};
 use crate::time::{now_secs, utc_iso};
 use crate::{Error, Result};
 
+mod app_data;
 mod apps;
 mod device_id;
+mod permissions;
 pub(super) mod plan;
 mod wifi;
 
@@ -202,7 +204,13 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         stopped: None,
         reconnect_timeout: job.reconnect_timeout,
     };
-    let not_updated = apps::restore_apps(&mut ctx, &dir, &job, &plan);
+    // An older app that stays on the phone because its update failed may be someone else's.
+    let mut not_updated: BTreeSet<String> = BTreeSet::new();
+    if let Some(mut installed) = apps::installed_apps(&mut ctx, &plan) {
+        not_updated = apps::restore_apps(&mut ctx, &dir, &job, &plan, &mut installed);
+        permissions::restore_permissions(&mut ctx, &plan, &installed, &not_updated);
+        app_data::restore_app_data(&mut ctx, &dir, &job, &plan, &installed);
+    }
     let Ctx {
         mut items,
         mut stopped,
