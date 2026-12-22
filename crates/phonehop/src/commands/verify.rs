@@ -2,6 +2,7 @@ use std::path::Path;
 
 use phonehop_core::Result;
 use phonehop_core::engine::Outcome;
+use phonehop_core::format::BackupDir;
 use phonehop_core::format::verify::{VerifyReport, verify};
 
 use crate::cli::Cli;
@@ -9,7 +10,8 @@ use crate::output::{Text, print_json};
 use crate::password::{Missing, open_backup};
 
 pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32> {
-    let r = open_backup(cli, backup, password_file, Missing::Go, verify)?;
+    let read = |dir: &BackupDir| Ok((dir.header().encrypted, verify(dir)?));
+    let (encrypted, r) = open_backup(cli, backup, password_file, Missing::Go, read)?;
     if cli.json {
         print_json(&serde_json::to_string(&r)?)?;
     } else {
@@ -18,10 +20,10 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
             "{} parts checked, {} entries read{}",
             r.parts_checked,
             r.entries_checked,
-            if r.deep {
-                ""
-            } else {
-                " (encrypted: give --password-file to also check contents)"
+            match (encrypted, r.deep) {
+                (false, _) => " (not encrypted)",
+                (true, true) => "",
+                (true, false) => " (encrypted: give --password-file to also check contents)",
             }
         ));
         for p in &r.damaged {

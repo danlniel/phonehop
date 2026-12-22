@@ -136,7 +136,7 @@ App data, Wi-Fi passwords and device IDs hold logins and secrets, so phonehop pu
 | `phonehop verify BACKUP` | Checks that a backup is undamaged and that it finished |
 | `phonehop inspect BACKUP` | Shows what is inside a backup |
 
-**Before you wipe a phone,** run `phonehop verify` on the backup. If the backup has a password, phonehop asks for it; without it, only part of the check is possible. It says "Backup is OK" only when the backup is undamaged and finished; otherwise it names what is missing. Also read any warnings it lists, and check that the summary of `phonehop backup` shows nothing you need as `skipped`.
+**Before you wipe a phone,** run `phonehop verify` on the backup. If the backup has a password, phonehop asks for it; without it, only part of the check is possible. If you set a password and `verify` says "not encrypted", somebody has replaced the backup. It says "Backup is OK" only when the backup is undamaged and finished; otherwise it names what is missing. Also read any warnings it lists, and check that the summary of `phonehop backup` shows nothing you need as `skipped`.
 
 With more than one phone connected, choose one with `-d SERIAL`. phonehop runs one backup or restore per phone at a time; the same phone over USB and over Wi-Fi counts as two phones. `phonehop COMMAND --help` lists every option.
 
@@ -169,7 +169,7 @@ Without a terminal to ask in, a restore starts right away, even without `--yes`;
 | 2 | Finished, but some items failed. For `verify`: undamaged, but the backup is incomplete, or the password is needed to tell |
 | 64 | The command was not used correctly |
 
-**Password files.** A new backup refuses a password that starts or ends with a space, because you would not see the space when you type the password later. For an existing backup, phonehop tries the line without the invisible byte order mark that some Windows programs add, then the line exactly as it is, then without spaces around it, then with a byte order mark. So backups that an older phonehop made from such a file still open.
+**Password files.** A new backup refuses a password that starts or ends with a space, because you would not see the space when you type the password later. For an existing backup, phonehop tries the line without the invisible byte order mark that some Windows programs add, then the line exactly as it is, then without spaces around it, then with a byte order mark. So backups that an older phonehop made from such a file still open. Keep the file as it is while you have such a backup.
 
 **A password for a backup that has none** is an error with `--password-file`, and a warning with `PHONEHOP_PASSWORD`. If you did make that backup with a password, somebody has replaced it, so do not restore it.
 
@@ -185,7 +185,7 @@ A backup keeps each app's APK files, its version and the store it came from. A r
 
 ## Your data stays readable without phonehop
 
-A backup is a folder of standard files: tar archives compressed with [zstd](https://facebook.github.io/zstd/), and encrypted with [age](https://age-encryption.org) when you set a password. `README.txt` inside every backup has the commands to unpack it by hand. To check the files for damage without the password, run `phonehop verify`, or `sha256sum -c checksums.sha256` in the backup's folder.
+A backup is a folder of standard files: tar archives compressed with [zstd](https://facebook.github.io/zstd/), and encrypted with [age](https://age-encryption.org) when you set a password. `README.txt` inside every backup has the commands to unpack it by hand. To check the files for damage without the password, run `phonehop verify` and press Enter when it asks for the password, or `sha256sum -c checksums.sha256` in the backup's folder.
 
 An encrypted backup cannot be opened without its password, and phonehop cannot recover a lost one. Keep the password somewhere safe.
 

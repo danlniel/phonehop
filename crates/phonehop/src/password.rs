@@ -12,22 +12,37 @@ use crate::prompt::{self, NewPassword};
 /// Notepad and Windows PowerShell put it in front of a UTF-8 file. No editor shows it.
 const BYTE_ORDER_MARK: char = '\u{feff}';
 
+fn problem(file: &Path, what: impl std::fmt::Display) -> Error {
+    Error::Usage(format!("password file {}: {what}", file.display()))
+}
+
 /// The first line of a password file, as it is.
 fn read_file(path: &Path) -> Result<String> {
-    let problem = |what: String| Error::Usage(format!("password file {}: {what}", path.display()));
-    let bytes = std::fs::read(path).map_err(|e| problem(e.to_string()))?;
+    let bytes = std::fs::read(path).map_err(|e| problem(path, e))?;
     let line = bytes.split(|b| *b == b'\n').next().unwrap_or_default();
-    // UTF-16, which PowerShell's `>` writes, has a zero byte in every plain letter.
     let line = std::str::from_utf8(line)
-        .ok()
-        .filter(|l| !l.contains('\0'))
-        .ok_or_else(|| problem("this is not UTF-8 text; save it as UTF-8".into()))?
+        .map_err(|_| problem(path, "this is not UTF-8 text; save it as UTF-8"))?
         .trim_end_matches('\r');
-    if without_mark(line).is_empty() {
-        return Err(problem("the first line is empty".into()));
+    if line.is_empty() {
+        return Err(problem(path, "the first line is empty"));
     }
     warn_if_others_can_read(path);
     Ok(line.into())
+}
+
+/// Why this line of a file cannot be meant as a password. Versions up to 0.2.1 took it, so it
+/// may still be the key of an existing backup.
+fn no_password_in(line: &str) -> Option<&'static str> {
+    if line.contains('\0') {
+        // UTF-16 without a byte order mark has a zero byte in every plain letter.
+        Some(
+            "this is not UTF-8 text; save it as UTF-8 in a new file, and keep this one for backups made with it",
+        )
+    } else if without_mark(line).is_empty() {
+        Some("the first line is empty")
+    } else {
+        None
+    }
 }
 
 fn without_mark(line: &str) -> &str {
@@ -80,8 +95,10 @@ fn readings(given: &str) -> Vec<String> {
 fn hidden_part(password: &str) -> Option<&'static str> {
     if password.starts_with(BYTE_ORDER_MARK) {
         Some(
-            "starts with an invisible byte order mark from a password file; phonehop opens it with or without the mark, but other programs need the mark",
+            "starts with an invisible byte order mark from a password file; phonehop adds the mark itself, but other programs need it",
         )
+    } else if password.contains('\0') {
+        Some("has zero bytes in it, which nobody can type; keep the password file")
     } else if password != password.trim() {
         Some("starts or ends with a space; type the space too when you enter it by hand")
     } else {
@@ -155,14 +172,18 @@ pub fn open_backup<T>(
         match read(&dir) {
             Err(Error::WrongPassword) => continue,
             result => {
-                if let Some(why) = hidden_part(&password) {
+                // `read` may have met no file that shows whether the password is right.
+                if let Some(why) = hidden_part(&password).filter(|_| dir.manifest().is_ok()) {
                     output::say(format!("note: this backup's password {why}"));
                 }
                 return result;
             }
         }
     }
-    Err(Error::WrongPassword)
+    match (file, no_password_in(&given)) {
+        (Some(f), Some(why)) => Err(problem(f, why)),
+        _ => Err(Error::WrongPassword),
+    }
 }
 
 /// How a new backup gets its password.
@@ -186,16 +207,21 @@ fn decide_backup(
     }
     if let Some(f) = file {
         let line = read_file(f)?;
+        if let Some(why) = no_password_in(&line) {
+            return Err(problem(f, why));
+        }
         let text = without_mark(&line);
         if text != text.trim() {
-            return Err(Error::Usage(format!(
-                "password file {}: the password starts or ends with a space, which is easy to miss when you type it later. Remove the space, or set PHONEHOP_PASSWORD if it belongs to the password.",
-                f.display()
-            )));
+            return Err(problem(
+                f,
+                "the password starts or ends with a space, which is easy to miss when you type it later. Remove the space, or set PHONEHOP_PASSWORD if it belongs to the password.",
+            ));
         }
         return Ok(BackupPassword::Use(Password::new(text)));
     }
-    if let Some(e) = env {
+    // `PHONEHOP_PASSWORD=$(cat pw.txt)` takes the mark along.
+    let env = env.as_deref().map(without_mark);
+    if let Some(e) = env.filter(|e| !e.is_empty()) {
         if e != e.trim() {
             output::say(
                 "warning: PHONEHOP_PASSWORD starts or ends with a space, and the space is part of this backup's password",

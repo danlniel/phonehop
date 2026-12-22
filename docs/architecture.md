@@ -129,7 +129,7 @@ crates/phonehop/src/
   adb_setup.rs    find adb, or ask to download it
   fake_setup.rs   use a folder as the phone (feature `fake`)
   prompt.rs       every question
-  output.rs       the only place that writes to stdout and stderr
+  output.rs       everything phonehop writes; only clap (help, wrong options) and rpassword write by themselves
   password.rs     where the password comes from
   render.rs       what the output looks like, as text and as JSON
   commands/       one file per command

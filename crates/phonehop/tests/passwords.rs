@@ -115,6 +115,18 @@ fn backups_made_with_an_odd_password_file_still_open() {
         ("secret".into(), format!("{BOM}secret\n"), ""),
         ("secret".into(), "secret \n".into(), ""),
         ("secret".into(), format!("{BOM} secret \n"), ""),
+        // UTF-16 without a mark, little and big endian: valid UTF-8 with zero bytes.
+        (
+            "s\0e\0c\0r\0e\0t\0\r\0".into(),
+            "s\0e\0c\0r\0e\0t\0\r\0\n\0".into(),
+            "zero bytes",
+        ),
+        (
+            "\0s\0e\0c\0r\0e\0t\0\r\0".into(),
+            "\0s\0e\0c\0r\0e\0t\0\r\0\n".into(),
+            "zero bytes",
+        ),
+        (BOM.into(), format!("{BOM}\n"), "byte order mark"),
     ] {
         let dest = tempfile::tempdir().unwrap();
         let backup = make_backup(dest.path(), Some(&made_with), false);
@@ -199,6 +211,10 @@ fn a_password_file_that_cannot_be_used_is_named() {
         let dest = tempfile::tempdir().unwrap();
         let (new, made) = back_up_with(dest.path(), &file);
         assert_eq!(made, None, "{content:?}");
+        // Such a file may be the only key of a backup made by 0.2.1.
+        let is_a_key = std::str::from_utf8(&content).is_ok_and(|c| c.contains('\0'));
+        let keep = text(&new).contains("keep this one");
+        assert_eq!(keep, is_a_key, "{content:?}: {}", text(&new));
         for out in [new, read_with("verify", &backup, &file)] {
             let t = text(&out);
             assert_eq!(out.status.code(), Some(64), "{content:?}: {t}");
@@ -208,6 +224,42 @@ fn a_password_file_that_cannot_be_used_is_named() {
     let out = read_with("inspect", &backup, &tmp.path().join("not-there.txt"));
     assert_eq!(out.status.code(), Some(64), "{}", text(&out));
     assert!(text(&out).contains("not-there.txt"), "{}", text(&out));
+}
+
+/// Nothing in such a backup shows whether the password is right.
+#[test]
+fn an_unproven_password_gets_no_note() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = make_backup(&tmp.path().join("b"), Some("secret"), false);
+    for name in ["manifest.json.age", "report.json.age"] {
+        std::fs::remove_file(backup.join(name)).unwrap();
+    }
+    let file = password_file(tmp.path(), "wrong \n");
+    for cmd in ["verify", "inspect"] {
+        let out = read_with(cmd, &backup, &file);
+        assert_ne!(out.status.code(), Some(0), "{cmd}: {}", text(&out));
+        assert!(!text(&out).contains("note:"), "{cmd}: {}", text(&out));
+    }
+}
+
+/// `export PHONEHOP_PASSWORD=$(cat pw.txt)`
+#[test]
+fn a_byte_order_mark_in_the_environment_is_not_part_of_a_new_password() {
+    let phone = phone_dir();
+    for (password, code) in [(format!("{BOM}secret"), 0), (BOM.into(), 64)] {
+        let dest = tempfile::tempdir().unwrap();
+        let out = fake(&mut bin(), phone.path())
+            .env("PHONEHOP_TEST_WORK_FACTOR", "1")
+            .env("PHONEHOP_PASSWORD", &password)
+            .args(["backup", "--to"])
+            .arg(dest.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{}", text(&out));
+        if code == 0 {
+            assert!(opens(&only_entry(dest.path()), "secret"));
+        }
+    }
 }
 
 /// `set PHONEHOP_PASSWORD=secret && phonehop …` in Windows cmd puts a space at its end.
@@ -254,7 +306,7 @@ fn a_plain_backup_with_a_password_file_is_refused() {
             "{cmd}: {t}"
         );
         assert!(!t.contains("Backup is OK"), "{cmd}: {t}");
-        assert!(!commands.exists(), "{cmd} used the phone");
+        assert!(!commands.exists(), "{cmd} opened the phone");
     }
 }
 
@@ -319,6 +371,7 @@ fn verify_asks_for_the_password_in_a_terminal() {
     };
     let (code, t) = verify(&["pw"], &[]);
     assert!(code == Some(0) && t.contains("Backup is OK."), "{t}");
+    assert!(!t.contains("not encrypted"), "{t}");
     let (code, t) = verify(&["wrong"], &[]);
     assert!(code == Some(1) && t.contains("wrong password"), "{t}");
     // Without an answer it checks what it can.
@@ -334,6 +387,8 @@ fn verify_asks_for_the_password_in_a_terminal() {
     let out = within_time(answering(&["pw"]).arg("verify").arg(&plain));
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     assert!(!text(&out).contains("password"), "{}", text(&out));
+    // Whoever expected the question sees why there was none.
+    assert!(text(&out).contains("(not encrypted)"), "{}", text(&out));
 }
 
 #[cfg(unix)]
