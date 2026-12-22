@@ -170,6 +170,7 @@ impl Device for FakeDevice {
                 "Error while accessing provider:media\njava.lang.UnsupportedOperationException: Unsupported call: scan_volume\n",
             ),
             ["content", "call", ..] | ["am", "broadcast", ..] | ["sh", "-c", _] => {
+                self.empty_files(|faults| &mut faults.emptied_by_refresh);
                 Self::out(0, "", "")
             }
             _ => match files::run(self, &a)
@@ -210,7 +211,7 @@ impl Device for FakeDevice {
         {
             return Ok(sink);
         }
-        Ok(tar::write_stream(self, &a))
+        Ok(tar::write_stream(self, &a, cmd.wants_confirmation()))
     }
 
     fn wait_until_back(&self, _timeout: Duration) -> Result<()> {

@@ -187,6 +187,13 @@ if [ "$SDK" -le 28 ]; then OBB=/data/media/obb/$PKG; else OBB=/data/media/0/Andr
 BEFORE=$(probe write)
 check_places "$BEFORE" ce de ext obb
 sh_phone "ls $OBB/obb.txt" | grep -q "^$OBB/obb.txt$" || fail "obb files are not in $OBB on this Android"
+# Long names: tar on Android 9 and 10 does not take them all, so phonehop writes some itself.
+# No link TO a name of 100 bytes or more: there the phone's tar cannot even read it.
+LONG="$(printf 'n%.0s' $(seq 1 120))"
+long_names() { sh_phone "cd $CE/files/long && find . | sort && cat $LONG.txt $LONG/$LONG.txt ${LONG:0:60}/${LONG:0:70}/deep.txt && readlink $LONG.link"; }
+sh_phone "mkdir -p $CE/files/long && cd $CE/files/long && mkdir -p $LONG ${LONG:0:60}/${LONG:0:70} && echo one > $LONG.txt && echo two > $LONG/$LONG.txt && echo deep > ${LONG:0:60}/${LONG:0:70}/deep.txt && ln -s ${LONG:0:60} $LONG.link"
+NAMES=$(long_names)
+[ "$(grep -c . <<<"$NAMES")" = 12 ] || fail "could not make files with long names: $NAMES"
 RESTORED="ce de ext obb"
 if [ "$SDK" = 29 ]; then
   RESTORED="ce de ext"
@@ -240,6 +247,8 @@ unset PHONEHOP_PASSWORD
 check_app
 same_owner_and_label "$CE" "$CE/files/ce.txt"
 same_owner_and_label "$DE" "$DE/files/de.txt"
+same_owner_and_label "$CE" "$CE/files/long/$LONG/$LONG.txt"
+[ "$(long_names)" = "$NAMES" ] || fail "files with long names differ. Before: $NAMES. Now: $(long_names)"
 same_owner_and_label "$EXT" "$EXT/files/ext.txt"
 if [ "$SDK" = 29 ]; then
   [ "$(sh_phone "[ -e $OBB/obb.txt ] && echo there || echo missing")" = missing ] ||

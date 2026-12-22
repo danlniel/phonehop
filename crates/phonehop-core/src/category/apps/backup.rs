@@ -36,7 +36,7 @@ pub fn backup(
         .args(["-c", "-f", "-", "-C", dir.as_str()])
         .args(names.iter().cloned());
     let mut stats = ApkStats::default();
-    let (out, _) = phone_tar::copy(dev, &cmd, writer, progress, |entry| {
+    let copied = phone_tar::copy(dev, &cmd, writer, progress, |entry| {
         let name = entry
             .path()?
             .to_string_lossy()
@@ -62,7 +62,8 @@ pub fn backup(
             mode: 0o644,
             kind: EntryKind::File { size },
         }))
-    })?;
+    });
+    let out = copied.end?;
     if out.code != 0 {
         return Err(Error::Command {
             cmd: cmd.render(),

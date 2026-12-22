@@ -50,6 +50,10 @@ wait_for_media() {
   exit 1
 }
 
+# 120 letters: tar puts a name over 100 bytes into a record of its own, or a path into two
+# halves of its header, and Android 9 and 10 do not read such a record safely.
+LONG="$(printf 'n%.0s' $(seq 1 120))"
+
 seed() {
   sh_phone "rm -rf '$R/DCIM/Camera' '$R/Download/ph e2e' '$R/Pictures/.thumbnails'"
   sh_phone "mkdir -p '$R/DCIM/Camera' '$R/Download/ph e2e' '$R/Pictures/.thumbnails'"
@@ -59,10 +63,38 @@ seed() {
   "$ADB" -s "$S" push "$OUT/big.bin" "$R/Download/ph e2e/big file.bin" >/dev/null
   "$ADB" -s "$S" push "$OUT/a.jpg" "$R/Pictures/.thumbnails/t.jpg" >/dev/null
   sh_phone "touch -d 2020-01-02T03:04:05 '$R/DCIM/Camera/e2e photo.jpg' '$R/Download/ph e2e/big file.bin'"
+  sh_phone "cd '$R/Download/ph e2e' && mkdir -p '${LONG:0:60}/${LONG:0:70}' && echo deep > '${LONG:0:60}/${LONG:0:70}/deep.txt' && echo long > '$LONG.txt'"
 }
 
+# Size, date and name of each file, then what is in it.
 listing() {
-  sh_phone "find '$R/DCIM/Camera' '$R/Download/ph e2e' -type f -exec stat -c '%s %Y %n' {} + | sort"
+  local files="'$R/DCIM/Camera' '$R/Download/ph e2e' -type f"
+  sh_phone "find $files -exec stat -c '%s %Y %n' {} + | sort; find $files -exec sha256sum {} + | sort"
+}
+
+# What is really there, when a restore went wrong. A restored file once had the right date and
+# 0 bytes, and nobody could tell whether the file was empty or its listing old. Apps and adb
+# see /storage/emulated/0; the files are stored in /data/media/0.
+show_files() {
+  local seconds look='ls -lR DCIM/Camera "Download/ph e2e"
+    find DCIM/Camera "Download/ph e2e" -type f | while read -r f; do echo "$(cat "$f" | wc -c) bytes in $f"; done'
+  for seconds in 0 5; do
+    sleep "$seconds"
+    echo "--- $R, $seconds s later:"
+    printf 'cd %s\n%s\n' "$R" "$look" | "$ADB" -s "$S" shell sh || true
+    echo "--- /data/media/0:"
+    printf 'cd /data/media/0\n%s\n' "$look" | "$ADB" -s "$S" shell su 0 sh || true
+  done
+}
+
+restore() { # restore BACKUP
+  "$PH" restore -d "$S" --yes "$1" || { echo "FAIL: restore (exit $?)"; show_files; exit 1; }
+}
+
+# The phone must have the files it had before.
+same_files() { # same_files NAME
+  listing > "$OUT/$1.txt"
+  diff "$OUT/before.txt" "$OUT/$1.txt" || { echo "FAIL: the files differ"; show_files; exit 1; }
 }
 
 wipe() {
@@ -73,11 +105,10 @@ wipe() {
 # of its own is kept, also when its name differs from the backup's only in case.
 restore_again() {
   local B="$1" got
-  "$PH" restore -d "$S" --yes "$B"
-  listing > "$OUT/again.txt"
-  diff "$OUT/before.txt" "$OUT/again.txt"
+  restore "$B"
+  same_files again
   sh_phone "rm '$R/Download/ph e2e/big file.bin' && echo mine > '$R/Download/ph e2e/BIG FILE.BIN'"
-  "$PH" restore -d "$S" --yes "$B"
+  restore "$B"
   got="$(sh_phone "cat '$R/Download/ph e2e/BIG FILE.BIN'" | tr -d '\r')"
   if [ "$got" != "mine" ] || sh_phone "ls '$R/Download/ph e2e'" | tr -d '\r' | grep -qx 'big file.bin'; then
     echo "FAIL: restore wrote over the phone's own BIG FILE.BIN"
@@ -96,9 +127,8 @@ round_trip() {
   B="$(ls -d "$OUT/$label"/phonehop_*)"
   "$PH" verify "$B"
   wipe
-  "$PH" restore -d "$S" --yes "$B"
-  listing > "$OUT/after.txt"
-  diff "$OUT/before.txt" "$OUT/after.txt"
+  restore "$B"
+  same_files after
   if sh_phone "ls '$R/Pictures/.thumbnails' 2>/dev/null" | grep -q t.jpg; then
     echo "FAIL: .thumbnails was restored"; exit 1
   fi
@@ -191,12 +221,9 @@ heavy() { # heavy FILE SIZE ARGUMENTS…   (FILE: what to try with plain adb, or
 # every byte is in its place.
 big_file_round_trip() {
   local D="$R/Download/ph e2e" B before after size=2202009604 code=0
-  if [ "$(sh_phone "getprop ro.build.version.sdk" | tr -d '\r')" -lt 30 ]; then
-    echo "big file: not on Android 9 and 10, whose tar cannot unpack files of 2 GiB and more"
-    return 0
-  fi
   sh_phone "rm -rf '$D'; mkdir -p '$D'"
-  sh_phone "cd '$D' && echo start > big && echo '2 GiB' | dd of=big bs=1048576 seek=2048 conv=notrunc 2>/dev/null && echo end | dd of=big bs=1048576 seek=2100 conv=notrunc 2>/dev/null && echo small > small"
+  # Not with dd: the one of Android 9 has no conv=notrunc.
+  sh_phone "cd '$D' && echo start > big && truncate -s 2147483648 big && echo '2 GiB' >> big && truncate -s 2202009600 big && echo end >> big && echo small > small"
   before="$(sh_phone "cd '$D' && stat -c '%s %n' big small && sha256sum big small")"
   grep -q "^$size big" <<<"$before" || { echo "FAIL: could not make the big file: $before"; exit 1; }
   heavy "$D/big" "$size" backup -d "$S" --to "$OUT/big" --only files --no-encrypt || code=$?
