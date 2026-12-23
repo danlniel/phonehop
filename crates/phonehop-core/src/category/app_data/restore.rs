@@ -325,6 +325,8 @@ pub fn restore(
 ) -> Result<DataStats> {
     need_root(dev)?;
     series.verify()?;
+    // Read on the computer only, before anything on the phone.
+    let (needed, locations) = read_entries(pkg, series)?;
     let Some((app_uid, _)) = owner_of(dev, &DataFolder::Ce.folder(pkg, dev.info().sdk))? else {
         return Err(Error::Phone(format!(
             "{pkg} is not installed on this phone, so its data was not restored"
@@ -341,7 +343,6 @@ pub fn restore(
         .pending(&serial)?
         .iter()
         .any(|e| matches!(&e.change, Change::AppDataRestore { package } if package == pkg));
-    let (needed, locations) = read_entries(pkg, series)?;
     if !cut_before {
         check_space(dev, pkg, needed, &locations)?;
     }
