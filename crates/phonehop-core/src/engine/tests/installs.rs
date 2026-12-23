@@ -5,7 +5,7 @@ use crate::fake_phone::{FakeApp, FakeDevice};
 use crate::model::category::CategoryId;
 use crate::model::event::Event;
 use crate::model::report::Outcome;
-use crate::test_support::{job, restore_job};
+use crate::test_support::{CHAT, apps_restore, job, restore_job};
 
 const FDROID: &str = "org.fdroid.fdroid";
 const NOTES: &str = "com.example.notes";
@@ -37,4 +37,19 @@ fn a_store_in_the_backup_is_installed_before_its_apps() {
         target.app(NOTES).unwrap().installer.as_deref(),
         Some(FDROID)
     );
+}
+
+/// adb before 35.0.1 ends with 0 when it loses the phone: an APK cut short is no install.
+/// The phone is back at once, and the install is tried again from the start.
+#[test]
+fn an_apk_that_old_adb_cut_short_is_sent_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = FakeDevice::android(35).with_serial("NEW01");
+    target.lose_next_install_write_after(10);
+    let report = run_restore(apps_restore(tmp.path(), &target), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    let apk = &report.items[0];
+    assert!(matches!(apk.outcome, Outcome::Done { .. }), "{apk:?}");
+    assert_eq!(target.app(CHAT).unwrap().version_code, 7);
+    assert_eq!(target.open_sessions(), 0);
 }

@@ -114,12 +114,15 @@ fn write_and_commit(
                 return Err(Error::UnsafePath(format!("{}: {name}", rec.package)));
             }
             let size = e.size();
+            // The phone confirms the whole APK: adb before 35.0.1 ends with 0 when it loses
+            // the phone, and a cut APK would then be committed.
             let cmd = Cmd::new("pm")
                 .args(["install-write", "-S"])
                 .arg(size.to_string())
                 .arg(session.to_string())
                 .arg(name.as_str())
-                .arg("-");
+                .arg("-")
+                .confirmed();
             let mut sink = dev.write_stream(&cmd)?;
             let copied = std::io::copy(
                 &mut CountingReader {
@@ -140,6 +143,9 @@ fn write_and_commit(
                 ))));
             }
             copied?;
+            if !out.is_confirmed() {
+                return Err(Error::DeviceGone(dev.info().serial.clone()));
+            }
             written += 1;
         }
     }

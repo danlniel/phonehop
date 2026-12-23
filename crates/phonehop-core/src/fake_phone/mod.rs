@@ -227,8 +227,9 @@ impl Device for FakeDevice {
             return Ok(tar::no_sink(self, why));
         }
         let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
-        if let Some(sink) =
-            system::write_stream(self, &a).or_else(|| packages::write_stream(self, &a))
+        let confirmed = cmd.wants_confirmation();
+        if let Some(sink) = system::write_stream(self, &a, confirmed)
+            .or_else(|| packages::write_stream(self, &a, confirmed))
         {
             return Ok(sink);
         }

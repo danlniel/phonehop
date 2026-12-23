@@ -1,13 +1,29 @@
 //! Android's system settings: `settings get`, `put` and `delete`.
 
-use crate::Result;
 use crate::device::Device;
-use crate::device::cmd::Cmd;
+use crate::device::cmd::{CONFIRMATION, Cmd};
+use crate::{Error, Result};
+
+/// Runs a `settings` command that the phone confirms: adb before 35.0.1 ends with 0 when it
+/// loses the phone, and an empty answer would look like an unset setting or a change made.
+fn confirmed(dev: &dyn Device, cmd: Cmd) -> Result<String> {
+    let cmd = cmd.confirmed();
+    let out = dev.run(&cmd)?.check(&cmd)?;
+    if !out.is_confirmed() {
+        return Err(Error::DeviceGone(dev.info().serial.clone()));
+    }
+    let text = out.text();
+    let answer = text
+        .trim_end()
+        .strip_suffix(CONFIRMATION)
+        .unwrap_or_default();
+    Ok(answer.to_string())
+}
 
 /// `settings get`: None when unset (Android prints `null`).
 pub fn get_setting(dev: &dyn Device, namespace: &str, key: &str) -> Result<Option<String>> {
     let cmd = Cmd::new("settings").args(["get", namespace, key]);
-    let v = dev.run(&cmd)?.check(&cmd)?.text().trim().to_string();
+    let v = confirmed(dev, cmd)?.trim().to_string();
     Ok((v != "null" && !v.is_empty()).then_some(v))
 }
 
@@ -22,8 +38,7 @@ pub fn put_setting(
         Some(v) => Cmd::new("settings").args(["put", namespace, key, v]),
         None => Cmd::new("settings").args(["delete", namespace, key]),
     };
-    dev.run(&cmd)?.check(&cmd)?;
-    Ok(())
+    confirmed(dev, cmd).map(|_| ())
 }
 
 #[cfg(test)]
@@ -32,6 +47,30 @@ mod tests {
     use crate::fake_phone::FakeDevice;
 
     const KEY: &str = "verifier_verify_adb_installs";
+
+    /// adb before 35.0.1 ends with 0 when it loses the phone, and the answer is empty: an
+    /// unset setting, or a change that never happened, if nothing confirms it.
+    #[test]
+    fn a_settings_answer_that_old_adb_lost_is_a_lost_phone() {
+        let dev = FakeDevice::android(34);
+        dev.set_setting("global", KEY, "1");
+        for (command, call) in [
+            ("settings get", 0),
+            ("settings put", 1),
+            ("settings delete", 2),
+        ] {
+            dev.cut_next_answer_to(command, 0, 0);
+            let result = match call {
+                0 => get_setting(&dev, "global", KEY).map(|_| ()),
+                1 => put_setting(&dev, "global", KEY, Some("0")),
+                _ => put_setting(&dev, "global", KEY, None),
+            };
+            assert!(
+                matches!(result, Err(crate::Error::DeviceGone(_))),
+                "{command}: {result:?}"
+            );
+        }
+    }
 
     #[test]
     fn settings_helpers() {

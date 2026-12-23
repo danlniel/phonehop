@@ -112,6 +112,12 @@ pub(super) struct Faults {
     pub(super) usb_security_off: bool,
     /// An app the store updates (true) or the user removes (false) at the next `tar -c`.
     pub(super) app_change: Option<(String, bool)>,
+    /// See `FakeDevice::lose_next_install_write_after`.
+    pub(super) install_write_lost_after: Option<usize>,
+    /// See `FakeDevice::lose_next_file_write_after`.
+    pub(super) file_write_lost_after: Option<usize>,
+    /// See `FakeDevice::saves_wifi_after`.
+    pub(super) wifi_saved_after: Option<u32>,
 }
 
 impl FakeDevice {
@@ -463,6 +469,26 @@ impl FakeDevice {
     /// The user removes this app while the next `tar -c` runs.
     pub fn removes_app_at_next_read(&self, package: &str) {
         self.state.lock().unwrap().faults.app_change = Some((package.into(), false));
+    }
+
+    /// The phone is lost after it got `bytes` bytes of the next `pm install-write`, and adb (one
+    /// before 35.0.1) does not say so: it takes everything and exits with 0. The phone is back
+    /// at once; the cut APK never reached its install session.
+    pub fn lose_next_install_write_after(&self, bytes: usize) {
+        self.state.lock().unwrap().faults.install_write_lost_after = Some(bytes);
+    }
+
+    /// The same for the next file that phonehop writes as root (`root_shell::write_file`): the
+    /// file has the first `bytes` bytes.
+    pub fn lose_next_file_write_after(&self, bytes: usize) {
+        self.state.lock().unwrap().faults.file_write_lost_after = Some(bytes);
+    }
+
+    /// Android writes a network it has just added to its Wi-Fi store some seconds later: here
+    /// at the `looks`-th look at the store. `stop` loses what is not written by then (API 37
+    /// emulator, 2026-12-22).
+    pub fn saves_wifi_after(&self, looks: u32) {
+        self.state.lock().unwrap().faults.wifi_saved_after = Some(looks);
     }
 
     /// The next `xml2abx -i` fails (and leaves its file as it was).

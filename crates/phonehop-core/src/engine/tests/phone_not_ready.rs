@@ -473,9 +473,9 @@ fn a_cable_pulled_around_the_installs_is_waited_for() {
     restore_with_a_cable_pulled_at(&[
         "df -k /storage/emulated/0",
         "pm list packages --user 0 --show-versioncode",
-        "settings get global verifier_verify_adb_installs",
-        "settings put global verifier_verify_adb_installs 0",
-        "settings put global verifier_verify_adb_installs 1",
+        "settings get global verifier_verify_adb_installs && echo @ok",
+        "settings put global verifier_verify_adb_installs 0 && echo @ok",
+        "settings put global verifier_verify_adb_installs 1 && echo @ok",
     ]);
 }
 
@@ -577,7 +577,7 @@ fn a_phone_lost_at_the_play_protect_step_stops_the_job() {
     for (value, locked) in [(0, true), (1, true), (0, false), (1, false)] {
         let target = rooted_target();
         target.set_setting("global", "verifier_verify_adb_installs", "1");
-        let put = format!("settings put global verifier_verify_adb_installs {value}");
+        let put = format!("settings put global verifier_verify_adb_installs {value} && echo @ok");
         target.disconnect_on(&put, 1);
         if locked {
             target.come_back_locked();
@@ -656,7 +656,10 @@ fn an_earlier_change_is_undone_when_the_phone_has_started() {
         let journal = j.journal.clone();
         journal.record(&dev.info().serial, change).unwrap();
         if cable_is_pulled {
-            dev.disconnect_on("settings put global verifier_verify_adb_installs 1", 1);
+            dev.disconnect_on(
+                "settings put global verifier_verify_adb_installs 1 && echo @ok",
+                1,
+            );
         }
         let mut said = Said::default();
         let (_, report) = run_backup(j, &mut |e: &Event| said.note(e)).unwrap();
@@ -812,7 +815,10 @@ fn a_job_that_has_stopped_waits_for_nothing_more() {
     let target = rooted_target();
     target.set_setting("global", "verifier_verify_adb_installs", "1");
     target.disconnect_next_stream(1); // the first install
-    target.disconnect_on("settings put global verifier_verify_adb_installs 1", 1);
+    target.disconnect_on(
+        "settings put global verifier_verify_adb_installs 1 && echo @ok",
+        1,
+    );
     target.stay_gone();
     let mut j = confirmed(&target, &backup);
     j.pause_play_protect = true;

@@ -715,7 +715,7 @@ pub(super) fn run(dev: &FakeDevice, _cmd: &Cmd, a: &[&str]) -> Option<CmdOutput>
         ["sh", "-c", script, "sh", pkg, perms @ ..] if *script == GRANT_SCRIPT => {
             grant(dev, pkg, perms)
         }
-        ["am", "force-stop", _] => FakeDevice::out(0, "", ""),
+        ["am", "force-stop", pkg] => force_stop(dev, pkg),
         ["stat", "-c", "%u %g", path] => {
             if !dev.exists(path) {
                 FakeDevice::out(1, "", &format!("stat: '{path}': No such file or directory"))
@@ -776,6 +776,32 @@ pub(super) fn run(dev: &FakeDevice, _cmd: &Cmd, a: &[&str]) -> Option<CmdOutput>
         _ => return None,
     };
     Some(out)
+}
+
+/// The keyboard Android falls back to.
+const SYSTEM_KEYBOARD: &str = "com.android.inputmethod.latin/.LatinIME";
+
+/// Like Android: a stopped app's keyboard is no longer the default one, and its
+/// accessibility services are switched off (InputMethodManagerService and
+/// AccessibilityManagerService react to the stop).
+fn force_stop(dev: &FakeDevice, pkg: &str) -> CmdOutput {
+    let of_app = |component: &str| component.split('/').next() == Some(pkg);
+    if dev
+        .setting("secure", "default_input_method")
+        .is_some_and(|ime| of_app(&ime))
+    {
+        dev.set_setting("secure", "default_input_method", SYSTEM_KEYBOARD);
+    }
+    if let Some(on) = dev.setting("secure", "enabled_accessibility_services") {
+        let left: Vec<&str> = on.split(':').filter(|c| !of_app(c)).collect();
+        if left.len() != on.split(':').count() {
+            dev.set_setting("secure", "enabled_accessibility_services", &left.join(":"));
+            if left.is_empty() {
+                dev.set_setting("secure", "accessibility_enabled", "0");
+            }
+        }
+    }
+    FakeDevice::out(0, "", "")
 }
 
 /// `<uid>:<gid>`, numbers or the names phonehop uses (`system`, `root`).
@@ -881,6 +907,10 @@ struct InstallWrite {
     size: u64,
     buf: Vec<u8>,
     stops: Option<String>,
+    /// See `Cmd::confirmed`.
+    confirmed: bool,
+    /// See `FakeDevice::lose_next_install_write_after`.
+    lost_after: Option<usize>,
 }
 
 impl Write for InstallWrite {
@@ -888,7 +918,10 @@ impl Write for InstallWrite {
         if self.stops.is_some() {
             return Err(std::io::ErrorKind::BrokenPipe.into());
         }
-        self.buf.extend_from_slice(b);
+        let room = self
+            .lost_after
+            .map_or(b.len(), |n| n.saturating_sub(self.buf.len()));
+        self.buf.extend_from_slice(&b[..room.min(b.len())]);
         Ok(b.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -905,9 +938,14 @@ impl SinkStream for InstallWrite {
             size,
             buf,
             stops,
+            confirmed,
+            lost_after,
         } = *self;
         if let Some(answer) = stops {
             return Ok(FakeDevice::out(1, answer, ""));
+        }
+        if lost_after.is_some() {
+            return Ok(FakeDevice::out(0, "", "")); // pm's answer is lost with the phone
         }
         if buf.len() as u64 != size {
             return Ok(FakeDevice::out(
@@ -921,25 +959,39 @@ impl SinkStream for InstallWrite {
             return Ok(fail("INSTALL_FAILED_INVALID_APK", "no such session"));
         };
         s.files.push((name, buf));
+        let ok = if confirmed { "@ok\n" } else { "" };
         Ok(FakeDevice::out(
             0,
-            format!("Success: streamed {size} bytes\n"),
+            format!("Success: streamed {size} bytes\n{ok}"),
             "",
         ))
     }
 }
 
 /// `pm install-write -S <n> <session> <name> -`: the APK arrives on stdin.
-pub(super) fn write_stream(dev: &FakeDevice, a: &[&str]) -> Option<Box<dyn SinkStream>> {
+pub(super) fn write_stream(
+    dev: &FakeDevice,
+    a: &[&str],
+    confirmed: bool,
+) -> Option<Box<dyn SinkStream>> {
     match a {
-        ["pm", "install-write", "-S", size, sid, name, "-"] => Some(Box::new(InstallWrite {
-            dev: dev.clone(),
-            session: sid.parse().ok()?,
-            name: name.to_string(),
-            size: size.parse().ok()?,
-            buf: Vec::new(),
-            stops: dev.state.lock().unwrap().faults.write_stops.take(),
-        })),
+        ["pm", "install-write", "-S", size, sid, name, "-"] => {
+            let faults = &mut dev.state.lock().unwrap().faults;
+            let (stops, lost_after) = (
+                faults.write_stops.take(),
+                faults.install_write_lost_after.take(),
+            );
+            Some(Box::new(InstallWrite {
+                dev: dev.clone(),
+                session: sid.parse().ok()?,
+                name: name.to_string(),
+                size: size.parse().ok()?,
+                buf: Vec::new(),
+                stops,
+                confirmed,
+                lost_after,
+            }))
+        }
         _ => None,
     }
 }

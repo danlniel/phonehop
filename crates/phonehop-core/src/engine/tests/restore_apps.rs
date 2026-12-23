@@ -319,7 +319,7 @@ fn play_protect_is_paused_only_when_asked_and_always_put_back() {
         asked
             .log()
             .iter()
-            .any(|c| c == &format!("settings put global {PLAY_PROTECT_KEY} 0"))
+            .any(|c| c == &format!("settings put global {PLAY_PROTECT_KEY} 0 && echo @ok"))
     );
     assert_eq!(
         asked.setting("global", PLAY_PROTECT_KEY).as_deref(),
