@@ -104,12 +104,11 @@ The notes hold serial numbers of phones, names of files and apps, and the settin
 
 In these cases a restore can replace a file that it should keep. All of them are rare.
 
-- **An app saves a file while its folder is being sent.** From phonehop's look at a folder until all of it is sent, which can take minutes, an app can save a file under a name that is also in the backup. phonehop does not see it, and the backup's file replaces it.
-- **An app writes the cut-short file anew.** A restore stopped in the middle of a file. The next restore is interrupted, too, and while phonehop waits, an app saves its own file under that name. The backup's file replaces it.
+- **An app saves a file while its folder is being sent.** phonehop looks at a folder, then sends it, which can take minutes. If an app saves a file there in that time, under a name that is also in the backup, the backup's file can replace it. After an interruption phonehop looks again.
 - **One name, written in two ways.** An accented letter such as `é` can be stored as one character or as `e` and an accent. From Android 11 on, both can be the same file for the phone, but not for phonehop. If the backup has one and the phone the other, the backup's file replaces the phone's.
 - **You change the cut-short file at once.** If you change exactly that file within 30 seconds of the interruption, and it does not get larger than the backup's, phonehop can take it for its own and finish it.
 
-**To avoid the first two, leave the phone alone while a restore runs,** and do not open the apps whose files are being restored.
+**To avoid the first one, leave the phone alone while a restore runs,** and do not open the apps whose files are being restored.
 
 phonehop is in pre-release. What has been tested on real phones, and what has not, is in the [README](../README.md).
 
