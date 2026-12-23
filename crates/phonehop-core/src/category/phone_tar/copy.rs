@@ -47,6 +47,8 @@ pub struct Copied {
     /// Files, as tar names them, that must be left out for an archive that can be read: see
     /// `sends_a_header_first`.
     pub unopened: Vec<String>,
+    /// It ended at a link to a long name: only on Android 9 and 10.
+    pub stopped_at_link: bool,
     /// How the command ended. Ok also when tar could not read some files, and names them.
     pub end: Result<CmdOutput>,
 }
@@ -59,7 +61,7 @@ fn sends_a_header_first(dev: &dyn Device) -> bool {
 
 /// The files that tar says it could not open. None when it names one that cannot be told from
 /// the rest of the message, like a name with a line break.
-pub fn unopened(stderr: &str) -> Option<Vec<String>> {
+fn unopened(stderr: &str) -> Option<Vec<String>> {
     const SAYS: &str = "can't open '";
     let names = stderr.lines().filter_map(|line| {
         let (_, rest) = line.split_once(SAYS)?;
@@ -67,6 +69,19 @@ pub fn unopened(stderr: &str) -> Option<Vec<String>> {
     });
     let names: Vec<String> = names.collect();
     (names.len() == stderr.matches(SAYS).count()).then_some(names)
+}
+
+/// The files and folders below `./` that tar says it could not read. None like `unopened`.
+pub fn unread(stderr: &str) -> Option<Vec<String>> {
+    let not_entered = stderr.lines().filter_map(|line| {
+        let said = line.strip_prefix("tar: ")?;
+        let said = said.strip_prefix("No ").unwrap_or(said); // Android 9
+        said.starts_with("./")
+            .then(|| Some(said.rsplit_once(": ")?.0.to_string()))
+    });
+    let mut names = unopened(stderr)?;
+    names.extend(not_entered.collect::<Option<Vec<_>>>()?);
+    Some(names)
 }
 
 /// What the shared storage says while it stops, from Android 11 on.
@@ -106,6 +121,7 @@ pub fn copy(
             return Copied {
                 received: 0,
                 unopened: Vec::new(),
+                stopped_at_link: false,
                 end: Err(e),
             };
         }
@@ -152,6 +168,7 @@ pub fn copy(
         Ok(out) if out.code != 0 && sends_a_header_first(dev) => unopened(&out.stderr),
         _ => Some(Vec::new()),
     };
+    let mut stopped_at_link = false;
     let garbled = |files: &str| {
         Error::Phone(format!(
             "tar on Android 9 and 10 sends a broken archive when it cannot open a file, and it could not open {files}"
@@ -178,6 +195,7 @@ pub fn copy(
         (Ok(true), Ok(out)) => judge(cmd, out, entries),
         (_, Ok(out)) if out.code == 0 => Err(Error::DeviceGone(dev.info().serial.clone())),
         (_, Ok(out)) if sends_a_header_first(dev) && out.stderr.contains("' > 100 bytes") => {
+            stopped_at_link = true;
             Err(Error::Phone(format!(
                 "tar on Android 9 and 10 cannot store a link to a name of 100 bytes or more, and stops there: {}",
                 out.stderr.trim()
@@ -188,6 +206,7 @@ pub fn copy(
     Copied {
         received,
         unopened: unopened.unwrap_or_default(),
+        stopped_at_link,
         end,
     }
 }

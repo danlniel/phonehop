@@ -8,38 +8,45 @@ use crate::Result;
 use crate::format::safe_path::check_link_target;
 use crate::format::tar_entry::EntryKind;
 
+use names::escaped;
+
 mod check;
 mod copy;
+mod names;
+mod pattern;
 mod send;
 
-pub use check::{BrokenFile, READ_SIZES_SCRIPT, SizeCheck, check_sizes, name_broken};
-pub use copy::{Copied, copy, unopened};
-pub use send::{MAKE_FOLDER_SCRIPT, MAKE_LINK_SCRIPT, Sender, Target, WRITE_ONE_SCRIPT};
+#[cfg(any(test, feature = "fake"))]
+pub use check::READ_SIZES_SCRIPT;
+pub use check::{BrokenFile, SizeCheck, check_sizes, name_broken};
+pub use copy::{Copied, copy, unread};
+pub use names::{StoredNames, name_some};
+pub use pattern::{MAX_PATTERN_BYTES, pattern_bytes, tar_pattern};
+#[cfg(any(test, feature = "fake"))]
+pub use send::{MAKE_FOLDER_SCRIPT, MAKE_LINK_SCRIPT, WRITE_ONE_SCRIPT};
+pub use send::{Sender, Target};
 
-/// Bytes that are no text are shown as `\xe4`.
-fn escaped(name: &[u8]) -> String {
-    let mut shown = String::new();
-    for chunk in name.utf8_chunks() {
-        shown.push_str(chunk.valid());
-        for byte in chunk.invalid() {
-            shown.push_str(&format!("\\x{byte:02x}"));
-        }
+/// The same as `entry_kind` for a link to `target`.
+pub fn link_kind(
+    rel: &str,
+    target: &[u8],
+    own_folders: &[String],
+    warnings: &mut Vec<String>,
+) -> Option<EntryKind> {
+    let shown = String::from_utf8_lossy(target).to_string();
+    if check_link_target(rel, &shown, own_folders).is_err() {
+        warnings.push(format!(
+            "skipped link that may point outside its folder: {rel} -> {shown}"
+        ));
+        return None;
     }
-    shown
-}
-
-/// A backup holds only names that are valid text. What to tell the user when the last name of
-/// this path from the phone is none, and is stored in `folder` as `rel`. The names above it
-/// have entries of their own.
-pub fn changed_name(path: &[u8], folder: &str, rel: &str) -> Option<String> {
-    let path = path.strip_prefix(b"./").unwrap_or(path);
-    let path = path.strip_suffix(b"/").unwrap_or(path);
-    let name = path.rsplit(|b| *b == b'/').next()?;
-    std::str::from_utf8(name).err()?;
-    Some(format!(
-        "{folder}{}: its name is not valid text, so a restore will write it as {folder}{rel}",
-        escaped(path)
-    ))
+    if std::str::from_utf8(target).is_err() {
+        warnings.push(format!(
+            "{rel} points to {}, which is not valid text, so a restore will let it point to {shown}",
+            escaped(target)
+        ));
+    }
+    Some(EntryKind::Symlink { target: shown })
 }
 
 /// What an entry from the phone is stored as. None, with a warning, for what no backup holds:
@@ -56,22 +63,8 @@ pub fn entry_kind<R: Read>(
             Some(EntryKind::File { size: e.size() })
         }
         tar::EntryType::Symlink => {
-            let bytes = e.link_name_bytes().unwrap_or_default();
-            let target = String::from_utf8_lossy(&bytes).to_string();
-            if check_link_target(rel, &target, own_folders).is_err() {
-                warnings.push(format!(
-                    "skipped link that may point outside its folder: {rel} -> {target}"
-                ));
-                None
-            } else {
-                if std::str::from_utf8(&bytes).is_err() {
-                    warnings.push(format!(
-                        "{rel} points to {}, which is not valid text, so a restore will let it point to {target}",
-                        escaped(&bytes)
-                    ));
-                }
-                Some(EntryKind::Symlink { target })
-            }
+            let target = e.link_name_bytes().unwrap_or_default();
+            link_kind(rel, &target, own_folders, warnings)
         }
         other => {
             warnings.push(format!("skipped special file {rel} ({other:?})"));
