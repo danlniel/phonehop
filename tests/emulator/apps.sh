@@ -153,30 +153,57 @@ forget_wifi() {
   [ -z "$id" ] || sh_phone "cmd wifi forget-network $id" >/dev/null
 }
 
-# Non-root: APKs with their installer, and permissions.
+# Non-root: APKs with their installer, permissions, and app media.
 "$ADB" -s "$S" unroot >/dev/null 2>&1 || true
 "$ADB" -s "$S" wait-for-device
 sh_phone "pm uninstall $PKG" >/dev/null || true
 install_test_app
 sh_phone "pm grant $PKG android.permission.CAMERA"
+check_places "$(probe write)" media photo
 # phonehop can also work when Android does not say whether it is unlocked, but only after a long
 # wait. So a new Android that says it in other words must not go unnoticed.
-"$PH" check -d "$S" > "$OUT/check.txt" 2>&1 || { cat "$OUT/check.txt"; fail "phonehop check"; }
+"$PH" check -d "$S" --apps > "$OUT/check.txt" 2>&1 || { cat "$OUT/check.txt"; fail "phonehop check"; }
 ! grep -q "lock state" "$OUT/check.txt" || { cat "$OUT/check.txt"; fail "phonehop cannot read the lock state of this Android"; }
+grep -q "^  App media .* ready " "$OUT/check.txt" || { cat "$OUT/check.txt"; fail "phonehop check does not offer app media"; }
 
-"$PH" backup -d "$S" --only apps,permissions --apps "$PKG" --no-encrypt --to "$OUT/plain"
+"$PH" backup -d "$S" --only apps,permissions,appmedia --apps "$PKG" --no-encrypt --to "$OUT/plain"
 B="$(latest "$OUT/plain")"
 "$PH" verify "$B"
 "$PH" inspect "$B" > "$OUT/inspect.txt"
 grep -q "$PKG" "$OUT/inspect.txt" || { cat "$OUT/inspect.txt"; fail "inspect does not list the app"; }
-sh_phone "pm uninstall $PKG" >/dev/null
+grep -q "appmedia  *$PKG" "$OUT/inspect.txt" || { cat "$OUT/inspect.txt"; fail "inspect does not list the app's media"; }
+MEDIA=/storage/emulated/0/Android/media/$PKG
+media_files() { sh_phone "cd $MEDIA && find . -type f -exec stat -c '%s %Y %n' {} + | sort; cat media.txt photo.jpg"; }
+MEDIA_BEFORE=$(media_files)
+grep -q photo.jpg <<<"$MEDIA_BEFORE" || fail "the app's media is not in $MEDIA: $MEDIA_BEFORE"
+# As on a new phone: no app, and no folder of it (uninstalling removes it; make sure).
+no_app() {
+  sh_phone "pm uninstall $PKG" >/dev/null
+  sh_phone "rm -rf $MEDIA"
+}
+# The shell wrote these files, and the app must be able to use them as its own.
+media_is_back() { # media_is_back WHEN
+  [ "$(media_files)" = "$MEDIA_BEFORE" ] || fail "$1: app media differs. Before: $MEDIA_BEFORE. Now: $(media_files)"
+  check_places "$(probe)" media photo
+  echo "  $1: the app reads its restored media and can add to it"
+}
+no_app
 "$PH" restore -d "$S" --yes "$B"
 check_app
+media_is_back "app and media in one restore"
+# The other way round: the media waits for its app.
+no_app
+"$PH" restore -d "$S" --yes --only appmedia "$B" > "$OUT/media.txt" 2>&1 || { cat "$OUT/media.txt"; fail "restoring app media alone"; }
+grep -q "the app is not on this phone" "$OUT/media.txt" || { cat "$OUT/media.txt"; fail "nothing says that the app is missing"; }
+"$PH" restore -d "$S" --yes --only apps,permissions "$B"
+check_app
+media_is_back "media first, then the app"
 "$PH" restore -d "$S" --yes "$B" > "$OUT/again.txt" 2>&1
 grep -q "already has version" "$OUT/again.txt" || { cat "$OUT/again.txt"; fail "a second restore did not skip the installed app"; }
 echo "apps non-root OK"
 
-# Root: app data in all four places, device ID, Wi-Fi (Android 11+). Secrets need a password.
+# Root: app data in all four places, app media, device ID, Wi-Fi (Android 11+). Secrets need a
+# password.
 echo "root round trip: restarting adbd as root"
 "$ADB" -s "$S" root >/dev/null
 for i in $(seq 0 60); do   # not wait-for-device: it has no time limit
@@ -190,7 +217,7 @@ DE=/data/user_de/0/$PKG
 EXT=/data/media/0/Android/data/$PKG
 if [ "$SDK" -le 28 ]; then OBB=/data/media/obb/$PKG; else OBB=/data/media/0/Android/obb/$PKG; fi
 BEFORE=$(probe write)
-check_places "$BEFORE" ce de ext obb
+check_places "$BEFORE" ce de ext obb media photo
 sh_phone "ls $OBB/obb.txt" | grep -q "^$OBB/obb.txt$" || fail "obb files are not in $OBB on this Android"
 # Long names: tar on Android 9 and 10 does not take them all, so phonehop writes some itself.
 # There tar also stops at a link to a name of 100 bytes or more, so phonehop reads those itself.
@@ -214,7 +241,7 @@ echo "root round trip: giving the app a device ID of its own"
 set_device_id "$OLD_ID"
 still_granted "restarting the framework"
 [ "$(field android_id "$(probe)")" = "$OLD_ID" ] || fail "the test app does not see the device ID written into $SSAID_FILE"
-ONLY=apps,permissions,appdata,deviceid
+ONLY=apps,permissions,appdata,deviceid,appmedia
 if [ "$SDK" -ge 30 ]; then
   sh_phone "cmd wifi add-network phonehop-e2e wpa2 e2epass123" >/dev/null
   # The fake phone answers with the same words (fake_phone/system.rs).
@@ -237,7 +264,7 @@ B="$(latest "$OUT/root")"
 "$PH" verify "$B"
 sh_phone "pm uninstall $PKG" >/dev/null
 # A new phone has none of the app's folders (uninstall removes them; make sure).
-sh_phone "rm -rf $CE $DE $EXT $OBB"
+sh_phone "rm -rf $CE $DE $EXT $OBB $MEDIA"
 if [ "$SDK" -ge 30 ]; then forget_wifi; fi
 # Device IDs only when asked for. The output is kept: a Wi-Fi network that phonehop waited for
 # in vain is named there.
@@ -258,7 +285,7 @@ same_owner_and_label "$CE" "$CE/files/long/$LONG/$LONG.txt"
 same_owner_and_label "$EXT" "$EXT/files/ext.txt"
 same_owner_and_label "$OBB" "$OBB/obb.txt"
 AFTER=$(probe)
-check_places "$AFTER" ce de ext obb
+check_places "$AFTER" ce de ext obb media photo
 [ "$(field android_id "$AFTER")" = "$OLD_ID" ] || fail "the app sees device ID $(field android_id "$AFTER") after the restore, not the backup's"
 echo "  the app reads its restored files and sees its old device ID"
 if [ "$SDK" -ge 30 ]; then
