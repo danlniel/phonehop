@@ -107,13 +107,13 @@ impl Folders {
         self.items.iter().map(|(_, parts)| size_of(parts)).sum()
     }
 
-    /// `after_installs`: apps were installed since `check` looked at the free space.
+    /// `after_apps`: apps or their data took room since `check` looked at the free space.
     pub fn restore(
         &self,
         run: &mut JobRun,
         dir: &BackupDir,
         job: &RestoreJob<'_>,
-        after_installs: bool,
+        after_apps: bool,
         backup_id: String,
     ) {
         let dev = run.dev;
@@ -130,7 +130,7 @@ impl Folders {
             log: None,
             stream: None,
         };
-        let free = if after_installs {
+        let free = if after_apps {
             free_space_if_told(dev)
                 .ok()
                 .flatten()
@@ -238,6 +238,9 @@ impl Folders {
                     }
                 }
                 Err(e) => {
+                    // What tar wrote before it failed is on the phone, and the gallery should
+                    // know.
+                    restored.extend(stats.restored);
                     phone_gone |= matches!(e, Error::DeviceGone(_) | Error::PhoneNotReady(_));
                     let cut_short = cut_short_warnings(sent.cut_short()).collect();
                     run.fail_with(item, category, &e, cut_short);

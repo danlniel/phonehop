@@ -295,3 +295,21 @@ fn nothing_to_restore_from_an_incomplete_backup_says_why() {
         "{err}"
     );
 }
+
+/// tar on the phone gave up on one file: the photos it wrote are there, and the gallery is
+/// told about them.
+#[test]
+fn photos_of_a_folder_that_failed_still_reach_the_gallery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&camera_phone(&[("a.jpg", 3_000)]), tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.fail_next_restore_exit(1);
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 2, "{report:?}");
+    assert!(target.exists(&format!("{R}/DCIM/Camera/a.jpg")));
+    assert!(
+        target.log().iter().any(|c| c.starts_with("content call")),
+        "{:?}",
+        target.log()
+    );
+}
