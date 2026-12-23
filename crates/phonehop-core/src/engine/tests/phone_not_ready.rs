@@ -276,7 +276,7 @@ fn a_restore_without_root_says_so_and_leaves_app_data_alone() {
     let target = rooted_target();
     target.install_app(FakeApp::new(CHAT, 7));
     target.put_file(&format!("/data/data/{CHAT}/files/mine.txt"), b"mine", 1);
-    target.disconnect_on("pm list packages --show-versioncode", 1);
+    target.disconnect_on("pm list packages --user 0 --show-versioncode", 1);
     target.come_back_locked();
     let mut j = confirmed(&target, &backup);
     j.reconnect_timeout = Duration::from_secs(1);
@@ -470,11 +470,11 @@ fn a_file_that_cannot_be_read_is_no_lost_phone() {
 /// Between two streams phonehop sends short commands. The cable does not care.
 #[test]
 fn a_cable_pulled_between_two_streams_of_a_backup_is_waited_for() {
-    let dump = format!("dumpsys package {CHAT}");
+    let dump = format!("dumpsys package {CHAT} && echo @ok");
     for command in [
         "ls -1a /storage/emulated/0",
         "du -s -k /storage/emulated/0/DCIM /storage/emulated/0/Download",
-        "pm list packages -3 -i -U --show-versioncode",
+        "pm list packages --user 0 -3 -i -U --show-versioncode",
         dump.as_str(),
     ] {
         let tmp = tempfile::tempdir().unwrap();
@@ -530,10 +530,10 @@ fn restore_with_a_cable_pulled_at(commands: &[&str]) {
 fn a_cable_pulled_around_the_installs_is_waited_for() {
     restore_with_a_cable_pulled_at(&[
         "df -k /storage/emulated/0",
-        "pm list packages --show-versioncode",
-        "settings get global verifier_verify_adb_installs",
-        "settings put global verifier_verify_adb_installs 0",
-        "settings put global verifier_verify_adb_installs 1",
+        "pm list packages --user 0 --show-versioncode",
+        "settings get global verifier_verify_adb_installs && echo @ok",
+        "settings put global verifier_verify_adb_installs 0 && echo @ok",
+        "settings put global verifier_verify_adb_installs 1 && echo @ok",
     ]);
 }
 
@@ -543,11 +543,11 @@ fn a_cable_pulled_between_the_other_steps_of_a_restore_is_waited_for() {
         .args(["-c", GRANT_SCRIPT, "sh", CHAT, CAMERA])
         .render();
     restore_with_a_cable_pulled_at(&[
-        &format!("dumpsys package {CHAT}"),
+        &format!("dumpsys package {CHAT} && echo @ok"),
         &grant,
         "content call --uri content://media --method scan_volume --arg external_primary",
         "sh", // it reads the Wi-Fi networks from its input
-        "pm list packages -U",
+        "pm list packages --user 0 -U",
         &format!("restorecon {SSAID_NEW}"),
     ]);
 }
@@ -635,7 +635,7 @@ fn a_phone_lost_at_the_play_protect_step_stops_the_job() {
     for (value, locked) in [(0, true), (1, true), (0, false), (1, false)] {
         let target = rooted_target();
         target.set_setting("global", "verifier_verify_adb_installs", "1");
-        let put = format!("settings put global verifier_verify_adb_installs {value}");
+        let put = format!("settings put global verifier_verify_adb_installs {value} && echo @ok");
         target.disconnect_on(&put, 1);
         if locked {
             target.come_back_locked();
@@ -739,7 +739,10 @@ fn an_earlier_change_is_undone_when_the_phone_has_started() {
         let journal = j.journal.clone();
         journal.record(&dev.info().serial, change).unwrap();
         if cable_is_pulled {
-            dev.disconnect_on("settings put global verifier_verify_adb_installs 1", 1);
+            dev.disconnect_on(
+                "settings put global verifier_verify_adb_installs 1 && echo @ok",
+                1,
+            );
         }
         let mut said = Said::default();
         let (_, report) = run_backup(j, &mut |e: &Event| said.note(e)).unwrap();
@@ -895,7 +898,10 @@ fn a_job_that_has_stopped_waits_for_nothing_more() {
     let target = rooted_target();
     target.set_setting("global", "verifier_verify_adb_installs", "1");
     target.disconnect_next_stream(1); // the first install
-    target.disconnect_on("settings put global verifier_verify_adb_installs 1", 1);
+    target.disconnect_on(
+        "settings put global verifier_verify_adb_installs 1 && echo @ok",
+        1,
+    );
     target.stay_gone();
     let mut j = confirmed(&target, &backup);
     j.pause_play_protect = true;

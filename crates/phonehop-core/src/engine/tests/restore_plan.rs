@@ -170,30 +170,32 @@ fn an_invalid_package_name_in_a_backup_fails_its_items_and_reaches_no_command() 
     );
 }
 
+/// The installer is only a link to a store: a name that is no app is left out, and never
+/// reaches a phone command.
 #[test]
-fn an_invalid_installer_in_a_backup_fails_the_app_and_reaches_no_command() {
+fn an_invalid_installer_in_a_backup_is_left_out_with_a_warning() {
     let tmp = tempfile::tempdir().unwrap();
     let backup = edited_backup(tmp.path(), |a| {
         a.installer = Some("com.android.vending --user 10".into())
     });
     let target = plain_target();
     let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
-    assert_eq!(report.exit_code(), 2, "{report:?}");
+    assert_eq!(report.exit_code(), 0, "{report:?}");
     let i = report
         .items
         .iter()
         .find(|i| i.item == "apps:com.example.chat")
         .unwrap();
-    assert!(
-        matches!(&i.outcome, Outcome::Failed { error } if error.contains("installer") && error.contains("not a valid Android package name")),
-        "{i:?}"
+    assert!(matches!(i.outcome, Outcome::Done { .. }), "{i:?}");
+    assert_eq!(
+        i.warnings,
+        [
+            "installed without a store: the backup names \"com.android.vending --user 10\" as its store, which is no app"
+        ]
     );
-    assert!(target.app(CHAT).is_none());
+    assert_eq!(target.app(CHAT).unwrap().installer, None);
     assert!(
-        target
-            .log()
-            .iter()
-            .all(|c| !c.contains("--user") && !c.contains(CHAT)),
+        target.log().iter().all(|c| !c.contains("--user 10")),
         "{:?}",
         target.log()
     );

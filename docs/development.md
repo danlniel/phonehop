@@ -83,6 +83,7 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 - Shared storage has one file per name, whatever its case.
 - `find -size` on Android 9 takes no unit after the number.
 - `cmd wifi` answers in other words on Android 11.
+- `am force-stop` switches off the app's keyboard and accessibility services, as Android does.
 - From Android 13 on, `pm list packages` without `--user` is for every user.
 - A folder below `/data` answers only to root. On a phone rooted with `su`, that is a command built with `.root()`.
 - A locked phone shows an empty storage, and `ls` ends with 0.
@@ -119,6 +120,11 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 | `cut_next_answer_to("pm list", 100, 0)` | Only 100 bytes of the answer to this command arrive |
 | `fail_next("du ", 1, "…")` | The next command that starts like this fails |
 | `lose_next_install_commit()` | The cable is out while an app installs |
+| `lose_next_install_write_after(10)` | Only 10 bytes of the next APK arrive, and adb says that all is well |
+| `lose_next_file_write_after(10)` | The same for the next file written as root |
+| `refuses_usb_security_settings()` | Like a Xiaomi phone with "USB debugging (Security settings)" off: no permission can be granted and no setting changed |
+| `saves_wifi_after(3)` | Android writes a new Wi-Fi network to its store at the third look, and loses it if it is stopped before |
+| `updates_app_at_next_read("com.a.b")` | The store updates this app during the next `tar -c`: new version, new folder. `removes_app_at_next_read`: the user removes it |
 | `tar_cannot_open("/storage/…/a.jpg")` | `tar -c` may not read this file or folder, and answers as its Android version does |
 | `link_vanishes_while_read("/data/…/link")` | On Android 9 and 10, a link to a long name is deleted between two commands that read it |
 | `long_names_arrive_in_pieces()` | From now on `tar -x` on Android 9 and 10 gets a name of more than 100 bytes without its last byte at first, and does not wait for the rest |
@@ -183,7 +189,7 @@ tests/emulator/run.sh emulator-5554 ./target/release/phonehop    # files
 tests/emulator/apps.sh emulator-5554 ./target/release/phonehop   # apps; set ANDROID_HOME first
 ```
 
-Where phonehop has a known bug, `apps.sh` leaves that part out and prints `KNOWN BUG, NOT CHECKED`. On GitHub the run shows it as a warning. Remove the skip together with the bug. There is one now: on Android 11, Wi-Fi networks are not restored.
+Where phonehop has a known bug, `apps.sh` leaves that part out and prints `KNOWN BUG, NOT CHECKED`. On GitHub the run shows it as a warning. Remove the skip together with the bug. There is none now.
 
 `run.sh` compares size, date and SHA-256 of each file before the backup and after the restore. If they differ, or the restore fails, it prints what `ls` says and how many bytes can be read, in the shared storage and in `/data/media/0` below it, twice with 5 seconds between.
 

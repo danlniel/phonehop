@@ -3,12 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::category::apps::{self, InstallDecision};
+use crate::category::permissions;
 use crate::device::packages;
 use crate::engine::job_run::JobRun;
 use crate::engine::{RestoreJob, RestorePlan};
 use crate::format::{AppRecord, BackupDir};
 use crate::model::capability::{Reason, app_restore_state};
 use crate::model::category::CategoryId;
+use crate::model::package_name::valid_package;
 
 /// The apps on the phone, by version code. None when no app, permission or app data is to be
 /// restored, or when the phone does not say: then each of those items has failed.
@@ -33,6 +35,32 @@ pub(crate) fn installed_apps(
     }
 }
 
+/// A store in the backup goes before the apps it installed, so that they are linked to it;
+/// also a store that came from another store. Otherwise the order stays.
+fn stores_first(apps: Vec<&AppRecord>) -> Vec<&AppRecord> {
+    let by_name: BTreeMap<&str, &AppRecord> =
+        apps.iter().map(|a| (a.package.as_str(), *a)).collect();
+    let mut placed = BTreeSet::new();
+    let mut order = Vec::with_capacity(apps.len());
+    // Each app is placed once, so a ring of stores ends too.
+    let mut stack: Vec<(&AppRecord, bool)> = apps.iter().rev().map(|a| (*a, false)).collect();
+    while let Some((app, store_done)) = stack.pop() {
+        if store_done {
+            order.push(app);
+            continue;
+        }
+        if !placed.insert(app.package.as_str()) {
+            continue;
+        }
+        stack.push((app, true));
+        let store = app.installer.as_deref().and_then(|i| by_name.get(i));
+        if let Some(store) = store.filter(|s| !placed.contains(s.package.as_str())) {
+            stack.push((store, false));
+        }
+    }
+    order
+}
+
 /// Installs the apps, with Play Protect paused around them when asked, and adds them to
 /// `installed`. Returns the packages whose install failed.
 pub(crate) fn restore_apps(
@@ -41,6 +69,7 @@ pub(crate) fn restore_apps(
     job: &RestoreJob<'_>,
     plan: &RestorePlan,
     installed: &mut BTreeMap<String, u64>,
+    usb_hint: &mut bool,
 ) -> BTreeSet<String> {
     let mut failed_installs: BTreeSet<String> = BTreeSet::new();
     if !plan.wants(CategoryId::Apps) {
@@ -48,11 +77,12 @@ pub(crate) fn restore_apps(
     }
     let dev = run.dev;
     let sdk = dev.info().sdk;
-    let todo: Vec<&AppRecord> = plan
-        .apps
-        .iter()
-        .filter(|a| plan.app_parts.contains_key(&a.apk_series()))
-        .collect();
+    let todo = stores_first(
+        plan.apps
+            .iter()
+            .filter(|a| plan.app_parts.contains_key(&a.apk_series()))
+            .collect(),
+    );
     let installs = todo
         .iter()
         .filter(|a| {
@@ -65,7 +95,12 @@ pub(crate) fn restore_apps(
             apps::pause_play_protect(dev, &job.journal, &mut paused)
         });
         if let Err(e) = result {
-            run.notice(format!("Play Protect could not be paused: {e}"));
+            let mut notice = format!("Play Protect could not be paused: {e}");
+            if !*usb_hint && permissions::refused_over_usb(&e.to_string()) {
+                *usb_hint = true;
+                notice = format!("{notice}. {}", permissions::USB_SECURITY_HINT);
+            }
+            run.notice(notice);
         }
     }
     for rec in todo {
@@ -95,10 +130,10 @@ pub(crate) fn restore_apps(
                 format!("the phone has a newer version (version code {v})"),
             ),
             InstallDecision::Install => {
-                let with_installer = rec
-                    .installer
-                    .as_ref()
-                    .is_some_and(|i| installed.contains_key(i));
+                // A backup is untrusted: only a valid name of an installed app is sent.
+                let store = rec.installer.as_deref();
+                let usable = store.filter(|i| valid_package(i));
+                let with_installer = usable.is_some_and(|i| installed.contains_key(i));
                 run.started(&item, rec.apk_bytes);
                 let result = run.with_retry_steps(&item, rec.apk_bytes, |step| {
                     apps::install(
@@ -115,10 +150,15 @@ pub(crate) fn restore_apps(
                     Ok(()) => {
                         installed.insert(rec.package.clone(), rec.version_code);
                         let mut warnings = Vec::new();
-                        if let (Some(i), false) = (&rec.installer, with_installer) {
-                            warnings.push(format!(
+                        match (store, usable) {
+                            (Some(i), None) => warnings.push(format!(
+                                "installed without a store: the backup names \"{}\" as its store, which is no app",
+                                i.escape_debug()
+                            )),
+                            (_, Some(i)) if !with_installer => warnings.push(format!(
                                 "installed without its store: {i} is not on this phone"
-                            ));
+                            )),
+                            _ => {}
                         }
                         let detail = format!("{} installed", rec.version_name);
                         run.done(&item, CategoryId::Apps, detail, warnings);

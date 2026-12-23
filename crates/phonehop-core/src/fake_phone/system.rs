@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use super::{FakeDevice, LostSwap};
+use crate::category::wifi::store_path;
 use crate::device::cmd::Cmd;
 use crate::device::framework::SWAP_SCRIPT;
 use crate::device::root_shell::WRITE_FILE_SCRIPT;
@@ -25,6 +26,10 @@ pub(super) struct SysState {
     /// A swap that goes on without adb: from, to, looks until it is done.
     late_swap: Option<(String, String, u32)>,
     wifi: Vec<FakeWifi>,
+    /// Networks added, but not in the store yet: `stop` loses them.
+    wifi_unsaved: Vec<String>,
+    /// Looks at the store until Android writes it.
+    wifi_save_in: Option<u32>,
 }
 
 impl Default for SysState {
@@ -40,6 +45,8 @@ impl Default for SysState {
             unclear: Default::default(),
             late_swap: None,
             wifi: Vec::new(),
+            wifi_unsaved: Vec::new(),
+            wifi_save_in: None,
         }
     }
 }
@@ -78,6 +85,67 @@ impl FakeDevice {
         self.state.lock().unwrap().sys.framework_stops
     }
 
+    /// Counts a look at Android's Wi-Fi store, which may be when Android writes it.
+    fn look_at_wifi_store(&self, path: &str) -> &Self {
+        if path != store_path(self.info.sdk) {
+            return self;
+        }
+        if !self.exists(path) {
+            self.write_wifi_store(); // a phone has one from its first start
+        }
+        let mut st = self.state.lock().unwrap();
+        if let Some(n) = st.sys.wifi_save_in.as_mut() {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                st.sys.wifi_save_in = None;
+                st.sys.wifi_unsaved.clear();
+                drop(st);
+                self.write_wifi_store();
+            }
+        }
+        self
+    }
+
+    /// Writes the saved networks to Android's Wi-Fi store, as Android does.
+    fn write_wifi_store(&self) {
+        let st = self.state.lock().unwrap();
+        let saved = st
+            .sys
+            .wifi
+            .iter()
+            .filter(|n| !st.sys.wifi_unsaved.contains(&n.0));
+        let quoted = |t: &str| {
+            let t = t
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            format!("&quot;{}&quot;", t.replace('"', "&quot;"))
+        };
+        let mut x = String::from("<WifiConfigStoreData><NetworkList>");
+        for (ssid, kind, pass, hidden) in saved {
+            let key = match kind.as_str() {
+                "open" => "NONE",
+                "owe" => "OWE",
+                "wpa2" => "WPA_PSK",
+                _ => "SAE",
+            };
+            let ssid = quoted(ssid);
+            x.push_str(&format!("<Network><WifiConfiguration><string name=\"ConfigKey\">{ssid}{key}</string><string name=\"SSID\">{ssid}</string>"));
+            if let Some(p) = pass {
+                x.push_str(&format!(
+                    "<string name=\"PreSharedKey\">{}</string>",
+                    quoted(p)
+                ));
+            }
+            x.push_str(&format!(
+                "<boolean name=\"HiddenSSID\" value=\"{hidden}\" /></WifiConfiguration></Network>"
+            ));
+        }
+        x.push_str("</NetworkList></WifiConfigStoreData>");
+        drop(st);
+        self.put_file(store_path(self.info.sdk), x.as_bytes(), 1_700_000_000);
+    }
+
     /// No settings service: the framework is stopped, or just started (see above).
     fn settings_missing(&self) -> bool {
         let mut st = self.state.lock().unwrap();
@@ -98,6 +166,15 @@ pub(super) fn run(dev: &FakeDevice, cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> 
         ["date", "+%s"] => FakeDevice::out(0, format!("{}\n", super::tar::PARTIAL_MTIME), ""),
         ["settings", ..] if dev.settings_missing() => {
             FakeDevice::out(20, "", "cmd: Can't find service: settings")
+        }
+        ["settings", "put" | "delete", ..]
+            if !cmd.is_root() && dev.state.lock().unwrap().faults.usb_security_off =>
+        {
+            FakeDevice::out(
+                255,
+                "",
+                "\nException occurred while executing 'put':\njava.lang.SecurityException: Permission denial: writing to settings requires:android.permission.WRITE_SECURE_SETTINGS\n",
+            )
         }
         ["settings", "get", ns, key] => {
             let v = dev.setting(ns, key).unwrap_or_else(|| "null".into());
@@ -126,6 +203,9 @@ pub(super) fn run(dev: &FakeDevice, cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> 
             let mut st = dev.state.lock().unwrap();
             st.sys.framework_running = false;
             st.sys.framework_stops += 1;
+            let unsaved = std::mem::take(&mut st.sys.wifi_unsaved);
+            st.sys.wifi.retain(|n| !unsaved.contains(&n.0));
+            st.sys.wifi_save_in = None;
             let delay = st.faults.grant_write_delay;
             st.pkg.drop_unwritten_grants(delay);
             drop(st);
@@ -207,7 +287,7 @@ pub(super) fn run(dev: &FakeDevice, cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> 
                 FakeDevice::out(0, "RUNNING_UNLOCKED\n", "")
             }
         }
-        ["cat", path] => match dev.file(path) {
+        ["cat", path] => match dev.look_at_wifi_store(path).file(path) {
             Some((data, _)) => FakeDevice::out(0, data, ""),
             None => FakeDevice::out(1, "", &format!("cat: {path}: No such file or directory")),
         },
@@ -301,6 +381,16 @@ fn wifi(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
                         .sys
                         .wifi
                         .push((ssid.to_string(), kind.to_string(), pass, hidden)),
+                }
+                match st.faults.wifi_saved_after {
+                    Some(looks) => {
+                        st.sys.wifi_unsaved.push(ssid.to_string());
+                        st.sys.wifi_save_in.get_or_insert(looks);
+                    }
+                    None => {
+                        drop(st);
+                        dev.write_wifi_store();
+                    }
                 }
             }
             let says = if asks_hidden && android_11 {
@@ -440,11 +530,18 @@ struct FileSink {
     dev: FakeDevice,
     path: String,
     buf: Vec<u8>,
+    /// See `Cmd::confirmed`.
+    confirmed: bool,
+    /// See `FakeDevice::lose_next_file_write_after`.
+    lost_after: Option<usize>,
 }
 
 impl std::io::Write for FileSink {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.buf.extend_from_slice(b);
+        let room = self
+            .lost_after
+            .map_or(b.len(), |n| n.saturating_sub(self.buf.len()));
+        self.buf.extend_from_slice(&b[..room.min(b.len())]);
         Ok(b.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -455,11 +552,16 @@ impl std::io::Write for FileSink {
 impl SinkStream for FileSink {
     fn finish(self: Box<Self>) -> crate::Result<CmdOutput> {
         self.dev.put_file(&self.path, &self.buf, 1_700_000_000);
-        Ok(FakeDevice::out(0, "", ""))
+        let ok = self.confirmed && self.lost_after.is_none();
+        Ok(FakeDevice::out(0, if ok { "@ok\n" } else { "" }, ""))
     }
 }
 
-pub(super) fn write_stream(dev: &FakeDevice, a: &[&str]) -> Option<Box<dyn SinkStream>> {
+pub(super) fn write_stream(
+    dev: &FakeDevice,
+    a: &[&str],
+    confirmed: bool,
+) -> Option<Box<dyn SinkStream>> {
     match a {
         ["sh"] => Some(Box::new(ShSink {
             dev: dev.clone(),
@@ -470,6 +572,14 @@ pub(super) fn write_stream(dev: &FakeDevice, a: &[&str]) -> Option<Box<dyn SinkS
                 dev: dev.clone(),
                 path: path.to_string(),
                 buf: Vec::new(),
+                confirmed,
+                lost_after: dev
+                    .state
+                    .lock()
+                    .unwrap()
+                    .faults
+                    .file_write_lost_after
+                    .take(),
             }))
         }
         _ => None,

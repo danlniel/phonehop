@@ -1,10 +1,14 @@
 //! Whole jobs on the fake phone.
 
 mod backup;
+mod backup_apps;
 mod disk_full;
+mod installs;
 mod integrity;
 mod interrupted;
 mod newer_backup;
+mod other_users;
+mod permissions;
 mod phone_not_ready;
 #[cfg(unix)]
 mod private_files;
@@ -12,3 +16,5 @@ mod restore_apps;
 mod restore_files;
 mod restore_plan;
 mod resumed_restore;
+mod stopped_apps;
+mod wifi;

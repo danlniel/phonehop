@@ -54,6 +54,9 @@ pub struct RestoreJob<'a> {
     /// How long the phone may take to finish an install before the user is told to look at
     /// it (`apps::INSTALL_NOTICE_AFTER`).
     pub install_notice_after: Duration,
+    /// How long Android may take to save the Wi-Fi networks before a device ID restore stops
+    /// it (`wifi::SAVE_TIMEOUT`).
+    pub wifi_save_timeout: Duration,
 }
 
 impl<'a> RestoreJob<'a> {
@@ -74,6 +77,7 @@ impl<'a> RestoreJob<'a> {
             framework_timeout: crate::device::framework::FRAMEWORK_TIMEOUT,
             framework_settle: crate::device::framework::SETTLE_BEFORE_STOP,
             install_notice_after: crate::category::apps::INSTALL_NOTICE_AFTER,
+            wifi_save_timeout: crate::category::wifi::SAVE_TIMEOUT,
         }
     }
 }
@@ -161,8 +165,12 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     // An older app that stays on the phone because its update failed may be someone else's.
     let mut failed_installs: BTreeSet<String> = BTreeSet::new();
     if let Some(mut installed) = apps::installed_apps(&mut run, &plan) {
-        failed_installs = apps::restore_apps(&mut run, &dir, &job, &plan, &mut installed);
-        permissions::restore_permissions(&mut run, &plan, &installed, &failed_installs);
+        // A phone that refuses permissions and settings over USB is told about once.
+        let mut usb_hint = false;
+        failed_installs =
+            apps::restore_apps(&mut run, &dir, &job, &plan, &mut installed, &mut usb_hint);
+        let given = (&installed, &failed_installs);
+        permissions::restore_permissions(&mut run, &plan, given, &mut usb_hint);
         app_data::restore_app_data(&mut run, &dir, &job, &plan, &installed);
     }
     if !folders.is_empty() {
@@ -170,7 +178,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         let apps_took_room = plan.installs() > 0 || (plan.data_apps() > 0 && job.confirm_app_data);
         folders.restore(&mut run, &dir, &job, apps_took_room, backup_id);
     }
-    wifi::restore_wifi(&mut run, &dir, &plan);
+    wifi::restore_wifi(&mut run, &dir, &job, &plan);
     device_id::restore_device_ids(&mut run, &dir, &job, &plan, &failed_installs);
 
     let report = run.into_report();

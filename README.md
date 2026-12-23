@@ -62,7 +62,7 @@ Open a terminal in the unpacked folder and start the program with `./phonehop` (
 2. Open Settings > System > Developer options and turn on **USB debugging**.
 3. Plug in the cable, unlock the phone and tap **Allow**.
 
-Samsung: turn off Auto Blocker first. Xiaomi: also turn on **Install via USB**.
+Samsung: turn off Auto Blocker first. Xiaomi: also turn on **Install via USB** and **USB debugging (Security settings)**.
 
 ### 3. Back up and restore
 
@@ -116,7 +116,7 @@ Backup saved in: backups/phonehop_20261222-105936Z_sdk-gphone64-x86-64
 | Apps you installed, with their split files and original store | Yes | Yes |
 | App permissions | Yes | Yes |
 | App data (logins, chats, game saves), including `Android/data` and `Android/obb` | No, Android blocks it | Yes, in backups with a password |
-| Wi-Fi networks | No, reading the passwords needs root | Yes, in backups with a password (restoring them needs Android 11 or newer, not root) |
+| Wi-Fi networks | No, reading the passwords needs root | Yes, in backups with a password (restoring them needs Android 11 or newer, not root; hidden networks need Android 12 or newer) |
 | Device ID (the Android ID each app sees) | No | Yes, in backups with a password, when you ask for it with `--only` |
 | Contacts, messages, call history, calendar | [Planned](#roadmap) | [Planned](#roadmap) |
 
@@ -180,6 +180,7 @@ A backup keeps each app's APK files, its version and the store it came from. A r
 
 - **Play Protect** may ask about each app that is installed. phonehop can pause its "Verify apps over USB" check during a restore. It asks you first, and always puts the setting back as it was. If phonehop is stopped before it can do that, its next run does it.
 - **App data** (root) replaces the data of the app on the phone, so phonehop asks first. It goes only into the same or a newer version of the app; an older app keeps its own data. Some apps tie their login to the phone's hardware, so you may have to log in again.
+- **Stopped apps.** To copy an app's data (root), phonehop stops the app, and Android keeps it stopped until you open it: until then it gets no alarms or messages. After a backup with app data, open your alarm, chat and mail apps once. phonehop puts your keyboard and accessibility services back itself, as Android switches them off when it stops their app.
 - **Device IDs** (root) are restored only when you ask for them. This restarts the phone's screen, so phonehop asks first.
 
 ## Your data stays readable without phonehop
@@ -223,6 +224,8 @@ Choose DataBackup if your phone is rooted and you want backups without a compute
 **"Wrong password", but you are sure it is right.** If the backup was made with `--password-file`, use the same file again. Its first line may hold a space that you do not see.
 
 **Xiaomi, Redmi or POCO: apps don't install.** Turn on **Install via USB** in Developer options, and watch the phone during the restore, because it may ask about each app.
+
+**Xiaomi, Redmi or POCO: no permission is granted, or Play Protect can't be paused.** Turn on **USB debugging (Security settings)** in Developer options, then run the same restore again.
 
 **Samsung: USB debugging can't be turned on, or apps don't install.** Turn off **Auto Blocker** in Settings > Security and privacy. You can turn it on again afterwards.
 
