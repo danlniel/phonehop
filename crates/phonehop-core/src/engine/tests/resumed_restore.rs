@@ -318,3 +318,105 @@ fn notes_that_cannot_be_tidied_up_are_a_notice() {
         "{notes:?}"
     );
 }
+
+/// Photos and files: two folders, so that one can finish while the other is cut.
+fn photos_and_files(root: &Path) -> std::path::PathBuf {
+    let src = camera_phone(&[("a.mp4", 20_000), ("b.mp4", 20_000)]);
+    src.put_file(&format!("{R}/Download/d.pdf"), &[5; 20_000], 1);
+    backup_of(&src, root, None)
+}
+
+/// The first try broke in b.mp4. The second one got nowhere, though adb had taken more:
+/// b.mp4 is still this job's to finish, and the job finishes it.
+#[test]
+fn a_file_cut_short_is_finished_when_the_next_try_gets_nowhere() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = three_videos(tmp.path());
+    let target = FakeDevice::android(34);
+    target.cut_next_restore_after(after_files(1) + 512 + 8_000);
+    target.lose_next_restore_after(100);
+    let report = restore(&target, &backup);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert!(report.items[0].warnings.is_empty(), "{report:?}");
+    let b = target.file(&camera("b.mp4")).unwrap();
+    assert!(b == (vec![1; 20_000], 1_600_000_001));
+}
+
+/// The photos arrived whole, the files were cut. Later the user put an older version of
+/// b.mp4 back: it is the user's, not something the restore cut short.
+#[test]
+fn a_folder_that_arrived_whole_leaves_nothing_cut_short() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = photos_and_files(tmp.path());
+    let target = FakeDevice::android(34);
+    target.cut_next_restore_after(usize::MAX);
+    target.cut_next_restore_after(2 * 512 + 8_000);
+    target.stay_gone();
+    assert_eq!(restore(&target, &backup).exit_code(), 1);
+    target.come_back();
+    target.put_file(&camera("b.mp4"), b"an older version", 1_500_000_000);
+    let report = restore(&target, &backup);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    let b = target.file(&camera("b.mp4")).unwrap();
+    assert_eq!(b, (b"an older version".to_vec(), 1_500_000_000));
+    let d = target.file(&format!("{R}/Download/d.pdf")).unwrap();
+    assert!(d == (vec![5; 20_000], 1));
+}
+
+/// phonehop 0.2 left b.mp4 cut short. The next run finished it, and stopped in another
+/// folder. Then the user changed b.mp4: the old log's word about it no longer counts.
+#[test]
+fn a_file_a_later_run_finished_is_not_claimed_by_an_older_log() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = photos_and_files(tmp.path());
+    let target = FakeDevice::android(34);
+    target.put_file(&camera("a.mp4"), &[0; 20_000], 1_600_000_000);
+    target.put_file(&camera("b.mp4"), &[1; 8_000], PARTIAL_MTIME);
+    let manifest = BackupDir::open(&backup, None).unwrap().manifest().unwrap();
+    let journal = Journal::new(backup.parent().unwrap().join(".state"));
+    std::fs::create_dir_all(journal.dir()).unwrap();
+    std::fs::write(
+        journal.log_path("restore-1.log"),
+        "\"DCIM/Camera/a.mp4\"\n\"DCIM/Camera/b.mp4\"\n",
+    )
+    .unwrap();
+    let change = Change::RestoreFiles {
+        backup: format!("{}|{}", manifest.created_at, manifest.source.serial),
+        log: "restore-1.log".into(),
+    };
+    journal.record(&target.info().serial, change).unwrap();
+    // The second run finishes b.mp4 and is cut in the files.
+    target.cut_next_restore_after(usize::MAX);
+    target.cut_next_restore_after(2 * 512 + 8_000);
+    target.stay_gone();
+    assert_eq!(restore(&target, &backup).exit_code(), 1);
+    assert!(target.file(&camera("b.mp4")) == Some((vec![1; 20_000], 1_600_000_001)));
+    target.come_back();
+    target.put_file(&camera("b.mp4"), b"my edit", LATER);
+    let report = restore(&target, &backup);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert_eq!(
+        target.file(&camera("b.mp4")),
+        Some((b"my edit".to_vec(), LATER))
+    );
+}
+
+/// The first run was cut in b.mp4. The second one sent b.mp4 again, but none of it arrived
+/// before adb lost the phone: b.mp4 is still the first run's cut file, and the second run
+/// finishes it.
+#[test]
+fn an_earlier_runs_cut_file_that_a_try_did_not_reach_is_finished() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = three_videos(tmp.path());
+    let target = FakeDevice::android(34);
+    target.cut_next_restore_after(after_files(1) + 512 + 8_000);
+    target.stay_gone();
+    assert_eq!(restore(&target, &backup).exit_code(), 1);
+    target.come_back();
+    target.lose_next_restore_after(100);
+    let report = restore(&target, &backup);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert!(report.items[0].warnings.is_empty(), "{report:?}");
+    let b = target.file(&camera("b.mp4")).unwrap();
+    assert!(b == (vec![1; 20_000], 1_600_000_001));
+}

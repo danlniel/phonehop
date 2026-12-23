@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::find_files;
-use super::resume::resume;
+use super::resume::{CLOCK_SLACK_SECS, resume};
 use crate::Result;
 use crate::category::phone_tar::{SizeCheck, check_sizes};
 use crate::device::{Device, STORAGE_ROOT};
@@ -29,13 +29,16 @@ pub struct SentFiles {
     writing: Option<String>,
     /// The keys this try sent, in that order.
     stream: Vec<String>,
-    /// The phone's clock when the last try ended.
+    /// The phone's clock when the last try began, and when data last moved in it.
+    from: Option<u64>,
     until: Option<u64>,
     /// Files this job wrote whole that changed on the phone since, or have a larger file in
     /// their place: the phone's own now, like any other.
     changed: HashSet<String>,
     /// `on_phone` is a listing of this job, not empty for want of one.
     listed: bool,
+    /// Files a look found cut short by an earlier try: this job's to finish, by key.
+    unfinished: HashSet<String>,
 }
 
 impl SentFiles {
@@ -75,27 +78,39 @@ impl SentFiles {
                     was: f.was,
                 })
                 .collect(),
+            from: self.from,
             until: self.until,
+            whole: false,
         };
         let r = resume(&[last_try], &on_phone, dev.info().sdk);
-        let cut_before: HashSet<&String> = self
-            .files
-            .iter()
-            .filter(|(_, f)| self.cut_short.contains(&f.path))
-            .map(|(key, _)| key)
-            .collect();
-        let not_ours: Vec<String> = self
-            .files
-            .iter()
-            .filter_map(|(key, f)| {
-                let there = *on_phone.get(key)?;
-                let ours = there == (f.size, f.mtime)
-                    || r.cut_short.contains(key)
-                    || (cut_before.contains(key) && !r.reached.contains(key));
-                // No write of ours leaves more than was sent: a larger file is somebody else's.
-                (!ours || there.0 > f.size).then(|| key.clone())
-            })
-            .collect();
+        let in_last_try: HashSet<&String> = self.stream.iter().collect();
+        let changed_since = |mtime: u64| {
+            self.until
+                .is_some_and(|t| mtime > t.saturating_add(CLOCK_SLACK_SECS))
+        };
+        let mut unfinished: HashSet<String> = HashSet::new();
+        let mut not_ours: Vec<String> = Vec::new();
+        for (key, f) in &self.files {
+            let Some(&there) = on_phone.get(key) else {
+                continue; // it did not arrive: sent again
+            };
+            if there == (f.size, f.mtime) {
+                continue; // whole
+            }
+            // No write of ours leaves more than was sent: a larger file is somebody else's.
+            let theirs = there.0 > f.size;
+            // The last try sent it, but it never got there: it is what it was before.
+            let untouched = in_last_try.contains(key) && f.was == Some(there);
+            let still_cut = self.unfinished.contains(key)
+                && !r.reached.contains(key)
+                && !changed_since(there.1);
+            if !theirs && (r.cut_short.contains(key) || still_cut) {
+                unfinished.insert(key.clone());
+            } else if theirs || !untouched {
+                not_ours.push(key.clone());
+            }
+        }
+        self.unfinished = unfinished;
         for key in not_ours {
             self.files.remove(&key);
             self.changed.insert(key);
@@ -169,6 +184,11 @@ impl SentFiles {
         if let Some(path) = self.writing.take() {
             self.cut_short.remove(&path);
         }
+    }
+
+    /// A try begins when the phone's clock says this.
+    pub(super) fn started(&mut self, phone_secs: Option<u64>) {
+        self.from = phone_secs;
     }
 
     /// The try ended when the phone's clock said this.

@@ -33,8 +33,14 @@ impl PhoneClock {
 
     /// The phone's time now, in seconds; None when it is not known.
     pub fn now(&self) -> Option<u64> {
-        let now = computer_secs().saturating_add(self.offset?);
-        u64::try_from(now).ok()
+        self.at(SystemTime::now())
+    }
+
+    /// The phone's time when the computer's clock said `t`.
+    pub fn at(&self, t: SystemTime) -> Option<u64> {
+        let since = t.duration_since(UNIX_EPOCH).ok()?;
+        let secs = i64::try_from(since.as_secs()).ok()?;
+        u64::try_from(secs.saturating_add(self.offset?)).ok()
     }
 }
 

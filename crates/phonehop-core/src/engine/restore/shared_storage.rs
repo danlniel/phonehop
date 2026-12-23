@@ -267,6 +267,7 @@ impl Folders {
                         was: None,
                     }],
                     until: self.clock.now(),
+                    ..LoggedStream::default()
                 })
                 .collect();
             left.extend(self.earlier.outside(&finished_folders, sdk));
@@ -391,8 +392,8 @@ struct ThisRun<'a> {
     backup_id: String,
     /// The log, its journal entry and its name.
     log: Option<(RestoreLog, u64, String)>,
-    /// A stream that began and has no file in the log yet.
-    stream: Option<String>,
+    /// A stream that began and has no file in the log yet, with its start.
+    stream: Option<(String, Option<u64>)>,
 }
 
 impl ThisRun<'_> {
@@ -427,16 +428,23 @@ impl ThisRun<'_> {
 }
 
 impl SendLog for ThisRun<'_> {
-    fn stream(&mut self, folder: &str) -> Result<()> {
-        self.stream = Some(folder.to_string());
+    fn stream(&mut self, folder: &str, from: Option<u64>) -> Result<()> {
+        self.stream = Some((folder.to_string(), from));
         Ok(())
     }
 
+    fn whole(&mut self) -> Result<()> {
+        match &mut self.log {
+            Some((log, ..)) if self.stream.is_none() => log.whole(),
+            _ => Ok(()),
+        }
+    }
+
     fn file(&mut self, path: &str, size: u64, mtime: u64, was: Option<(u64, u64)>) -> Result<()> {
-        let folder = self.stream.take();
+        let began = self.stream.take();
         let log = self.log()?;
-        if let Some(folder) = folder {
-            log.stream(&folder)?;
+        if let Some((folder, from)) = began {
+            log.stream(&folder, from)?;
         }
         log.file(path, size, mtime, was)
     }
