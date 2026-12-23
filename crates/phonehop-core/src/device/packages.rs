@@ -11,6 +11,9 @@ use crate::{Error, Result};
 /// `pm path` for many packages in one adb call; packages are the positional arguments.
 pub const APK_PATHS_SCRIPT: &str = "for p in \"$@\"; do echo \"@pkg $p\"; pm path \"$p\"; done";
 
+/// The phone's owner. phonehop backs up and restores the apps of this user only.
+pub const OWNER: &str = "0";
+
 /// Packages per `pm path` script call.
 pub const PKG_BATCH: usize = 100;
 /// Bytes of arguments per command line (adb and older phones have limits).
@@ -110,27 +113,34 @@ enum List {
     Runtime,
 }
 
-/// The `Package [<pkg>]` block of `dumpsys package <pkg>`.
-pub fn parse_dumpsys_package(out: &str, package: &str) -> Result<PackageDetails> {
-    let header = format!("Package [{package}]");
+/// The lines below `header` (a line that starts with it), up to the next line that is
+/// indented no deeper.
+fn block<'a>(out: &'a str, header: &str) -> Option<Vec<&'a str>> {
     let mut lines = out
         .lines()
-        .skip_while(|l| !l.trim_start().starts_with(&header));
-    let first = lines
-        .next()
-        .ok_or_else(|| Error::Parse(format!("dumpsys package has no {header}")))?;
+        .skip_while(|l| !l.trim_start().starts_with(header));
+    let first = lines.next()?;
     let indent = first.len() - first.trim_start().len();
-    let mut d = PackageDetails::default();
-    let (mut user0, mut list) = (false, None::<(List, usize)>);
+    let inside = |l: &&str| l.trim().is_empty() || l.len() - l.trim_start().len() > indent;
+    Some(lines.take_while(inside).collect())
+}
+
+/// `SharedUserSetting{<hash> <name>/<uid>}` → name.
+fn shared_user_name(v: &str) -> Option<String> {
+    let inner = v.strip_prefix("SharedUserSetting{")?.strip_suffix('}')?;
+    let (_, name_uid) = inner.split_once(' ')?;
+    Some(name_uid.rsplit_once('/')?.0.to_string())
+}
+
+/// Reads the fields of one block into `d`. Returns the shared user ID the block names.
+fn read_block(lines: &[&str], d: &mut PackageDetails) -> Option<String> {
+    let (mut user0, mut list, mut shared) = (false, None::<(List, usize)>, None);
     for l in lines {
         let t = l.trim_end_matches('\r').trim_start();
         if t.is_empty() {
             continue;
         }
         let ind = l.len() - l.trim_start().len();
-        if ind <= indent {
-            break; // the next package or section
-        }
         if let Some((kind, at)) = list {
             if ind > at {
                 match kind {
@@ -153,6 +163,8 @@ pub fn parse_dumpsys_package(out: &str, package: &str) -> Result<PackageDetails>
             list = Some((List::Runtime, ind));
         } else if t.starts_with("requested permissions:") {
             list = Some((List::Requested, ind));
+        } else if let Some(v) = t.strip_prefix("sharedUser=") {
+            shared = shared_user_name(v.trim());
         } else if let Some(v) = t
             .strip_prefix("userId=")
             .or_else(|| t.strip_prefix("appId="))
@@ -177,6 +189,23 @@ pub fn parse_dumpsys_package(out: &str, package: &str) -> Result<PackageDetails>
             d.version_name = v.to_string();
         } else if let Some(v) = t.strip_prefix("installerPackageName=") {
             d.installer = (v != "null" && !v.is_empty()).then(|| v.to_string());
+        }
+    }
+    shared
+}
+
+/// The `Package [<pkg>]` block of `dumpsys package <pkg>`. The permissions of an app with a
+/// shared user ID are in the block of that user ID, under "Shared users:".
+pub fn parse_dumpsys_package(out: &str, package: &str) -> Result<PackageDetails> {
+    let header = format!("Package [{package}]");
+    let lines = block(out, &header)
+        .ok_or_else(|| Error::Parse(format!("dumpsys package has no {header}")))?;
+    let mut d = PackageDetails::default();
+    if let Some(name) = read_block(&lines, &mut d) {
+        if let Some(lines) = block(out, &format!("SharedUser [{name}]")) {
+            let mut shared = PackageDetails::default();
+            read_block(&lines, &mut shared);
+            d.runtime_granted.extend(shared.runtime_granted);
         }
     }
     Ok(d)
@@ -242,9 +271,12 @@ pub fn chunk_args(args: &[String], max_bytes: usize) -> Vec<&[String]> {
     out
 }
 
+/// The apps of the phone's owner, user 0. Without a user, Android 13 and newer list those of
+/// every user, and fail when one of them may not be asked about (Samsung's Secure Folder, a
+/// work profile that does not allow debugging).
 fn list(dev: &dyn Device, flags: &[&str]) -> Result<Vec<ListedApp>> {
     let cmd = Cmd::new("pm")
-        .args(["list", "packages"])
+        .args(["list", "packages", "--user", OWNER])
         .args(flags.iter().copied());
     Ok(parse_list_packages(&dev.run(&cmd)?.check(&cmd)?.text()))
 }
@@ -309,7 +341,9 @@ pub fn package_details(dev: &dyn Device, package: &str) -> Result<PackageDetails
 mod tests {
     use super::*;
     use crate::fake_phone::{FakeApp, FakeDevice, apk_dir};
-    use crate::test_support::fixture;
+    use crate::test_support::{CAMERA, fixture};
+
+    const CONTACTS: &str = "android.permission.READ_CONTACTS";
 
     #[test]
     fn parses_pm_list_packages_from_the_emulator() {
@@ -443,6 +477,45 @@ mod tests {
                 .version_code,
             7
         );
+    }
+
+    /// Apps with a shared user ID have one set of permissions, which Android prints under
+    /// "Shared users:", not with the app.
+    #[test]
+    fn permissions_of_a_shared_user_id_are_read_where_android_prints_them() {
+        for sdk in [28, 29, 34] {
+            let d = FakeDevice::android(sdk);
+            d.add_user(10);
+            let one = FakeApp::new("com.one", 1).sharing_user("com.shared");
+            d.install_app(one.granted_now(&[CAMERA]));
+            d.install_app(FakeApp::new("com.two", 1).sharing_user("com.shared"));
+            d.install_app(FakeApp::new("com.alone", 1).granted_now(&[CONTACTS]));
+            for (pkg, want) in [
+                ("com.one", CAMERA),
+                ("com.two", CAMERA),
+                ("com.alone", CONTACTS),
+            ] {
+                let got = package_details(&d, pkg).unwrap().runtime_granted;
+                assert_eq!(got, [want], "{sdk} {pkg}");
+            }
+        }
+    }
+
+    /// Android 13 and newer list the apps of every user unless asked for one.
+    #[test]
+    fn apps_versions_and_uids_are_those_of_the_owner() {
+        let d = FakeDevice::android(34);
+        d.add_user(10);
+        d.install_app(FakeApp::new("com.both", 2).for_users(&[0, 10]));
+        d.install_app(FakeApp::new("com.work", 3).for_users(&[10]));
+        let apps = list_apps(&d).unwrap();
+        let names: Vec<&str> = apps.iter().map(PhoneApp::package).collect();
+        assert_eq!(names, ["com.both"]);
+        let versions = installed_versions(&d).unwrap();
+        assert!(!versions.contains_key("com.work"), "{versions:?}");
+        let uids = uids(&d).unwrap();
+        assert_eq!(uids.keys().collect::<Vec<_>>(), ["com.both"]);
+        assert!(uids["com.both"] < 100_000, "{uids:?}");
     }
 
     #[test]

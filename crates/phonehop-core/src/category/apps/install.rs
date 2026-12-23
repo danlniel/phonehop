@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::counting_reader::CountingReader;
 use crate::device::cmd::Cmd;
+use crate::device::packages::OWNER;
 use crate::device::{CmdOutput, Device};
 use crate::format::AppRecord;
 use crate::format::part_reader::SeriesReader;
@@ -196,8 +197,9 @@ pub fn install(
 ) -> Result<()> {
     close_earlier_sessions(dev, journal)?;
     series.verify()?;
+    // Without a user, Android installs the app for every user of the phone.
     let mut create = Cmd::new("pm")
-        .args(["install-create", "-r", "-S"])
+        .args(["install-create", "--user", OWNER, "-r", "-S"])
         .arg(rec.apk_bytes.to_string());
     if with_installer {
         if let Some(i) = &rec.installer {

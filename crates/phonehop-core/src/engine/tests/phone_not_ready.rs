@@ -276,7 +276,7 @@ fn a_restore_without_root_says_so_and_leaves_app_data_alone() {
     let target = rooted_target();
     target.install_app(FakeApp::new(CHAT, 7));
     target.put_file(&format!("/data/data/{CHAT}/files/mine.txt"), b"mine", 1);
-    target.disconnect_on("pm list packages --show-versioncode", 1);
+    target.disconnect_on("pm list packages --user 0 --show-versioncode", 1);
     target.come_back_locked();
     let mut j = confirmed(&target, &backup);
     j.reconnect_timeout = Duration::from_secs(1);
@@ -416,7 +416,7 @@ fn a_cable_pulled_between_two_streams_of_a_backup_is_waited_for() {
     for command in [
         "ls -1a /storage/emulated/0",
         "du -s -k /storage/emulated/0/DCIM /storage/emulated/0/Download",
-        "pm list packages -3 -i -U --show-versioncode",
+        "pm list packages --user 0 -3 -i -U --show-versioncode",
         dump.as_str(),
     ] {
         let tmp = tempfile::tempdir().unwrap();
@@ -472,7 +472,7 @@ fn restore_with_a_cable_pulled_at(commands: &[&str]) {
 fn a_cable_pulled_around_the_installs_is_waited_for() {
     restore_with_a_cable_pulled_at(&[
         "df -k /storage/emulated/0",
-        "pm list packages --show-versioncode",
+        "pm list packages --user 0 --show-versioncode",
         "settings get global verifier_verify_adb_installs",
         "settings put global verifier_verify_adb_installs 0",
         "settings put global verifier_verify_adb_installs 1",
@@ -489,7 +489,7 @@ fn a_cable_pulled_between_the_other_steps_of_a_restore_is_waited_for() {
         &grant,
         "content call --uri content://media --method scan_volume --arg external_primary",
         "sh", // it reads the Wi-Fi networks from its input
-        "pm list packages -U",
+        "pm list packages --user 0 -U",
         &format!("restorecon {SSAID_NEW}"),
     ]);
 }
