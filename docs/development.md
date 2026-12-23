@@ -28,6 +28,8 @@ cargo test --workspace --all-features
 
 CI uses the newest stable Rust. Its clippy can be stricter than the one you have. `rustup update stable` brings yours up to date.
 
+Some lints also depend on the system. Clippy on macOS can pass code that it refuses on Linux or Windows: `drop_non_drop` did so for a lock. CI runs clippy on all three systems, and its answer counts.
+
 Every test keeps its state in a temporary folder of its own, so several checkouts can run their tests at the same time. Older versions, up to 0.2.1, share one state folder below `TMPDIR`. If you test such a version next to another checkout, give each one its own `TMPDIR`.
 
 ## Tests
@@ -178,10 +180,16 @@ cargo run -p phonehop --features fake -- check
 Green tests are not enough to prove that a refactor changes nothing. `tests/compare.sh` runs an old and a new program on the same fake phones. It compares every text, JSON event, exit code, backup file and restored phone:
 
 ```bash
-cargo build -p phonehop --features fake && cp target/debug/phonehop /tmp/old   # on main
-cargo build -p phonehop --features fake                                        # on your branch
-tests/compare.sh /tmp/old target/debug/phonehop
+git worktree add --detach /tmp/phonehop-old origin/main
+(cd /tmp/phonehop-old && CARGO_TARGET_DIR=/tmp/phonehop-old/target cargo build -p phonehop --features fake)
+CARGO_TARGET_DIR=$PWD/target cargo build -p phonehop --features fake
+tests/compare.sh /tmp/phonehop-old/target/debug/phonehop target/debug/phonehop
+git worktree remove /tmp/phonehop-old
 ```
+
+**Give each build its own `CARGO_TARGET_DIR`.** With one folder for both, for example because the variable is set in your shell, the second build writes over the first. You would then compare a program with itself and find no difference. The script refuses two identical programs, but it cannot tell whether you built the right commits.
+
+The same goes for a check with an older version, such as whether 0.2.0 still reads a new backup: check out its tag (`v0.2.0`) in place of `origin/main`, with a build folder of its own.
 
 It prints `same: …` or the differences. It needs `zstd`. It does not cover root, app data or a pulled cable; the tests of the engine do.
 

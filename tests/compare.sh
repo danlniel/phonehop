@@ -3,7 +3,13 @@
 # compares texts, JSON events, exit codes, backups and the restored phone.
 # Usage: compare.sh OLD_BINARY NEW_BINARY
 set -euo pipefail
-old=$1 new=$2 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
+old=$1 new=$2
+if cmp -s "$old" "$new"; then
+  echo "OLD and NEW are the same program, so comparing them would prove nothing." >&2
+  echo "The second build probably wrote over the first. Give each build its own CARGO_TARGET_DIR." >&2
+  exit 1
+fi
+w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 p=$w/phone; mkdir -p "$p/DCIM/Camera" "$p/Download/a b" "$p/Notes" "$w/empty"
 head -c 3000000 /dev/zero | tr '\0' 'x' > "$p/DCIM/Camera/big.mp4"
 echo one > "$p/DCIM/Camera/it's.jpg"; echo two > "$p/Download/a b/x.iso"; echo three > "$p/Notes/n.txt"
