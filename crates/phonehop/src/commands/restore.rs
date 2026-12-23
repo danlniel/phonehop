@@ -1,4 +1,4 @@
-use phonehop_core::engine::{Conflict, RestoreJob, plan_restore, run_restore};
+use phonehop_core::engine::{Conflict, Incomplete, RestoreJob, plan_restore, run_restore};
 use phonehop_core::format::BackupDir;
 use phonehop_core::{Error, Result};
 
@@ -20,9 +20,12 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
     }
     let only = a.only.as_deref().map(parse_categories).transpose()?;
     let apps = a.apps.as_deref().map(parse_packages).transpose()?;
-    let read = |dir: &BackupDir| Ok((dir.password().cloned(), dir.manifest()?));
+    let read = |dir: &BackupDir| {
+        let manifest = dir.manifest()?;
+        Ok((dir.password().cloned(), manifest, Incomplete::of(dir)?))
+    };
     let file = a.password_file.as_deref();
-    let (pw, manifest) = open_backup(cli, &a.backup, file, Missing::Stop, read)?;
+    let (pw, manifest, incomplete) = open_backup(cli, &a.backup, file, Missing::Stop, read)?;
     let encrypted = pw.is_some();
     let phone = open_phone(cli, a.device.as_deref())?;
     let dev = phone.device();
@@ -42,6 +45,10 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
         );
         if !encrypted {
             q.push_str(" This backup is NOT encrypted.");
+        }
+        if let Some(lacks) = incomplete.sentence() {
+            q.push(' ');
+            q.push_str(&lacks);
         }
         if a.overwrite {
             q.push_str(" Files the phone already has will be REPLACED.");
