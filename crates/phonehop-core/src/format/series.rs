@@ -1,6 +1,6 @@
 //! Part series: their names, and what each one holds.
 
-use crate::model::category::CategoryId;
+use crate::model::category::{APP_MEDIA_DIR, CategoryId, classify};
 use crate::model::package_name::valid_package;
 
 /// What a part series holds, read from its name (spec §7).
@@ -8,6 +8,10 @@ use crate::model::package_name::valid_package;
 pub enum SeriesKind {
     Media {
         top: String,
+    },
+    /// What is in one folder of `Android/media`, named after the app it belongs to.
+    AppMedia {
+        name: String,
     },
     AppApk {
         key: String,
@@ -28,6 +32,13 @@ impl SeriesKind {
                 SeriesKind::Unknown
             } else {
                 SeriesKind::Media { top: top.into() }
+            };
+        }
+        if let Some(name) = series.strip_prefix("appmedia/") {
+            return if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) {
+                SeriesKind::Unknown
+            } else {
+                SeriesKind::AppMedia { name: name.into() }
             };
         }
         if let Some(rest) = series.strip_prefix("apps/") {
@@ -53,7 +64,8 @@ impl SeriesKind {
     /// phonehop knows).
     pub fn allows(&self, c: CategoryId) -> bool {
         match self {
-            SeriesKind::Media { top } => crate::model::category::classify(top) == Some(c),
+            SeriesKind::Media { top } => classify(top) == Some(c),
+            SeriesKind::AppMedia { .. } => c == CategoryId::AppMedia,
             SeriesKind::AppApk { .. } => c == CategoryId::Apps,
             SeriesKind::AppData { .. } => c == CategoryId::AppData,
             SeriesKind::Wifi => c == CategoryId::Wifi,
@@ -65,7 +77,8 @@ impl SeriesKind {
     /// The category its name says it holds; None for a series only a newer phonehop knows.
     pub fn category(&self) -> Option<CategoryId> {
         match self {
-            SeriesKind::Media { top } => crate::model::category::classify(top),
+            SeriesKind::Media { top } => classify(top),
+            SeriesKind::AppMedia { .. } => Some(CategoryId::AppMedia),
             SeriesKind::AppApk { .. } => Some(CategoryId::Apps),
             SeriesKind::AppData { .. } => Some(CategoryId::AppData),
             SeriesKind::Wifi => Some(CategoryId::Wifi),
@@ -77,11 +90,33 @@ impl SeriesKind {
     pub fn series(&self) -> String {
         match self {
             SeriesKind::Media { top } => format!("media/{top}"),
+            SeriesKind::AppMedia { name } => format!("appmedia/{name}"),
             SeriesKind::AppApk { key } => format!("apps/{key}/apk"),
             SeriesKind::AppData { key } => format!("apps/{key}/data"),
             SeriesKind::Wifi => "wifi".into(),
             SeriesKind::DeviceId => "deviceid".into(),
             SeriesKind::Unknown => String::new(),
+        }
+    }
+
+    /// The series of one item of shared storage: `DCIM`, `Android/media/<app>`.
+    pub fn of_folder(folder: &str) -> SeriesKind {
+        let app = folder
+            .strip_prefix(APP_MEDIA_DIR)
+            .and_then(|rest| rest.strip_prefix('/'));
+        match app {
+            Some(name) => SeriesKind::AppMedia { name: name.into() },
+            None => SeriesKind::Media { top: folder.into() },
+        }
+    }
+
+    /// The folder of shared storage it holds: the paths of its entries begin with it. None for
+    /// a series that is not from shared storage.
+    pub fn folder(&self) -> Option<String> {
+        match self {
+            SeriesKind::Media { top } => Some(top.clone()),
+            SeriesKind::AppMedia { name } => Some(format!("{APP_MEDIA_DIR}/{name}")),
+            _ => None,
         }
     }
 }
@@ -103,6 +138,28 @@ pub fn app_key(package: &str, index: usize, encrypted: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn series_of_shared_storage() {
+        let of = SeriesKind::of_folder("Android/media/com.example.chat");
+        assert_eq!(of.series(), "appmedia/com.example.chat");
+        assert_eq!(SeriesKind::parse(&of.series()), of);
+        assert_eq!(of.folder().unwrap(), "Android/media/com.example.chat");
+        assert!(of.allows(CategoryId::AppMedia) && !of.allows(CategoryId::Apps));
+        let dcim = SeriesKind::of_folder("DCIM");
+        assert_eq!(dcim.series(), "media/DCIM");
+        assert_eq!(dcim.folder().unwrap(), "DCIM");
+        assert_eq!(SeriesKind::Wifi.folder(), None);
+        for odd in [
+            "appmedia/",
+            "appmedia/..",
+            "appmedia/.",
+            "appmedia/a/b",
+            "appmedia/a\0",
+        ] {
+            assert_eq!(SeriesKind::parse(odd), SeriesKind::Unknown, "{odd:?}");
+        }
+    }
 
     #[test]
     fn package_names_and_keys() {

@@ -6,6 +6,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::model::category::item_folder;
 use crate::{Result, private};
 
 /// What a restore sends to the phone, one JSON value per line, each line flushed before its
@@ -45,7 +46,7 @@ enum Line {
 /// short.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoggedStream {
-    /// The top-level folder; None in a log of phonehop 0.2 and older, which has no streams.
+    /// The folder of one item, such as `DCIM`; None in a log of phonehop 0.2 and older, which has no streams.
     pub folder: Option<String>,
     pub files: Vec<LoggedFile>,
     /// The phone still took data at this time of its own clock (seconds).
@@ -84,7 +85,7 @@ impl RestoreLog {
         Ok(RestoreLog { file })
     }
 
-    /// A new stream into this top-level folder begins.
+    /// A new stream into this folder begins.
     pub fn stream(&mut self, folder: &str) -> Result<()> {
         self.line(&Line::Stream {
             stream: folder.to_string(),
@@ -115,7 +116,7 @@ impl RestoreLog {
     /// A stream read from another log, as it was. One of an older log gets a mark of its
     /// own too, or it would run into the stream before it.
     pub fn copy(&mut self, s: &LoggedStream) -> Result<()> {
-        let first = s.files.first().map(|f| top_folder(&f.path));
+        let first = s.files.first().map(|f| item_folder(&f.path));
         if let Some(folder) = s.folder.as_deref().or(first) {
             self.stream(folder)?;
         }
@@ -138,10 +139,6 @@ impl RestoreLog {
         self.file.flush()?;
         Ok(())
     }
-}
-
-fn top_folder(path: &str) -> &str {
-    path.split('/').next().unwrap_or(path)
 }
 
 /// The streams in a restore log, oldest first; a line cut off by a crash is skipped. A log of
@@ -185,7 +182,7 @@ pub fn read_log(path: &Path) -> Result<Vec<LoggedStream>> {
                 let other_folder = s.folder.is_none()
                     && s.files
                         .last()
-                        .is_some_and(|f| top_folder(&f.path) != top_folder(&path));
+                        .is_some_and(|f| item_folder(&f.path) != item_folder(&path));
                 let file = LoggedFile {
                     path,
                     size: None,
