@@ -1,10 +1,11 @@
 //! Sends photos and files from the backup to the phone.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::category::phone_tar::{BrokenFile, Sender, Target};
-use crate::category::shared_storage::{PhoneFiles, SentFiles};
+use crate::category::shared_storage::{PhoneFiles, SentFiles, list_files};
 use crate::counting_reader::CountingReader;
 use crate::device::clock::PhoneClock;
 use crate::device::framework::{MEDIA_TIMEOUT, takes_files};
@@ -234,11 +235,12 @@ fn send_parts(
             };
             let is_file = kind != EntryKind::Dir;
             let key = sender.key(&rel);
-            if blocked.block(rules.on_phone, &key, &rel, is_file) {
+            // First: what another series of this job put there is not the phone's own.
+            let refused = rules.taken.refuses(&key, !is_file);
+            if refused.is_none() && blocked.block(rules.on_phone, &key, &rel, is_file) {
                 stats.conflicts += u64::from(is_file);
                 continue;
             }
-            let refused = rules.taken.refuses(&key, !is_file);
             if let Some(why) = refused.or_else(|| sender.accept(&rel, &kind)) {
                 stats.warnings.push(format!("skipped {rel}: {why}"));
                 continue;
@@ -341,6 +343,21 @@ pub fn restore(
         return Err(Error::DeviceGone(dev.info().serial.clone()));
     }
     sent.look_again(dev)?;
+    // `rules` are from before the job. Since then apps were installed, the checksums took
+    // their time, or the phone was lost and used: an app may have made files of its own, and
+    // those are the user's. So every try looks once more, until a file was sent.
+    if let Some(part) = series.parts().first().filter(|_| sent.is_empty()) {
+        sent.before = Rc::new(list_files(dev, &[series_folder(&part.series)?])?);
+    }
+    let before = Rc::clone(&sent.before);
+    // A file that changed since is no longer the one that an earlier restore left cut short.
+    let mut cut_short = rules.cut_short.clone();
+    cut_short.retain(|key| rules.on_phone.files.get(key) == before.files.get(key));
+    let rules = &RestoreRules {
+        on_phone: &before,
+        cut_short: &cut_short,
+        ..*rules
+    };
     // Each try asks again: a phone just set up may get the right time meanwhile.
     let clock = &PhoneClock::read(dev)?;
     let from = clock.now();
@@ -398,7 +415,6 @@ fn sending_failed_or(ended: Result<Result<()>>, sent: &mut SentFiles) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::category::shared_storage::list_files;
     use crate::category::shared_storage::tests::{R, backup_of, phone};
     use crate::fake_phone::FakeDevice;
     use crate::format::part_writer::PartSeriesWriter;
@@ -970,7 +986,8 @@ mod tests {
             Conflict::Overwrite,
         )
         .unwrap();
-        assert_eq!((s.files, s.identical, s.conflicts), (2, 1, 0));
+        // The file that the first restore sent is on the phone now, whatever `existing` says.
+        assert_eq!((s.files, s.identical, s.conflicts), (1, 2, 0));
         assert_eq!(
             target.file(&format!("{R}/DCIM/Camera/diff.jpg")).unwrap().0,
             b"from-backup"

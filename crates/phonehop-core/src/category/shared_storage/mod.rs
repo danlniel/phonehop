@@ -97,7 +97,29 @@ impl PhoneFiles {
 /// Only a whole list can say what the phone does not have: a restore would replace files
 /// that are missing from a list that stopped early. The phone ends its answer with a mark
 /// and `find`'s exit code; an answer without the mark was cut off.
+///
+/// A storage that stopped and is back when phonehop asks also makes `find` call files missing.
+/// So when it does, it looks once more: what is missing twice, with a usable phone in between,
+/// is missing.
 fn find(dev: &dyn Device, top: &str, what: &[&str]) -> Result<Option<String>> {
+    match find_once(dev, top, what)? {
+        Found::Whole(list) => Ok(Some(list)),
+        Found::Missing | Found::Gaps(_) => Ok(match find_once(dev, top, what)? {
+            Found::Whole(list) | Found::Gaps(list) => Some(list),
+            Found::Missing => None,
+        }),
+    }
+}
+
+enum Found {
+    Whole(String),
+    /// Without files that were gone when `find` came to them.
+    Gaps(String),
+    /// The phone has no such folder.
+    Missing,
+}
+
+fn find_once(dev: &dyn Device, top: &str, what: &[&str]) -> Result<Found> {
     let cmd = Cmd::new("find")
         .arg(format!("{STORAGE_ROOT}/{top}"))
         .args(what.iter().copied())
@@ -121,13 +143,13 @@ fn find(dev: &dyn Device, top: &str, what: &[&str]) -> Result<Option<String>> {
     }
     let gone = |line: &str| line.ends_with("No such file or directory");
     match code {
-        0 => Ok(Some(list)),
+        0 => Ok(Found::Whole(list)),
         // No such folder; any other complaint is an error, also with an empty list.
         _ if list.is_empty() && !o.stderr.trim().is_empty() && o.stderr.lines().all(gone) => {
-            Ok(None)
+            Ok(Found::Missing)
         }
         // An app deleted a file while `find` listed the folder: `find` went on to its end.
-        1 if !o.stderr.trim().is_empty() && o.stderr.lines().all(gone) => Ok(Some(list)),
+        1 if !o.stderr.trim().is_empty() && o.stderr.lines().all(gone) => Ok(Found::Gaps(list)),
         // Anything else (permission, a broken file system).
         code => Err(failed(code)),
     }

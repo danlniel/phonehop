@@ -66,7 +66,8 @@ pub(super) struct Folders {
     /// there, and the rest of the backup is still restored.
     refused: HashMap<String, Error>,
     /// Tells whether the backup fits, and which files earlier restores left cut short. What is
-    /// kept or replaced goes by a second look, right before a folder is sent.
+    /// kept or replaced goes by a second look, right before a folder is sent (see
+    /// `shared_storage::restore`).
     on_phone: PhoneFiles,
     free: u64,
     clock: PhoneClock,
@@ -181,29 +182,15 @@ impl Folders {
                 run.fail(item, category, e);
                 continue;
             }
-            let folder = [folder_of(&parts[0].series)];
             let total = size_of(parts);
             run.started(item, total);
-            // Apps were installed and got their data since `check`: they may have made files of
-            // their own, and those are the user's.
-            let on_phone = match run.retry(item, || shared_storage::list_files(dev, &folder)) {
-                Ok(found) => found,
-                Err(e) => {
-                    phone_gone |= matches!(e, Error::DeviceGone(_) | Error::PhoneNotReady(_));
-                    run.fail(item, category, &e);
-                    continue;
-                }
-            };
-            // A file that changed since `check` is no longer the one that was cut short.
-            let mut cut_short = self.earlier.cut_short.clone();
-            cut_short.retain(|key| self.on_phone.files.get(key) == on_phone.files.get(key));
-            let top = storage_key(&folder[0], dev.info().sdk);
+            let top = storage_key(&folder_of(&parts[0].series), dev.info().sdk);
             let others = taken.remove(&top).unwrap_or_default();
             let rules = RestoreRules {
-                on_phone: &on_phone,
+                on_phone: &self.on_phone,
                 conflict: job.conflict,
                 space_left,
-                cut_short: &cut_short,
+                cut_short: &self.earlier.cut_short,
                 taken: &others,
             };
             // Over all tries: what was sent, and the most space that one took.

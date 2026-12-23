@@ -2,9 +2,10 @@
 //! need not send again, and whether everything arrived.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
-use super::find_files;
 use super::resume::resume;
+use super::{PhoneFiles, find_files};
 use crate::Result;
 use crate::category::phone_tar::{SizeCheck, check_sizes};
 use crate::device::{Device, STORAGE_ROOT};
@@ -21,6 +22,8 @@ struct SentFile {
 
 #[derive(Default)]
 pub struct SentFiles {
+    /// What the phone had right before the first file was sent.
+    pub(super) before: Rc<PhoneFiles>,
     /// By `storage_key`.
     files: BTreeMap<String, SentFile>,
     /// The folder before this try, size and time by `storage_key`; empty in the first try.

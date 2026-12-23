@@ -486,6 +486,16 @@ fn an_app_of_the_phone_named_on_a_phone_that_refuses_is_no_wrong_name() {
     let mut j = job(&d, tmp.path());
     j.apps = Some(vec!["org.not.there".into()]);
     assert!(run_backup(j, &mut |_: &Event| {}).is_err());
+    // The same after an odd error there.
+    let path = format!("{R}/Android/media");
+    let says = format!("ls: {path}: Input/output error");
+    d.fail_next(&format!("ls -1a {path}"), 1, &says);
+    let mut j = job(&d, tmp.path());
+    j.apps = Some(vec!["com.maker.gallery".into()]);
+    let (_, report) = backed_up(j);
+    assert!(is_done(&report, "photos:DCIM"), "{report:?}");
+    let failed = &item(&report, "appmedia").outcome;
+    assert!(matches!(failed, Outcome::Failed { .. }), "{report:?}");
 }
 
 #[test]
