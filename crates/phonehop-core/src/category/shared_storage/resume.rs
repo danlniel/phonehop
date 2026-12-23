@@ -67,6 +67,16 @@ pub fn resume(
                         && while_it_ran(there.1))
             })
         });
+        // tar dates a file after its last byte: one with the backup's date but fewer bytes is
+        // tar's work, wherever it is in the stream, and not whole.
+        for (f, key) in s.files.iter().zip(&keys) {
+            let there = on_phone.get(key).copied();
+            let short = there
+                .is_some_and(|t| f.mtime == Some(t.1) && f.size.is_some_and(|size| t.0 < size));
+            if short && f.was != there && !r.reached.contains(key) {
+                r.cut_short.insert(key.clone());
+            }
+        }
         let Some(last) = last else {
             continue;
         };
@@ -263,6 +273,20 @@ mod tests {
         let newer = stream(&["b.jpg", "c.jpg"]);
         let on_phone = [("a.jpg", 3_000, 1), ("b.jpg", 10, T + 3_600)];
         assert!(cut(&[old, newer], &on_phone).is_empty());
+    }
+
+    /// tar dates a file after its last byte: a file with the backup's date but fewer bytes is
+    /// tar's work and not whole, wherever it is in the stream.
+    #[test]
+    fn the_backups_date_with_fewer_bytes_is_cut_short() {
+        let on_phone = [("a.jpg", 0, 1), ("b.jpg", 1_200, T)];
+        for streams in [
+            vec![stream(&["a.jpg"])],
+            vec![stream(&["a.jpg", "b.jpg", "c.jpg"])],
+        ] {
+            let cut = cut(&streams, &on_phone);
+            assert!(cut.contains(&"dcim/a.jpg".to_string()), "{cut:?}");
+        }
     }
 
     /// Without the phone's time, only the order tells.

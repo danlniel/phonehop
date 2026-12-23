@@ -56,6 +56,19 @@ mod tests {
             ("Download/a\u{200b}b\u{feff}.txt", "Download/ab.txt"),
             ("Download/\u{fb13}", "Download/\u{574}\u{576}"),
             ("Download/\u{1e9a}", "Download/a\u{2be}"),
+            ("Download/10 \u{b5}m.txt", "Download/10 \u{3bc}m.txt"),
+            (
+                "Download/\u{1c80}\u{1c81}\u{1c82}",
+                "Download/\u{432}\u{434}\u{43e}",
+            ),
+            (
+                "Download/\u{1c83}\u{1c84}\u{1c85}",
+                "Download/\u{441}\u{442}\u{442}",
+            ),
+            (
+                "Download/\u{1c86}\u{1c87}\u{1c88}",
+                "Download/\u{44a}\u{463}\u{a64b}",
+            ),
         ] {
             assert_eq!(storage_key(a, 30), storage_key(b, 30), "{a} {b}");
             assert_ne!(storage_key(a, 29), storage_key(b, 29), "{a} {b}");
