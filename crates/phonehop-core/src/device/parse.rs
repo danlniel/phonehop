@@ -125,11 +125,13 @@ pub struct FileStat {
 /// Output of `stat -c '%s %Y %n'`, one file per line. A line that is not `size mtime path`
 /// is the rest of the previous name: file names can contain newlines.
 pub fn parse_stat_listing(out: &str) -> Vec<FileStat> {
+    // Every path is a full one, so a line of a name that holds a line break does not start
+    // a file of its own. A file dated before 1970 counts as dated 1970.
     let record = |l: &str| {
         let mut it = l.splitn(3, ' ');
         let size = it.next()?.parse().ok()?;
-        let mtime = it.next()?.parse().ok()?;
-        let path = it.next()?.to_string();
+        let mtime = it.next()?.parse::<i64>().ok()?.max(0).unsigned_abs();
+        let path = it.next().filter(|p| p.starts_with('/'))?.to_string();
         Some(FileStat { path, size, mtime })
     };
     let mut files: Vec<FileStat> = Vec::new();
@@ -237,6 +239,21 @@ mod tests {
         assert_eq!(paths, vec!["/sdcard/DCIM/a\nb.jpg", "/sdcard/DCIM/c.jpg"]);
         assert!(is_root_id("uid=0(root) gid=0(root)"));
         assert!(!is_root_id("uid=2000(shell)"));
+    }
+
+    /// A file dated before 1970 is still a file of the phone, and so is the one before it.
+    #[test]
+    fn a_date_before_1970_keeps_both_files_in_the_list() {
+        let s = parse_stat_listing("5 1600000000 /sdcard/a.txt\n3 -86400 /sdcard/b.txt\n");
+        let files: Vec<(&str, u64)> = s.iter().map(|f| (f.path.as_str(), f.mtime)).collect();
+        assert_eq!(
+            files,
+            vec![("/sdcard/a.txt", 1_600_000_000), ("/sdcard/b.txt", 0)]
+        );
+        // A line of a name is not a file of its own unless it holds a whole path.
+        let s = parse_stat_listing("4 5 /sdcard/a\n12 34 b.jpg\n");
+        let paths: Vec<&str> = s.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["/sdcard/a\n12 34 b.jpg"]);
     }
 
     #[test]
