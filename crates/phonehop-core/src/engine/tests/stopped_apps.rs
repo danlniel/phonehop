@@ -143,7 +143,9 @@ fn a_restore_of_app_data_puts_the_keyboard_and_accessibility_back() {
         .unwrap()
         .0;
     let target = phone("NEW01");
-    let report = run_restore(confirmed(&target, &backup), &mut |_: &Event| {}).unwrap();
+    let mut j = confirmed(&target, &backup);
+    j.only = Some(vec![CategoryId::Apps, CategoryId::AppData]);
+    let report = run_restore(j, &mut |_: &Event| {}).unwrap();
     assert_eq!(report.exit_code(), 0, "{report:?}");
     assert!(target.log().iter().any(|c| c.contains("force-stop")));
     assert_eq!(settings(&target), before());
