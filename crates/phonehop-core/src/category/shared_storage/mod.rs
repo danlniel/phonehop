@@ -33,16 +33,20 @@ pub struct TopFolder {
     pub bytes: u64,
 }
 
+fn no_storage_yet() -> Error {
+    Error::PhoneNotReady(
+        "the phone shows no folder at all, as if it was still locked: unlock it, then run this again"
+            .into(),
+    )
+}
+
 pub fn list_top_folders(dev: &dyn Device) -> Result<Vec<TopFolder>> {
     let ls = Cmd::new("ls").args(["-1a", STORAGE_ROOT]);
     let names = parse_ls(&dev.run(&ls)?.check(&ls)?.text())
         .ok_or_else(|| Error::DeviceGone(dev.info().serial.clone()))?;
     // Android makes some folders itself, on every phone.
     if names.is_empty() {
-        return Err(Error::PhoneNotReady(
-            "the phone shows no folder at all, as if it was still locked: unlock it, then run this again"
-                .into(),
-        ));
+        return Err(no_storage_yet());
     }
     let folders: Vec<(String, CategoryId)> = names
         .into_iter()

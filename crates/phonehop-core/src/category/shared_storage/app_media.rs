@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::category::shared_storage::{LIST_FILES, TopFolder};
+use crate::category::shared_storage::{LIST_FILES, TopFolder, no_storage_yet};
 use crate::device::cmd::{CONFIRMATION, Cmd};
 use crate::device::parse::{parse_ls, parse_stat_listing};
 use crate::device::{Device, STORAGE_ROOT};
@@ -54,7 +54,7 @@ fn names_in(dev: &dyn Device, folder: &str) -> Result<Names> {
 pub fn list_app_media(dev: &dyn Device) -> Result<Option<Vec<TopFolder>>> {
     let has_media = match names_in(dev, "Android")? {
         Names::Listed(names) => names.iter().any(|n| n.eq_ignore_ascii_case("media")),
-        Names::Absent => false,
+        Names::Absent => return Err(no_storage_yet()),
         Names::Refused => return Ok(None),
     };
     if !has_media {
@@ -134,11 +134,19 @@ mod tests {
     #[test]
     fn no_folder_or_an_empty_one_is_no_app_media() {
         let d = FakeDevice::android(34);
-        assert_eq!(found(&d), Some(vec![]), "not even Android");
         d.put_dir(&format!("{R}/Android/data"), 1);
         assert_eq!(found(&d), Some(vec![]), "no Android/media");
         d.put_dir(&format!("{R}/Android/media"), 1);
         assert_eq!(found(&d), Some(vec![]), "nothing in it");
+    }
+
+    /// Every phone has the folder `Android`, once its storage is there.
+    #[test]
+    fn a_storage_that_is_not_there_is_not_a_phone_without_app_media() {
+        let d = phone(34);
+        d.lock();
+        let err = list_app_media(&d).unwrap_err();
+        assert!(matches!(err, Error::PhoneNotReady(_)), "{err:?}");
     }
 
     /// Android 11 and newer say that a folder is not there when they refuse it.
