@@ -97,7 +97,7 @@ fn why_nothing_came(
     excluded: u64,
 ) -> Option<String> {
     let mut named = unreadable.to_vec();
-    match phone_tar::unopened(&out.stderr) {
+    match phone_tar::unread(&out.stderr) {
         Some(files) => named.extend(files),
         None => return Some(out.stderr.trim().to_string()),
     }
@@ -358,6 +358,18 @@ mod tests {
         dev.set_tar_exit(1);
         let error = try_backup(&dev, "DCIM").unwrap_err().to_string();
         assert!(error.contains("tar: failed"), "{error}");
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_listed_is_an_error_also_when_the_rules_leave_files_out() {
+        for sdk in [28, 29, 30, 34] {
+            let dev = FakeDevice::android(sdk);
+            dev.put_file(&format!("{R}/DCIM/.thumbnails/1"), &[1; 700], 1);
+            dev.put_file(&format!("{R}/DCIM/Camera/a.jpg"), &[1; 700], 1);
+            dev.tar_cannot_open(&format!("{R}/DCIM/Camera"));
+            let error = try_backup(&dev, "DCIM").unwrap_err().to_string();
+            assert!(error.contains("DCIM/Camera"), "{sdk}: {error}");
+        }
     }
 
     /// What the rules leave out does not count, neither as saved nor as lost.

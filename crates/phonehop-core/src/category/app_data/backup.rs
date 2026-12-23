@@ -71,10 +71,17 @@ pub fn backup(
                 kind,
             }))
         });
-        let out = copied.end?;
+        let out = match (copied.end, &long_links.unread) {
+            (Err(Error::Phone(end)), Some(why)) if copied.stopped_at_link => {
+                return Err(Error::Phone(format!(
+                    "{end}; phonehop could not read it on its own, either: {why}"
+                )));
+            }
+            (end, _) => end?,
+        };
         long_links.store(writer, loc, &own, &mut stats.warnings)?;
         if out.code != 0 {
-            match phone_tar::unopened(&out.stderr) {
+            match phone_tar::unread(&out.stderr) {
                 Some(files) => unreadable.extend(files),
                 None => unreadable.push(out.stderr.trim().to_string()),
             }
@@ -183,6 +190,30 @@ mod tests {
         assert_eq!((stats.files, stats.warnings.len()), (0, 1), "{stats:?}");
     }
 
+    #[test]
+    fn an_app_whose_folders_cannot_be_listed_is_an_error() {
+        let app = format!("/data/data/{P}");
+        for sdk in [28, 29, 30, 34] {
+            for folder in ["files", "files/a\nb"] {
+                let dev = rooted(sdk);
+                dev.install_app(FakeApp::new(P, 7));
+                dev.put_file(&format!("{app}/{folder}/a"), b"1", 1);
+                dev.tar_cannot_open(&format!("{app}/{folder}"));
+                let result = || {
+                    let tmp = tempfile::tempdir().unwrap();
+                    let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
+                    backup(&dev, P, &mut w, &mut |_| {})
+                };
+                let error = result().unwrap_err().to_string();
+                assert!(error.contains("could not read any file"), "{sdk}: {error}");
+                assert!(error.contains(&format!("./{folder}")), "{sdk}: {error}");
+                dev.put_file(&format!("{app}/shared_prefs/p.xml"), b"<map/>", 1);
+                let stats = result().unwrap();
+                assert_eq!((stats.files, stats.warnings.len()), (1, 1), "{stats:?}");
+            }
+        }
+    }
+
     /// tar on Android 9 and 10 stops at a link to a name of 100 bytes or more.
     #[test]
     fn long_links_are_backed_up_from_every_android_version() {
@@ -272,6 +303,69 @@ mod tests {
             let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
             let r = backup(&dev, P, &mut w, &mut |_| {});
             assert!(matches!(r, Err(Error::DeviceGone(_))), "{bytes}: {r:?}");
+        }
+    }
+
+    /// Without long links tar stores everything anyway.
+    #[test]
+    fn a_search_for_long_links_that_fails_matters_only_when_there_are_some() {
+        for sdk in [28, 29] {
+            let result = |target: &str, unreadable: &str| {
+                let dev = rooted(sdk);
+                seed(&dev);
+                dev.put_link(&format!("/data/data/{P}/files/link"), target);
+                dev.tar_cannot_open(&format!("/data/data/{P}/files/{unreadable}"));
+                dev.fail_next("find", 1, "find: no memory");
+                let tmp = tempfile::tempdir().unwrap();
+                let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
+                backup(&dev, P, &mut w, &mut |_| {})
+            };
+            let stats = result("hello.txt", "").unwrap();
+            assert_eq!((stats.files, stats.warnings.len()), (4, 0), "{stats:?}");
+            let error = result(&"t".repeat(100), "").unwrap_err().to_string();
+            for part in ["cannot store a link", "find: no memory"] {
+                assert!(error.contains(part), "{sdk}: {error}");
+            }
+            // It is not to blame for other errors.
+            let error = result("hello.txt", "hello.txt").unwrap_err().to_string();
+            assert!(!error.contains("find: no memory"), "{sdk}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_link_that_vanishes_while_it_is_read_is_not_mixed_up_with_the_next_one() {
+        let files = format!("/data/data/{P}/files");
+        for sdk in [28, 29] {
+            let result = |next: &str| {
+                let dev = rooted(sdk);
+                seed(&dev);
+                dev.put_link(&format!("{files}/a"), &"t".repeat(300));
+                dev.link_vanishes_while_read(&format!("{files}/a"));
+                // Long enough to be found, and tar could still store the shorter one.
+                dev.put_link(&format!("{files}/b"), next);
+                let tmp = tempfile::tempdir().unwrap();
+                let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
+                let stats = backup(&dev, P, &mut w, &mut |_| {})?;
+                let mut links = Vec::new();
+                for part in w.finish()? {
+                    let mut archive = open_part(tmp.path(), &part, None)?;
+                    for e in archive.entries()? {
+                        let e = e?;
+                        if let Some(target) = e.link_name()? {
+                            links.push((e.path()?.into_owned(), target.into_owned()));
+                        }
+                    }
+                }
+                assert_eq!(stats.warnings, [""; 0], "{sdk}");
+                Ok::<_, Error>(links)
+            };
+            let next = "n".repeat(99);
+            let links = result(&next).unwrap();
+            assert_eq!(links, [("ce/files/b".into(), next.into())], "{sdk}");
+            let error = result(&"n".repeat(100)).unwrap_err().to_string();
+            for part in ["cannot store a link", "find exit 1"] {
+                assert!(error.contains(part), "{sdk}: {error}");
+            }
         }
     }
 

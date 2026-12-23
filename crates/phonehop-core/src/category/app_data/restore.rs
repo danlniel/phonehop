@@ -702,8 +702,6 @@ mod tests {
         }
     }
 
-    /// Two names that are no valid text become one in the backup. By the time the second one
-    /// comes, the app's old data is gone: this must not end the restore.
     /// Two names in GBK, and one that is too long once every byte of it is a �.
     #[test]
     fn files_whose_names_are_no_text_all_come_back_under_the_names_in_the_warnings() {
@@ -742,6 +740,8 @@ mod tests {
         }
     }
 
+    /// Two names that are no valid text become one in the backup. By the time the second one
+    /// comes, the app's old data is gone: this must not end the restore.
     #[test]
     fn a_name_that_comes_twice_does_not_end_the_restore() {
         let (one, dir) = (EntryKind::File { size: 1 }, EntryKind::Dir);

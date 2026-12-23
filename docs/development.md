@@ -80,6 +80,7 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 
 - `tar` clashes, miscounts and gives up like the one of that version: a file where the phone has a folder, a path below a file, a file of 2 GiB or a link to a name of 100 bytes on Android 9 and 10, an archive that ends early or has no entries. Where `tar` on Android 9 and 10 would wait for ever, the fake phone panics and says so.
 - Shared storage has one file per name, whatever its case.
+- `find -size` on Android 9 takes no unit after the number.
 - `cmd wifi` answers in other words on Android 11.
 - From Android 13 on, `pm list packages` without `--user` is for every user.
 
@@ -100,7 +101,8 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 | `cut_next_answer_to("pm list", 100, 0)` | Only 100 bytes of the answer to this command arrive |
 | `fail_next("du ", 1, "…")` | The next command that starts like this fails |
 | `lose_next_install_commit()` | The cable is out while an app installs |
-| `tar_cannot_open("/storage/…/a.jpg")` | `tar -c` may not read this file, and answers as its Android version does |
+| `tar_cannot_open("/storage/…/a.jpg")` | `tar -c` may not read this file or folder, and answers as its Android version does |
+| `link_vanishes_while_read("/data/…/link")` | On Android 9 and 10, a link to a long name is deleted between two commands that read it |
 | `long_names_arrive_in_pieces()` | From now on `tar -x` on Android 9 and 10 gets a name of more than 100 bytes without its last byte at first, and does not wait for the rest |
 | `name_is_no_text("/storage/…/a.jpg", b"\xe4.jpg")` | The last name of this path is no valid UTF-8: `tar -c` sends these bytes for it |
 | `empty_after_restore("/storage/…/a.jpg")` | The next restore of this file leaves it empty, with the right date, and nobody says so |

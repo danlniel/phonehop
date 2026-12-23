@@ -12,8 +12,13 @@ use crate::format::safe_path::safe_rel_path;
 use crate::format::tar_entry::EntryMeta;
 use crate::{Error, Result};
 
-/// Prints the date, the path and the target of each link, each with a NUL byte after it.
-pub const READ_LINKS_SCRIPT: &str = "for l; do t=$(stat -c %Y \"$l\") && printf '%s\\0%s\\0' \"$t\" \"$l\" && readlink -n \"$l\" && printf '\\0' || exit 1; done";
+/// Prints the date, the path and the target of each link, and an empty field that ends the
+/// record, each with a NUL byte after it.
+pub const READ_LINKS_SCRIPT: &str = "for l; do t=$(stat -c %Y \"$l\") && printf '%s\\0%s\\0' \"$t\" \"$l\" && readlink -n \"$l\" && printf '\\0\\0' || exit 1; done";
+
+/// `find -size` for a target of more than 95 bytes; tar takes up to 99. Hex, because without
+/// a unit a digit at the end means blocks of 512 bytes, and Android 9 fails at every unit.
+const LONG: &str = "+0x5f";
 
 struct LongLink {
     /// In the folder.
@@ -28,6 +33,20 @@ pub struct LongLinks {
     links: Vec<LongLink>,
     /// tar `--exclude` patterns, one for each link.
     pub patterns: Vec<String>,
+    /// Why none could be read. This matters only when tar stops at one.
+    pub unread: Option<String>,
+}
+
+/// The date, path and target of each link in the answer of `READ_LINKS_SCRIPT`. None when one
+/// record is not whole: the next one would be read as its end.
+fn records(answer: &[u8]) -> Option<Vec<[&[u8]; 3]>> {
+    let mut fields: Vec<&[u8]> = answer.split(|b| *b == 0).collect();
+    fields.pop(); // after the last NUL comes the confirmation
+    let records = fields.chunks(4).map(|record| match record {
+        [date, path, target, []] => Some([*date, *path, *target]),
+        _ => None,
+    });
+    records.collect()
 }
 
 impl LongLinks {
@@ -39,7 +58,7 @@ impl LongLinks {
             return Ok(found);
         }
         let find = Cmd::new("find")
-            .args([folder, "-type", "l", "-size", "+99c"])
+            .args([folder, "-type", "l", "-size", LONG])
             .args(["-exec", "sh", "-c", READ_LINKS_SCRIPT, "sh", "{}", "+"])
             .root()
             .confirmed();
@@ -47,11 +66,17 @@ impl LongLinks {
         if out.code == 0 && !out.is_confirmed() {
             return Err(Error::DeviceGone(dev.info().serial.clone()));
         }
+        let whole = (out.code == 0).then(|| records(&out.stdout)).flatten();
+        let Some(links) = whole else {
+            found.unread = Some(match out.stderr.trim() {
+                "" => format!("the phone's answer is not whole (find exit {})", out.code),
+                why => why.into(),
+            });
+            return Ok(found);
+        };
         let mut room = MAX_PATTERN_BYTES;
-        let fields: Vec<&[u8]> = out.stdout.split(|b| *b == 0).collect();
-        // After the last NUL comes the confirmation, or a link that was not read to its end.
-        for link in fields[..fields.len() - 1].chunks_exact(3) {
-            let path = String::from_utf8_lossy(link[1]);
+        for [date, path, target] in links {
+            let path = String::from_utf8_lossy(path);
             let below = path.strip_prefix(folder).unwrap_or_default();
             let Ok(path) = safe_rel_path(below.trim_start_matches('/')) else {
                 continue;
@@ -66,8 +91,8 @@ impl LongLinks {
             found.patterns.push(pattern);
             found.links.push(LongLink {
                 path,
-                mtime: String::from_utf8_lossy(link[0]).parse().unwrap_or(0),
-                target: link[2].to_vec(),
+                mtime: String::from_utf8_lossy(date).parse().unwrap_or(0),
+                target: target.to_vec(),
             });
         }
         Ok(found)
@@ -95,5 +120,25 @@ impl LongLinks {
             writer.append(&entry, &mut io::empty())?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_whose_record_is_not_whole_is_never_mixed_up_with_another() {
+        let (one, two): (&[u8], &[u8]) = (b"1\0/d/a\0to a\0\0", b"2\0/d/b\0to b\0\0");
+        let read = |parts: &[&[u8]]| records(&parts.concat()).map(|found| found.len());
+        assert_eq!(read(&[b"@ok\n"]), Some(0));
+        assert_eq!(read(&[one, two, b"@ok\n"]), Some(2));
+        // The script can stop before the target and after it.
+        let ends: [&[u8]; 2] = [b"1\0/d/a\0", b"1\0/d/a\0to a"];
+        for part in ends {
+            assert_eq!(read(&[part, two, b"@ok\n"]), None);
+            assert_eq!(read(&[two, part, b"@ok\n"]), None);
+            assert_eq!(read(&[part, part, two, b"@ok\n"]), None);
+        }
     }
 }

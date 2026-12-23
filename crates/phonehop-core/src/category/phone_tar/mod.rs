@@ -17,7 +17,7 @@ mod pattern;
 mod send;
 
 pub use check::{BrokenFile, READ_SIZES_SCRIPT, SizeCheck, check_sizes, name_broken};
-pub use copy::{Copied, copy, unopened};
+pub use copy::{Copied, copy, unread};
 pub use names::{StoredNames, name_some};
 pub use pattern::{MAX_PATTERN_BYTES, pattern_bytes, tar_pattern};
 pub use send::{MAKE_FOLDER_SCRIPT, MAKE_LINK_SCRIPT, Sender, Target, WRITE_ONE_SCRIPT};
