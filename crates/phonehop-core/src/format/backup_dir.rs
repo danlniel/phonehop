@@ -270,14 +270,27 @@ impl BackupDir {
         }
     }
 
+    /// The manifest; when it is missing or damaged, the error says which file and what.
     pub fn manifest(&self) -> Result<Manifest> {
+        use std::io::ErrorKind::{InvalidData, NotFound, UnexpectedEof};
         self.read_json("manifest.json").map_err(|e| match e {
-            Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => Error::File {
+            Error::Io(io) if io.kind() == NotFound => Error::File {
                 path: self.root.clone(),
                 problem: "this backup was interrupted before it finished (it has no manifest), so it cannot be restored. Make a new backup.".into(),
             },
+            Error::Json(_) | Error::Format(_) => self.damaged("manifest.json", &e),
+            Error::Io(ref io) if matches!(io.kind(), InvalidData | UnexpectedEof) => {
+                self.damaged("manifest.json", &e)
+            }
             e => e,
         })
+    }
+
+    fn damaged(&self, name: &str, e: &Error) -> Error {
+        Error::File {
+            path: self.root.join(self.json_name(name)),
+            problem: format!("this file of the backup is damaged ({e})"),
+        }
     }
 
     pub fn report(&self) -> Result<Report> {
@@ -369,6 +382,26 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains(&file.display().to_string()), "{text}");
         assert!(text.contains("not a folder"), "{text}");
+    }
+
+    /// A damaged manifest is named, with or without a password.
+    #[test]
+    fn a_damaged_manifest_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = crate::test_support::source_phone();
+        for pw in [None, Some("pw")] {
+            let dest = tmp.path().join(pw.unwrap_or("plain"));
+            let backup = crate::test_support::backup_of(&src, &dest, pw);
+            let dir = BackupDir::open(&backup, pw.map(Password::new)).unwrap();
+            let path = backup.join(dir.json_name("manifest.json"));
+            let mut bytes = std::fs::read(&path).unwrap();
+            let n = bytes.len();
+            bytes[n - 20] ^= 1;
+            std::fs::write(&path, bytes).unwrap();
+            let text = dir.manifest().unwrap_err().to_string();
+            assert!(text.contains(&path.display().to_string()), "{text}");
+            assert!(text.contains("damaged"), "{text}");
+        }
     }
 
     /// A backup without its manifest was stopped while it was made.

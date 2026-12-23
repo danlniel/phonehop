@@ -121,7 +121,7 @@ impl VerifyReport {
 fn is_damage(e: &Error) -> bool {
     use std::io::ErrorKind::{InvalidData, UnexpectedEof};
     match e {
-        Error::Json(_) | Error::Format(_) => true,
+        Error::Json(_) | Error::Format(_) | Error::File { .. } => true,
         Error::Io(io) => matches!(io.kind(), InvalidData | UnexpectedEof),
         _ => false,
     }
