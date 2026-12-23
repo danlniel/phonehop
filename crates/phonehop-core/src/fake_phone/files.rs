@@ -257,14 +257,21 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
             "{}",
             "+",
         ] => {
-            let st = dev.state.lock().unwrap();
+            let mut st = dev.state.lock().unwrap();
             let real = match st.fs.look(dir) {
                 Ok((real, _)) => real,
                 Err(why) => return Some(missing("find", dir, why)),
             };
+            let vanishes = st
+                .faults
+                .vanishes
+                .take_if(|p| p.starts_with(&format!("{real}/")));
             let mut s = String::new();
             for (p, n) in st.fs.under(&real) {
                 if let Node::File { data, mtime } = n {
+                    if vanishes.as_ref() == Some(p) {
+                        continue;
+                    }
                     // `find` prints the folder as it was asked for.
                     let below = &p[real.len()..];
                     let size = st.faults.old_sizes.get(p).copied();
@@ -272,7 +279,14 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
                     s.push_str(&format!("{size} {mtime} {dir}{below}\n"));
                 }
             }
-            FakeDevice::out(0, s, "")
+            match vanishes {
+                Some(gone) => {
+                    st.fs.remove(&gone);
+                    let why = format!("stat: '{gone}': No such file or directory\n");
+                    FakeDevice::out(1, s, &why)
+                }
+                None => FakeDevice::out(0, s, ""),
+            }
         }
         [
             "find",

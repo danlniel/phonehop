@@ -35,16 +35,19 @@ pub fn resume(
     sdk: u32,
 ) -> Resumed {
     let mut r = Resumed::default();
+    // The latest end of a newer stream: a stream that has no time of its own (phonehop 0.2)
+    // ended before it.
+    let mut newer_until: Option<u64> = None;
     for s in streams.iter().rev() {
+        let until = s.until.or(newer_until);
+        newer_until = newer_until.max(s.until);
         let keys: Vec<String> = s.files.iter().map(|f| storage_key(&f.path, sdk)).collect();
         if s.whole {
             r.reached.extend(keys);
             continue;
         }
         let while_it_ran = |mtime: u64| {
-            let after = s
-                .until
-                .is_some_and(|t| mtime > t.saturating_add(CLOCK_SLACK_SECS));
+            let after = until.is_some_and(|t| mtime > t.saturating_add(CLOCK_SLACK_SECS));
             let before = s
                 .from
                 .is_some_and(|t| mtime.saturating_add(CLOCK_SLACK_SECS) < t);
@@ -52,9 +55,13 @@ pub fn resume(
         };
         let whole =
             |f: &LoggedFile, there: (u64, u64)| (f.size, f.mtime) == (Some(there.0), Some(there.1));
+        // A log of phonehop 0.2 knows neither sizes nor dates: its last file on the phone is
+        // the one it was writing, cut short unless somebody changed it later.
+        let old = |f: &LoggedFile| f.size.is_none();
         let last = s.files.iter().zip(&keys).rposition(|(f, key)| {
             on_phone.get(key).is_some_and(|&there| {
-                whole(f, there)
+                old(f)
+                    || whole(f, there)
                     || (f.size.is_none_or(|of| there.0 <= of)
                         && f.was != Some(there)
                         && while_it_ran(there.1))
@@ -63,8 +70,10 @@ pub fn resume(
         let Some(last) = last else {
             continue;
         };
-        let key = &keys[last];
-        if !whole(&s.files[last], on_phone[key]) && !r.reached.contains(key) {
+        let (f, key) = (&s.files[last], &keys[last]);
+        let there = on_phone[key];
+        let cut = !whole(f, there) && (!old(f) || while_it_ran(there.1));
+        if cut && !r.reached.contains(key) {
             r.cut_short.insert(key.clone());
         }
         r.reached.extend(keys[..=last].iter().cloned());
@@ -239,6 +248,21 @@ mod tests {
             ];
             assert!(cut(&[old.clone(), newer], &on_phone).is_empty(), "{whole}");
         }
+    }
+
+    /// An older log without times claims b.jpg. A newer stream wrote b.jpg whole and broke in
+    /// c.jpg, which the user then deleted, as phonehop told them to; then they changed b.jpg.
+    /// A date after the newer stream is the user's in the older one, too.
+    #[test]
+    fn an_older_log_takes_its_time_from_a_newer_stream() {
+        let mut old = stream(&["a.jpg", "b.jpg"]);
+        (old.folder, old.from, old.until) = (None, None, None);
+        for f in &mut old.files {
+            (f.size, f.mtime) = (None, None);
+        }
+        let newer = stream(&["b.jpg", "c.jpg"]);
+        let on_phone = [("a.jpg", 3_000, 1), ("b.jpg", 10, T + 3_600)];
+        assert!(cut(&[old, newer], &on_phone).is_empty());
     }
 
     /// Without the phone's time, only the order tells.

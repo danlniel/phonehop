@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::device::cmd::{CONFIRMATION, Cmd};
+use crate::device::cmd::Cmd;
 use crate::device::parse::{parse_du_k, parse_ls, parse_stat_listing};
 use crate::device::storage::storage_key;
 use crate::device::{Device, STORAGE_ROOT};
@@ -80,31 +80,35 @@ pub struct PhoneFiles {
 
 /// `find <top folder> <what>`, the whole answer; None when the phone has no such folder.
 /// Only a whole list can say what the phone does not have: a restore would replace files
-/// that are missing from a list that stopped early.
+/// that are missing from a list that stopped early. The phone ends its answer with a mark
+/// and `find`'s exit code; an answer without the mark was cut off.
 fn find(dev: &dyn Device, top: &str, what: &[&str]) -> Result<Option<String>> {
     let cmd = Cmd::new("find")
         .arg(format!("{STORAGE_ROOT}/{top}"))
         .args(what.iter().copied())
-        .confirmed();
+        .end_marked();
     let o = dev.run(&cmd)?;
-    if o.is_confirmed() {
-        let text = o.text();
-        let listing = text.trim_end_matches('\n').strip_suffix(CONFIRMATION);
-        return Ok(Some(listing.unwrap_or_default().to_string()));
-    }
-    if o.code != 0 && o.stdout.is_empty() && o.stderr.contains("No such file or directory") {
-        return Ok(None);
-    }
-    if o.code == 0 {
-        // adb before 35.0.1 lost the phone and did not say so.
-        return Err(Error::DeviceGone(dev.info().serial.clone()));
-    }
-    // Anything else (timeout, permission, a file that went away while it was listed).
-    Err(Error::Command {
+    let failed = |code: i32| Error::Command {
         cmd: cmd.render(),
-        code: o.code,
-        stderr: o.stderr,
-    })
+        code,
+        stderr: o.stderr.clone(),
+    };
+    let Some((list, code)) = o.end_mark() else {
+        // adb before 35.0.1 lost the phone and did not say so.
+        if o.code == 0 {
+            return Err(Error::DeviceGone(dev.info().serial.clone()));
+        }
+        return Err(failed(o.code));
+    };
+    let gone = |line: &str| line.ends_with("No such file or directory");
+    match code {
+        0 => Ok(Some(list)),
+        _ if list.is_empty() && o.stderr.contains("No such file or directory") => Ok(None),
+        // An app deleted a file while `find` listed the folder: `find` went on to its end.
+        1 if !o.stderr.trim().is_empty() && o.stderr.lines().all(gone) => Ok(Some(list)),
+        // Anything else (permission, a broken file system).
+        code => Err(failed(code)),
+    }
 }
 
 const LIST_FILES: [&str; 8] = ["-type", "f", "-exec", "stat", "-c", "%s %Y %n", "{}", "+"];
@@ -310,6 +314,30 @@ mod tests {
             assert!(listed.is_err(), "{code}: {listed:?}");
             assert_eq!(list_files(&d, &["DCIM".into()]).unwrap().files.len(), 2);
         }
+    }
+
+    /// `stat` finds a file gone that `find` just saw, and `find` ends with 1: the rest of the
+    /// list is whole.
+    #[test]
+    fn a_file_that_vanishes_while_listed_leaves_the_list_whole() {
+        let d = FakeDevice::android(34);
+        d.put_file(&format!("{R}/DCIM/a.jpg"), b"a", 1);
+        d.put_file(&format!("{R}/DCIM/b.jpg"), b"b", 1);
+        d.vanishes_while_listed(&format!("{R}/DCIM/b.jpg"));
+        let found = list_files(&d, &["DCIM".into()]).unwrap();
+        let mut keys: Vec<&String> = found.files.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["dcim/a.jpg"]);
+        // The same, but the answer is cut after its first file: that is no whole list.
+        let d = FakeDevice::android(34);
+        for name in ["a", "b", "c"] {
+            d.put_file(&format!("{R}/DCIM/{name}.jpg"), b"x", 1);
+        }
+        d.vanishes_while_listed(&format!("{R}/DCIM/c.jpg"));
+        let first_line = format!("1 1 {R}/DCIM/a.jpg\n").len();
+        d.cut_next_answer_to("find", first_line, 1);
+        let listed = list_files(&d, &["DCIM".into()]);
+        assert!(listed.is_err(), "{listed:?}");
     }
 
     #[test]

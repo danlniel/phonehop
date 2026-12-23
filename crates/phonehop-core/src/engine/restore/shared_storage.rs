@@ -188,7 +188,10 @@ impl Folders {
             others.add(&stats.accepted);
             taken.insert(top, others);
             unfinished |= !sent.is_empty() && (result.is_err() || stats.full);
-            broken.extend(stats.broken.iter().map(|f| f.path.clone()));
+            for f in &stats.broken {
+                remember_broken(run, &mut written, &f.path, &self.clock);
+                broken.push(f.path.clone());
+            }
             if result.is_ok() && !stats.full {
                 finished_folders.insert(storage_key(folder_of(parts), dev.info().sdk));
             }
@@ -252,7 +255,10 @@ impl Folders {
         // was sent. A phone lost from here on changes nothing about those files.
         let finished = !run.has_stopped() && !phone_gone && !unfinished;
         if !restored.is_empty() && !phone_gone {
-            broken.extend(refresh_gallery(run, &restored, &whole_folders));
+            for path in refresh_gallery(run, &restored, &whole_folders) {
+                remember_broken(run, &mut written, &path, &self.clock);
+                broken.push(path);
+            }
         }
         if finished {
             let sdk = dev.info().sdk;
@@ -278,6 +284,16 @@ impl Folders {
                 ));
             }
         }
+    }
+}
+
+/// A file found not whole on the phone goes into this run's log at once, as a stream of its
+/// own: whether this run ends well or not, the next one replaces it (spec §8.5).
+fn remember_broken(run: &mut JobRun, written: &mut ThisRun, path: &str, clock: &PhoneClock) {
+    if let Err(e) = written.broken(path, clock.now()) {
+        run.notice(format!(
+            "phonehop could not note that {path} is not whole ({e}); delete it on the phone before the next restore of this backup"
+        ));
     }
 }
 
@@ -397,6 +413,24 @@ struct ThisRun<'a> {
 }
 
 impl ThisRun<'_> {
+    /// This file is not whole on the phone.
+    fn broken(&mut self, path: &str, until: Option<u64>) -> Result<()> {
+        // The stream it was in is over.
+        self.stream = None;
+        let stream = LoggedStream {
+            folder: path.split('/').next().map(str::to_string),
+            files: vec![LoggedFile {
+                path: path.to_string(),
+                size: None,
+                mtime: None,
+                was: None,
+            }],
+            until,
+            ..LoggedStream::default()
+        };
+        self.log()?.copy(&stream)
+    }
+
     fn log(&mut self) -> Result<&mut RestoreLog> {
         if self.log.is_none() {
             let started = start_log(self.journal, &self.serial, &self.backup_id, "")?;
