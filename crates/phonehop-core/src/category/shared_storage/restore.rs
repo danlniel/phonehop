@@ -521,6 +521,9 @@ mod tests {
             ("media/DCIM", "Download/doc.pdf"),
             ("media/DCIM", "DCIMx/a.jpg"),
             ("media/Android", "Android/data/com.x/f"),
+            ("media/android", "android/data/com.x/f"),
+            ("media/ANDROID", "ANDROID/data/com.x/f"),
+            ("media/And\u{ad}roid", "And\u{ad}roid/data/com.x/f"),
         ] {
             let dir = tmp.path().join(path.replace('/', "_"));
             let parts = crafted_part(&dir, series, path);

@@ -68,6 +68,7 @@ crates/phonehop-core/src/
     package_name.rs   what a valid app id is
     report.rs         the result of a job, item by item
     event.rs          what a running job tells its face
+    storage_name.rs   when two names are one file in shared storage
 
   device/
     mod.rs            the Device trait

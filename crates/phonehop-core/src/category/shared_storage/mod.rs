@@ -107,11 +107,18 @@ fn find_files(dev: &dyn Device, top: &str) -> Result<Option<HashMap<String, (u64
     let Some(listing) = find(dev, top, &LIST_FILES)? else {
         return Ok(None);
     };
-    let files = parse_stat_listing(&listing).into_iter().filter_map(|s| {
-        let rel = s.path.strip_prefix(&prefix)?;
-        Some((storage_key(rel, sdk), (s.size, s.mtime)))
-    });
-    Ok(Some(files.collect()))
+    let mut files: HashMap<String, (u64, u64)> = HashMap::new();
+    for s in parse_stat_listing(&listing) {
+        let Some(rel) = s.path.strip_prefix(&prefix) else {
+            continue;
+        };
+        // Two names the phone keeps apart may have one key: the larger file counts, so the
+        // answer does not depend on the order. Either way the backup's file is then not
+        // taken for one the phone has, unless it is the same.
+        let state = files.entry(storage_key(rel, sdk)).or_default();
+        *state = (*state).max((s.size, s.mtime));
+    }
+    Ok(Some(files))
 }
 
 /// The files and folders in these top-level folders of the phone.
@@ -258,6 +265,25 @@ mod tests {
         };
         backup(dev, &top, &mut w, &[], &PhoneSkips::default(), &mut |_| {}).unwrap();
         w.finish().unwrap()
+    }
+
+    /// Two names the phone keeps apart are one name to phonehop, which folds more: it takes
+    /// the larger file, whatever the order `find` gives them in.
+    #[test]
+    fn two_names_with_one_key_are_compared_the_same_way_every_time() {
+        for larger in ["Download/ab.txt", "Download/a\u{ad}b.txt"] {
+            let d = FakeDevice::android(34);
+            for name in ["Download/ab.txt", "Download/a\u{ad}b.txt"] {
+                let data: &[u8] = if name == larger { b"123456" } else { b"123" };
+                d.put_file(&format!("{R}/{name}"), data, 5);
+            }
+            let found = list_files(&d, &["Download".into()]).unwrap();
+            assert_eq!(
+                found.files.get("download/ab.txt"),
+                Some(&(6, 5)),
+                "{larger:?}"
+            );
+        }
     }
 
     #[test]

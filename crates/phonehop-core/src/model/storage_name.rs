@@ -1,0 +1,79 @@
+//! How shared storage compares names: two names with the same key are one file there.
+//!
+//! Before Android 11 shared storage folds only the letters a to z. From Android 11 the
+//! kernel decomposes a name and folds its case fully (`ß` is `ss`), and the kernels most
+//! phones run also leave out characters nobody sees, such as a soft hyphen. Folding too much
+//! is safe here: a file seen as the phone's own is kept, with a warning. Folding too little is
+//! not: the phone's file would be replaced without a word.
+//!
+//! Not done: decomposing. `é` as one character and as `e` with an accent are one file from
+//! Android 11 on, but have two keys here. That needs the Unicode tables, which the standard
+//! library does not have.
+
+/// The key of `name` on a phone with this SDK level.
+pub fn storage_key(name: &str, sdk: u32) -> String {
+    if sdk < 30 {
+        return name.to_ascii_lowercase();
+    }
+    let mut key = String::with_capacity(name.len());
+    for c in name.chars().filter(|c| !is_invisible(*c)) {
+        match full_fold(c) {
+            Some(folded) => key.push_str(folded),
+            None => key.extend(c.to_lowercase()),
+        }
+    }
+    key
+}
+
+/// Letters whose full case folding differs from their lower case (Unicode CaseFolding.txt,
+/// status F and the special entries).
+fn full_fold(c: char) -> Option<&'static str> {
+    Some(match c {
+        'ß' | 'ẞ' => "ss",
+        'ſ' => "s",
+        'ς' => "σ",
+        'ϐ' => "β",
+        'ϑ' => "θ",
+        'ϕ' => "φ",
+        'ϖ' => "π",
+        'ϰ' => "κ",
+        'ϱ' => "ρ",
+        'ϵ' => "ε",
+        'ẛ' => "ṡ",
+        '\u{345}' | '\u{1fbe}' => "\u{3b9}",
+        'İ' => "i\u{307}",
+        'ŉ' => "ʼn",
+        'ﬀ' => "ff",
+        'ﬁ' => "fi",
+        'ﬂ' => "fl",
+        'ﬃ' => "ffi",
+        'ﬄ' => "ffl",
+        'ﬅ' | 'ﬆ' => "st",
+        'և' => "եւ",
+        _ => return None,
+    })
+}
+
+/// Unicode's default ignorable code points: shown as nothing.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}

@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::storage_name::storage_key;
+
 /// Wi-Fi networks are added with `cmd wifi add-network`, which exists from Android 11.
 pub const WIFI_RESTORE_MIN_SDK: u32 = 30;
 
@@ -150,8 +152,13 @@ impl CategoryId {
 pub const PHOTO_DIRS: [&str; 3] = ["DCIM", "Pictures", "Movies"];
 
 pub fn classify(name: &str) -> Option<CategoryId> {
+    // The newest phones compare names the most loosely: on one of them each spelling that
+    // folds to `android` is that folder.
+    if storage_key(name, u32::MAX) == "android" {
+        return None;
+    }
     match name {
-        "." | ".." | "Android" => None,
+        "." | ".." => None,
         n if PHOTO_DIRS.contains(&n) => Some(CategoryId::Photos),
         _ => Some(CategoryId::Files),
     }
@@ -168,5 +175,14 @@ mod tests {
         assert_eq!(classify("Download"), Some(CategoryId::Files));
         assert_eq!(classify("Android"), None);
         assert_eq!(classify(".."), None);
+    }
+
+    /// Shared storage ignores case, and Android's kernels may ignore invisible characters:
+    /// each of these names is the `Android` folder on some phone.
+    #[test]
+    fn every_spelling_of_android_is_android() {
+        for name in ["android", "ANDROID", "And\u{ad}roid", "\u{200b}Android"] {
+            assert_eq!(classify(name), None, "{name:?}");
+        }
     }
 }
