@@ -544,6 +544,12 @@ fn extract(dev: &FakeDevice, root: &str, input: &[u8]) -> Option<CmdOutput> {
 
 /// `tar -c`.
 pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream> {
+    let change = dev.state.lock().unwrap().faults.app_change.take();
+    match change {
+        Some((package, true)) => dev.update_in_a_new_folder(&package),
+        Some((package, false)) => dev.uninstall_app(&package),
+        None => {}
+    }
     let (a, skips) = take_excludes(a);
     let mut st = dev.state.lock().unwrap();
     let cut = st.faults.backup_cuts.pop_front();

@@ -167,6 +167,7 @@ pub fn confirmed<'a>(target: &'a FakeDevice, backup: &Path) -> RestoreJob<'a> {
     j.confirm_device_id = true;
     j.framework_timeout = Duration::from_secs(1);
     j.framework_settle = Duration::ZERO;
+    j.wifi_save_timeout = Duration::from_secs(1);
     j
 }
 

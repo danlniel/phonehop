@@ -3,6 +3,7 @@
 //! password is ever in a command line on the computer.
 
 use std::io::Write;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -42,13 +43,14 @@ impl Security {
         }
     }
 
-    /// The type column of `cmd wifi list-networks`.
-    pub fn list_networks_label(self) -> &'static str {
+    /// The type column of `cmd wifi list-networks`: Android 11 says `wpa2` and `wpa3`,
+    /// later versions `wpa2-psk` and `wpa3-sae` (WifiShellCommand).
+    pub fn list_networks_labels(self) -> &'static [&'static str] {
         match self {
-            Security::Open => "open",
-            Security::Owe => "owe",
-            Security::Wpa2 => "wpa2-psk",
-            Security::Wpa3 => "wpa3-sae",
+            Security::Open => &["open"],
+            Security::Owe => &["owe"],
+            Security::Wpa2 => &["wpa2-psk", "wpa2"],
+            Security::Wpa3 => &["wpa3-sae", "wpa3"],
         }
     }
 }
@@ -160,6 +162,10 @@ pub fn read_backup(series: SeriesReader) -> Result<WifiBackup> {
     series.read_json_entry(ENTRY)
 }
 
+/// How long Android may take to write new networks to its store: about 10–15 s after a
+/// change (spike 2026-12-21).
+pub const SAVE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Marks the start of `cmd wifi list-networks` in the restore output.
 const LIST_MARK: &str = "@list";
 
@@ -252,9 +258,9 @@ pub fn parse_restore_output(out: &str, networks: &[Network]) -> WifiRestoreStats
                 "could not check: the phone did not list its Wi-Fi networks".to_string()
             }
             (Some(Ok(())), Some(rows))
-                if rows
-                    .iter()
-                    .any(|(s, t)| s == n.ssid.trim() && t == n.security.list_networks_label()) =>
+                if rows.iter().any(|(s, t)| {
+                    s == n.ssid.trim() && n.security.list_networks_labels().contains(&t.as_str())
+                }) =>
             {
                 st.added += 1;
                 continue;
@@ -269,16 +275,52 @@ pub fn parse_restore_output(out: &str, networks: &[Network]) -> WifiRestoreStats
 }
 
 /// Adds the networks on an Android 11+ phone (no root needed). Adding a network the phone
-/// already has updates it.
+/// already has updates it. Android 11 ignores the hidden flag, and a hidden network saved as
+/// a visible one never connects: such a network is not sent there.
 pub fn restore(dev: &dyn Device, networks: &[Network]) -> Result<WifiRestoreStats> {
-    if networks.is_empty() {
-        return Ok(WifiRestoreStats::default());
+    let android_11 = dev.info().sdk == 30;
+    let (send, hidden): (Vec<Network>, Vec<Network>) = networks
+        .iter()
+        .cloned()
+        .partition(|n| !(android_11 && n.hidden));
+    let mut st = if send.is_empty() {
+        WifiRestoreStats::default()
+    } else {
+        let mut sink = dev.write_stream(&Cmd::new("sh"))?;
+        let wrote = sink.write_all(restore_script(&send).as_bytes());
+        let out = sink.finish()?;
+        wrote?;
+        parse_restore_output(&out.text(), &send)
+    };
+    let why = "Android 11 cannot add a hidden network; add it by hand";
+    st.failed
+        .extend(hidden.into_iter().map(|n| (n.ssid, why.to_string())));
+    Ok(st)
+}
+
+/// Root: waits until Android has written `networks` to its store, up to `timeout`, and
+/// returns the names of those it has not. Android writes a change some seconds later, and a
+/// network it has not written when it is stopped is lost.
+pub fn wait_until_saved(
+    dev: &dyn Device,
+    networks: &[Network],
+    timeout: Duration,
+) -> Result<Vec<String>> {
+    let every = (timeout / 20).min(Duration::from_secs(2));
+    let until = Instant::now() + timeout;
+    loop {
+        let (text, _) = root_shell::read_phone_xml(dev, store_path(dev.info().sdk))?;
+        let saved = parse_store(&text)?.networks;
+        let missing: Vec<String> = networks
+            .iter()
+            .filter(|n| !saved.contains(n))
+            .map(|n| n.ssid.clone())
+            .collect();
+        if missing.is_empty() || Instant::now() >= until {
+            return Ok(missing);
+        }
+        std::thread::sleep(every);
     }
-    let mut sink = dev.write_stream(&Cmd::new("sh"))?;
-    let wrote = sink.write_all(restore_script(networks).as_bytes());
-    let out = sink.finish()?;
-    wrote?;
-    Ok(parse_restore_output(&out.text(), networks))
 }
 
 #[cfg(test)]
@@ -474,6 +516,46 @@ mod tests {
             &wpa3,
         );
         assert_eq!(st.failed, vec![("e2e-wpa2".into(), REFUSED.into())]);
+    }
+
+    /// Android 11 lists networks in its own words (`wpa2`, `wpa3`), and ignores `-h`: a
+    /// hidden network would be saved as a visible one and never connect (audit A3-05).
+    #[test]
+    fn android_11_networks_count_and_a_hidden_one_is_not_sent() {
+        let nets = vec![
+            net("Home", Security::Wpa2, Some("homepass1"), false),
+            net("New", Security::Wpa3, Some("newpass12"), false),
+            net("Cafe", Security::Open, None, false),
+            net("Shop", Security::Owe, None, false),
+            net("Attic", Security::Wpa2, Some("atticpass"), true),
+        ];
+        let dev = FakeDevice::android(30);
+        let st = restore(&dev, &nets).unwrap();
+        let hidden = "Android 11 cannot add a hidden network; add it by hand";
+        assert_eq!(
+            st,
+            WifiRestoreStats {
+                added: 4,
+                failed: vec![("Attic".into(), hidden.into())]
+            }
+        );
+        let names: Vec<String> = dev.wifi_networks().into_iter().map(|n| n.0).collect();
+        assert_eq!(names, ["Home", "New", "Cafe", "Shop"]);
+
+        let dev = FakeDevice::android(31);
+        assert_eq!(restore(&dev, &nets).unwrap().added, 5);
+        assert!(dev.wifi_networks()[4].3, "hidden from Android 12 on");
+    }
+
+    /// The store cannot be read (here: no root): no point in waiting for it.
+    #[test]
+    fn a_store_that_cannot_be_read_is_not_waited_for() {
+        let dev = FakeDevice::android(34);
+        let nets = [net("Home", Security::Wpa2, Some("homepass1"), false)];
+        let started = std::time::Instant::now();
+        let r = wait_until_saved(&dev, &nets, Duration::from_secs(5));
+        assert!(r.is_err(), "{r:?}");
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     /// Spec §10: a passphrase never reaches a report, event or log, so not Debug either.

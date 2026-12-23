@@ -104,7 +104,8 @@ crates/phonehop-core/src/
     phone_tar/        the phone's tar: copy (reading), send (writing), check (sizes afterwards), names (as stored), pattern (--exclude)
     shared_storage/   photos and files
     apps/             APK files, installing, Play Protect
-    app_data/         app data (root); long_links reads what tar on Android 9 and 10 cannot
+    app_data/         app data (root); long_links reads what tar on Android 9 and 10 cannot;
+                      kept_settings puts back what Android switches off when it stops an app
     permissions.rs
     wifi.rs
     device_id.rs
@@ -186,7 +187,7 @@ The report is written last. A backup without one was interrupted.
 | 5. Install apps | `engine/restore/apps`, `category/apps/install` |
 | 6. Grant permissions, then restore app data | `engine/restore/permissions`, `app_data` |
 | 7. Photos and files, then refresh the gallery | `engine/restore/shared_storage` |
-| 8. Wi-Fi networks | `engine/restore/wifi` |
+| 8. Wi-Fi networks; before device IDs, wait until Android has saved them | `engine/restore/wifi` |
 | 9. Device IDs, last, because Android restarts for them | `engine/restore/device_id` |
 
 ```
@@ -197,7 +198,7 @@ part file → format/part_reader (checksum, decrypt, unpack) → category/phone_
 
 ## Changes that must be undone
 
-Some steps change the phone for a short time. Examples: an open install session, a paused Play Protect check, a stopped Android.
+Some steps change the phone for a short time. Examples: an open install session, a paused Play Protect check, a stopped Android, a keyboard or accessibility service that Android switched off when phonehop stopped its app.
 
 The rule: **write the journal entry first, then change the phone, then undo, then remove the entry.** If phonehop is killed in between, the entry is still there, and the next backup or restore of that phone undoes it before anything else. It starts an Android that was left stopped, waits until the phone can be used, then undoes the rest: a phone that is still starting cannot change a setting.
 

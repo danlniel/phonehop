@@ -25,6 +25,15 @@ pub fn backup(
     writer: &mut PartSeriesWriter,
     progress: &mut dyn FnMut(u64),
 ) -> Result<ApkStats> {
+    // A backup without a split could never be installed.
+    if !app.unseen.is_empty() {
+        let n = app.apks.len();
+        return Err(Error::Phone(format!(
+            "{}: only {n} of {} APK files could be looked at",
+            app.package(),
+            n + app.unseen.len()
+        )));
+    }
     let dir = app.apk_dir().ok_or_else(|| {
         Error::Format(format!(
             "{}: its APK files are not in one folder",
@@ -109,8 +118,30 @@ pub fn record_for(app: &PhoneApp, details: &PackageDetails, key: String) -> AppR
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::category::apps::tests::backed_up;
+    use crate::device::packages::list_apps;
+    use crate::fake_phone::FakeDevice;
     use crate::format::part_reader::open_part;
+    use crate::model::category::CategoryId;
+    use crate::test_support::{chat, part_spec};
+
+    /// `stat` could not look at a split: a backup without it could never be installed.
+    #[test]
+    fn an_apk_file_that_could_not_be_looked_at_fails_the_backup_of_the_app() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = FakeDevice::android(34);
+        src.install_app(chat());
+        let mut app = list_apps(&src).unwrap().remove(0);
+        let split = app.apks.pop().unwrap();
+        app.unseen.push(split.path);
+        let mut w = PartSeriesWriter::new(part_spec(tmp.path(), "apps/x/apk", CategoryId::Apps));
+        let failed = backup(&src, &app, &mut w, &mut |_| {});
+        assert_eq!(
+            failed.map(|s| s.names).map_err(|e| e.to_string()),
+            Err("com.example.chat: only 1 of 2 APK files could be looked at".into())
+        );
+    }
 
     #[test]
     fn backs_up_base_and_split_apks_and_records_the_app() {
