@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use crate::Result;
+use crate::category::shared_storage::list_files;
 use crate::device::cmd::Cmd;
 use crate::device::{CmdOutput, Device, STORAGE_ROOT as R, SinkStream, SourceStream};
 use crate::engine::run_restore;
@@ -327,6 +328,79 @@ fn a_storage_that_stops_during_a_look_hides_no_file() {
     }
 }
 
+/// An app deletes a file while phonehop looks, as chat apps do: so phonehop looks once more.
+/// The storage stops during that look. What the first one saw is still there.
+#[test]
+fn a_storage_that_stops_after_a_look_with_gaps_hides_no_file() {
+    for (item, file) in FILES {
+        for whole_folder in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let backup = old_phone(tmp.path());
+            let target = new_phone();
+            let path = format!("{R}/{file}");
+            let folder = folder(file);
+            target.put_file(&path, OWN.0, OWN.1);
+            target.put_file(&format!("{folder}/a.jpg"), b"other", 1);
+            let thumb = format!("{folder}/thumb.jpg");
+            target.put_file(&thumb, b"t", 1);
+            let (seen, missing) = match whole_folder {
+                true => (String::new(), folder.clone()),
+                false => (format!("5 1 {folder}/a.jpg\n"), path.clone()),
+            };
+            let says = format!("find: '{missing}': No such file or directory\n");
+            let looks_at = format!("find {folder} -type f");
+            let mut looks = 0;
+            let report = {
+                let dev = Hooked::new(&target, |cmd: &str| {
+                    if cmd.starts_with(&looks_at) {
+                        looks += 1;
+                        match looks {
+                            2 => target.vanishes_while_listed(&thumb),
+                            3 => target.answer_next("find", 1, &seen, &says),
+                            _ => {}
+                        }
+                    }
+                });
+                restore_hooked(&dev, &backup, item)
+            };
+            assert!(looks >= 3);
+            let there = target.file(&path).unwrap();
+            assert_eq!(there, (OWN.0.to_vec(), OWN.1), "{item}, {whole_folder}");
+            assert_kept(&report, item);
+        }
+    }
+}
+
+/// Every look at the folder of a busy app finds a file gone: that is no lost phone, and the
+/// rest of the backup still goes there.
+#[test]
+fn a_folder_in_which_files_always_vanish_is_restored() {
+    for (item, file) in FILES {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = old_phone(tmp.path());
+        let target = new_phone();
+        let folder = folder(file);
+        for n in 0..50 {
+            target.put_file(&format!("{folder}/t{n}"), b"t", 1);
+        }
+        let looks_at = format!("find {folder} -type f");
+        let (mut looks, mut waits) = (0, 0);
+        let report = {
+            let dev = Hooked::new(&target, |cmd: &str| {
+                waits += u32::from(cmd == WAITS);
+                if cmd.starts_with(&looks_at) {
+                    target.vanishes_while_listed(&format!("{folder}/t{looks}"));
+                    looks += 1;
+                }
+            });
+            restore_hooked(&dev, &backup, item)
+        };
+        assert_eq!(waits, 0);
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        assert_eq!(target.file(&format!("{R}/{file}")).unwrap().0.len(), 20_000);
+    }
+}
+
 /// The phone refuses the second look, or is lost for good. That is no empty folder, and a file
 /// that an earlier restore left cut short is still finished by the next one.
 #[test]
@@ -417,4 +491,68 @@ fn a_file_of_this_restore_is_not_called_the_phones_own() {
     let says = |what: &str| warnings.iter().any(|w| w.contains(what));
     assert!(says("the backup has Äa/fd as a file"), "{warnings:?}");
     assert!(!says("the phone's own"), "{warnings:?}");
+}
+
+/// An earlier restore left `z.jpg` cut short. This one sends `a.jpg` and loses the phone, and
+/// meanwhile an app writes a `z.jpg` of its own: that is not the one cut short any more.
+#[test]
+fn a_file_cut_short_before_and_written_anew_between_two_tries_is_the_apps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = FakeDevice::android(34);
+    for (name, byte) in [("a.jpg", 1), ("z.jpg", 2)] {
+        d.put_file(&format!("{R}/DCIM/{name}"), &[byte; 20_000], 1_600_000_000);
+    }
+    let backup = backup_of(&d, tmp.path(), None);
+    let target = new_phone();
+    let [a, z] = ["a.jpg", "z.jpg"].map(|name| format!("{R}/DCIM/{name}"));
+    target.cut_next_restore_after(34_000);
+    target.stay_gone();
+    restore_hooked(&target, &backup, "photos:DCIM");
+    target.come_back();
+    assert!(target.file(&z).unwrap().0.len() < 20_000);
+    // The user deleted this one, so it is sent once more, before the other.
+    target.vanishes_while_listed(&a);
+    list_files(&target, &["DCIM".into()]).unwrap();
+    assert!(target.file(&a).is_none());
+    target.cut_next_restore_after(12_000);
+    let mut waits = 0;
+    let report = {
+        let dev = Hooked::new(&target, |cmd: &str| {
+            if cmd == WAITS {
+                waits += 1;
+                target.put_file(&z, OWN.0, OWN.1);
+            }
+        });
+        restore_hooked(&dev, &backup, "photos:DCIM")
+    };
+    assert_eq!(waits, 1);
+    assert_eq!(target.file(&z).unwrap(), (OWN.0.to_vec(), OWN.1));
+    assert_eq!(target.file(&a).unwrap().0.len(), 20_000);
+    assert_kept(&report, "photos:DCIM");
+}
+
+/// The phone has a file where the backup has a folder, and a folder where it has a file. A try
+/// that comes after one that broke still knows both.
+#[test]
+fn what_is_in_the_way_is_still_known_after_a_try_that_broke() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = FakeDevice::android(34);
+    for name in ["a.jpg", "b.jpg", "sub/x.jpg", "zfile"] {
+        d.put_file(&format!("{R}/DCIM/{name}"), &[7; 20_000], 1_600_000_000);
+    }
+    let backup = backup_of(&d, tmp.path(), None);
+    let target = new_phone();
+    let own = [format!("{R}/DCIM/sub"), format!("{R}/DCIM/zfile/mine.jpg")];
+    for path in &own {
+        target.put_file(path, OWN.0, OWN.1);
+    }
+    target.cut_next_restore_after(12_000);
+    let report = restore_hooked(&target, &backup, "photos:DCIM");
+    for path in &own {
+        assert_eq!(target.file(path).unwrap().0, OWN.0, "{report:?}");
+    }
+    assert_eq!(
+        target.file(&format!("{R}/DCIM/b.jpg")).unwrap().0.len(),
+        20_000
+    );
 }

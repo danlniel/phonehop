@@ -100,15 +100,20 @@ impl PhoneFiles {
 ///
 /// A storage that stopped and is back when phonehop asks also makes `find` call files missing.
 /// So when it does, it looks once more: what is missing twice, with a usable phone in between,
-/// is missing.
+/// is missing. A file that an app deletes between the two looks can still be in the list.
 fn find(dev: &dyn Device, top: &str, what: &[&str]) -> Result<Option<String>> {
-    match find_once(dev, top, what)? {
-        Found::Whole(list) => Ok(Some(list)),
-        Found::Missing | Found::Gaps(_) => Ok(match find_once(dev, top, what)? {
-            Found::Whole(list) | Found::Gaps(list) => Some(list),
-            Found::Missing => None,
-        }),
-    }
+    let first = match find_once(dev, top, what)? {
+        Found::Whole(list) => return Ok(Some(list)),
+        Found::Gaps(list) => Some(list),
+        Found::Missing => None,
+    };
+    Ok(match find_once(dev, top, what)? {
+        Found::Whole(list) => Some(list),
+        // The storage may have stopped only now: what the first look saw is there, too. For a
+        // file in both lists, the later line counts.
+        Found::Gaps(list) => Some(first.unwrap_or_default() + &list),
+        Found::Missing => first,
+    })
 }
 
 enum Found {

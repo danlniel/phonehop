@@ -3,7 +3,7 @@ use phonehop_core::device::framework::{LOCK_UNCLEAR, LockState};
 use phonehop_core::journal::{self, Journal};
 use phonehop_core::model::capability::{Availability, CategoryState, Reason};
 use phonehop_core::model::category::CategoryId;
-use phonehop_core::survey::survey;
+use phonehop_core::survey::{Survey, survey};
 
 use crate::cli::Cli;
 use crate::fake_setup::save_fake_phone;
@@ -26,17 +26,27 @@ fn apps_word(n: usize) -> String {
     }
 }
 
+/// Why the answer of `check` is not the whole truth.
+fn not_known(phone_has: &Survey) -> Vec<String> {
+    let mut notices = Vec::new();
+    match phone_has.lock {
+        LockState::Unlocked => {}
+        LockState::Unclear => notices.push(LOCK_UNCLEAR.into()),
+        LockState::Locked => notices.push("the phone is locked since it was restarted, so the sizes of its files cannot be read: unlock it, then run check again".into()),
+    }
+    if let Some(gap) = &phone_has.media_gap {
+        notices.push(format!("{gap}; the size of app media leaves that out"));
+    }
+    notices
+}
+
 pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
     let phone = open_phone(cli, serial)?;
     let dev = phone.device();
     let info = dev.info();
     let mut notices = journal::recover_unless_busy(dev, &Journal::in_state_dir())?;
     let phone_has = survey(dev)?;
-    match phone_has.lock {
-        LockState::Unlocked => {}
-        LockState::Unclear => notices.push(LOCK_UNCLEAR.into()),
-        LockState::Locked => notices.push("the phone is locked since it was restarted, so the sizes of its files cannot be read: unlock it, then run check again".into()),
-    }
+    notices.extend(not_known(&phone_has));
     let apps = &phone_has.apps;
     let note = |s: &CategoryState| -> Option<String> {
         if !s.availability.is_available() {
@@ -167,7 +177,23 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use phonehop_core::device::STORAGE_ROOT;
+    use phonehop_core::fake_phone::FakeDevice;
     use phonehop_core::model::capability::Availability;
+
+    #[test]
+    fn app_media_that_the_phone_could_not_show_is_named() {
+        let phone = FakeDevice::android(34);
+        let media = format!("{STORAGE_ROOT}/Android/media");
+        phone.put_file(&format!("{media}/com.a.chat/a.jpg"), b"1", 1);
+        assert!(not_known(&survey(&phone).unwrap()).is_empty());
+        let says = format!("ls: {media}/com.odd: Permission denied\n");
+        phone.answer_next(&format!("ls -1a {media}"), 1, "com.a.chat\n", &says);
+        let notices = not_known(&survey(&phone).unwrap());
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("com.odd: Permission denied"));
+        assert!(notices[0].contains("size"));
+    }
 
     fn row(category: CategoryId, availability: Availability) -> CategoryState {
         CategoryState {
