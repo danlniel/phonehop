@@ -737,6 +737,33 @@ fn the_attempt_that_wrote_most_counts_for_the_space_left() {
     }
 }
 
+/// The files are looked at again after the gallery was refreshed.
+#[test]
+fn a_cable_pulled_during_the_last_look_at_the_files_is_waited_for() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&camera_phone(&[("a.mp4", 20_000)]), tmp.path(), None);
+    let target = FakeDevice::android(34);
+    run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    let last_look = target.log().pop().unwrap();
+    assert!(last_look.starts_with("find "), "{last_look}");
+
+    let target = FakeDevice::android(34);
+    let mut waited = 0;
+    let report = run_restore(
+        restore_job(&target, &backup, None),
+        &mut |e: &Event| match e {
+            // The first look is over then. It is the same command.
+            Event::ItemFinished { report } if report.item == "photos:DCIM" => {
+                target.disconnect_on(&last_look, 1);
+            }
+            Event::Waiting { .. } => waited += 1,
+            _ => {}
+        },
+    )
+    .unwrap();
+    assert_eq!((report.exit_code(), waited), (0, 1), "{report:?}");
+}
+
 #[test]
 fn the_gallery_is_not_refreshed_without_a_phone() {
     let tmp = tempfile::tempdir().unwrap();

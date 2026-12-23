@@ -514,6 +514,37 @@ mod tests {
         }
     }
 
+    /// What a locked phone shows is not known for every maker and version.
+    #[test]
+    fn a_storage_shows_the_users_folders_only_with_android_and_one_more() {
+        let dev = FakeDevice::android(34);
+        assert!(!shows_user_folders(&dev).unwrap(), "only Android");
+        dev.put_file(&format!("{STORAGE_ROOT}/DCIM/a.jpg"), b"a", 1);
+        assert!(shows_user_folders(&dev).unwrap());
+        dev.cut_next_answer_to("ls -1a", usize::MAX, 1);
+        assert!(!shows_user_folders(&dev).unwrap(), "ls failed");
+        dev.put_file(&format!("{STORAGE_ROOT}/Music/a.mp3"), b"a", 1);
+        let android = format!("{STORAGE_ROOT}/Android");
+        dev.run(&Cmd::new("rm").args(["-rf", &android])).unwrap();
+        assert!(!shows_user_folders(&dev).unwrap(), "no Android");
+    }
+
+    /// Otherwise a phone whose service is busy now and then would be asked for the PIN again
+    /// and again.
+    #[test]
+    fn one_odd_answer_about_the_lock_is_no_restart() {
+        let dev = FakeDevice::android(34);
+        dev.lock();
+        let mut asked = 0;
+        let result = wait_until_usable(&dev, false, Duration::from_millis(500), &mut |w| {
+            assert!(w.contains("Unlock"), "{w}");
+            asked += 1;
+            dev.is_unclear_about_its_user(1, 0, "", "");
+        });
+        assert!(matches!(result, Err(Error::PhoneNotReady(_))), "{result:?}");
+        assert_eq!(asked, 1);
+    }
+
     #[test]
     fn a_storage_that_never_answers_is_an_error() {
         let dev = FakeDevice::android(34);

@@ -722,6 +722,33 @@ mod tests {
         restored(&target, &journal, tmp.path(), &parts).unwrap();
     }
 
+    /// See `DataFolder::places`: the old obb file is in the one or the other.
+    #[test]
+    fn an_obb_file_that_is_replaced_makes_room_on_android_10() {
+        let tmp = tempfile::tempdir().unwrap();
+        let big = vec![1u8; 500_000];
+        let parts = hand_made(
+            tmp.path(),
+            &[("obb/main.7.obb", EntryKind::File { size: 500_000 }, &big)],
+        );
+        for (old_kernel, place) in [
+            (false, "/data/media/0/Android/obb"),
+            (true, "/data/media/obb"),
+        ] {
+            let target = rooted(29);
+            if old_kernel {
+                target.has_the_kernel_of_android_9();
+            }
+            target.install_app(FakeApp::new(P, 7));
+            let obb = format!("{place}/{P}/main.7.obb");
+            target.put_file(&obb, &vec![2u8; 600_000], 1);
+            target.set_free_kb(1);
+            let journal = Journal::new(tmp.path().join(".state"));
+            restored(&target, &journal, tmp.path(), &parts).unwrap();
+            assert_eq!(target.file(&obb).map(|f| f.0), Some(big.clone()), "{place}");
+        }
+    }
+
     /// The app has a `cache` folder, and in shared storage `Cache` is the same name. From
     /// Android 11 on tar cannot replace the folder, and leaves the file's data unread. In it
     /// is a hard link to another app's file, which tar does not refuse.
