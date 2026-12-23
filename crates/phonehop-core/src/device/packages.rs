@@ -281,13 +281,12 @@ fn list(dev: &dyn Device, flags: &[&str]) -> Result<Vec<ListedApp>> {
     Ok(parse_list_packages(&dev.run(&cmd)?.check(&cmd)?.text()))
 }
 
-/// The APK files of `packages` (of user 0), with sizes: package → (paths, files that could be
-/// looked at). A package the phone has no answer for is not in the map; one it answered for
-/// without paths has none.
-fn apk_files_of(
-    dev: &dyn Device,
-    packages: &[String],
-) -> Result<BTreeMap<String, (Vec<String>, Vec<FileStat>)>> {
+/// Per package: the paths `pm path` names, and the files among them that could be looked at.
+type ApkFiles = BTreeMap<String, (Vec<String>, Vec<FileStat>)>;
+
+/// The APK files of `packages` (of user 0), with sizes. A package the phone has no answer for
+/// is not in the map; one it answered for without paths has none.
+fn apk_files_of(dev: &dyn Device, packages: &[String]) -> Result<ApkFiles> {
     let mut paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for chunk in packages.chunks(PKG_BATCH) {
         let cmd = Cmd::new("sh")
