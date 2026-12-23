@@ -26,9 +26,9 @@ pub struct RestorePlan {
     pub app_parts: BTreeMap<String, Vec<PartInfo>>,
     /// Series this phonehop does not know (made by a newer one).
     pub unknown: Vec<(String, CategoryId)>,
-    /// Failed items of a damaged or hand-made backup: app records whose package or installer
-    /// is not a valid package name, series whose parts name the wrong category. Nothing of
-    /// them reaches the phone.
+    /// Failed items of a damaged or hand-made backup: app records whose package is not a
+    /// valid package name, series whose parts name the wrong category. Nothing of them reaches
+    /// the phone. (An installer that is no valid name is only left out: `restore_apps`.)
     pub rejected: Vec<ItemReport>,
 }
 
@@ -196,13 +196,5 @@ pub fn plan_restore(
 /// Why an app record from a backup cannot be used, if it cannot.
 fn invalid_app_reason(rec: &AppRecord) -> Option<String> {
     const WHY: &str = "is not a valid Android package name, so nothing of this app was sent to the phone (the backup is damaged or was edited)";
-    if !valid_package(&rec.package) {
-        return Some(format!("\"{}\" {WHY}", rec.package.escape_debug()));
-    }
-    match &rec.installer {
-        Some(i) if !valid_package(i) => {
-            Some(format!("its installer \"{}\" {WHY}", i.escape_debug()))
-        }
-        _ => None,
-    }
+    (!valid_package(&rec.package)).then(|| format!("\"{}\" {WHY}", rec.package.escape_debug()))
 }

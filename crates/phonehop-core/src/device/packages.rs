@@ -281,12 +281,11 @@ fn list(dev: &dyn Device, flags: &[&str]) -> Result<Vec<ListedApp>> {
     Ok(parse_list_packages(&dev.run(&cmd)?.check(&cmd)?.text()))
 }
 
-/// Third-party apps of user 0 with their APK files, sorted by package (spec §8.6 listing).
-pub fn list_apps(dev: &dyn Device) -> Result<Vec<PhoneApp>> {
-    let listed = list(dev, &["-3", "-i", "-U", "--show-versioncode"])?;
-    let names: Vec<String> = listed.iter().map(|a| a.package.clone()).collect();
+/// The APK files of `packages` (of user 0), with sizes. A package the phone has no answer
+/// for is not in the map; one it answered for without paths has none.
+fn apk_files_of(dev: &dyn Device, packages: &[String]) -> Result<BTreeMap<String, Vec<FileStat>>> {
     let mut paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for chunk in names.chunks(PKG_BATCH) {
+    for chunk in packages.chunks(PKG_BATCH) {
         let cmd = Cmd::new("sh")
             .args(["-c", APK_PATHS_SCRIPT, "sh"])
             .args(chunk.iter().cloned());
@@ -302,18 +301,36 @@ pub fn list_apps(dev: &dyn Device) -> Result<Vec<PhoneApp>> {
             stats.insert(s.path.clone(), s);
         }
     }
+    let files = |ps: Vec<String>| ps.iter().filter_map(|p| stats.get(p).cloned()).collect();
+    Ok(paths.into_iter().map(|(p, ps)| (p, files(ps))).collect())
+}
+
+/// Third-party apps of user 0 with their APK files, sorted by package (spec §8.6 listing).
+pub fn list_apps(dev: &dyn Device) -> Result<Vec<PhoneApp>> {
+    let listed = list(dev, &["-3", "-i", "-U", "--show-versioncode"])?;
+    let names: Vec<String> = listed.iter().map(|a| a.package.clone()).collect();
+    let mut files = apk_files_of(dev, &names)?;
     let mut apps: Vec<PhoneApp> = listed
         .into_iter()
         .map(|l| {
-            let apks = paths
-                .get(&l.package)
-                .map(|ps| ps.iter().filter_map(|p| stats.get(p).cloned()).collect())
-                .unwrap_or_default();
+            let apks = files.remove(&l.package).unwrap_or_default();
             PhoneApp { listed: l, apks }
         })
         .collect();
     apps.sort_by(|a, b| a.listed.package.cmp(&b.listed.package));
     Ok(apps)
+}
+
+/// The APK files of one app now: an update moves them to a new folder, and the old one is
+/// gone. None when the app is no longer installed.
+pub fn apk_files(dev: &dyn Device, package: &str) -> Result<Option<Vec<FileStat>>> {
+    let mut files = apk_files_of(dev, &[package.to_string()])?;
+    match files.remove(package) {
+        // The script names each package before anything else: without it, the answer is lost.
+        None => Err(Error::DeviceGone(dev.info().serial.clone())),
+        Some(apks) if apks.is_empty() => Ok(None),
+        Some(apks) => Ok(Some(apks)),
+    }
 }
 
 /// Every installed package (system ones too) → version code.

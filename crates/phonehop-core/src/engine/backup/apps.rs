@@ -8,6 +8,7 @@ use crate::engine::backup::BackupRun;
 use crate::engine::job_run::megabytes;
 use crate::format::{AppRecord, app_key};
 use crate::model::category::CategoryId;
+use crate::model::package_name::valid_package;
 use crate::{Error, Result};
 
 /// What a backup does for apps, decided before anything is written.
@@ -108,11 +109,28 @@ pub(crate) fn backup_apps(backup: &mut BackupRun, plan: &AppBackupPlan) -> Vec<A
             }
             continue;
         }
-        let details = match backup
-            .run
-            .retry("", || packages::package_details(dev, &pkg))
-        {
-            Ok(d) => d,
+        // Hours may have passed since the list: the store may have updated the app, which
+        // moves its files, or the user removed it.
+        let now = backup.run.retry("", || {
+            let apks = packages::apk_files(dev, &pkg)?;
+            let details = match &apks {
+                Some(_) => Some(packages::package_details(dev, &pkg)?),
+                None => None,
+            };
+            Ok(apks.zip(details))
+        });
+        let (app, details) = match now {
+            Ok(Some((apks, details))) => {
+                let listed = app.listed.clone();
+                (&packages::PhoneApp { listed, apks }, details)
+            }
+            Ok(None) => {
+                for (item, c) in &items {
+                    let reason = "the app was removed from the phone during the backup";
+                    backup.run.skipped(item, *c, reason.into());
+                }
+                continue;
+            }
             Err(e) => {
                 for (item, c) in &items {
                     backup.run.fail(item, *c, &e);
@@ -121,6 +139,15 @@ pub(crate) fn backup_apps(backup: &mut BackupRun, plan: &AppBackupPlan) -> Vec<A
             }
         };
         let mut rec = apps::record_for(app, &details, app_key(&pkg, index, encrypted));
+        // `pm` names any text as the installer. Restoring with a name that is no app helps
+        // nothing, and phonehop 0.2.0 and older refuse such an app altogether.
+        let mut odd_installer = None;
+        if let Some(i) = rec.installer.take_if(|i| !valid_package(i)) {
+            odd_installer = Some(format!(
+                "its installer \"{}\" is no app, so it is restored without a store",
+                i.escape_debug()
+            ));
+        }
         if plan.with_apks {
             let item = CategoryId::Apps.item(&pkg);
             let series = rec.apk_series();
@@ -132,9 +159,9 @@ pub(crate) fn backup_apps(backup: &mut BackupRun, plan: &AppBackupPlan) -> Vec<A
                     rec.apks = stats.names;
                     rec.apk_bytes = stats.bytes;
                     let detail = format!("{} ({})", rec.version_name, megabytes(rec.apk_bytes));
-                    backup
-                        .run
-                        .done(&item, CategoryId::Apps, detail, stats.warnings);
+                    let mut warnings = stats.warnings;
+                    warnings.extend(odd_installer);
+                    backup.run.done(&item, CategoryId::Apps, detail, warnings);
                 }
                 Err(e) => {
                     rec.apks.clear();

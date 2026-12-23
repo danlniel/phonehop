@@ -159,6 +159,8 @@ pub(super) struct PkgState {
     recent_grants: Vec<(String, String, std::time::Instant)>,
     /// Users besides the owner, and whether they are private.
     more_users: Vec<(u32, bool)>,
+    /// The APK folder of an app that an update moved away from `apk_dir`.
+    folders: BTreeMap<String, String>,
 }
 
 /// The uid of an app for one user.
@@ -276,6 +278,30 @@ impl FakeDevice {
         st.pkg.more_users.push((id, true));
     }
 
+    /// Where the APK files of `package` are now.
+    fn folder_of(&self, package: &str) -> String {
+        let st = self.state.lock().unwrap();
+        let moved = st.pkg.folders.get(package).cloned();
+        moved.unwrap_or_else(|| apk_dir(package))
+    }
+
+    /// Like an update from the store: the next version, in a new folder; the old one is gone.
+    pub(super) fn update_in_a_new_folder(&self, package: &str) {
+        let Some(mut app) = self.app(package) else {
+            return;
+        };
+        self.remove_tree(&self.folder_of(package));
+        app.version_code += 1;
+        app.version_name = format!("1.{}", app.version_code);
+        let dir = format!("/data/app/~~updated==/{package}-updated==");
+        for (name, data) in app.apk_files() {
+            self.put_file(&format!("{dir}/{name}"), &data, 1_700_000_001);
+        }
+        let mut st = self.state.lock().unwrap();
+        st.pkg.folders.insert(package.to_string(), dir);
+        st.pkg.apps.insert(package.to_string(), app);
+    }
+
     pub fn app(&self, package: &str) -> Option<FakeApp> {
         self.state.lock().unwrap().pkg.apps.get(package).cloned()
     }
@@ -293,9 +319,13 @@ impl FakeDevice {
 
     /// Like `pm uninstall`: the app, its APKs and all its data go.
     pub fn uninstall_app(&self, package: &str) {
-        self.state.lock().unwrap().pkg.apps.remove(package);
+        let folder = self.folder_of(package);
+        let mut st = self.state.lock().unwrap();
+        st.pkg.apps.remove(package);
+        st.pkg.folders.remove(package);
+        drop(st);
         for d in [
-            apk_dir(package),
+            folder,
             format!("{CE}/{package}"),
             format!("{DE}/{package}"),
             format!("/data/media/0/Android/data/{package}"),
@@ -407,7 +437,7 @@ fn apk_paths(dev: &FakeDevice, pkgs: &[&str]) -> CmdOutput {
         s.push_str(&format!("@pkg {p}\n"));
         if let Some(a) = dev.app(p).filter(|a| a.users.contains(&0)) {
             for (name, _) in a.apk_files() {
-                s.push_str(&format!("package:{}/{name}\n", apk_dir(p)));
+                s.push_str(&format!("package:{}/{name}\n", dev.folder_of(p)));
             }
         }
     }
@@ -461,7 +491,7 @@ fn dumpsys(dev: &FakeDevice, pkg: &str) -> CmdOutput {
         p = a.package,
         uid = a.uid,
         shared = shared.unwrap_or_default(),
-        dir = apk_dir(&a.package),
+        dir = dev.folder_of(&a.package),
         vc = a.version_code,
         min = a.min_sdk,
         target = a.target_sdk,

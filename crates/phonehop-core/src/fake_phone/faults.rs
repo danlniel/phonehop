@@ -110,6 +110,8 @@ pub(super) struct Faults {
     pub(super) fail_xml2abx: bool,
     /// See `FakeDevice::refuses_usb_security_settings`.
     pub(super) usb_security_off: bool,
+    /// An app the store updates (true) or the user removes (false) at the next `tar -c`.
+    pub(super) app_change: Option<(String, bool)>,
 }
 
 impl FakeDevice {
@@ -450,6 +452,17 @@ impl FakeDevice {
     /// grant permissions or change settings (`pm grant`, `settings put` and `delete`).
     pub fn refuses_usb_security_settings(&self) {
         self.state.lock().unwrap().faults.usb_security_off = true;
+    }
+
+    /// The store updates this app while the next `tar -c` runs: it has a new version, in a
+    /// new folder, and the old folder is gone.
+    pub fn updates_app_at_next_read(&self, package: &str) {
+        self.state.lock().unwrap().faults.app_change = Some((package.into(), true));
+    }
+
+    /// The user removes this app while the next `tar -c` runs.
+    pub fn removes_app_at_next_read(&self, package: &str) {
+        self.state.lock().unwrap().faults.app_change = Some((package.into(), false));
     }
 
     /// The next `xml2abx -i` fails (and leaves its file as it was).

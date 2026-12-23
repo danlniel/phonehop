@@ -10,6 +10,7 @@ use crate::engine::{RestoreJob, RestorePlan};
 use crate::format::{AppRecord, BackupDir};
 use crate::model::capability::{Reason, app_restore_state};
 use crate::model::category::CategoryId;
+use crate::model::package_name::valid_package;
 
 /// The apps on the phone, by version code. None when no app, permission or app data is to be
 /// restored, or when the phone does not say: then each of those items has failed.
@@ -49,11 +50,14 @@ pub(crate) fn restore_apps(
     }
     let dev = run.dev;
     let sdk = dev.info().sdk;
-    let todo: Vec<&AppRecord> = plan
+    let mut todo: Vec<&AppRecord> = plan
         .apps
         .iter()
         .filter(|a| plan.app_parts.contains_key(&a.apk_series()))
         .collect();
+    // A store in the backup goes first, so that its apps are linked to it.
+    let stores: BTreeSet<&str> = todo.iter().filter_map(|a| a.installer.as_deref()).collect();
+    todo.sort_by_key(|a| !stores.contains(a.package.as_str()));
     let installs = todo
         .iter()
         .filter(|a| {
@@ -100,10 +104,10 @@ pub(crate) fn restore_apps(
                 format!("the phone has a newer version (version code {v})"),
             ),
             InstallDecision::Install => {
-                let with_installer = rec
-                    .installer
-                    .as_ref()
-                    .is_some_and(|i| installed.contains_key(i));
+                // A backup is untrusted: only a valid name of an installed app is sent.
+                let store = rec.installer.as_deref();
+                let usable = store.filter(|i| valid_package(i));
+                let with_installer = usable.is_some_and(|i| installed.contains_key(i));
                 run.started(&item, rec.apk_bytes);
                 let result = run.with_retry_steps(&item, rec.apk_bytes, |step| {
                     apps::install(
@@ -120,10 +124,15 @@ pub(crate) fn restore_apps(
                     Ok(()) => {
                         installed.insert(rec.package.clone(), rec.version_code);
                         let mut warnings = Vec::new();
-                        if let (Some(i), false) = (&rec.installer, with_installer) {
-                            warnings.push(format!(
+                        match (store, usable) {
+                            (Some(i), None) => warnings.push(format!(
+                                "installed without a store: the backup names \"{}\" as its store, which is no app",
+                                i.escape_debug()
+                            )),
+                            (_, Some(i)) if !with_installer => warnings.push(format!(
                                 "installed without its store: {i} is not on this phone"
-                            ));
+                            )),
+                            _ => {}
                         }
                         let detail = format!("{} installed", rec.version_name);
                         run.done(&item, CategoryId::Apps, detail, warnings);

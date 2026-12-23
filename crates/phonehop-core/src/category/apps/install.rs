@@ -11,6 +11,7 @@ use crate::format::AppRecord;
 use crate::format::part_reader::SeriesReader;
 use crate::journal::{Change, Journal, undo_now};
 use crate::model::event::StepProgress;
+use crate::model::package_name::valid_package;
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,7 +203,8 @@ pub fn install(
         .args(["install-create", "--user", OWNER, "-r", "-S"])
         .arg(rec.apk_bytes.to_string());
     if with_installer {
-        if let Some(i) = &rec.installer {
+        // A backup is untrusted: a name that is no app never reaches the phone.
+        if let Some(i) = rec.installer.as_ref().filter(|i| valid_package(i)) {
             create = create.args(["-i", i.as_str()]);
         }
     }
