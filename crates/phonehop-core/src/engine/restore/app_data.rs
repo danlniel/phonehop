@@ -20,6 +20,17 @@ pub(crate) fn restore_app_data(
         return;
     }
     let dev = run.dev;
+    // Replacing an app's data stops the app; Android then switches off its keyboard and
+    // accessibility services. They are put back after the last app.
+    let mut kept = app_data::KeptSettings::default();
+    if job.confirm_app_data {
+        let noted = run.retry("", || app_data::keep_settings(dev, &job.journal, &mut kept));
+        if let Err(e) = noted {
+            run.notice(format!(
+                "the keyboard and accessibility settings could not be noted, so they are not put back if stopping an app changes them: {e}"
+            ));
+        }
+    }
     for rec in plan
         .apps
         .iter()
@@ -89,6 +100,14 @@ pub(crate) fn restore_app_data(
                 };
                 run.fail_with(&item, CategoryId::AppData, &e, warnings);
             }
+        }
+    }
+    if job.confirm_app_data {
+        let put = run.retry("", || app_data::put_back(dev, &job.journal, &kept));
+        if let Err(e) = put {
+            run.notice(format!(
+                "the keyboard and accessibility settings could not be put back: {e}; the next phonehop run does it"
+            ));
         }
     }
 }

@@ -9,10 +9,12 @@ use crate::device::{Device, STORAGE_ROOT};
 use crate::{Error, Result};
 
 mod backup;
+mod kept_settings;
 mod long_links;
 mod restore;
 
 pub use backup::backup;
+pub use kept_settings::{KeptSettings, keep_settings, put_back};
 #[cfg(any(test, feature = "fake"))]
 pub use long_links::READ_LINKS_SCRIPT;
 pub use restore::restore;
