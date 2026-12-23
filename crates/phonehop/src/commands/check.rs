@@ -49,10 +49,6 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
                 apps_word(apps.len()),
                 human_bytes(phone_has.apk_bytes())
             )),
-            CategoryId::AppMedia => parts.extend(phone_has.bytes(s.category).map(|bytes| {
-                let apps = apps_word(phone_has.app_media.len());
-                format!("{apps}, {}", human_bytes(bytes))
-            })),
             CategoryId::Permissions => parts.push(format!("for {}", apps_word(apps.len()))),
             c => parts.extend(phone_has.bytes(c).map(human_bytes)),
         }

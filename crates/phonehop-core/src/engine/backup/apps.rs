@@ -54,11 +54,13 @@ impl AppBackupPlan {
     }
 }
 
+/// `media_refused`: the phone does not say which apps have media.
 pub(crate) fn plan_backup(
     dev: &dyn Device,
     selected: &[CategoryId],
     only_apps: Option<&[String]>,
     app_media: &[TopFolder],
+    media_refused: bool,
 ) -> Result<AppBackupPlan> {
     let with_apks = selected.contains(&CategoryId::Apps);
     let with_permissions = selected.contains(&CategoryId::Permissions);
@@ -72,17 +74,21 @@ pub(crate) fn plan_backup(
             .iter()
             .any(|f| f.category.folder_item(&f.name) == item)
     };
-    let mut unproven = only_apps.unwrap_or_default().iter();
-    let unproven = unproven.any(|app| !has_media(app));
+    let mut named = only_apps.unwrap_or_default().iter();
+    let unproven = selected.contains(&CategoryId::AppMedia) && named.any(|app| !has_media(app));
     if !need_list && !unproven {
         return Ok(AppBackupPlan::default());
     }
     let mut list = packages::list_apps(dev)?;
     if let Some(only) = only_apps {
-        if let Some(p) = only
-            .iter()
-            .find(|p| !has_media(p) && !list.iter().any(|a| a.package() == p.as_str()))
-        {
+        let listed = |p: &String| list.iter().any(|a| a.package() == p.as_str());
+        let mut unknown: Vec<&String> = only.iter().collect();
+        unknown.retain(|p| !has_media(p) && !listed(p));
+        if media_refused && !unknown.is_empty() {
+            let on_phone = packages::installed_versions(dev)?;
+            unknown.retain(|p| !on_phone.contains_key(*p));
+        }
+        if let Some(p) = unknown.first() {
             return Err(Error::Usage(format!(
                 "app {p} is not on this phone (see `phonehop check --apps`)"
             )));

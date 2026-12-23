@@ -62,7 +62,8 @@ pub(super) struct Faults {
     pub(super) restore_exit: Option<i32>,
     pub(super) fail_next_run: Option<(i32, String)>,
     /// (start of the command line, exit code, stderr)
-    fail_next: Option<(String, i32, String)>,
+    /// Command, exit code, stdout, stderr.
+    answer_next: Option<(String, i32, String, String)>,
     /// The phone runs this command line, and is gone before it can answer.
     lost_answer: Option<String>,
     /// (start of the command line, bytes of its answer that arrive, exit code)
@@ -276,7 +277,13 @@ impl FakeDevice {
     /// The next command that starts with `command` fails with this exit code and stderr, and
     /// prints nothing.
     pub fn fail_next(&self, command: &str, code: i32, stderr: &str) {
-        self.state.lock().unwrap().faults.fail_next = Some((command.into(), code, stderr.into()));
+        self.answer_next(command, code, "", stderr);
+    }
+
+    /// The next command that starts with `command` ends with this exit code and prints this.
+    pub fn answer_next(&self, command: &str, code: i32, stdout: &str, stderr: &str) {
+        let answer = (command.into(), code, stdout.into(), stderr.into());
+        self.state.lock().unwrap().faults.answer_next = Some(answer);
     }
 
     /// Only the first `bytes` bytes of the answer to the next command that starts with
@@ -537,10 +544,10 @@ impl FakeDevice {
         if let Some((code, stderr)) = faults.fail_next_run.take() {
             return Some(Self::out(code, "", &stderr));
         }
-        let (_, code, stderr) = faults
-            .fail_next
+        let (_, code, stdout, stderr) = faults
+            .answer_next
             .take_if(|(command, ..)| line.starts_with(command.as_str()))?;
-        Some(Self::out(code, "", &stderr))
+        Some(Self::out(code, stdout, &stderr))
     }
 
     /// What arrives of the phone's answer.

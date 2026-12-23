@@ -119,6 +119,7 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 | `fail_next_restore_exit(1)` | The next `tar -x` extracts everything and ends with an error |
 | `cut_next_answer_to("pm list", 100, 0)` | Only 100 bytes of the answer to this command arrive |
 | `fail_next("du ", 1, "…")` | The next command that starts like this fails |
+| `answer_next("ls ", 1, "a\n", "…")` | The next command that starts like this prints this, and ends with this code |
 | `lose_next_install_commit()` | The cable is out while an app installs |
 | `lose_next_install_write_after(10)` | Only 10 bytes of the next APK arrive, and adb says that all is well |
 | `lose_next_file_write_after(10)` | The same for the next file written as root |

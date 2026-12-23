@@ -2,7 +2,7 @@
 //! app at a time.
 
 use crate::Result;
-use crate::category::shared_storage::{self, PhoneSkips, TopFolder};
+use crate::category::shared_storage::{self, AppMedia, PhoneSkips, TopFolder};
 use crate::device::Device;
 use crate::engine::backup::BackupRun;
 use crate::engine::job_run::megabytes;
@@ -64,30 +64,42 @@ pub(super) fn plan_folders(
     })
 }
 
-/// The apps named with `--apps` that have no media: without an item of their own, nobody would
-/// see that nothing was copied.
-pub(super) fn without_media(
-    selected: &[CategoryId],
-    named: &[String],
-    app_media: &[TopFolder],
+/// What the user asked for of app media and does not get: without an item of its own, nobody
+/// would see that it was not copied.
+pub(super) fn media_left_out(
+    only: Option<&[CategoryId]>,
+    named: Option<&[String]>,
+    media: &AppMedia,
 ) -> Vec<ItemReport> {
     let c = CategoryId::AppMedia;
-    if !selected.contains(&c) {
-        return Vec::new();
+    let report = |item: String, outcome| ItemReport {
+        item,
+        category: c,
+        outcome,
+        warnings: vec![],
+    };
+    let skipped = |reason: &str| Outcome::Skipped {
+        reason: reason.into(),
+    };
+    let mut left_out = Vec::new();
+    if let Some(says) = &media.unseen {
+        let error = format!("the phone could not show everything in Android/media: {says}");
+        left_out.push(report(c.id().into(), Outcome::Failed { error }));
+    } else if only.is_some() && named.is_none() && media.folders.is_empty() {
+        let why = skipped("no app keeps files in Android/media on this phone");
+        left_out.push(report(c.id().into(), why));
     }
-    let has = |item: &String| app_media.iter().any(|f| c.folder_item(&f.name) == *item);
-    let items = named.iter().map(|app| c.item(app));
-    items
-        .filter(|item| !has(item))
-        .map(|item| ItemReport {
-            item,
-            category: c,
-            outcome: Outcome::Skipped {
-                reason: "this app keeps no files in Android/media".into(),
-            },
-            warnings: vec![],
-        })
-        .collect()
+    let has = |item: &String| {
+        let mut folders = media.folders.iter();
+        folders.any(|f| c.folder_item(&f.name) == *item)
+    };
+    let items = named.unwrap_or_default().iter().map(|app| c.item(app));
+    left_out.extend(
+        items
+            .filter(|item| !has(item))
+            .map(|item| report(item, skipped("this app keeps no files in Android/media"))),
+    );
+    left_out
 }
 
 pub(super) fn backup_folders(backup: &mut BackupRun, folders: &[(TopFolder, PhoneSkips)]) {

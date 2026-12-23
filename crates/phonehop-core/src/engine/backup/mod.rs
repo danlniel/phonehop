@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::category::shared_storage::list_app_media;
+use crate::category::shared_storage::{AppMedia, list_app_media};
 use crate::device::Device;
 use crate::engine::RECONNECT_TIMEOUT;
 use crate::engine::backup::shared_storage::FolderPlan;
@@ -122,11 +122,13 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
     let with_root = backup_states(&info.with_root(), encrypted);
     run.works_on(selected.iter().copied());
     run.wait_for_ready_phone(root_helps(&with_root, only, &selected))?;
-    let mut app_media = Vec::new();
+    let mut app_media = AppMedia::default();
+    let mut refused = false;
     if selected.contains(&CategoryId::AppMedia) {
         match run.retry("", || list_app_media(dev))? {
             Some(found) => app_media = found,
             None => {
+                refused = true;
                 not_readable(&mut states, CategoryId::AppMedia);
                 (selected, left_out) = select(&states, only);
             }
@@ -136,9 +138,14 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
         return Err(nothing_to_do("back up", &left_out));
     }
     let named = job.apps.as_deref();
-    let app_plan = run.retry("", || apps::plan_backup(dev, &selected, named, &app_media))?;
+    let app_plan = run.retry("", || {
+        apps::plan_backup(dev, &selected, named, &app_media.folders, refused)
+    })?;
+    if selected.contains(&CategoryId::AppMedia) {
+        left_out.extend(shared_storage::media_left_out(only, named, &app_media));
+    }
+    let mut app_media = app_media.folders;
     if let Some(named) = named {
-        left_out.extend(shared_storage::without_media(&selected, named, &app_media));
         app_media.retain(|f| {
             let folder = |app: &String| format!("{APP_MEDIA_DIR}/{app}") == f.name;
             named.iter().any(folder)

@@ -18,7 +18,7 @@ mod restore;
 mod resume;
 mod sent;
 
-pub use app_media::list_app_media;
+pub use app_media::{AppMedia, list_app_media, measure_app_media};
 pub use backup::backup;
 pub use exclude::{PhoneSkips, excludes_all_below, plan_excludes, rule_covers_all_below};
 pub use restore::{Conflict, RestoreRules, RestoreStats, SendLog, Taken, restore};
@@ -48,34 +48,33 @@ pub fn list_top_folders(dev: &dyn Device) -> Result<Vec<TopFolder>> {
     if names.is_empty() {
         return Err(no_storage_yet());
     }
-    let folders: Vec<(String, CategoryId)> = names
-        .into_iter()
-        .filter_map(|n| classify(&n).map(|c| (n, c)))
-        .collect();
+    let folder = |name: String| {
+        classify(&name).map(|category| TopFolder {
+            name,
+            category,
+            bytes: 0,
+        })
+    };
+    let mut folders: Vec<TopFolder> = names.into_iter().filter_map(folder).collect();
+    measure(dev, &mut folders)?;
+    Ok(folders)
+}
+
+/// Asks the phone for the size of each folder, all with one `du`.
+fn measure(dev: &dyn Device, folders: &mut [TopFolder]) -> Result<()> {
     if folders.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
+    let path = |f: &TopFolder| format!("{STORAGE_ROOT}/{}", f.name);
     let du = Cmd::new("du")
         .args(["-s", "-k"])
-        .args(folders.iter().map(|(n, _)| format!("{STORAGE_ROOT}/{n}")));
+        .args(folders.iter().map(path));
     // du exits non-zero when a subfolder is unreadable but still prints totals.
-    let sizes = parse_du_k(&dev.run(&du)?.text());
-    Ok(folders
-        .into_iter()
-        .map(|(name, category)| {
-            let path = format!("{STORAGE_ROOT}/{name}");
-            let kb = sizes
-                .iter()
-                .find(|(p, _)| *p == path)
-                .map(|(_, k)| *k)
-                .unwrap_or(0);
-            TopFolder {
-                name,
-                category,
-                bytes: kb * 1024,
-            }
-        })
-        .collect())
+    let sizes: HashMap<String, u64> = parse_du_k(&dev.run(&du)?.text()).into_iter().collect();
+    for f in folders {
+        f.bytes = sizes.get(&path(f)).map_or(0, |kb| kb * 1024);
+    }
+    Ok(())
 }
 
 /// What shared storage holds, by `storage_key`.
@@ -93,6 +92,12 @@ impl PhoneFiles {
     }
 }
 
+/// A confirmed answer without the phone's confirmation.
+fn without_confirmation(text: &str) -> &str {
+    let answer = text.trim_end_matches('\n').strip_suffix(CONFIRMATION);
+    answer.unwrap_or(text)
+}
+
 /// `find <folder> <what>`, the whole answer; None when the phone has no such folder.
 /// Only a whole list can say what the phone does not have: a restore would replace files
 /// that are missing from a list that stopped early.
@@ -103,9 +108,7 @@ fn find(dev: &dyn Device, top: &str, what: &[&str]) -> Result<Option<String>> {
         .confirmed();
     let o = dev.run(&cmd)?;
     if o.is_confirmed() {
-        let text = o.text();
-        let listing = text.trim_end_matches('\n').strip_suffix(CONFIRMATION);
-        return Ok(Some(listing.unwrap_or_default().to_string()));
+        return Ok(Some(without_confirmation(&o.text()).to_string()));
     }
     if o.code != 0 && o.stdout.is_empty() && o.stderr.contains("No such file or directory") {
         return Ok(None);

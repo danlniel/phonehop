@@ -34,7 +34,7 @@ pub fn survey(dev: &dyn Device) -> Result<Survey> {
     let mut app_media = BTreeMap::new();
     if !locked {
         folders = shared_storage::list_top_folders(dev)?;
-        match shared_storage::list_app_media(dev)? {
+        match shared_storage::measure_app_media(dev)? {
             Some(found) => {
                 let named = found.into_iter().map(|f| (name_in_media(&f), f.bytes));
                 app_media.extend(named);
@@ -147,13 +147,14 @@ mod tests {
         dev.put_file(&format!("{media}/com.example.chat/a.jpg"), &[1; 100], 1);
         dev.put_file(&format!("{media}/com.maker.gallery/b.jpg"), &[1; 23], 1);
         let found = survey(&dev).unwrap();
-        assert_eq!(found.bytes(CategoryId::AppMedia), Some(123));
+        // As the phone's `du` counts: whole kilobytes.
+        assert_eq!(found.bytes(CategoryId::AppMedia), Some(2048));
         let sizes: Vec<_> = found.app_media.iter().collect();
         assert_eq!(
             sizes,
             [
-                (&"com.example.chat".to_string(), &100),
-                (&"com.maker.gallery".to_string(), &23)
+                (&"com.example.chat".to_string(), &1024),
+                (&"com.maker.gallery".to_string(), &1024)
             ]
         );
         let says = format!("ls: {media}: Permission denied");
@@ -164,6 +165,30 @@ mod tests {
         let state = state.filter(|s| s.category == CategoryId::AppMedia);
         let reasons: Vec<_> = state.map(|s| s.availability.reason()).collect();
         assert_eq!(reasons, [Some(Reason::NotReadable)]);
+    }
+
+    /// A chat app can have 100,000 files there, and `check` has to be quick.
+    #[test]
+    fn app_media_is_measured_with_one_du_and_no_file_is_listed() {
+        let dev = FakeDevice::android(34);
+        let media = format!("{STORAGE_ROOT}/Android/media");
+        for app in ["com.example.chat", "com.maker.gallery"] {
+            for n in 0..5 {
+                dev.put_file(&format!("{media}/{app}/{n}.jpg"), b"x", 1);
+            }
+        }
+        survey(&dev).unwrap();
+        let log = dev.log();
+        let of_media: Vec<&String> = log.iter().filter(|c| c.contains("Android")).collect();
+        assert_eq!(
+            of_media,
+            [
+                &format!("ls -1a {STORAGE_ROOT}/Android && echo @ok"),
+                &format!("ls -1a {media} && echo @ok"),
+                &format!("du -s -k {media}/com.example.chat {media}/com.maker.gallery"),
+            ]
+        );
+        assert!(log.iter().all(|c| !c.starts_with("find")), "{log:?}");
     }
 
     #[test]

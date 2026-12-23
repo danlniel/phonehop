@@ -7,15 +7,26 @@
 
 use std::collections::BTreeMap;
 
-use crate::category::shared_storage::{LIST_FILES, TopFolder, no_storage_yet};
-use crate::device::cmd::{CONFIRMATION, Cmd};
+use crate::category::phone_tar::is_going_away;
+use crate::category::shared_storage::{
+    LIST_FILES, TopFolder, measure, no_storage_yet, without_confirmation,
+};
+use crate::device::cmd::Cmd;
 use crate::device::parse::{parse_ls, parse_stat_listing};
 use crate::device::{Device, STORAGE_ROOT};
 use crate::model::category::{APP_MEDIA_DIR, CategoryId};
 use crate::{Error, Result};
 
+/// What is in `Android/media`: one folder per app.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AppMedia {
+    pub folders: Vec<TopFolder>,
+    /// What the phone said about entries that it could not show.
+    pub unseen: Option<String>,
+}
+
 enum Names {
-    Listed(Vec<String>),
+    Listed(Vec<String>, Option<String>),
     Absent,
     Refused,
 }
@@ -27,16 +38,21 @@ fn names_in(dev: &dyn Device, folder: &str) -> Result<Names> {
         .args(["-1a", &format!("{STORAGE_ROOT}/{folder}")])
         .confirmed();
     let out = dev.run(&ls)?;
+    let text = out.text();
     if out.is_confirmed() {
-        let text = out.text();
-        let names = text.trim_end_matches('\n').strip_suffix(CONFIRMATION);
-        return Ok(Names::Listed(names.and_then(parse_ls).unwrap_or_default()));
+        let names = parse_ls(without_confirmation(&text));
+        return Ok(Names::Listed(names.unwrap_or_default(), None));
     }
-    if out.code == 0 {
+    // A phone that restarts has no folders either.
+    if out.code == 0 || is_going_away(dev, &out)? {
         return Err(Error::DeviceGone(dev.info().serial.clone()));
     }
+    let names = parse_ls(&text).unwrap_or_default();
     let says = |why: &str| out.stderr.contains(why);
-    if says("No such file or directory") {
+    if !names.is_empty() {
+        let unseen = out.stderr.trim().to_string();
+        Ok(Names::Listed(names, Some(unseen)))
+    } else if says("No such file or directory") {
         Ok(Names::Absent)
     } else if says("Permission denied") || says("Operation not permitted") {
         Ok(Names::Refused)
@@ -49,24 +65,52 @@ fn names_in(dev: &dyn Device, folder: &str) -> Result<Names> {
     }
 }
 
-/// The folders of `Android/media` that hold files, one per app, with their sizes. None when
-/// the phone does not let phonehop look into it.
-pub fn list_app_media(dev: &dyn Device) -> Result<Option<Vec<TopFolder>>> {
-    let has_media = match names_in(dev, "Android")? {
-        Names::Listed(names) => names.iter().any(|n| n.eq_ignore_ascii_case("media")),
+/// The names in `Android/media`, most of them of apps, and what the phone could not show.
+/// None when it does not let phonehop look into it.
+fn names_in_media(dev: &dyn Device) -> Result<Option<(Vec<String>, Option<String>)>> {
+    match names_in(dev, "Android")? {
+        Names::Listed(names, unseen) => {
+            if !names.iter().any(|n| n.eq_ignore_ascii_case("media")) {
+                return Ok(unseen.is_none().then(Default::default));
+            }
+        }
         Names::Absent => return Err(no_storage_yet()),
         Names::Refused => return Ok(None),
-    };
-    if !has_media {
-        return Ok(Some(Vec::new()));
     }
-    let names = match names_in(dev, APP_MEDIA_DIR)? {
-        Names::Listed(names) => names,
+    Ok(match names_in(dev, APP_MEDIA_DIR)? {
+        Names::Listed(names, unseen) => Some((names, unseen)),
         // From Android 11 on, a folder that is refused looks as if it was not there.
-        Names::Absent | Names::Refused => return Ok(None),
+        Names::Absent | Names::Refused => None,
+    })
+}
+
+fn folder(name: &str, bytes: u64) -> TopFolder {
+    TopFolder {
+        name: format!("{APP_MEDIA_DIR}/{name}"),
+        category: CategoryId::AppMedia,
+        bytes,
+    }
+}
+
+/// The folders of `Android/media` and their sizes, without a list of the files: a chat app can
+/// have 100,000 of them. Also folders without any file. None when the phone refuses.
+pub fn measure_app_media(dev: &dyn Device) -> Result<Option<Vec<TopFolder>>> {
+    let Some((names, _)) = names_in_media(dev)? else {
+        return Ok(None);
+    };
+    let mut folders: Vec<TopFolder> = names.iter().map(|name| folder(name, 0)).collect();
+    measure(dev, &mut folders)?;
+    Ok(Some(folders))
+}
+
+/// The folders of `Android/media` that hold files, with their exact sizes. None when the phone
+/// refuses.
+pub fn list_app_media(dev: &dyn Device) -> Result<Option<AppMedia>> {
+    let Some((mut names, unseen)) = names_in_media(dev)? else {
+        return Ok(None);
     };
     if names.is_empty() {
-        return Ok(Some(Vec::new()));
+        return Ok(Some(AppMedia::default()));
     }
     let root = format!("{STORAGE_ROOT}/{APP_MEDIA_DIR}");
     let find = Cmd::new("find").arg(&root).args(LIST_FILES).confirmed();
@@ -76,25 +120,32 @@ pub fn list_app_media(dev: &dyn Device) -> Result<Option<Vec<TopFolder>>> {
         return Err(Error::DeviceGone(dev.info().serial.clone()));
     }
     let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
-    for file in parse_stat_listing(&out.text()) {
+    // The confirmation would become a part of the last name.
+    for file in parse_stat_listing(without_confirmation(&out.text())) {
         let below = file.path.strip_prefix(&root);
         let Some(rel) = below.and_then(|p| p.strip_prefix('/')) else {
             continue;
         };
-        let app = rel.split('/').next().unwrap_or(rel);
-        *sizes.entry(app.to_string()).or_default() += file.size;
+        let name = rel.split('/').next().unwrap_or(rel);
+        *sizes.entry(name.to_string()).or_default() += file.size;
     }
+    // `ls` shows a name with a line break as two.
+    let more: Vec<String> = sizes
+        .keys()
+        .filter(|n| !names.contains(n))
+        .cloned()
+        .collect();
+    names.extend(more);
     // Android makes a folder for every app that asks for one; most of them stay empty. A list
     // with gaps cannot say which.
     let folders = names
-        .into_iter()
-        .filter(|name| !whole || sizes.contains_key(name))
-        .map(|name| TopFolder {
-            bytes: sizes.get(&name).copied().unwrap_or(0),
-            name: format!("{APP_MEDIA_DIR}/{name}"),
-            category: CategoryId::AppMedia,
-        });
-    Ok(Some(folders.collect()))
+        .iter()
+        .filter(|name| !whole || sizes.contains_key(*name))
+        .map(|name| folder(name, sizes.get(name).copied().unwrap_or(0)));
+    Ok(Some(AppMedia {
+        folders: folders.collect(),
+        unseen,
+    }))
 }
 
 #[cfg(test)]
@@ -114,7 +165,7 @@ mod tests {
     }
 
     fn found(d: &FakeDevice) -> Option<Vec<(String, u64)>> {
-        let folders = list_app_media(d).unwrap()?;
+        let folders = list_app_media(d).unwrap()?.folders;
         assert!(folders.iter().all(|f| f.category == CategoryId::AppMedia));
         Some(folders.into_iter().map(|f| (f.name, f.bytes)).collect())
     }
@@ -146,7 +197,7 @@ mod tests {
         let d = phone(34);
         d.lock();
         let err = list_app_media(&d).unwrap_err();
-        assert!(matches!(err, Error::PhoneNotReady(_)), "{err:?}");
+        assert!(matches!(err, Error::DeviceGone(_)), "{err:?}");
     }
 
     /// Android 11 and newer say that a folder is not there when they refuse it.
@@ -158,6 +209,49 @@ mod tests {
             d.fail_next(&format!("ls -1a {path}"), 1, &format!("ls: {path}: {why}"));
             assert_eq!(found(&d), None, "{why}");
         }
+    }
+
+    /// Whatever its place in the phone's answer.
+    #[test]
+    fn a_file_beside_the_folders_is_app_media_too() {
+        let d = FakeDevice::android(34);
+        d.put_file(&format!("{R}/Android/media/backup.zip"), b"zip", 1);
+        let want = vec![("Android/media/backup.zip".to_string(), 3)];
+        assert_eq!(found(&d), Some(want));
+    }
+
+    /// `ls` shows such a name as two.
+    #[test]
+    fn a_folder_with_a_line_break_in_its_name_is_not_dropped() {
+        let d = FakeDevice::android(34);
+        d.put_file(&format!("{R}/Android/media/a\nb/1.jpg"), b"1", 1);
+        d.put_file(&format!("{R}/Android/media/org.b/2.jpg"), b"22", 1);
+        let names: Vec<String> = found(&d).unwrap().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["Android/media/org.b", "Android/media/a\nb"]);
+    }
+
+    /// The storage stopped after the phone had shown `Android`, as in a restart.
+    #[test]
+    fn a_storage_that_stops_is_not_a_phone_that_refuses() {
+        let d = phone(34);
+        let path = format!("{R}/Android/media");
+        let says = format!("ls: {path}: No such file or directory");
+        d.fail_next(&format!("ls -1a {path}"), 1, &says);
+        d.has_no_storage_for(1);
+        let err = list_app_media(&d).unwrap_err();
+        assert!(matches!(err, Error::DeviceGone(_)), "{err:?}");
+    }
+
+    /// `ls` names what it cannot look at, shows the rest and ends with 1.
+    #[test]
+    fn one_folder_the_phone_cannot_show_does_not_hide_the_others() {
+        let d = phone(34);
+        let path = format!("{R}/Android/media");
+        let says = format!("ls: {path}/com.odd: Permission denied\n");
+        d.answer_next(&format!("ls -1a {path}"), 1, "com.a.chat\norg.b\n", &says);
+        let media = list_app_media(&d).unwrap().unwrap();
+        assert_eq!(media.folders.len(), 2);
+        assert!(media.unseen.unwrap().contains("com.odd"));
     }
 
     #[test]

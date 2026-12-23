@@ -89,7 +89,7 @@ const STORAGE_STOPPED: &str = "Transport endpoint is not connected";
 
 /// Did a command only fail because the phone restarts? Android ends the storage and tar
 /// before adb, and the storage alone may be back before anybody can look.
-pub(super) fn is_going_away(dev: &dyn Device, out: &CmdOutput) -> Result<bool> {
+pub fn is_going_away(dev: &dyn Device, out: &CmdOutput) -> Result<bool> {
     Ok(out.stderr.contains(STORAGE_STOPPED) || !is_usable(dev)?)
 }
 
