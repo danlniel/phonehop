@@ -141,7 +141,18 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     let folders = run.retry("", || {
         Folders::check(dev, &plan, job.space_reserve, &job.journal, &backup_id)
     })?;
-    let app_bytes: u64 = plan.apps.iter().map(|a| a.apk_bytes + a.data_bytes).sum();
+    // Only what goes to the phone: APK files to install, data the user agreed to replace.
+    let app_bytes: u64 = plan
+        .apps
+        .iter()
+        .map(|a| {
+            let apks = plan.wants(CategoryId::Apps) && plan.app_parts.contains_key(&a.apk_series());
+            let data = plan.wants(CategoryId::AppData)
+                && agreed(&CategoryId::AppData)
+                && plan.app_parts.contains_key(&a.data_series());
+            u64::from(apks) * a.apk_bytes + u64::from(data) * a.data_bytes
+        })
+        .sum();
     let items = plan.items().into_iter().map(|(item, _)| item).collect();
     run.announce(items, folders.bytes() + app_bytes, left_out);
 
@@ -155,7 +166,9 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         app_data::restore_app_data(&mut run, &dir, &job, &plan, &installed);
     }
     if !folders.is_empty() {
-        folders.restore(&mut run, &dir, &job, plan.installs() > 0, backup_id);
+        // Installs and app data took room since the phone was looked at.
+        let apps_took_room = plan.installs() > 0 || (plan.data_apps() > 0 && job.confirm_app_data);
+        folders.restore(&mut run, &dir, &job, apps_took_room, backup_id);
     }
     wifi::restore_wifi(&mut run, &dir, &plan);
     device_id::restore_device_ids(&mut run, &dir, &job, &plan, &failed_installs);
