@@ -82,8 +82,14 @@ pub(super) fn media_left_out(
         reason: reason.into(),
     };
     let mut left_out = Vec::new();
-    if let Some(says) = &media.unseen {
-        let error = format!("the phone could not show everything in Android/media: {says}");
+    let has = |item: &String| {
+        let mut folders = media.folders.iter();
+        folders.any(|f| c.folder_item(&f.name) == *item)
+    };
+    let items = || named.unwrap_or_default().iter().map(|app| c.item(app));
+    // What the phone did not show is nothing of the named apps when it showed all of those.
+    let all_seen = named.is_some() && items().all(|item| has(&item));
+    if let Some(error) = media.gap().filter(|_| !all_seen) {
         left_out.push(report(c.id().into(), Outcome::Failed { error }));
         // Which of the named apps have media is not known either.
         return left_out;
@@ -92,13 +98,8 @@ pub(super) fn media_left_out(
         let why = skipped("no app keeps files in Android/media on this phone");
         left_out.push(report(c.id().into(), why));
     }
-    let has = |item: &String| {
-        let mut folders = media.folders.iter();
-        folders.any(|f| c.folder_item(&f.name) == *item)
-    };
-    let items = named.unwrap_or_default().iter().map(|app| c.item(app));
     left_out.extend(
-        items
+        items()
             .filter(|item| !has(item))
             .map(|item| report(item, skipped("this app keeps no files in Android/media"))),
     );

@@ -23,6 +23,16 @@ pub struct AppMedia {
     pub unseen: Option<String>,
 }
 
+impl AppMedia {
+    /// What to tell the user about entries that the phone could not show.
+    pub fn gap(&self) -> Option<String> {
+        let says = self.unseen.as_ref()?;
+        Some(format!(
+            "the phone could not show everything in Android/media: {says}"
+        ))
+    }
+}
+
 enum Names {
     Listed(Vec<String>, Option<String>),
     Absent,
@@ -108,13 +118,63 @@ fn folder(name: &str, bytes: u64) -> TopFolder {
 
 /// The folders of `Android/media` and their sizes, without a list of the files: a chat app can
 /// have 100,000 of them. Also folders without any file. None when the phone refuses.
-pub fn measure_app_media(dev: &dyn Device) -> Result<Option<Vec<TopFolder>>> {
-    let Some((names, _)) = names_in_media(dev)? else {
+pub fn measure_app_media(dev: &dyn Device) -> Result<Option<AppMedia>> {
+    let Some((names, unseen)) = names_in_media(dev)? else {
         return Ok(None);
     };
     let mut folders: Vec<TopFolder> = names.iter().map(|name| folder(name, 0)).collect();
     measure(dev, &mut folders)?;
-    Ok(Some(folders))
+    Ok(Some(AppMedia { folders, unseen }))
+}
+
+/// What one look at all files in `Android/media` found.
+struct Look {
+    /// Bytes by the name of the folder.
+    sizes: BTreeMap<String, u64>,
+    /// Without an error, but for files that were gone when `find` came to them.
+    whole: bool,
+    /// What `find` complained about, also about those; None when it saw everything.
+    gaps: Option<String>,
+}
+
+impl Look {
+    fn at_files(dev: &dyn Device) -> Result<Look> {
+        let root = format!("{STORAGE_ROOT}/{APP_MEDIA_DIR}");
+        let find = Cmd::new("find").arg(&root).args(LIST_FILES);
+        let (list, out) = whole_answer(dev, find)?;
+        if out.code != 0 && is_going_away(dev, &out)? {
+            return Err(Error::DeviceGone(dev.info().serial.clone()));
+        }
+        // An app deleted a file while `find` listed the folder: `find` went on to its end.
+        let gone = |line: &str| line.ends_with("No such file or directory");
+        let only_gone = !out.stderr.trim().is_empty() && out.stderr.lines().all(gone);
+        let whole = out.code == 0 || (out.code == 1 && only_gone && !list.is_empty());
+        let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
+        for file in parse_stat_listing(&list) {
+            let below = file.path.strip_prefix(&root);
+            let Some(rel) = below.and_then(|p| p.strip_prefix('/')) else {
+                continue;
+            };
+            let name = rel.split('/').next().unwrap_or(rel);
+            *sizes.entry(name.to_string()).or_default() += file.size;
+        }
+        Ok(Look {
+            sizes,
+            whole,
+            gaps: (out.code != 0).then_some(out.stderr),
+        })
+    }
+
+    /// `name` has no files here, but `find` missed something there: a storage that stopped for
+    /// a moment looks the same as an app that was removed.
+    fn may_hide(&self, name: &str) -> bool {
+        let folder = format!("{STORAGE_ROOT}/{APP_MEDIA_DIR}/{name}");
+        let missed = self
+            .gaps
+            .as_ref()
+            .is_some_and(|says| says.contains(&folder));
+        self.whole && missed && !self.sizes.contains_key(name)
+    }
 }
 
 /// The folders of `Android/media` that hold files, with their exact sizes. None when the phone
@@ -126,25 +186,18 @@ pub fn list_app_media(dev: &dyn Device) -> Result<Option<AppMedia>> {
     if names.is_empty() {
         return Ok(Some(AppMedia::default()));
     }
-    let root = format!("{STORAGE_ROOT}/{APP_MEDIA_DIR}");
-    let find = Cmd::new("find").arg(&root).args(LIST_FILES);
-    let (list, out) = whole_answer(dev, find)?;
-    if out.code != 0 && is_going_away(dev, &out)? {
-        return Err(Error::DeviceGone(dev.info().serial.clone()));
+    let mut look = Look::at_files(dev)?;
+    if names.iter().any(|name| look.may_hide(name)) {
+        // Once more, as `find` does for a restore: only what both looks miss is not there.
+        let first = std::mem::replace(&mut look, Look::at_files(dev)?);
+        if look.gaps.is_some() {
+            for (name, bytes) in first.sizes {
+                let seen = look.sizes.entry(name).or_default();
+                *seen = bytes.max(*seen);
+            }
+        }
     }
-    // An app deleted a file while `find` listed the folder: `find` went on to its end.
-    let gone = |line: &str| line.ends_with("No such file or directory");
-    let only_gone = !out.stderr.trim().is_empty() && out.stderr.lines().all(gone);
-    let whole = out.code == 0 || (out.code == 1 && only_gone && !list.is_empty());
-    let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
-    for file in parse_stat_listing(&list) {
-        let below = file.path.strip_prefix(&root);
-        let Some(rel) = below.and_then(|p| p.strip_prefix('/')) else {
-            continue;
-        };
-        let name = rel.split('/').next().unwrap_or(rel);
-        *sizes.entry(name.to_string()).or_default() += file.size;
-    }
+    let Look { sizes, whole, .. } = look;
     // `ls` shows a name with a line break as two.
     let more: Vec<String> = sizes
         .keys()
@@ -271,6 +324,63 @@ mod tests {
         let names = |found: &[(String, u64)]| found.iter().map(|f| f.0.clone()).collect::<Vec<_>>();
         assert_eq!(names(&found(&d).unwrap()), names(&before));
         assert!(d.file(&thumb).is_none(), "it did not vanish");
+        // It has other files, so nothing can be hidden: a second list of a chat app takes long.
+        let looks = d.log().iter().filter(|c| c.starts_with("find")).count();
+        assert_eq!(looks, 2, "one for each `found`");
+    }
+
+    /// `ls` showed the app's folder, then the storage stopped for a moment: `find` calls the
+    /// folder missing, or all that is in it. The backup would not have the app, and not say so.
+    #[test]
+    fn an_app_that_is_missing_for_a_moment_is_not_left_out() {
+        for missing in ["org.b", "org.b/v.opus", "org.b/files"] {
+            let d = phone(34);
+            let want = found(&d);
+            let list = format!("3 1 {R}/Android/media/com.a.chat/x/1.jpg\n");
+            let says = format!("find: {R}/Android/media/{missing}: No such file or directory\n");
+            d.answer_next("find", 1, &list, &says);
+            assert_eq!(found(&d), want, "{missing}");
+        }
+    }
+
+    /// The second look has gaps, too, or meets a folder that it may not read: what one of them
+    /// saw is there.
+    #[test]
+    fn an_app_that_one_of_two_looks_saw_is_not_left_out() {
+        let says = |name: &str, why: &str| format!("find: {R}/Android/media/{name}: {why}\n");
+        let gone = "No such file or directory";
+        // `ls` shows a name with a line break as two, so only a list of files has it.
+        let odd = "Android/media/a\nb";
+        for why in [gone, "Permission denied"] {
+            let d = phone(34);
+            let mut want = found(&d).unwrap();
+            want.push((odd.into(), 2));
+            let list = format!("2 1 {R}/{odd}/z.opus\n");
+            let missed = says("com.a.chat", gone) + &says("org.b", gone);
+            d.answer_next("find", 1, &list, &missed);
+            d.find_also_says(&says("com.odd", why));
+            let got = found(&d).unwrap();
+            let lost: Vec<_> = want.iter().filter(|w| !got.contains(w)).collect();
+            assert!(lost.is_empty(), "{why}: {lost:?} not in {got:?}");
+        }
+    }
+
+    /// An app that was removed while phonehop looked has nothing to copy, and that is no error.
+    #[test]
+    fn an_app_removed_meanwhile_is_left_out() {
+        let d = phone(34);
+        let want = found(&d);
+        let path = format!("{R}/Android/media");
+        d.answer_next(
+            &format!("ls -1a {path}"),
+            0,
+            "com.a.chat\norg.b\norg.gone\n",
+            "",
+        );
+        d.find_also_says(&format!(
+            "find: {path}/org.gone: No such file or directory\n"
+        ));
+        assert_eq!(found(&d), want);
     }
 
     /// `ls` names what it cannot look at, shows the rest and ends with 1.

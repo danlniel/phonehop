@@ -112,7 +112,8 @@ impl Folders {
         // The backup's total is what gets written only when the phone has none of these
         // files; otherwise the guard in the stream decides, file by file.
         let needed = folders.bytes().saturating_add(space_reserve);
-        if !folders.is_empty() && folders.on_phone.files.is_empty() && needed > folders.free {
+        let sends = folders.to_send().next().is_some();
+        if sends && folders.on_phone.files.is_empty() && needed > folders.free {
             return Err(Error::NoSpace {
                 needed,
                 available: folders.free,
@@ -125,8 +126,14 @@ impl Folders {
         self.items.is_empty()
     }
 
+    fn to_send(&self) -> impl Iterator<Item = &(String, Vec<PartInfo>)> {
+        let items = self.items.iter();
+        items.filter(|(item, _)| !self.refused.contains_key(item))
+    }
+
+    /// Without what the phone refuses: nothing is sent there.
     pub fn bytes(&self) -> u64 {
-        self.items.iter().map(|(_, parts)| size_of(parts)).sum()
+        self.to_send().map(|(_, parts)| size_of(parts)).sum()
     }
 
     /// `after_apps`: apps or their data took room since `check` looked at the free space.

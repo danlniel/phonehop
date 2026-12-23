@@ -20,6 +20,8 @@ pub struct Survey {
     pub app_data: BTreeMap<String, u64>,
     /// Bytes per folder of `Android/media`, most of them named after an app.
     pub app_media: BTreeMap<String, u64>,
+    /// What the phone could not show of `Android/media`: the size leaves it out.
+    pub media_gap: Option<String>,
     /// Nobody can read the user's files while it is locked: their sizes are not known.
     pub lock: LockState,
     folders: Vec<TopFolder>,
@@ -32,11 +34,14 @@ pub fn survey(dev: &dyn Device) -> Result<Survey> {
     let locked = lock == LockState::Locked;
     let mut folders = Vec::new();
     let mut app_media = BTreeMap::new();
+    let mut media_gap = None;
     if !locked {
         folders = shared_storage::list_top_folders(dev)?;
         match shared_storage::measure_app_media(dev) {
             Ok(Some(found)) => {
-                let named = found.into_iter().map(|f| (name_in_media(&f), f.bytes));
+                media_gap = found.gap();
+                let folders = found.folders.into_iter();
+                let named = folders.map(|f| (name_in_media(&f), f.bytes));
                 app_media.extend(named);
             }
             // Also an odd error, of worn-out storage, say: the rest can still be looked at.
@@ -51,6 +56,7 @@ pub fn survey(dev: &dyn Device) -> Result<Survey> {
         apps: Vec::new(),
         app_data: BTreeMap::new(),
         app_media,
+        media_gap,
         lock,
         folders,
     };
@@ -169,6 +175,25 @@ mod tests {
         let state = state.filter(|s| s.category == CategoryId::AppMedia);
         let reasons: Vec<_> = state.map(|s| s.availability.reason()).collect();
         assert_eq!(reasons, [Some(Reason::NotReadable)]);
+    }
+
+    /// Without a word, the size of app media would look like all of it.
+    #[test]
+    fn a_folder_that_the_phone_cannot_show_is_named() {
+        let dev = phone();
+        let media = format!("{STORAGE_ROOT}/Android/media");
+        dev.put_file(&format!("{media}/com.example.chat/a.jpg"), &[1; 100], 1);
+        assert_eq!(survey(&dev).unwrap().media_gap, None);
+        let says = format!("ls: {media}/com.odd: Permission denied\n");
+        dev.answer_next(&format!("ls -1a {media}"), 1, "com.example.chat\n", &says);
+        let found = survey(&dev).unwrap();
+        assert_eq!(found.bytes(CategoryId::AppMedia), Some(1024));
+        assert!(
+            found
+                .media_gap
+                .unwrap()
+                .contains("com.odd: Permission denied")
+        );
     }
 
     /// A chat app can have 100,000 files there, and `check` has to be quick.

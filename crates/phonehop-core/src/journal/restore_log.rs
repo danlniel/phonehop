@@ -1,7 +1,7 @@
 //! The files an interrupted restore was sending, for the next run (spec §8.5).
 
 use std::fs::File;
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -100,27 +100,6 @@ impl RestoreLog {
                 Err(e) => return Err(e.into()),
             }
         }
-    }
-
-    /// A new log, or more lines for one an earlier run left, perhaps with a cut last line.
-    pub fn create(path: &Path) -> Result<RestoreLog> {
-        if let Some(parent) = path.parent() {
-            private::create_dir_all(parent)?;
-        }
-        let mut file = private::file_options()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(path)?;
-        if file.seek(SeekFrom::End(0))? > 0 {
-            file.seek(SeekFrom::End(-1))?;
-            let mut last = [0u8];
-            file.read_exact(&mut last)?;
-            if last[0] != b'\n' {
-                file.write_all(b"\n")?;
-            }
-        }
-        Ok(RestoreLog { file })
     }
 
     /// A new stream into this folder begins, at this time of the phone's clock.
@@ -256,6 +235,8 @@ pub fn read_log(path: &Path) -> Result<Vec<LoggedStream>> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     fn append(path: &Path, bytes: &[u8]) {
@@ -281,6 +262,13 @@ mod tests {
         assert_eq!(paths(&left), ["DCIM/b.jpg"]);
     }
 
+    /// A new log in this folder, and where it is.
+    fn new_log(dir: &Path) -> (RestoreLog, PathBuf) {
+        let journal = Journal::new(dir);
+        let (log, name) = RestoreLog::start(&journal, "new").unwrap();
+        (log, journal.log_path(&name))
+    }
+
     fn paths(streams: &[LoggedStream]) -> Vec<&str> {
         let files = streams.iter().flat_map(|s| &s.files);
         files.map(|f| f.path.as_str()).collect()
@@ -289,9 +277,7 @@ mod tests {
     #[test]
     fn a_restore_log_reads_back_and_skips_a_torn_line() {
         let tmp = tempfile::tempdir().unwrap();
-        let j = Journal::new(tmp.path());
-        let path = j.log_path("restore-1.log");
-        let mut log = RestoreLog::create(&path).unwrap();
+        let (mut log, path) = new_log(tmp.path());
         log.stream("DCIM", None).unwrap();
         log.file("DCIM/a b.jpg", 3, 7, None).unwrap();
         log.until(100).unwrap();
@@ -352,8 +338,7 @@ mod tests {
                 .all(|f| (f.size, f.mtime, f.was) == (None, None, None))
         );
         // Copied into a new log, its files stay what they were.
-        let copy = tmp.path().join("restore-2.log");
-        let mut log = RestoreLog::create(&copy).unwrap();
+        let (mut log, copy) = new_log(tmp.path());
         log.copy(&streams[0]).unwrap();
         assert_eq!(read_log(&copy).unwrap()[0].files, streams[0].files);
     }
@@ -362,8 +347,7 @@ mod tests {
     #[test]
     fn a_file_that_replaces_another_says_what_it_replaced() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("restore-1.log");
-        let mut log = RestoreLog::create(&path).unwrap();
+        let (mut log, path) = new_log(tmp.path());
         log.stream("DCIM", None).unwrap();
         log.file("DCIM/a.jpg", 3, 7, Some((1, 2))).unwrap();
         log.file("DCIM/b.jpg", 3, 7, None).unwrap();
@@ -384,8 +368,7 @@ mod tests {
             .collect();
         assert_eq!(tops, vec![vec!["DCIM/a", "DCIM/b"], vec!["Download/c"]]);
         // After a stream of DCIM, as in a log of what was left: each stays a stream of its own.
-        let copy = tmp.path().join("restore-2.log");
-        let mut log = RestoreLog::create(&copy).unwrap();
+        let (mut log, copy) = new_log(tmp.path());
         log.stream("DCIM", None).unwrap();
         log.file("DCIM/x", 1, 1, None).unwrap();
         for s in &streams {
@@ -400,18 +383,10 @@ mod tests {
     #[test]
     fn a_log_cut_in_the_middle_of_a_letter_still_reads() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("restore-1.log");
-        let mut log = RestoreLog::create(&path).unwrap();
+        let (mut log, path) = new_log(tmp.path());
         log.file("DCIM/a.jpg", 1, 1, None).unwrap();
         let cut = "{\"path\":\"DCIM/\u{e4}".as_bytes();
         append(&path, &cut[..cut.len() - 1]);
         assert_eq!(paths(&read_log(&path).unwrap()), vec!["DCIM/a.jpg"]);
-        // The next run goes on in the same log: its first line is not glued to the cut one.
-        let mut log = RestoreLog::create(&path).unwrap();
-        log.file("DCIM/b.jpg", 1, 1, None).unwrap();
-        assert_eq!(
-            paths(&read_log(&path).unwrap()),
-            vec!["DCIM/a.jpg", "DCIM/b.jpg"]
-        );
     }
 }
