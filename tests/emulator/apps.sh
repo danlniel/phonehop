@@ -193,12 +193,12 @@ BEFORE=$(probe write)
 check_places "$BEFORE" ce de ext obb
 sh_phone "ls $OBB/obb.txt" | grep -q "^$OBB/obb.txt$" || fail "obb files are not in $OBB on this Android"
 # Long names: tar on Android 9 and 10 does not take them all, so phonehop writes some itself.
-# No link TO a name of 100 bytes or more: there the phone's tar cannot even read it.
+# There tar also stops at a link to a name of 100 bytes or more, so phonehop reads those itself.
 LONG="$(printf 'n%.0s' $(seq 1 120))"
-long_names() { sh_phone "cd $CE/files/long && find . | sort && cat $LONG.txt $LONG/$LONG.txt ${LONG:0:60}/${LONG:0:70}/deep.txt && readlink $LONG.link"; }
-sh_phone "mkdir -p $CE/files/long && cd $CE/files/long && mkdir -p $LONG ${LONG:0:60}/${LONG:0:70} && echo one > $LONG.txt && echo two > $LONG/$LONG.txt && echo deep > ${LONG:0:60}/${LONG:0:70}/deep.txt && ln -s ${LONG:0:60} $LONG.link"
+long_names() { sh_phone "cd $CE/files/long && find . | sort && cat $LONG.txt $LONG/$LONG.txt ${LONG:0:60}/${LONG:0:70}/deep.txt && readlink $LONG.link && readlink link"; }
+sh_phone "mkdir -p $CE/files/long && cd $CE/files/long && mkdir -p $LONG ${LONG:0:60}/${LONG:0:70} && echo one > $LONG.txt && echo two > $LONG/$LONG.txt && echo deep > ${LONG:0:60}/${LONG:0:70}/deep.txt && ln -s ${LONG:0:60} $LONG.link && ln -s $LONG.txt link"
 NAMES=$(long_names)
-[ "$(grep -c . <<<"$NAMES")" = 12 ] || fail "could not make files with long names: $NAMES"
+[ "$(grep -c . <<<"$NAMES")" = 14 ] || fail "could not make files with long names: $NAMES"
 OWN_ID=$(field android_id "$BEFORE")
 [ -n "$OWN_ID" ] && [ "$OWN_ID" != null ] || fail "the test app has no ANDROID_ID: $BEFORE"
 # The settings provider writes the new device ID to its file a little later.

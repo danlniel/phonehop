@@ -32,8 +32,9 @@ fn create(
     skips: &[String],
     unopenable: &BTreeSet<String>,
     raw_names: &BTreeMap<String, Vec<u8>>,
-    old: bool,
+    sdk: u32,
 ) -> (Vec<u8>, Vec<String>) {
+    let old = sdk < 30;
     let mut b = tar::Builder::new(Vec::new());
     let mut errors = Vec::new();
     for name in names {
@@ -53,6 +54,12 @@ fn create(
                 Some(dir) => rel.starts_with(&format!("{dir}/")),
                 None => rel == s || rel.starts_with(&format!("{s}/")),
             }) {
+                continue;
+            }
+            let folder = unopenable
+                .iter()
+                .find(|u| path.starts_with(&format!("{u}/")));
+            if folder.is_some() {
                 continue;
             }
             let mut h = tar::Header::new_gnu();
@@ -78,6 +85,10 @@ fn create(
                     h.set_mode(0o771);
                     h.set_mtime(*mtime);
                     b.append_data(&mut h, rel, std::io::empty()).unwrap();
+                    if unopenable.contains(path) {
+                        let no = if sdk < 29 { "No " } else { "" };
+                        errors.push(format!("tar: {no}{rel}: Permission denied"));
+                    }
                 }
                 Node::File { data, mtime } => {
                     h.set_entry_type(tar::EntryType::Regular);
@@ -567,10 +578,10 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream>
         ["tar", "-c", "-f", "-", "-C", STORAGE_ROOT, ..] if st.fs.locked => (vec![0; 2 * BLOCK], 1),
         ["tar", "-c", "-f", "-", "-C", root, names @ ..] if !names.is_empty() => {
             if st.fs.look(root).is_ok() {
-                let old = dev.info.sdk < 30;
                 let bytes;
                 let raw = &st.faults.raw_names;
-                (bytes, errors) = create(&st.fs, root, names, &skips, &unopenable, raw, old);
+                (bytes, errors) =
+                    create(&st.fs, root, names, &skips, &unopenable, raw, dev.info.sdk);
                 let code = if errors.is_empty() {
                     st.faults.tar_exit
                 } else {

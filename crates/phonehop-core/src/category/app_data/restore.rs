@@ -762,6 +762,44 @@ mod tests {
         }
     }
 
+    /// Two names in GBK, and one that is too long once every byte of it is a �.
+    #[test]
+    fn files_whose_names_are_no_text_all_come_back_under_the_names_in_the_warnings() {
+        for sdk in [28, 34] {
+            let old = rooted(sdk);
+            old.install_app(FakeApp::new(P, 7));
+            let long = [0xd6; 90];
+            let names: [&[u8]; 3] = [b"\xd6\xd0\xce\xc4", b"\xca\xfd\xbe\xdd", &long];
+            for (i, name) in names.iter().enumerate() {
+                let path = format!("/data/data/{P}/files/{i}");
+                old.put_file(&path, format!("file {i}").as_bytes(), 1);
+                old.name_is_no_text(&path, name);
+            }
+            // Two folders, each with a file of the same name.
+            for (folder, name) in [("x", b"\xe4"), ("y", b"\xf6")] {
+                let path = format!("/data/data/{P}/files/{folder}");
+                old.put_file(&format!("{path}/same.txt"), folder.as_bytes(), 1);
+                old.name_is_no_text(&path, name);
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let (stats, parts) = backup_of(&old, tmp.path());
+            assert_eq!(stats.warnings.len(), 5, "{stats:?}");
+
+            let new = rooted(sdk);
+            new.install_app(FakeApp::new(P, 7));
+            let journal = Journal::new(tmp.path().join(".state"));
+            let came_back = restored(&new, &journal, tmp.path(), &parts).unwrap();
+            assert!(came_back.warnings.is_empty(), "{came_back:?}");
+            let contents = ["file 0", "file 1", "file 2", "x", "y"];
+            for (i, (warning, content)) in stats.warnings.iter().zip(contents).enumerate() {
+                let (_, path) = warning.split_once("write it as ce/").unwrap();
+                let below = if i < names.len() { "" } else { "/same.txt" };
+                let file = new.file(&format!("/data/data/{P}/{path}{below}"));
+                assert_eq!(file.unwrap().0, content.as_bytes(), "{sdk}: {warning}");
+            }
+        }
+    }
+
     /// Two names that are no valid text become one in the backup. By the time the second one
     /// comes, the app's old data is gone: this must not end the restore.
     #[test]

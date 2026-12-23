@@ -770,6 +770,30 @@ mod tests {
         }
     }
 
+    /// chmod would take more than nine bits for something else, or refuse them.
+    #[test]
+    fn what_is_written_alone_gets_only_the_permissions_of_its_mode() {
+        let d = rooted(29);
+        let mut s = Sender::new(&d, APP, Target::AppFolder);
+        for (path, mode, kind) in [
+            ("a", 0o100_640, EntryKind::File { size: 1 }),
+            ("b", 0o040_751, EntryKind::Dir),
+        ] {
+            let path = path.repeat(200);
+            let entry = EntryMeta {
+                mode,
+                kind,
+                ..file(&path, 1)
+            };
+            s.send(&entry, &mut &b"1"[..]).unwrap();
+        }
+        s.finish().unwrap();
+        let log = d.log();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert!(log[0].contains(" 640 &&"), "{}", log[0]);
+        assert!(log[1].contains(" 751 &&"), "{}", log[1]);
+    }
+
     #[test]
     fn a_file_written_alone_that_breaks_off_is_an_error() {
         let data = hidden_entry();

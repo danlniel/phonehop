@@ -1,15 +1,15 @@
 //! Copies the folders of shared storage into the backup.
 
-use crate::category::phone_tar::{self, Copied};
-use crate::category::shared_storage::TopFolder;
-use crate::category::shared_storage::exclude::{
-    MAX_PATTERN_BYTES, PhoneSkips, is_excluded, pattern_bytes, tar_pattern,
+use crate::category::phone_tar::{
+    self, Copied, MAX_PATTERN_BYTES, StoredNames, pattern_bytes, tar_pattern,
 };
+use crate::category::shared_storage::TopFolder;
+use crate::category::shared_storage::exclude::{PhoneSkips, is_excluded};
 use crate::device::cmd::Cmd;
 use crate::device::{CmdOutput, Device, STORAGE_ROOT};
 use crate::format::part_writer::PartSeriesWriter;
 use crate::format::safe_path::safe_rel_path;
-use crate::format::tar_entry::EntryMeta;
+use crate::format::tar_entry::{EntryKind, EntryMeta};
 use crate::{Error, Result};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -97,12 +97,15 @@ fn why_nothing_came(
     excluded: u64,
 ) -> Option<String> {
     let mut named = unreadable.to_vec();
-    named.extend(phone_tar::unopened(&out.stderr).unwrap_or_default());
+    match phone_tar::unread(&out.stderr) {
+        Some(files) => named.extend(files),
+        None => return Some(out.stderr.trim().to_string()),
+    }
     if named.is_empty() {
         return (out.code != 0 && excluded == 0).then(|| out.stderr.trim().to_string());
     }
     named.retain(|file| safe_rel_path(file).is_ok_and(|rel| !is_excluded(&rel, excludes)));
-    (!named.is_empty()).then(|| named.join(", "))
+    (!named.is_empty()).then(|| phone_tar::name_some(&named))
 }
 
 /// Adds patterns for `files`, which tar named, and returns their paths. None when one of them
@@ -139,6 +142,7 @@ fn stream_top(
         .args(patterns.iter().flat_map(|p| ["--exclude", p.as_str()]))
         .arg(operand);
     let mut stats = BackupStats::default();
+    let mut names = StoredNames::new("", true);
     let copied = phone_tar::copy(dev, &cmd, writer, progress, |entry| {
         let path = entry.path_bytes();
         let raw = String::from_utf8_lossy(&path);
@@ -157,9 +161,8 @@ fn stream_top(
         let Some(kind) = phone_tar::entry_kind(entry, &rel, &[], &mut stats.warnings)? else {
             return Ok(None);
         };
-        stats
-            .warnings
-            .extend(phone_tar::changed_name(&path, "", &rel));
+        let is_folder = kind == EntryKind::Dir;
+        let rel = names.store(&path, &rel, is_folder, &mut stats.warnings);
         if let Some(size) = kind.file_size() {
             stats.files += 1;
             stats.bytes += size;
@@ -357,6 +360,18 @@ mod tests {
         assert!(error.contains("tar: failed"), "{error}");
     }
 
+    #[test]
+    fn a_folder_that_cannot_be_listed_is_an_error_also_when_the_rules_leave_files_out() {
+        for sdk in [28, 29, 30, 34] {
+            let dev = FakeDevice::android(sdk);
+            dev.put_file(&format!("{R}/DCIM/.thumbnails/1"), &[1; 700], 1);
+            dev.put_file(&format!("{R}/DCIM/Camera/a.jpg"), &[1; 700], 1);
+            dev.tar_cannot_open(&format!("{R}/DCIM/Camera"));
+            let error = try_backup(&dev, "DCIM").unwrap_err().to_string();
+            assert!(error.contains("DCIM/Camera"), "{sdk}: {error}");
+        }
+    }
+
     /// What the rules leave out does not count, neither as saved nor as lost.
     #[test]
     fn only_files_that_the_rules_keep_can_make_a_folder_an_error() {
@@ -397,6 +412,45 @@ mod tests {
                     "{sdk}: {stats:?}"
                 );
             }
+        }
+    }
+
+    /// The new phone could keep only one of them.
+    #[test]
+    fn names_that_differ_only_in_case_once_they_are_text_get_a_number() {
+        let dev = FakeDevice::android(34);
+        for (file, name) in [("1.jpg", b"\xd6a.jpg"), ("2.jpg", b"\xcaA.jpg")] {
+            dev.put_file(&format!("{R}/DCIM/{file}"), b"1", 1);
+            dev.name_is_no_text(&format!("{R}/DCIM/{file}"), name);
+        }
+        let stats = try_backup(&dev, "DCIM").unwrap();
+        assert_eq!(stats.warnings.len(), 2, "{stats:?}");
+        assert!(
+            stats.warnings[1].ends_with(" as DCIM/�A (2).jpg"),
+            "{stats:?}"
+        );
+    }
+
+    /// tar names it in two lines. It is a photo that is not in the backup, whatever its name.
+    #[test]
+    fn a_line_break_in_the_name_of_the_only_photo_hides_nothing() {
+        for sdk in [30, 34] {
+            let dev = FakeDevice::android(sdk);
+            dev.put_file(&format!("{R}/DCIM/big.mp4"), &[1; 700], 1);
+            dev.put_file(&format!("{R}/DCIM/b\nx.jpg"), &[1; 700], 1);
+            dev.tar_cannot_open(&format!("{R}/DCIM/b\nx.jpg"));
+            let top = TopFolder {
+                name: "DCIM".into(),
+                category: CategoryId::Photos,
+                bytes: 0,
+            };
+            let tmp = tempfile::tempdir().unwrap();
+            let mut w = PartSeriesWriter::new(part_spec(tmp.path(), "media/DCIM", top.category));
+            let rules = ["*.mp4".to_string()];
+            let skips = PhoneSkips::default();
+            let result = backup(&dev, &top, &mut w, &rules, &skips, &mut |_| {});
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("x.jpg"), "{sdk}: {error}");
         }
     }
 

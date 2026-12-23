@@ -2,6 +2,7 @@
 
 use super::tree::{Last, NOT_FOUND, Node};
 use super::{FakeDevice, packages};
+use crate::category::app_data::READ_LINKS_SCRIPT;
 use crate::category::phone_tar::READ_SIZES_SCRIPT;
 use crate::device::{CmdOutput, STORAGE_ROOT};
 
@@ -23,7 +24,7 @@ impl FakeDevice {
             path,
             Node::Link {
                 target: target.into(),
-                mtime: 0,
+                mtime: 1_500_000_000,
             },
         );
     }
@@ -143,6 +144,26 @@ impl FakeDevice {
     }
 }
 
+/// The bytes in `find -size +N`, read like toybox does: hex after `0x`, and blocks of 512 when
+/// the last character is a digit. Android 9 knows the units `c`, `w` and `b`, but takes them
+/// for something behind the number, and gives up.
+fn more_bytes_than(size: &str, sdk: u32) -> Result<u64, String> {
+    let number = size.strip_prefix('+').expect("only + is needed so far");
+    let bad = || format!("find: not integer: {number}\n");
+    let value = |digits: &str, base| u64::from_str_radix(digits, base).map_err(|_| bad());
+    if let Some(hex) = number.strip_prefix("0x") {
+        let in_blocks = number.ends_with(|c: char| c.is_ascii_digit());
+        return Ok(value(hex, 16)? * if in_blocks { 512 } else { 1 });
+    }
+    for (unit, bytes) in [("c", 1), ("w", 2), ("b", 512)] {
+        if let Some(digits) = number.strip_suffix(unit) {
+            let known = if sdk < 29 { Err(bad()) } else { Ok(bytes) };
+            return Ok(value(digits, 10)? * known?);
+        }
+    }
+    Ok(value(number, 10)? * 512)
+}
+
 fn missing(program: &str, path: &str, why: &str) -> CmdOutput {
     FakeDevice::out(1, "", &format!("{program}: {path}: {why}\n"))
 }
@@ -249,6 +270,51 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
             }
             FakeDevice::out(0, s, "")
         }
+        [
+            "find",
+            dir,
+            "-type",
+            "l",
+            "-size",
+            size,
+            "-exec",
+            "sh",
+            "-c",
+            script,
+            "sh",
+            "{}",
+            "+",
+        ] if *script == READ_LINKS_SCRIPT => {
+            let more_than = match more_bytes_than(size, dev.info.sdk) {
+                Ok(bytes) => bytes,
+                Err(why) => return Some(FakeDevice::out(1, "", &why)),
+            };
+            let mut st = dev.state.lock().unwrap();
+            let real = match st.fs.look(dir) {
+                Ok((real, _)) => real,
+                Err(why) => return Some(missing("find", dir, why)),
+            };
+            let mut links = String::new();
+            let mut gone = Vec::new();
+            for (path, node) in st.fs.under(&real) {
+                if let Node::Link { target, mtime } = node {
+                    if target.len() as u64 > more_than {
+                        let below = &path[real.len()..];
+                        links.push_str(&format!("{mtime}\0{dir}{below}\0"));
+                        // `find` goes on with the next batch of links after a script that failed.
+                        if st.faults.vanishing_links.contains(path) {
+                            gone.push(path.clone());
+                        } else {
+                            links.push_str(&format!("{target}\0\0"));
+                        }
+                    }
+                }
+            }
+            for path in &gone {
+                st.fs.remove(path);
+            }
+            FakeDevice::out(i32::from(!gone.is_empty()), links, "")
+        }
         ["find", dir, "-type", "d"] => {
             let st = dev.state.lock().unwrap();
             let real = match st.fs.look(dir) {
@@ -296,6 +362,7 @@ mod tests {
     use super::*;
     use crate::device::Device;
     use crate::device::cmd::Cmd;
+    use crate::model::phone::RootMode;
 
     const R: &str = "/storage/emulated/0";
 
@@ -336,6 +403,34 @@ mod tests {
             d.run(&find).unwrap().text(),
             format!("3 1600000001 {R}/Download/b c.pdf\n")
         );
+    }
+
+    #[test]
+    fn find_reads_a_size_the_way_its_android_version_does() {
+        for sdk in [28, 29] {
+            let d = FakeDevice::android(sdk).with_root(RootMode::Adbd);
+            for bytes in [95, 96, 99, 100, 512, 513] {
+                d.put_link(&format!("/data/l/{bytes}"), &"t".repeat(bytes));
+            }
+            let found = |size: &str| {
+                let args = ["/data/l", "-type", "l", "-size", size, "-exec", "sh", "-c"];
+                let find = Cmd::new("find").args(args);
+                let out = d
+                    .run(&find.args([READ_LINKS_SCRIPT, "sh", "{}", "+"]))
+                    .unwrap();
+                (out.code, out.text().matches("/data/l/").count(), out.stderr)
+            };
+            assert_eq!(found("+0x5f"), (0, 5, String::new()), "{sdk}");
+            assert_eq!(found("+1"), (0, 1, String::new()), "{sdk}");
+            for (size, count) in [("+99c", 3), ("+48w", 4), ("+1b", 1)] {
+                let want = if sdk == 28 {
+                    (1, 0, format!("find: not integer: {}\n", &size[1..]))
+                } else {
+                    (0, count, String::new())
+                };
+                assert_eq!(found(size), want, "{sdk}");
+            }
+        }
     }
 
     #[test]

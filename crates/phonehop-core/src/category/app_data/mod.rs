@@ -9,9 +9,12 @@ use crate::device::{Device, STORAGE_ROOT};
 use crate::{Error, Result};
 
 mod backup;
+mod long_links;
 mod restore;
 
 pub use backup::backup;
+#[cfg(any(test, feature = "fake"))]
+pub use long_links::READ_LINKS_SCRIPT;
 pub use restore::restore;
 
 /// Never backed up, never replaced: caches, and the link to the app's native code.
@@ -98,7 +101,12 @@ impl DataFolder {
     }
 
     fn ignores_case_of(self, never_touched: &str) -> bool {
-        matches!(self, DataFolder::Ext | DataFolder::Obb) && never_touched != "lib"
+        self.is_in_shared_storage() && never_touched != "lib"
+    }
+
+    /// There `A` and `a` are one name, and there are no links.
+    fn is_in_shared_storage(self) -> bool {
+        matches!(self, DataFolder::Ext | DataFolder::Obb)
     }
 
     /// The app's own folders, by every name an absolute link to them may use. None for ext

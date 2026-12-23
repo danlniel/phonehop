@@ -73,7 +73,7 @@ A **series** is all the parts that belong together. Its name is usually the path
 - GNU headers. Names longer than a header holds are in `L` and `K` headers.
 - Date and mode are kept (APK files always get mode 644). User and group are always 0, and SELinux labels are not stored: a restore takes both from the target phone.
 - Folders, files and links only. Anything else on the phone is skipped with a warning, and so is a link that may point outside its folder (see [Reading a backup safely](#reading-a-backup-safely)).
-- Paths and link targets are UTF-8. On a phone a name can be any bytes: what is not valid UTF-8 is stored as U+FFFD (`�`), and the report has a warning with the real bytes.
+- Paths and link targets are UTF-8. On a phone a name can be any bytes: what is not valid UTF-8 is stored as U+FFFD (`�`). When that name is taken, a number comes before its extension (`�� (2).jpg`), and a name of more than 255 bytes is shortened. What is in a folder that gets another name goes along. The report has a warning with the real bytes and the new name.
 
 ### App data
 

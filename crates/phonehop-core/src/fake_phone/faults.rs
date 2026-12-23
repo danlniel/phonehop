@@ -88,6 +88,8 @@ pub(super) struct Faults {
     pub(super) unopenable: BTreeSet<String>,
     /// `tar -x` on Android 9 and 10 gets only the first piece of a long name.
     pub(super) names_in_pieces: bool,
+    /// Links that are deleted while the phone reads them.
+    pub(super) vanishing_links: BTreeSet<String>,
     /// (path, what its last name really is)
     pub(super) raw_names: BTreeMap<String, Vec<u8>>,
     /// Files whose data is lost at the end of the next restore that writes them.
@@ -343,11 +345,18 @@ impl FakeDevice {
         self.state.lock().unwrap().faults.tar_exit = code;
     }
 
-    /// `tar -c` finds this file but cannot open it: no permission, or it was just deleted. Tar
-    /// on Android 9 and 10 has then sent its header already, with a size but no data.
+    /// `tar -c` finds this file or folder but cannot open it: no permission, or it was just
+    /// deleted. Tar on Android 9 and 10 has then sent the header of a file already, with a size
+    /// but no data. Of a folder comes its own entry, and nothing that is in it.
     pub fn tar_cannot_open(&self, path: &str) {
         let faults = &mut self.state.lock().unwrap().faults;
         faults.unopenable.insert(path.into());
+    }
+
+    /// Whoever lists the long links finds this one, but it is deleted before its target is read.
+    pub fn link_vanishes_while_read(&self, path: &str) {
+        let faults = &mut self.state.lock().unwrap().faults;
+        faults.vanishing_links.insert(path.into());
     }
 
     /// The next restore of this file seems to work, but leaves it empty, with the right date
