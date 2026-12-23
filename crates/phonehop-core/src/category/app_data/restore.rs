@@ -28,10 +28,13 @@ fn owner_of(dev: &dyn Device, path: &str) -> Result<Option<(u32, u32)>> {
         return Ok(None);
     }
     let text = st.text();
+    if st.code == 0 && !text.ends_with('\n') {
+        // Not the whole answer: half a number would be somebody else.
+        return Err(Error::DeviceGone(dev.info().serial.clone()));
+    }
     let mut it = text.split_whitespace().map(str::parse::<u32>);
     match (st.code, it.next(), it.next(), it.next()) {
         (0, Some(Ok(u)), Some(Ok(g)), None) => Ok(Some((u, g))),
-        (0, None, ..) => Err(Error::DeviceGone(dev.info().serial.clone())), // a lost answer
         _ => Err(Error::Phone(format!(
             "the owner of {path} could not be read: {}{}",
             text.trim(),
@@ -354,6 +357,22 @@ mod tests {
     use crate::format::PartInfo;
     use crate::model::phone::RootMode;
     use std::path::Path;
+
+    /// adb before 35.0.1 ends with 0 when it loses the phone, here at any byte of the answer.
+    #[test]
+    fn half_an_answer_about_the_owner_is_a_lost_phone() {
+        let dev = rooted(34);
+        seed(&dev);
+        let folder = format!("/data/data/{P}");
+        let (user, group) = owner_of(&dev, &folder).unwrap().unwrap();
+        for bytes in 0..format!("{user} {group}\n").len() {
+            dev.cut_next_answer_to("stat -c", bytes, 0);
+            let result = owner_of(&dev, &folder);
+            let lost = matches!(result, Err(Error::DeviceGone(_)));
+            assert!(lost, "{bytes}: {result:?}");
+        }
+        assert_eq!(owner_of(&dev, &folder).unwrap(), Some((user, group)));
+    }
 
     /// Restores the app's data from `parts` in `root`.
     fn restored(
