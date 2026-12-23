@@ -122,11 +122,14 @@ pub fn plan_restore(
         .iter()
         .cloned()
         .partition(|a| invalid_app_reason(a).is_none());
+    // A backup of device IDs alone has no app records: its IDs are picked by name later.
+    let ids_alone =
+        manifest.apps.is_empty() && manifest.parts.iter().any(|p| p.series == "deviceid");
     if let Some(names) = apps {
         invalid.retain(|a| names.contains(&a.package));
         if let Some(n) = names
             .iter()
-            .find(|n| !records.iter().any(|a| &a.package == *n))
+            .find(|n| !ids_alone && !records.iter().any(|a| &a.package == *n))
         {
             return Err(Error::Usage(format!(
                 "app {n} is not in this backup (see `phonehop inspect`)"
@@ -152,7 +155,12 @@ pub fn plan_restore(
         let wanted = plan.selected.contains(&category);
         let kind = SeriesKind::parse(&series);
         // The category decides what was picked and what is locked, so it must be the true one.
+        // A damaged series of a category nobody picked is no reason to fail.
         if !parts.iter().all(|p| kind.allows(p.category)) {
+            let claims = parts.iter().map(|p| p.category).chain(kind.category());
+            if !claims.into_iter().any(|c| plan.selected.contains(&c)) {
+                continue;
+            }
             plan.rejected.push(ItemReport {
                 item: series.escape_debug().to_string(),
                 category,

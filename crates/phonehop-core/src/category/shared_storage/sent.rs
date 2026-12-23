@@ -1,17 +1,21 @@
 //! What one job sent to one folder of shared storage, over all its tries: what a later try
 //! need not send again, and whether everything arrived.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::find_files;
+use super::resume::resume;
 use crate::Result;
 use crate::category::phone_tar::{SizeCheck, check_sizes};
 use crate::device::{Device, STORAGE_ROOT};
+use crate::journal::{LoggedFile, LoggedStream};
 
 struct SentFile {
     path: String,
     size: u64,
     mtime: u64,
+    /// The phone's file it was to replace.
+    was: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -23,6 +27,15 @@ pub struct SentFiles {
     /// Files that may be cut short on the phone.
     cut_short: BTreeSet<String>,
     writing: Option<String>,
+    /// The keys this try sent, in that order.
+    stream: Vec<String>,
+    /// The phone's clock when the last try ended.
+    until: Option<u64>,
+    /// Files this job wrote whole that changed on the phone since, or have a larger file in
+    /// their place: the phone's own now, like any other.
+    changed: HashSet<String>,
+    /// `on_phone` is a listing of this job, not empty for want of one.
+    listed: bool,
 }
 
 impl SentFiles {
@@ -43,17 +56,54 @@ impl SentFiles {
         Ok(Some(find_files(dev, top)?.unwrap_or_default()))
     }
 
-    /// Before each try: what did the earlier ones leave on the phone?
+    /// Before each try: what did the earlier ones leave on the phone? Only the file the
+    /// phone's tar was writing when a try broke is ours to finish (see `resume`).
     pub(super) fn look_again(&mut self, dev: &dyn Device) -> Result<()> {
         let Some(on_phone) = self.listing(dev)? else {
             return Ok(());
         };
-        // No write of ours leaves more than was sent: a larger file is somebody else's, and
-        // ours did not arrive.
-        self.files
-            .retain(|key, f| on_phone.get(key).is_none_or(|there| there.0 <= f.size));
+        let last_try = LoggedStream {
+            folder: None,
+            files: self
+                .stream
+                .iter()
+                .filter_map(|key| self.files.get(key))
+                .map(|f| LoggedFile {
+                    path: f.path.clone(),
+                    size: Some(f.size),
+                    mtime: Some(f.mtime),
+                    was: f.was,
+                })
+                .collect(),
+            until: self.until,
+        };
+        let r = resume(&[last_try], &on_phone, dev.info().sdk);
+        let cut_before: HashSet<&String> = self
+            .files
+            .iter()
+            .filter(|(_, f)| self.cut_short.contains(&f.path))
+            .map(|(key, _)| key)
+            .collect();
+        let not_ours: Vec<String> = self
+            .files
+            .iter()
+            .filter_map(|(key, f)| {
+                let there = *on_phone.get(key)?;
+                let ours = there == (f.size, f.mtime)
+                    || r.cut_short.contains(key)
+                    || (cut_before.contains(key) && !r.reached.contains(key));
+                // No write of ours leaves more than was sent: a larger file is somebody else's.
+                (!ours || there.0 > f.size).then(|| key.clone())
+            })
+            .collect();
+        for key in not_ours {
+            self.files.remove(&key);
+            self.changed.insert(key);
+        }
         self.on_phone = on_phone;
+        self.listed = true;
         self.writing = None;
+        self.stream.clear();
         self.cut_short = self
             .files
             .iter()
@@ -80,19 +130,50 @@ impl SentFiles {
         self.on_phone.get(key).copied()
     }
 
+    /// This job wrote the file, and the phone has another version now: that one counts, not
+    /// the one from before the job.
+    pub(super) fn changed_on_phone(&self, key: &str) -> bool {
+        self.changed.contains(key)
+    }
+
+    /// What the phone has at this place since this job last looked; None when it did not
+    /// look yet (then the listing from before the job counts).
+    pub(super) fn was(&self, key: &str) -> Option<Option<(u64, u64)>> {
+        self.listed.then(|| self.on_phone.get(key).copied())
+    }
+
     /// This file is sent next; the one before it was sent whole.
-    pub(super) fn write(&mut self, key: String, path: &str, size: u64, mtime: u64) {
+    pub(super) fn write(
+        &mut self,
+        key: String,
+        path: &str,
+        size: u64,
+        mtime: u64,
+        was: Option<(u64, u64)>,
+    ) {
         self.written();
         self.cut_short.insert(path.to_string());
         self.writing = Some(path.to_string());
+        self.stream.push(key.clone());
         let path = path.to_string();
-        self.files.insert(key, SentFile { path, size, mtime });
+        let file = SentFile {
+            path,
+            size,
+            mtime,
+            was,
+        };
+        self.files.insert(key, file);
     }
 
     pub(super) fn written(&mut self) {
         if let Some(path) = self.writing.take() {
             self.cut_short.remove(&path);
         }
+    }
+
+    /// The try ended when the phone's clock said this.
+    pub(super) fn ended(&mut self, phone_secs: Option<u64>) {
+        self.until = phone_secs;
     }
 
     /// Does every file have its size on the phone?

@@ -712,7 +712,13 @@ fn root_that_answers_only_after_the_unlock_is_not_overlooked() {
     j.only = Some(vec![CategoryId::Photos, CategoryId::AppData]);
     j.reconnect_timeout = Duration::from_secs(5);
     let report = run_restore(j, &mut |e: &Event| unlock(&target, e)).unwrap();
-    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert!(report.stopped.is_none(), "{report:?}");
+    assert!(
+        target.exists(&format!("{R}/DCIM/Camera/a.jpg")),
+        "{report:?}"
+    );
+    // App data was asked for by name and is not in the backup: that is a failed item.
+    assert_eq!(report.exit_code(), 2, "{report:?}");
 }
 
 /// Settings cannot be put back while Android starts.

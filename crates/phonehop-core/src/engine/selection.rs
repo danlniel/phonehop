@@ -33,14 +33,21 @@ pub fn select(
             .find(|s| s.category == c)
             .map(|s| s.availability)
             .unwrap_or(Availability::Available);
+        // Asked for by name, it fails: a script must see that it is missing.
+        let outcome = |reason: &str| match only {
+            Some(_) => Outcome::Failed {
+                error: reason.into(),
+            },
+            None => Outcome::Skipped {
+                reason: reason.into(),
+            },
+        };
         match a.reason() {
             None => selected.push(c),
             Some(r) => skipped.push(ItemReport {
                 item: c.id().into(),
                 category: c,
-                outcome: Outcome::Skipped {
-                    reason: r.message().into(),
-                },
+                outcome: outcome(r.message()),
                 warnings: vec![],
             }),
         }
@@ -91,5 +98,33 @@ mod tests {
         };
         let why = nothing_to_do("back up", &[locked]).to_string();
         assert_eq!(why, "Nothing to back up. appdata: Needs a rooted phone");
+    }
+
+    /// Asked for by name and not possible: a script must be able to tell.
+    #[test]
+    fn a_locked_category_asked_for_by_name_fails() {
+        let states = [
+            CategoryState {
+                category: CategoryId::Photos,
+                availability: Availability::Available,
+            },
+            CategoryState {
+                category: CategoryId::AppData,
+                availability: Availability::Locked(Reason::NeedsRootHere),
+            },
+        ];
+        let (selected, left_out) =
+            select(&states, Some(&[CategoryId::Photos, CategoryId::AppData]));
+        assert_eq!(selected, vec![CategoryId::Photos]);
+        assert!(
+            matches!(left_out[0].outcome, Outcome::Failed { .. }),
+            "{left_out:?}"
+        );
+        // Left out when nobody named it: skipped, as before.
+        let (_, left_out) = select(&states, None);
+        assert!(
+            matches!(left_out[0].outcome, Outcome::Skipped { .. }),
+            "{left_out:?}"
+        );
     }
 }

@@ -10,6 +10,7 @@ use crate::device::Device;
 use crate::device::storage::RESTORE_RESERVE_BYTES;
 use crate::engine::RECONNECT_TIMEOUT;
 use crate::engine::job_run::JobRun;
+use crate::engine::restore::incomplete::Incomplete;
 use crate::engine::restore::plan::plan_restore;
 use crate::engine::restore::shared_storage::Folders;
 use crate::engine::selection::nothing_to_do;
@@ -22,6 +23,7 @@ use crate::model::report::{ItemReport, Outcome, Report};
 mod app_data;
 mod apps;
 mod device_id;
+pub(super) mod incomplete;
 mod permissions;
 pub(super) mod plan;
 mod shared_storage;
@@ -97,6 +99,26 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     )?;
     let mut left_out = plan.skipped.clone();
     left_out.extend(plan.rejected.iter().cloned());
+    let incomplete = Incomplete::of(&dir)?;
+    if let Some(sentence) = incomplete.sentence() {
+        run.notice(sentence);
+    }
+    // What this restore would have done, had the backup held it.
+    let planned: Vec<String> = plan.items().into_iter().map(|(item, _)| item).collect();
+    let picked_app = |item: &str| {
+        let package = item.split_once(':').map_or("", |(_, p)| p);
+        job.apps
+            .as_ref()
+            .is_none_or(|apps| apps.iter().any(|a| a == package))
+    };
+    left_out.extend(
+        incomplete
+            .missing
+            .iter()
+            .filter(|i| plan.wants(i.category) && !planned.contains(&i.item))
+            .filter(|i| !i.category.per_app() || picked_app(&i.item))
+            .map(Incomplete::as_skipped),
+    );
     // What the user did not agree to is skipped, so it needs no root.
     let agreed = |c: &CategoryId| match c {
         CategoryId::AppData => job.confirm_app_data,
@@ -118,8 +140,23 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
             warnings: Vec::new(),
         });
     }
-    let folders = run.retry("", || Folders::check(dev, &plan, job.space_reserve))?;
-    let app_bytes: u64 = plan.apps.iter().map(|a| a.apk_bytes + a.data_bytes).sum();
+    // Who made the backup and when: the restore logs of earlier runs name it.
+    let backup_id = format!("{}|{}", manifest.created_at, manifest.source.serial);
+    let folders = run.retry("", || {
+        Folders::check(dev, &plan, job.space_reserve, &job.journal, &backup_id)
+    })?;
+    // Only what goes to the phone: APK files to install, data the user agreed to replace.
+    let app_bytes: u64 = plan
+        .apps
+        .iter()
+        .map(|a| {
+            let apks = plan.wants(CategoryId::Apps) && plan.app_parts.contains_key(&a.apk_series());
+            let data = plan.wants(CategoryId::AppData)
+                && agreed(&CategoryId::AppData)
+                && plan.app_parts.contains_key(&a.data_series());
+            u64::from(apks) * a.apk_bytes + u64::from(data) * a.data_bytes
+        })
+        .sum();
     let items = plan.items().into_iter().map(|(item, _)| item).collect();
     run.announce(items, folders.bytes() + app_bytes, left_out);
 
@@ -137,8 +174,9 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         app_data::restore_app_data(&mut run, &dir, &job, &plan, &installed);
     }
     if !folders.is_empty() {
-        let backup_id = format!("{}|{}", manifest.created_at, manifest.source.serial);
-        folders.restore(&mut run, &dir, &job, plan.installs() > 0, backup_id)?;
+        // Installs and app data took room since the phone was looked at.
+        let apps_took_room = plan.installs() > 0 || (plan.data_apps() > 0 && job.confirm_app_data);
+        folders.restore(&mut run, &dir, &job, apps_took_room, backup_id);
     }
     wifi::restore_wifi(&mut run, &dir, &job, &plan);
     device_id::restore_device_ids(&mut run, &dir, &job, &plan, &failed_installs);

@@ -46,7 +46,8 @@ fn in_an_older_state_folder_the_files_are_private() {
     std::fs::create_dir(&state).unwrap();
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
     let target = FakeDevice::android(34).with_serial("NEW01");
-    target.cut_next_restore_after(100);
+    // In a.jpg: a restore log is made when a file goes out.
+    target.cut_next_restore_after(3 * 512 + 3);
     target.stay_gone();
     let mut j = restore_job(&target, &backup, None);
     j.password = Some(Password::new("pw"));

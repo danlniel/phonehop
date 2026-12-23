@@ -171,17 +171,14 @@ fn send_entries<'a>(
     stats: &mut DataStats,
     progress: &mut dyn FnMut(u64),
 ) -> Result<()> {
+    // `read_entries` refused a backup with its locations out of order; this is only a guard.
     let mut done: Vec<DataFolder> = Vec::new();
     for part in series.parts() {
         let mut ar = series.open(part)?;
         for entry in ar.entries()? {
             let mut e = entry?;
             let full = safe_rel_path(&e.path()?.to_string_lossy())?;
-            let (prefix, rel) = full
-                .split_once('/')
-                .ok_or_else(|| Error::UnsafePath(full.clone()))?;
-            let loc =
-                DataFolder::from_prefix(prefix).ok_or_else(|| Error::UnsafePath(full.clone()))?;
+            let (loc, rel) = place_of(pkg, &full)?;
             let in_shared_storage = matches!(loc, DataFolder::Ext | DataFolder::Obb);
             // Kept on the phone, and `lib` is a link out of the app's folder.
             if loc.never_touches(rel.split('/').next().unwrap_or(rel)) {
@@ -243,21 +240,41 @@ fn send_entries<'a>(
 
 const BLOCK: u64 = 4096;
 
-/// Space the backup's entries take on the phone (whole blocks) and the locations they are in.
-fn wanted_space(series: SeriesReader) -> Result<(u64, Vec<DataFolder>)> {
-    let (mut bytes, mut locations) = (0u64, Vec::new());
+/// The location of an entry of the backup, and its path in there.
+fn place_of<'p>(pkg: &str, full: &'p str) -> Result<(DataFolder, &'p str)> {
+    let (prefix, rel) = full
+        .split_once('/')
+        .ok_or_else(|| Error::UnsafePath(full.to_string()))?;
+    let loc = DataFolder::from_prefix(prefix).ok_or_else(|| {
+        Error::Format(format!(
+            "{pkg}: the backup holds app data in {prefix}/, which this phonehop does not know (made by a newer one?)"
+        ))
+    })?;
+    Ok((loc, rel))
+}
+
+/// What the backup holds for this app, read before anything on the phone changes: every
+/// entry must have its place, one location after the other, or the old data would be gone
+/// for nothing. Gives the space the entries take on the phone (whole blocks) and the
+/// locations they are in, in their order.
+fn read_entries(pkg: &str, series: SeriesReader) -> Result<(u64, Vec<DataFolder>)> {
+    let (mut bytes, mut locations) = (0u64, Vec::<DataFolder>::new());
     for part in series.parts() {
         for entry in series.open(part)?.entries()? {
             let e = entry?;
             bytes = bytes.saturating_add(e.size().div_ceil(BLOCK).max(1).saturating_mul(BLOCK));
-            let path = e.path()?;
-            let prefix = path.components().next().map(|c| c.as_os_str());
-            if let Some(l) = prefix
-                .and_then(|p| p.to_str())
-                .and_then(DataFolder::from_prefix)
-                .filter(|l| !locations.contains(l))
-            {
-                locations.push(l);
+            let full = safe_rel_path(&e.path()?.to_string_lossy())?;
+            let (loc, rel) = place_of(pkg, &full)?;
+            if loc.never_touches(rel.split('/').next().unwrap_or(rel)) {
+                continue;
+            }
+            if locations.last() != Some(&loc) {
+                if locations.contains(&loc) {
+                    return Err(Error::Format(format!(
+                        "{pkg}: app data entries are out of order"
+                    )));
+                }
+                locations.push(loc);
             }
         }
     }
@@ -267,20 +284,15 @@ fn wanted_space(series: SeriesReader) -> Result<(u64, Vec<DataFolder>)> {
 /// The old data is deleted before the new data arrives, so the new data must fit: into what
 /// is free plus what deleting frees (not the caches, not places the backup does not hold).
 /// A phone that does not say how much is free is not held up.
-fn check_space(dev: &dyn Device, pkg: &str, series: SeriesReader) -> Result<()> {
+fn check_space(dev: &dyn Device, pkg: &str, needed: u64, locations: &[DataFolder]) -> Result<()> {
     let Some(free) = free_space_if_told(dev)? else {
         return Ok(());
     };
-    let at_most = series.parts().iter().fold(RESTORE_RESERVE_BYTES, |n, p| {
-        n.saturating_add(p.uncompressed_bytes)
-            .saturating_add(p.entries.saturating_mul(BLOCK))
-    });
-    if at_most <= free {
-        return Ok(()); // nearly always: no need to read the parts twice
+    if needed.saturating_add(RESTORE_RESERVE_BYTES) <= free {
+        return Ok(());
     }
-    let (needed, locations) = wanted_space(series)?;
     let mut freed = 0u64;
-    for loc in locations {
+    for &loc in locations {
         let du = find_replaceable(loc, &loc.find(dev, pkg)?)
             .args(["-exec", "du", "-s", "-k", "{}", "+"])
             .root();
@@ -313,6 +325,8 @@ pub fn restore(
 ) -> Result<DataStats> {
     need_root(dev)?;
     series.verify()?;
+    // Read on the computer only, before anything on the phone.
+    let (needed, locations) = read_entries(pkg, series)?;
     let Some((app_uid, _)) = owner_of(dev, &DataFolder::Ce.folder(pkg, dev.info().sdk))? else {
         return Err(Error::Phone(format!(
             "{pkg} is not installed on this phone, so its data was not restored"
@@ -330,7 +344,7 @@ pub fn restore(
         .iter()
         .any(|e| matches!(&e.change, Change::AppDataRestore { package } if package == pkg));
     if !cut_before {
-        check_space(dev, pkg, series)?;
+        check_space(dev, pkg, needed, &locations)?;
     }
     journal.record(
         &serial,
@@ -557,6 +571,53 @@ mod tests {
         assert!(backup(&target, P, &mut w, &mut |_| {}).is_err());
         w.abort();
         assert!(target.log().is_empty(), "{:?}", target.log());
+    }
+
+    /// A hand-made backup, or one from a newer phonehop: what this phonehop cannot restore is
+    /// found before the app's data is deleted.
+    #[test]
+    fn app_data_that_cannot_be_restored_is_refused_before_the_old_data_goes() {
+        let file = EntryKind::File { size: 1 };
+        let bad: [&[(&str, EntryKind, &[u8])]; 3] = [
+            &[
+                ("ce/files/a", file.clone(), b"a"),
+                ("zz/x", file.clone(), b"x"),
+            ],
+            &[("ce", EntryKind::Dir, b"")],
+            &[
+                ("ce/files/a", file.clone(), b"a"),
+                ("de/x", file.clone(), b"x"),
+                ("ce/files/b", file.clone(), b"b"),
+            ],
+        ];
+        // Caches stay on the phone and do not count: these are in order.
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = hand_made(
+            tmp.path(),
+            &[
+                ("ce/files/a", file.clone(), b"a"),
+                ("de/x", file.clone(), b"x"),
+                ("ce/cache/c", file.clone(), b"c"),
+            ],
+        );
+        let target = rooted(34);
+        target.install_app(FakeApp::new(P, 7));
+        let journal = Journal::new(tmp.path().join(".state"));
+        let st = restored(&target, &journal, tmp.path(), &parts).unwrap();
+        assert_eq!(st.files, 2, "{st:?}");
+        for entries in bad {
+            let tmp = tempfile::tempdir().unwrap();
+            let parts = hand_made(tmp.path(), entries);
+            let target = rooted(34);
+            target.install_app(FakeApp::new(P, 7));
+            let old = format!("/data/data/{P}/files/old.txt");
+            target.put_file(&old, b"old", 1);
+            let journal = Journal::new(tmp.path().join(".state"));
+            let result = restored(&target, &journal, tmp.path(), &parts);
+            assert!(result.is_err(), "{entries:?}: {result:?}");
+            assert!(target.exists(&old), "{entries:?}");
+            assert!(journal.pending(&target.info().serial).unwrap().is_empty());
+        }
     }
 
     /// `lib` stays on the phone as a link into /data/app: root's `tar -x` would follow it.

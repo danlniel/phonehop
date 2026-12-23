@@ -359,6 +359,74 @@ mod with_fake_phone {
         assert_eq!(v["complete"], false, "{v}");
     }
 
+    /// `restore` and `inspect` name the folder and say what happened to it, as `verify` does.
+    #[test]
+    fn a_backup_killed_part_way_is_named_by_every_command() {
+        let dest = tempfile::tempdir().unwrap();
+        let backup = make_backup(dest.path(), None, false);
+        for f in ["report.json", "checksums.sha256", "manifest.json"] {
+            std::fs::remove_file(backup.join(f)).unwrap();
+        }
+        let p = phone_dir();
+        for cmd in ["inspect", "restore"] {
+            let out = fake(&mut bin(), p.path())
+                .arg(cmd)
+                .arg(&backup)
+                .output()
+                .unwrap();
+            let t = text(&out);
+            assert_eq!(out.status.code(), Some(1), "{cmd}: {t}");
+            assert!(t.contains(&backup.display().to_string()), "{cmd}: {t}");
+            assert!(t.contains("interrupted before it finished"), "{cmd}: {t}");
+        }
+    }
+
+    #[test]
+    fn a_place_for_backups_that_is_a_file_is_named() {
+        let p = phone_dir();
+        let dest = tempfile::tempdir().unwrap();
+        let file = dest.path().join("backups.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let out = fake(&mut bin(), p.path())
+            .args(["backup", "--no-encrypt", "--to"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        let t = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{t}");
+        assert!(
+            t.contains(&file.display().to_string()) && t.contains("not a folder"),
+            "{t}"
+        );
+    }
+
+    /// The backup stopped in its photos. The question before the restore says so.
+    #[test]
+    fn restore_asks_knowing_what_the_backup_lacks() {
+        let dest = tempfile::tempdir().unwrap();
+        let backup = make_backup(dest.path(), None, true);
+        let p = phone_dir();
+        let out = fake(&mut answering(&["n"]), p.path())
+            .arg("restore")
+            .arg(&backup)
+            .output()
+            .unwrap();
+        let t = text(&out);
+        assert!(
+            t.contains("This backup is incomplete: it stopped before it finished. Not in it: photos:DCIM, files:Download."),
+            "{t}"
+        );
+        // Without a question, the answer says why nothing can be restored.
+        let out = fake(&mut bin(), p.path())
+            .args(["restore", "--yes"])
+            .arg(&backup)
+            .output()
+            .unwrap();
+        let t = text(&out);
+        assert_eq!(out.status.code(), Some(64), "{t}");
+        assert!(t.contains("photos:DCIM: not in this backup"), "{t}");
+    }
+
     #[test]
     fn verify_without_the_password_does_not_say_ok() {
         let dest = tempfile::tempdir().unwrap();

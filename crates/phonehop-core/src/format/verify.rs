@@ -121,7 +121,7 @@ impl VerifyReport {
 fn is_damage(e: &Error) -> bool {
     use std::io::ErrorKind::{InvalidData, UnexpectedEof};
     match e {
-        Error::Json(_) | Error::Format(_) => true,
+        Error::Json(_) | Error::Format(_) | Error::File { .. } => true,
         Error::Io(io) => matches!(io.kind(), InvalidData | UnexpectedEof),
         _ => false,
     }
@@ -504,5 +504,22 @@ mod tests {
         assert_eq!(verify(&d).unwrap().damaged, vec!["media/DCIM.0001.tar.zst"]);
         std::fs::remove_file(&p).unwrap();
         assert_eq!(verify(&d).unwrap().missing, vec!["media/DCIM.0001.tar.zst"]);
+    }
+
+    /// Without a list of checksums nothing warns before the manifest is read: a damaged one
+    /// is damage, not an error of the check.
+    #[test]
+    fn a_damaged_manifest_without_checksums_is_damage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup =
+            crate::test_support::backup_of(&crate::test_support::source_phone(), tmp.path(), None);
+        std::fs::remove_file(backup.join("checksums.sha256")).unwrap();
+        let manifest = backup.join("manifest.json");
+        let mut bytes = std::fs::read(&manifest).unwrap();
+        let n = bytes.len();
+        bytes[n - 20] ^= 1;
+        std::fs::write(&manifest, bytes).unwrap();
+        let r = verify(&BackupDir::open(&backup, None).unwrap()).unwrap();
+        assert!(r.damaged.contains(&"manifest.json".to_string()), "{r:?}");
     }
 }

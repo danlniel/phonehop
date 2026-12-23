@@ -6,3 +6,4 @@ pub mod event;
 pub mod package_name;
 pub mod phone;
 pub mod report;
+pub mod storage_name;

@@ -143,7 +143,7 @@ With more than one phone connected, choose one with `-d SERIAL`. phonehop runs o
 
 | Option | Works with | What it does |
 |---|---|---|
-| `--only photos,files` | backup, restore | Only these kinds: `photos`, `files`, `apps`, `permissions`, `appdata`, `wifi`, `deviceid` |
+| `--only photos,files` | backup, restore | Only these kinds: `photos`, `files`, `apps`, `permissions`, `appdata`, `wifi`, `deviceid`. A kind named here that cannot be done (no root, not in the backup) counts as failed: exit code 2 |
 | `--apps com.example.chat` | backup, restore | Only these apps, separated by commas. Photos and files are still included unless you leave them out with `--only` |
 | `--exclude 'Download/*.iso'` | backup | Skips matching files; can be repeated. phonehop tells you when a pattern left nothing out |
 | `--overwrite` | restore | Replaces files the phone already has. Without a terminal, or with `--json`, it also needs `--yes` |

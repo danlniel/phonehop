@@ -68,12 +68,14 @@ crates/phonehop-core/src/
     package_name.rs   what a valid app id is
     report.rs         the result of a job, item by item
     event.rs          what a running job tells its face
+    storage_name.rs   when two names are one file in shared storage
 
   device/
     mod.rs            the Device trait
     cmd.rs, quote.rs  build phone commands safely
     adb.rs            Device through adb
     adb_program.rs    find adb, or download it
+    clock.rs          the phone's own time
     parse.rs          read the output of small commands
     packages.rs       the installed apps
     storage.rs        free space

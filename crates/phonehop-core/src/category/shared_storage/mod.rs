@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::device::cmd::Cmd;
+use crate::device::cmd::{CONFIRMATION, Cmd};
 use crate::device::parse::{parse_du_k, parse_ls, parse_stat_listing};
 use crate::device::storage::storage_key;
 use crate::device::{Device, STORAGE_ROOT};
@@ -13,11 +13,13 @@ mod backup;
 mod exclude;
 pub mod gallery;
 mod restore;
+mod resume;
 mod sent;
 
 pub use backup::backup;
 pub use exclude::{PhoneSkips, excludes_all_below, plan_excludes, rule_covers_all_below};
-pub use restore::{Conflict, RestoreRules, RestoreStats, restore};
+pub use restore::{Conflict, RestoreRules, RestoreStats, SendLog, Taken, restore};
+pub use resume::resume;
 pub use sent::SentFiles;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,20 +78,28 @@ pub struct PhoneFiles {
     pub folders: HashSet<String>,
 }
 
-/// `find <top folder> <what>`; None when the phone has no such folder.
+/// `find <top folder> <what>`, the whole answer; None when the phone has no such folder.
+/// Only a whole list can say what the phone does not have: a restore would replace files
+/// that are missing from a list that stopped early.
 fn find(dev: &dyn Device, top: &str, what: &[&str]) -> Result<Option<String>> {
     let cmd = Cmd::new("find")
         .arg(format!("{STORAGE_ROOT}/{top}"))
-        .args(what.iter().copied());
+        .args(what.iter().copied())
+        .confirmed();
     let o = dev.run(&cmd)?;
-    if o.code == 0 || !o.stdout.is_empty() {
-        return Ok(Some(o.text()));
+    if o.is_confirmed() {
+        let text = o.text();
+        let listing = text.trim_end_matches('\n').strip_suffix(CONFIRMATION);
+        return Ok(Some(listing.unwrap_or_default().to_string()));
     }
-    if o.stderr.contains("No such file or directory") {
+    if o.code != 0 && o.stdout.is_empty() && o.stderr.contains("No such file or directory") {
         return Ok(None);
     }
-    // Anything else (timeout, permission): an empty list would let the restore overwrite
-    // files the phone already has.
+    if o.code == 0 {
+        // adb before 35.0.1 lost the phone and did not say so.
+        return Err(Error::DeviceGone(dev.info().serial.clone()));
+    }
+    // Anything else (timeout, permission, a file that went away while it was listed).
     Err(Error::Command {
         cmd: cmd.render(),
         code: o.code,
@@ -107,11 +117,18 @@ fn find_files(dev: &dyn Device, top: &str) -> Result<Option<HashMap<String, (u64
     let Some(listing) = find(dev, top, &LIST_FILES)? else {
         return Ok(None);
     };
-    let files = parse_stat_listing(&listing).into_iter().filter_map(|s| {
-        let rel = s.path.strip_prefix(&prefix)?;
-        Some((storage_key(rel, sdk), (s.size, s.mtime)))
-    });
-    Ok(Some(files.collect()))
+    let mut files: HashMap<String, (u64, u64)> = HashMap::new();
+    for s in parse_stat_listing(&listing) {
+        let Some(rel) = s.path.strip_prefix(&prefix) else {
+            continue;
+        };
+        // Two names the phone keeps apart may have one key: the larger file counts, so the
+        // answer does not depend on the order. Either way the backup's file is then not
+        // taken for one the phone has, unless it is the same.
+        let state = files.entry(storage_key(rel, sdk)).or_default();
+        *state = (*state).max((s.size, s.mtime));
+    }
+    Ok(Some(files))
 }
 
 /// The files and folders in these top-level folders of the phone.
@@ -258,6 +275,41 @@ mod tests {
         };
         backup(dev, &top, &mut w, &[], &PhoneSkips::default(), &mut |_| {}).unwrap();
         w.finish().unwrap()
+    }
+
+    /// Two names the phone keeps apart are one name to phonehop, which folds more: it takes
+    /// the larger file, whatever the order `find` gives them in.
+    #[test]
+    fn two_names_with_one_key_are_compared_the_same_way_every_time() {
+        for larger in ["Download/ab.txt", "Download/a\u{ad}b.txt"] {
+            let d = FakeDevice::android(34);
+            for name in ["Download/ab.txt", "Download/a\u{ad}b.txt"] {
+                let data: &[u8] = if name == larger { b"123456" } else { b"123" };
+                d.put_file(&format!("{R}/{name}"), data, 5);
+            }
+            let found = list_files(&d, &["Download".into()]).unwrap();
+            assert_eq!(
+                found.files.get("download/ab.txt"),
+                Some(&(6, 5)),
+                "{larger:?}"
+            );
+        }
+    }
+
+    /// The answer to `find` stops after the first file: adb lost the phone, and before
+    /// 35.0.1 it still ends with 0.
+    #[test]
+    fn a_listing_that_stops_early_is_never_taken_for_the_whole_folder() {
+        for code in [0, 1, 255] {
+            let d = FakeDevice::android(34);
+            d.put_file(&format!("{R}/DCIM/a.jpg"), b"a", 1);
+            d.put_file(&format!("{R}/DCIM/b.jpg"), b"b", 1);
+            let first_line = format!("1 1 {R}/DCIM/a.jpg\n").len();
+            d.cut_next_answer_to("find", first_line, code);
+            let listed = list_files(&d, &["DCIM".into()]);
+            assert!(listed.is_err(), "{code}: {listed:?}");
+            assert_eq!(list_files(&d, &["DCIM".into()]).unwrap().files.len(), 2);
+        }
     }
 
     #[test]

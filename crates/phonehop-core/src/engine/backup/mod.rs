@@ -136,7 +136,7 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
         apps::plan_backup(dev, &selected, job.apps.as_deref())
     })?;
     let total: u64 = folders.iter().map(|(t, _)| t.bytes).sum::<u64>() + app_plan.bytes();
-    std::fs::create_dir_all(&job.dest_parent)?;
+    BackupDir::make_parent(&job.dest_parent)?;
     let needed = total.saturating_add(job.space_reserve);
     let available = (job.free_space)(&job.dest_parent)?;
     if available < needed {

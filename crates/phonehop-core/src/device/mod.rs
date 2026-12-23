@@ -7,6 +7,7 @@ use crate::{Error, Result};
 
 pub mod adb;
 pub mod adb_program;
+pub mod clock;
 pub mod cmd;
 pub mod framework;
 pub mod packages;

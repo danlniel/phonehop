@@ -200,3 +200,64 @@ fn an_invalid_installer_in_a_backup_is_left_out_with_a_warning() {
         target.log()
     );
 }
+
+/// A damaged series of a category nobody picked does not fail the restore.
+#[test]
+fn a_damaged_series_that_was_not_picked_is_left_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = full_backup(tmp.path());
+    let dir = BackupDir::open(&backup, Some(Password::new("pw"))).unwrap();
+    let mut m: Manifest = dir.read_json("manifest.json").unwrap();
+    for p in m.parts.iter_mut().filter(|p| p.series == "wifi") {
+        p.category = CategoryId::Calls;
+    }
+    let target = rooted_target();
+    let p = plan_restore(target.info(), &m, true, Some(&[CategoryId::Photos]), None).unwrap();
+    assert!(p.rejected.is_empty(), "{:?}", p.rejected);
+    let p = plan_restore(target.info(), &m, true, Some(&[CategoryId::Wifi]), None).unwrap();
+    assert_eq!(p.rejected.len(), 1, "{:?}", p.rejected);
+}
+
+/// A backup of device IDs alone has no app records; `--apps` still picks among its IDs.
+#[test]
+fn picked_apps_work_with_a_backup_of_device_ids_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = app_phone();
+    let mut j = job(&dev, tmp.path());
+    j.password = Some(Password::new("pw"));
+    j.work_factor = Some(10);
+    j.only = Some(vec![CategoryId::DeviceId]);
+    let backup = run_backup(j, &mut |_: &Event| {}).unwrap().0;
+    let target = rooted_target();
+    target.install_app(FakeApp::new(CHAT, 7));
+    let mut j = confirmed(&target, &backup);
+    j.only = Some(vec![CategoryId::DeviceId]);
+    j.apps = Some(vec![CHAT.into()]);
+    let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    let ssaid = String::from_utf8(target.file(SSAID_PATH).unwrap().0).unwrap();
+    assert!(ssaid.contains(CHAT), "{ssaid}");
+}
+
+/// The size a restore announces is what it will write.
+#[test]
+fn the_restore_total_counts_only_what_was_picked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = full_backup(tmp.path());
+    let total = |only: &[CategoryId]| {
+        let target = rooted_target();
+        let mut j = confirmed(&target, &backup);
+        j.only = Some(only.to_vec());
+        let mut total = None;
+        run_restore(j, &mut |e: &Event| {
+            if let Event::Started { total_bytes, .. } = e {
+                total = Some(*total_bytes);
+            }
+        })
+        .unwrap();
+        total.unwrap()
+    };
+    let photos = total(&[CategoryId::Photos]);
+    let with_apps = total(&[CategoryId::Photos, CategoryId::Apps]);
+    assert!(photos < with_apps, "{photos} {with_apps}");
+}

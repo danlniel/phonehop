@@ -62,6 +62,18 @@ impl SeriesKind {
         }
     }
 
+    /// The category its name says it holds; None for a series only a newer phonehop knows.
+    pub fn category(&self) -> Option<CategoryId> {
+        match self {
+            SeriesKind::Media { top } => crate::model::category::classify(top),
+            SeriesKind::AppApk { .. } => Some(CategoryId::Apps),
+            SeriesKind::AppData { .. } => Some(CategoryId::AppData),
+            SeriesKind::Wifi => Some(CategoryId::Wifi),
+            SeriesKind::DeviceId => Some(CategoryId::DeviceId),
+            SeriesKind::Unknown => None,
+        }
+    }
+
     pub fn series(&self) -> String {
         match self {
             SeriesKind::Media { top } => format!("media/{top}"),

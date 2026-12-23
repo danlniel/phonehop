@@ -17,3 +17,4 @@ mod restore_files;
 mod restore_plan;
 mod stopped_apps;
 mod wifi;
+mod resumed_restore;
