@@ -11,12 +11,16 @@ use crate::{Error, Result};
 mod faults;
 mod files;
 mod packages;
+#[cfg(unix)]
+mod program;
 mod system;
 mod tar;
 mod tree;
 
 pub use faults::LostSwap;
 pub use packages::{FakeApp, apk_dir};
+#[cfg(unix)]
+pub use program::make_program;
 pub use system::FakeWifi;
 pub use tar::PARTIAL_MTIME;
 pub use tree::Node;

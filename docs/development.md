@@ -78,6 +78,7 @@ It compares whole commands, word by word. A command it does not know fails with 
 | `system.rs` | settings, Wi-Fi, device IDs, stopping and starting Android, root scripts |
 | `tree.rs` | Nothing. It finds files the way Android does: links, and names in shared storage whatever their case |
 | `faults.rs` | Nothing. It holds what can go wrong |
+| `program.rs` | Nothing. `make_program` writes a small program that a test then runs, such as a stand-in for `adb`. Always use it for that: a program that the test writes itself sometimes does not start on Linux ("Text file busy") |
 
 It is meant to be as strict as a real phone of its Android version, so `FakeDevice::android(29)` and `android(34)` can give different results for the same backup:
 

@@ -186,10 +186,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_grant_script_keeps_the_useful_line_of_an_error() {
-        use std::os::unix::fs::PermissionsExt;
         let bin = tempfile::tempdir().unwrap();
         let pm = bin.path().join("pm");
-        std::fs::write(
+        crate::fake_phone::make_program(
             &pm,
             r#"#!/bin/sh
 case "$2:$3" in
@@ -200,9 +199,7 @@ case "$2:$3" in
   *) exit 0;;
 esac
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&pm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let path = format!(
             "{}:{}",
             bin.path().display(),
