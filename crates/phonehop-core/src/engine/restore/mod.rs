@@ -100,7 +100,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         _ => true,
     };
     run.works_on(plan.items().into_iter().map(|(_, c)| c).filter(agreed));
-    run.wait_for_ready_phone(&plan.skipped)?;
+    run.wait_for_ready_phone(plan.root_helps)?;
     if plan.is_empty() {
         return Err(nothing_to_do("restore", &left_out));
     }

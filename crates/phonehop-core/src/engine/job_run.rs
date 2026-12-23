@@ -102,7 +102,7 @@ impl<'a, 's> JobRun<'a, 's> {
             self.notice(message);
         }
         if !journal.pending(&dev.info().serial)?.is_empty() {
-            self.wait_for_ready_phone(&[])?;
+            self.wait_for_ready_phone(false)?;
         }
         let mut undone = Vec::new();
         let open = self.retry("", || journal::undo_pending(dev, journal, &mut undone));
@@ -209,20 +209,20 @@ impl<'a, 's> JobRun<'a, 's> {
     }
 
     /// Before the job does anything: a phone that is still starting or locked would look
-    /// like an empty one. `left_out` may be so only because the phone's root app could not
-    /// answer before the unlock.
-    pub fn wait_for_ready_phone(&mut self, left_out: &[ItemReport]) -> Result<()> {
-        self.wait_and_look_for_root(left_out).map_err(|e| match e {
-            Error::PhoneNotReady(why) => {
-                Error::PhoneNotReady(format!("{why}. Nothing was copied."))
-            }
-            e => e,
-        })
+    /// like an empty one. `root_helps`: something is left out only because root did not answer,
+    /// and before the unlock a root app cannot.
+    pub fn wait_for_ready_phone(&mut self, root_helps: bool) -> Result<()> {
+        self.wait_and_look_for_root(root_helps)
+            .map_err(|e| match e {
+                Error::PhoneNotReady(why) => {
+                    Error::PhoneNotReady(format!("{why}. Nothing was copied."))
+                }
+                e => e,
+            })
     }
 
-    fn wait_and_look_for_root(&mut self, left_out: &[ItemReport]) -> Result<()> {
+    fn wait_and_look_for_root(&mut self, root_helps: bool) -> Result<()> {
         self.waited_at_start |= self.wait_until_usable()?;
-        let root_helps = left_out.iter().any(|i| self.needs_root(i.category));
         if self.waited_at_start && root_helps && self.finds_root()? {
             return Err(Error::PhoneNotReady(
                 "the phone gives root access only now that it is ready: run this again to use it"

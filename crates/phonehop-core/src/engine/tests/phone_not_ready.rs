@@ -394,6 +394,64 @@ fn a_storage_that_stops_is_waited_for() {
     }
 }
 
+/// Whoever looks finds a storage that is there. Only tar's own words tell what happened.
+#[test]
+fn a_storage_that_is_back_at_once_costs_no_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = three_photos(34);
+    dev.storage_stops_in_the_next_backup(1, 0);
+    let (_, report) = run_backup(job(&dev, tmp.path()), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    let photos = item(&report, "photos:DCIM");
+    assert!(detail_of(photos).starts_with("3 files"), "{photos:?}");
+    assert_eq!(photos.warnings, Vec::<String>::new());
+}
+
+/// adb before 35.0.1 loses the phone after the whole archive, and with it tar's exit code.
+/// The phone is back before phonehop looks.
+#[test]
+fn files_that_tar_names_are_in_the_report_also_without_its_exit_code() {
+    for sdk in [29, 34] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = three_photos(sdk);
+        dev.tar_cannot_open(&format!("{R}/DCIM/Camera/b.jpg"));
+        dev.end_next_backup_after(usize::MAX, 0);
+        let (_, report) = run_backup(job(&dev, tmp.path()), &mut |_: &Event| {}).unwrap();
+        let photos = item(&report, "photos:DCIM");
+        assert!(detail_of(photos).starts_with("2 files"), "{photos:?}");
+        assert!(
+            photos.warnings.iter().any(|w| w.contains("b.jpg")),
+            "{sdk}: {photos:?}"
+        );
+    }
+}
+
+#[test]
+fn a_restart_that_the_tar_of_a_restore_notices_is_a_lost_phone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&three_photos(34), tmp.path(), None);
+    for (sdk, bytes) in [(29, 600), (29, 6_000), (34, 600), (34, 6_000)] {
+        let target = FakeDevice::android(sdk);
+        target.restarts_in_the_next_restore(bytes);
+        let mut j = restore_job(&target, &backup, None);
+        j.reconnect_timeout = Duration::from_secs(5);
+        let mut said = Said::default();
+        let report = run_restore(j, &mut |e: &Event| {
+            said.note(e);
+            if matches!(e, Event::Waiting { reason } if reason.contains("Unlock")) {
+                target.unlock();
+            }
+        })
+        .unwrap();
+        assert_eq!(report.exit_code(), 0, "{sdk} {bytes}: {report:?}");
+        assert!(said.waiting[0].contains("try 2 of 4"), "{:?}", said.waiting);
+        for name in ["a.jpg", "b.jpg", "c.jpg"] {
+            let file = target.file(&format!("{R}/DCIM/Camera/{name}")).unwrap();
+            assert_eq!(file.0.len(), 3_000, "{sdk} {bytes} {name}");
+        }
+    }
+}
+
 #[test]
 fn a_file_that_cannot_be_read_is_no_lost_phone() {
     for sdk in [29, 34] {
@@ -605,13 +663,20 @@ fn root_that_answers_only_after_the_unlock_is_not_overlooked() {
             dev.unlock();
         }
     };
-    for (only, stops) in [(None, true), (Some(vec![CategoryId::Photos]), false)] {
+    // Without a password app data is left out anyway, also with root.
+    for (only, password, stops) in [
+        (None, true, true),
+        (None, false, false),
+        (Some(vec![CategoryId::Photos]), true, false),
+    ] {
         let tmp = tempfile::tempdir().unwrap();
         let dev = source_phone();
         dev.lock();
         dev.su_answers_once_unlocked();
         let mut j = job(&dev, tmp.path());
         j.only = only;
+        j.password = password.then(|| Password::new("pw"));
+        j.work_factor = Some(10);
         j.reconnect_timeout = Duration::from_secs(5);
         let result = run_backup(j, &mut |e: &Event| unlock(&dev, e));
         if stops {
@@ -636,6 +701,18 @@ fn root_that_answers_only_after_the_unlock_is_not_overlooked() {
     j.reconnect_timeout = Duration::from_secs(5);
     let err = run_restore(j, &mut |e: &Event| unlock(&target, e)).unwrap_err();
     assert!(matches!(err, Error::PhoneNotReady(_)), "{err:?}");
+
+    // A backup made without root holds nothing that needs it.
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&source_phone(), tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.lock();
+    target.su_answers_once_unlocked();
+    let mut j = restore_job(&target, &backup, None);
+    j.only = Some(vec![CategoryId::Photos, CategoryId::AppData]);
+    j.reconnect_timeout = Duration::from_secs(5);
+    let report = run_restore(j, &mut |e: &Event| unlock(&target, e)).unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
 }
 
 /// Settings cannot be put back while Android starts.

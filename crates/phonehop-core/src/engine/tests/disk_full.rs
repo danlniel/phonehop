@@ -113,6 +113,24 @@ fn a_file_too_large_for_the_drive_is_named_and_the_other_folders_go_on() {
     }
 }
 
+/// Tar fails then, too, because nobody reads on. That says nothing about the phone.
+#[test]
+fn a_full_disk_is_not_blamed_on_the_phone() {
+    let dev = FakeDevice::android(34);
+    dev.put_file(&format!("{R}/DCIM/big.mp4"), &noise(3_000_000), 1);
+    dev.set_tar_exit(1);
+    let tmp = tempfile::tempdir().unwrap();
+    let job = job(&dev, tmp.path());
+    let disk = SmallDisk::new(tmp.path(), job.space_reserve + 500_000);
+    let (_, report) = run_backup(job, &mut |_: &Event| {}).unwrap();
+    drop(disk);
+    let stopped = report.stopped.unwrap();
+    assert!(stopped.contains("no storage space"), "{stopped}");
+    let log = dev.log();
+    let looks = log.iter().filter(|c| c.contains("get-started-user-state"));
+    assert_eq!(looks.count(), 1, "only at the start: {log:?}");
+}
+
 #[test]
 fn the_room_for_the_last_files_counts_as_needed() {
     let dev = phone();
