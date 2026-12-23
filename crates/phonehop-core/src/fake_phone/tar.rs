@@ -178,6 +178,8 @@ enum Data {
 
 /// A running `tar -x`.
 struct Extract<'a> {
+    /// The phone's clock: the date of a file this tar was still writing.
+    now: u64,
     fs: &'a mut Tree,
     sdk: u32,
     /// See `FakeDevice::tar_miscounts_from`.
@@ -481,7 +483,7 @@ impl Extract<'_> {
                 if !whole && self.old() {
                     data.truncate(data.len() / BLOCK * BLOCK); // it writes block by block
                 }
-                let mtime = if whole { mtime } else { PARTIAL_MTIME };
+                let mtime = if whole { mtime } else { self.now };
                 Node::File { data, mtime }
             }
             Kind::Link => Node::Link {
@@ -522,7 +524,9 @@ fn extract(dev: &FakeDevice, root: &str, input: &[u8]) -> Option<CmdOutput> {
             return Some(FakeDevice::out(1, "", &why));
         }
     };
+    let now = PARTIAL_MTIME + st.faults.clock_ahead;
     let mut tar = Extract {
+        now,
         fs: &mut st.fs,
         sdk: dev.info.sdk,
         int_limit,
@@ -886,7 +890,7 @@ impl SinkStream for FakeSink {
                 folder,
                 mtime,
             }) => {
-                let mtime = if lost { PARTIAL_MTIME } else { *mtime };
+                let mtime = if lost { self.dev.phone_now() } else { *mtime };
                 Some(write_one(&self.dev, path, folder, &self.buf, mtime))
             }
             Ok(Job::MakeFolder(path)) => {

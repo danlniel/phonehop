@@ -163,7 +163,7 @@ impl FakeDevice {
 pub(super) fn run(dev: &FakeDevice, cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> {
     let out = match a {
         // The fake phone's clock stands still at the time tar gives a file it was writing.
-        ["date", "+%s"] => FakeDevice::out(0, format!("{}\n", super::tar::PARTIAL_MTIME), ""),
+        ["date", "+%s"] => FakeDevice::out(0, format!("{}\n", dev.phone_now()), ""),
         ["settings", ..] if dev.settings_missing() => {
             FakeDevice::out(20, "", "cmd: Can't find service: settings")
         }

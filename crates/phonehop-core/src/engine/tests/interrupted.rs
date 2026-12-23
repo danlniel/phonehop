@@ -797,7 +797,9 @@ fn a_file_in_flight_when_the_phone_is_lost_is_named() {
         photos
             .warnings
             .iter()
-            .any(|w| w.contains("DCIM/Camera/v.mp4") && w.contains("delete it")),
+            .any(|w| w.contains("DCIM/Camera/v.mp4")
+                && w.contains("run the restore again")
+                && !w.contains("delete it")),
         "{photos:?}"
     );
 }
@@ -838,7 +840,8 @@ fn a_restore_cut_short_is_finished_by_the_next_run() {
             .len(),
         20_000
     );
-    assert!(notes.iter().any(|n| n.contains("cut short")), "{notes:?}");
+    let named = |n: &String| n.contains("cut short") && n.contains("DCIM/Camera/v.mp4");
+    assert!(notes.iter().any(named), "{notes:?}");
     let j = crate::journal::Journal::new(backup.parent().unwrap().join(".state"));
     assert!(j.pending(&target.info().serial).unwrap().is_empty());
     let logs = std::fs::read_dir(j.dir()).unwrap().filter(|e| {
