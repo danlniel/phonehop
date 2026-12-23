@@ -23,8 +23,8 @@ phonehop is one small command-line program for macOS, Linux and Windows. It copi
 > [!WARNING]
 > **phonehop is in pre-release. Do not use it as your only backup yet.**
 >
-> - **It needs more tests on real phones.** Version 0.2.0 was tested on one: Android 16, not rooted, from macOS. The changes since then, app media, root features, Linux and Windows have had only automated tests, with Android 9 to 17 emulators and simulated phones. Please [report](https://github.com/danlniel/phonehop/issues/new/choose) how it works on your phone.
-> - **In rare cases a restore replaces a file it should keep,** for example one that an app saves at the same moment. So leave the phone alone while a restore runs. [All known gaps](docs/how-phonehop-keeps-data-safe.md#known-gaps)
+> - **It needs more tests on real phones.** Version 0.2.0 was tested on one: Android 16, not rooted, from macOS. Everything newer than 0.2.0, and all root features, Linux and Windows, have had only automated tests, with Android 9 to 17 emulators and simulated phones. Please [report](https://github.com/danlniel/phonehop/issues/new/choose) how it works on your phone.
+> - **In rare cases a restore replaces a file it should keep,** for example one that an app saves while its folder is being sent. So leave the phone alone while a restore runs. [All known gaps](docs/how-phonehop-keeps-data-safe.md#known-gaps)
 
 ## Quick start
 
@@ -121,7 +121,7 @@ Backup saved in: backups/phonehop_20261222-105936Z_sdk-gphone64-x86-64
 
 App data, Wi-Fi passwords and device IDs hold logins and secrets, so phonehop puts them only in backups that have a password.
 
-`phonehop check` shows the exact list for your phone.
+`phonehop check` shows the exact list for your phone. phonehop never copies an SD card, a work profile, Samsung's Secure Folder, or apps that came with the phone (only their app media), and it does not name them.
 
 ## Commands
 
@@ -134,7 +134,7 @@ App data, Wi-Fi passwords and device IDs hold logins and secrets, so phonehop pu
 | `phonehop verify BACKUP` | Checks that a backup is undamaged and that it finished |
 | `phonehop inspect BACKUP` | Shows what is inside a backup |
 
-**Before you wipe a phone,** run `phonehop verify` on the backup. If the backup has a password, phonehop asks for it; without it, only part of the check is possible. If you set a password and `verify` says "not encrypted", somebody has replaced the backup. It says "Backup is OK" only when the backup is undamaged and finished; otherwise it names what is missing. Also read any warnings it lists, and check that the summary of `phonehop backup` shows nothing you need as `skipped`.
+**Before you wipe a phone,** run `phonehop verify` on the backup. If the backup has a password, phonehop asks for it; without it, only part of the check is possible. If you set a password and `verify` says "not encrypted", somebody has replaced the backup. It says "Backup is OK" only when the backup is undamaged and finished; otherwise it names what is missing. Also read any warnings it lists, and check that the summary of `phonehop backup` shows nothing you need as `skipped`. Some things are never copied and never named: [what to check before you wipe a phone](docs/how-phonehop-keeps-data-safe.md#before-you-wipe-a-phone).
 
 With more than one phone connected, choose one with `-d SERIAL`. phonehop runs one backup or restore per phone at a time; the same phone over USB and over Wi-Fi counts as two phones. `phonehop COMMAND --help` lists every option.
 
@@ -234,7 +234,7 @@ Choose DataBackup if your phone is rooted and you want backups without a compute
 
 **An app does not show its restored photos (Android 16 or newer).** With apps made for Android 16 or newer, such a phone may treat the photos and videos in app media like those of another app, because phonehop wrote them. Allow the app to access photos and videos in the phone's settings.
 
-**The cable was pulled.** Plug it back in within 2 minutes and phonehop carries on. If it stops anyway, run the same command again. A restore skips what is already on the phone and finishes the file it was writing; use the same computer and the same kind of connection for that. A backup starts again in a new folder, so you can delete the unfinished one. [More about interruptions](docs/how-phonehop-keeps-data-safe.md#when-something-goes-wrong)
+**The cable was pulled.** Plug it back in within 2 minutes and phonehop carries on. If it stops anyway, run the same command again. A restore skips what is already on the phone and finishes the file it was writing; use the same computer and the same connection for that. A backup starts again in a new folder. Delete the unfinished one when the new one is done. [More about interruptions](docs/how-phonehop-keeps-data-safe.md#when-something-goes-wrong)
 
 ## Roadmap
 

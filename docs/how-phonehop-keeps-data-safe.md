@@ -4,25 +4,36 @@ A backup or a restore can take an hour. In that time a cable can come out, a pho
 
 The short version:
 
-- **Run the same command again.** That is the answer to nearly every interruption. The next run first puts right what the last one left on the phone.
+- **Run the same command again.** That is the answer to nearly every interruption. The next run first puts right what the last one left on the phone. A restore then carries on; a backup starts from the beginning.
 - **A restore keeps the files your phone already has,** unless you use `--overwrite`.
-- **The summary at the end says what was not copied.** Every folder and app is done, skipped with a reason, or failed with an error.
-- **Before you wipe a phone, run `phonehop verify`** on its backup.
+- **"Backup is OK" does not mean that everything on the phone is in the backup.** Read the next part before you wipe a phone.
+
+## Before you wipe a phone
+
+1. Read the summary at the end of the backup. Every folder and app that phonehop can copy is done, skipped with a reason, or failed with an error. Look at the `skipped` lines and the warnings, too.
+2. Run `phonehop verify` on the backup, with its password. "Backup is OK" means that the backup finished and is undamaged. It also says so when app data was skipped because the phone is not rooted.
+3. Save by other means what phonehop never copies. **The summary does not name these:**
+   - contacts, messages, call history and calendar;
+   - an SD card;
+   - everything in a work profile or in Samsung's Secure Folder;
+   - apps that came with the phone, and their data. Their app media is copied.
+
+Two words used on this page: **root** is full access to the phone, which you only have if somebody set it up. **App media** is what apps keep in `Android/media`, such as the photos and voice notes of WhatsApp.
 
 ## When something goes wrong
 
 | What happens | What phonehop does | What you do |
 |---|---|---|
-| The cable comes out | Waits up to 2 minutes for the same phone, then tries the step again, up to 4 times in all | Plug it back in |
+| The cable comes out | Waits up to 2 minutes for the same phone, then tries the same folder or app again, up to 4 times in all | Plug it back in |
 | The phone restarts | The same. It also waits until Android has started, you have unlocked the phone and its files can be read. Each of these gets up to 2 minutes | Unlock the phone |
 | The phone stays away or locked | Stops, and lists what is done and what is not | Run the same command again |
-| phonehop is killed, or the computer goes off | The next run on this phone puts right what it can | Run the same command again |
+| phonehop is killed, also by Ctrl+C or by closing its window, or the computer goes off | The next run from the same computer and [connection](#after-a-restore-that-stopped) puts right what it can | Run the same command again |
 | The computer's disk fills up during a backup | Removes the folder or app it was writing, and stops. What was done before that stays usable | Make room, then make a new backup |
 | The phone fills up during a restore | Stops before a file that does not fit | Make room, then run the same restore again |
 
-A locked phone looks empty to a computer. So phonehop asks Android whether the phone is unlocked before it copies anything, and again after every interruption.
+After a restart, a phone looks empty to a computer until you unlock it once. A screen that locks later does no harm. So phonehop asks Android whether the phone is unlocked before it copies anything, and again after every interruption.
 
-Only one backup or restore runs per phone at a time. A second one stops at once and says so. The same phone over USB and over Wi-Fi counts as two phones.
+Only one backup or restore runs per phone at a time. A second one stops at once and says so. But phonehop cannot see a job on another computer, or one over Wi-Fi while it uses the cable. Do not run two of them.
 
 ## Backups
 
@@ -30,7 +41,7 @@ Only one backup or restore runs per phone at a time. A second one stops at once 
 
 **Space is checked first.** A backup starts only when the computer has room for everything, counted without compression, and 16 MB more. The 16 MB are kept free for the list of contents and the report, so these still fit on a full disk.
 
-**A file in a backup is a whole file.** phonehop writes to a name that ends in `.partial` and gives the file its real name when it is safely on the disk. When the phone is lost while it sends a folder, the unfinished folder is thrown away and read again from its start.
+**The backup's own files are whole.** phonehop writes to a name that ends in `.partial` and gives the file its real name when it is safely on the disk. When the phone is lost while it sends a folder, the unfinished folder is thrown away and read again from its start.
 
 **The report comes last,** so phonehop can tell what became of a backup:
 
@@ -38,7 +49,7 @@ Only one backup or restore runs per phone at a time. A second one stops at once 
 |---|---|
 | Finished | `verify` says "Backup is OK", or names what failed |
 | Stopped early, and said so | You can restore what is in it. `verify` and `restore` name what is missing |
-| phonehop was killed | Nearly always its list of contents is missing, and phonehop cannot restore it. Make a new one, then delete it. If it is all you have, unpack its finished parts by hand, as its `README.txt` says |
+| phonehop was killed | Nearly always its list of contents is missing, and phonehop cannot restore it. Make a new backup, then delete the unfinished one. If it is all you have, unpack its finished parts by hand, as its `README.txt` says |
 
 A backup does not carry on where it stopped. The next one starts in a new folder, and an older backup is never changed.
 
@@ -57,17 +68,19 @@ It looks at each folder right before it sends it. So a file that an app made whi
 
 The phone writes one file after the other, so at most the file it was writing is cut short. phonehop notes on the computer which file it sends. The next restore of the same backup:
 
-- finishes that one file;
+- sends that one file again;
 - skips the files that arrived;
-- keeps any file you changed in the meantime.
+- keeps the files you changed in the meantime, apart from rare cases (see [known gaps](#known-gaps)).
 
-**Use the same computer, and the same kind of connection,** USB or Wi-Fi. Only there does phonehop find its notes. Anywhere else, it takes the cut-short file for your own and keeps it, with a warning that names both sizes. Then delete that file on the phone and run the restore again. The same can happen after the computer lost power, because the last notes may not have reached its disk.
+**Use the same computer and the same connection:** the USB cable, or Wi-Fi with the same address (`phonehop devices` shows it). Only then does phonehop find its notes. Otherwise it takes the cut-short file for your own and keeps it, with a warning that names both sizes. The same can happen after the computer lost power, because the last notes may not have reached its disk.
+
+The warning looks the same for a file that you changed yourself. So if a file named there does not open and you did not change it, move it to another folder on the phone and run the restore again. Delete it only when the new one is fine.
 
 ### Is it all there?
 
-This is about photos, files and app media. Before phonehop sends a folder, it checks the checksums of that part of the backup. A damaged part is never sent. After sending, it compares the size of each file on the phone, and once more when the gallery has been refreshed. A file that is not whole is named and counts as failed, and the next restore replaces it. phonehop does not read the contents back from the phone.
+This is about photos, files and app media. Before phonehop sends a folder, it checks that this part of the backup is undamaged. If it is not, nothing of that folder is sent, and the folder counts as failed. After sending, it compares the size of each file on the phone, and once more when the gallery has been refreshed. A file that is not whole is named and counts as failed, and the next restore replaces it. phonehop does not read the contents back from the phone.
 
-If the phone has none of the files yet, phonehop starts only when all of them fit. Otherwise it decides file by file. Either way it leaves 100 MB free.
+If these folders are empty on the phone, phonehop starts only when all photos, files and app media fit. Otherwise it decides file by file. Either way it leaves 100 MB free. Apps are not counted, and they go first, so the phone can still fill up on the way.
 
 ### Apps
 
@@ -75,18 +88,18 @@ Android installs an app whole or not at all. An install that was cut off is canc
 
 ### App data (root)
 
-This step deletes before it writes: the app's data on the phone makes way for the backup's. phonehop asks before it starts. Then, before it deletes anything, it checks for each app that:
+This step deletes before it writes: the app's data on the phone makes way for the backup's. phonehop asks once for all apps, or not at all with `--yes`. Before it deletes anything, it checks for each app that:
 
 - its part of the backup is undamaged and can be read to the end;
 - the app is installed, in the same version or a newer one;
 - the data fits;
 - the phone is unlocked and ready.
 
-If the phone is lost after that and does not come back, the app may have only a part of its data. The next run names the app. Restore it again, or clear its data in the phone's settings. **The old data cannot be brought back,** so if you still need it, back up that phone first.
+If phonehop is stopped after that, for whatever reason, the app may have only a part of its data. The next run names the app. Restore it again, or clear its data in the phone's settings. **The old data cannot be brought back,** so if you still need it, back up that phone first. As in a backup, the apps are stopped: open your alarm, chat and mail apps once afterwards.
 
 ### Device IDs (root)
 
-Android has to stop for a moment, and the screen goes black. The new IDs are written to a file of their own first. Stopping Android, swapping the files and starting Android is then one command, which the phone finishes even without the cable. If the screen stays black, connect the phone and run `phonehop check`, or restart the phone.
+Android has to stop, and the screen goes black for about a minute. The new IDs are written to a file of their own first. Stopping Android, swapping the files and starting Android is then one command, which the phone finishes even without the cable. If the screen stays black, connect the phone and run `phonehop check`, or restart the phone.
 
 ## What phonehop keeps on your computer
 
@@ -96,9 +109,9 @@ Android has to stop for a moment, and the screen goes black. The new IDs are wri
 | Linux | `~/.local/state/phonehop`, or `phonehop` in `$XDG_STATE_HOME` |
 | Windows | `%LOCALAPPDATA%\phonehop` |
 
-It holds the **journal**, a list of changes on a phone that must be undone, and the notes about restores that stopped. phonehop writes an entry before it makes the change and removes it when the change is undone. `backup`, `restore` and `check` look there first. adb is there too if phonehop downloaded it.
+It holds the **journal**, a list of changes on a phone that must be undone, and the notes about restores that stopped. phonehop writes the entry first (for an app install, right after it began) and removes it when the change is undone. `backup`, `restore` and `check` look there first. adb is there too if phonehop downloaded it.
 
-The notes hold serial numbers of phones, names of files and apps, and the settings to put back, but no passwords and nothing from inside your files. Do not delete the folder while a restore is unfinished. If the journal is damaged, `backup` and `restore` stop and name the file, because they can no longer tell what needs undoing.
+The notes hold serial numbers of phones, names of files and apps, and the settings to put back, but no passwords and nothing from inside your files. Do not delete the folder while a restore is unfinished. If the journal is damaged, `backup` and `restore` stop and name the file, because they can no longer tell what needs undoing. `check` still runs. Look at the file, then move it away to go on.
 
 ## Known gaps
 
@@ -106,9 +119,9 @@ In these cases a restore can replace a file that it should keep. All of them are
 
 - **An app saves a file while its folder is being sent.** phonehop looks at a folder, then sends it, which can take minutes. If an app saves a file there in that time, under a name that is also in the backup, the backup's file can replace it. After an interruption phonehop looks again.
 - **One name, written in two ways.** An accented letter such as `é` can be stored as one character or as `e` and an accent. From Android 11 on, both can be the same file for the phone, but not for phonehop. If the backup has one and the phone the other, the backup's file replaces the phone's.
-- **You change the cut-short file at once.** If you change exactly that file within 30 seconds of the interruption, and it does not get larger than the backup's, phonehop can take it for its own and finish it.
+- **phonehop takes your file for an unfinished one.** After a restore that stopped, it finds the cut-short file by size and date. It is wrong when you make a restored file smaller and the file keeps its date, as some photo compressors do, or when you change the cut-short file within 30 seconds of the interruption. The same goes for a file that phonehop called not whole, if you put an older copy of your own in its place. The next restore of that backup then sends the backup's file again. A file that is larger than the backup's is always kept.
 
-**To avoid the first one, leave the phone alone while a restore runs,** and do not open the apps whose files are being restored.
+**To avoid the first one, leave the phone alone while a restore runs,** do not open the apps whose files are being restored, and pause cloud sync.
 
 phonehop is in pre-release. What has been tested on real phones, and what has not, is in the [README](../README.md).
 
@@ -148,6 +161,6 @@ A restore that sends files has a log next to the journal, one JSON value per lin
 | `until` | The phone still took data at this time of its own clock |
 | `whole` | The stream ended, and every file has its size |
 
-After a stream without `whole`, `resume` in `category/shared_storage/resume.rs` goes back from the last file in the log to the last one the phone's `tar` got to. That file was cut short if it is not whole, is not larger than the backup's, is not what `was` says, and has a date between `from` and `until`, with 30 seconds to spare on both sides. `tar` gives a file its date after the last byte, so a file with the backup's date but fewer bytes was cut short as well. Every other file that differs belongs to the user.
+After a stream without `whole`, `resume` in `category/shared_storage/resume.rs` goes back from the last file in the log to the last one the phone's `tar` got to. That file was cut short if it is not whole, is not larger than the backup's, is not what `was` says, and has a date between `from` and `until`, with 30 seconds to spare on both sides. `tar` gives a file its date after the last byte, so a file with the backup's date but fewer bytes was cut short as well. Every other file that differs belongs to the user. A file that a later stream got to is judged by that stream alone. When the phone did not tell its time, only the order of the files counts.
 
 The log goes away when a restore ends with nothing cut short. Files that turned out not to be whole stay in a new one.
