@@ -46,6 +46,10 @@ impl FakeDevice {
     pub fn exists(&self, path: &str) -> bool {
         self.state.lock().unwrap().fs.get(path).is_some()
     }
+    pub(super) fn takes_no_new_files(&self) -> bool {
+        self.state.lock().unwrap().faults.no_media_for > 0
+    }
+
     fn is_locked(&self) -> bool {
         self.state.lock().unwrap().fs.locked
     }
@@ -253,14 +257,21 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
             "{}",
             "+",
         ] => {
-            let st = dev.state.lock().unwrap();
+            let mut st = dev.state.lock().unwrap();
             let real = match st.fs.look(dir) {
                 Ok((real, _)) => real,
                 Err(why) => return Some(missing("find", dir, why)),
             };
+            let vanishes = st
+                .faults
+                .vanishes
+                .take_if(|p| p.starts_with(&format!("{real}/")));
             let mut s = String::new();
             for (p, n) in st.fs.under(&real) {
                 if let Node::File { data, mtime } = n {
+                    if vanishes.as_ref() == Some(p) {
+                        continue;
+                    }
                     // `find` prints the folder as it was asked for.
                     let below = &p[real.len()..];
                     let size = st.faults.old_sizes.get(p).copied();
@@ -268,7 +279,14 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
                     s.push_str(&format!("{size} {mtime} {dir}{below}\n"));
                 }
             }
-            FakeDevice::out(0, s, "")
+            match vanishes {
+                Some(gone) => {
+                    st.fs.remove(&gone);
+                    let why = format!("stat: '{gone}': No such file or directory\n");
+                    FakeDevice::out(1, s, &why)
+                }
+                None => FakeDevice::out(0, s, ""),
+            }
         }
         [
             "find",
@@ -335,6 +353,9 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
                 _ => "missing\n".into(),
             });
             FakeDevice::out(0, sizes.collect::<String>(), "")
+        }
+        ["mkdir", "-p", dir] if dev.takes_no_new_files() && dir.starts_with(STORAGE_ROOT) => {
+            missing("mkdir", dir, "Operation not permitted")
         }
         ["mkdir", "-p", dir] => {
             let made = {

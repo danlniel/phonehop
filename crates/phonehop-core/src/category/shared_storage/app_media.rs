@@ -8,12 +8,10 @@
 use std::collections::BTreeMap;
 
 use crate::category::phone_tar::is_going_away;
-use crate::category::shared_storage::{
-    LIST_FILES, TopFolder, measure, no_storage_yet, without_confirmation,
-};
+use crate::category::shared_storage::{LIST_FILES, TopFolder, measure, no_storage_yet};
 use crate::device::cmd::Cmd;
 use crate::device::parse::{parse_ls, parse_stat_listing};
-use crate::device::{Device, STORAGE_ROOT};
+use crate::device::{CmdOutput, Device, STORAGE_ROOT};
 use crate::model::category::{APP_MEDIA_DIR, CategoryId};
 use crate::{Error, Result};
 
@@ -31,23 +29,39 @@ enum Names {
     Refused,
 }
 
-/// The names in a folder of shared storage. An empty folder shows nothing at all from Android
-/// 11 on, so the phone has to confirm that this was the whole answer.
-fn names_in(dev: &dyn Device, folder: &str) -> Result<Names> {
-    let ls = Cmd::new("ls")
-        .args(["-1a", &format!("{STORAGE_ROOT}/{folder}")])
-        .confirmed();
-    let out = dev.run(&ls)?;
-    let text = out.text();
-    if out.is_confirmed() {
-        let names = parse_ls(without_confirmation(&text));
-        return Ok(Names::Listed(names.unwrap_or_default(), None));
+/// What the phone answers to `cmd` and the exit code of `cmd`, for an answer that arrived
+/// whole. An empty folder shows nothing at all from Android 11 on, and a command that failed
+/// can still have listed all it could.
+fn whole_answer(dev: &dyn Device, cmd: Cmd) -> Result<(String, CmdOutput)> {
+    let cmd = cmd.end_marked();
+    let mut out = dev.run(&cmd)?;
+    if let Some((list, code)) = out.end_mark() {
+        out.code = code;
+        return Ok((list, out));
     }
-    // A phone that restarts has no folders either.
-    if out.code == 0 || is_going_away(dev, &out)? {
+    // adb before 35.0.1 lost the phone and did not say so.
+    if out.code == 0 {
         return Err(Error::DeviceGone(dev.info().serial.clone()));
     }
-    let names = parse_ls(&text).unwrap_or_default();
+    Err(Error::Command {
+        cmd: cmd.render(),
+        code: out.code,
+        stderr: out.stderr,
+    })
+}
+
+/// The names in a folder of shared storage.
+fn names_in(dev: &dyn Device, folder: &str) -> Result<Names> {
+    let ls = Cmd::new("ls").args(["-1a", &format!("{STORAGE_ROOT}/{folder}")]);
+    let (list, out) = whole_answer(dev, ls.clone())?;
+    let names = parse_ls(&list).unwrap_or_default();
+    if out.code == 0 {
+        return Ok(Names::Listed(names, None));
+    }
+    // A phone that restarts has no folders either.
+    if is_going_away(dev, &out)? {
+        return Err(Error::DeviceGone(dev.info().serial.clone()));
+    }
     let says = |why: &str| out.stderr.contains(why);
     if !names.is_empty() {
         let unseen = out.stderr.trim().to_string();
@@ -113,15 +127,17 @@ pub fn list_app_media(dev: &dyn Device) -> Result<Option<AppMedia>> {
         return Ok(Some(AppMedia::default()));
     }
     let root = format!("{STORAGE_ROOT}/{APP_MEDIA_DIR}");
-    let find = Cmd::new("find").arg(&root).args(LIST_FILES).confirmed();
-    let out = dev.run(&find)?;
-    let whole = out.is_confirmed();
-    if out.code == 0 && !whole {
+    let find = Cmd::new("find").arg(&root).args(LIST_FILES);
+    let (list, out) = whole_answer(dev, find)?;
+    if out.code != 0 && is_going_away(dev, &out)? {
         return Err(Error::DeviceGone(dev.info().serial.clone()));
     }
+    // An app deleted a file while `find` listed the folder: `find` went on to its end.
+    let gone = |line: &str| line.ends_with("No such file or directory");
+    let only_gone = !out.stderr.trim().is_empty() && out.stderr.lines().all(gone);
+    let whole = out.code == 0 || (out.code == 1 && only_gone && !list.is_empty());
     let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
-    // The confirmation would become a part of the last name.
-    for file in parse_stat_listing(without_confirmation(&out.text())) {
+    for file in parse_stat_listing(&list) {
         let below = file.path.strip_prefix(&root);
         let Some(rel) = below.and_then(|p| p.strip_prefix('/')) else {
             continue;
@@ -242,6 +258,21 @@ mod tests {
         assert!(matches!(err, Error::DeviceGone(_)), "{err:?}");
     }
 
+    /// A chat app works on while phonehop looks: that is no gap in the list, and the folders
+    /// that hold nothing stay out of it.
+    #[test]
+    fn a_file_that_vanishes_meanwhile_is_no_gap() {
+        let d = phone(34);
+        d.put_dir(&format!("{R}/Android/media/com.empty"), 1);
+        let thumb = format!("{R}/Android/media/com.a.chat/.thumb.jpg");
+        d.put_file(&thumb, b"t", 1);
+        let before = found(&d).unwrap();
+        d.vanishes_while_listed(&thumb);
+        let names = |found: &[(String, u64)]| found.iter().map(|f| f.0.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&found(&d).unwrap()), names(&before));
+        assert!(d.file(&thumb).is_none(), "it did not vanish");
+    }
+
     /// `ls` names what it cannot look at, shows the rest and ends with 1.
     #[test]
     fn one_folder_the_phone_cannot_show_does_not_hide_the_others() {
@@ -271,5 +302,17 @@ mod tests {
         let d = phone(34);
         d.fail_next("find", 1, "find: a.tmp: No such file or directory");
         assert_eq!(found(&d).unwrap().len(), 3);
+    }
+
+    /// The storage stops while `find` works: it shows what it had, and calls the rest missing.
+    #[test]
+    fn a_storage_that_stops_during_the_list_is_a_lost_phone() {
+        let d = phone(34);
+        let list = format!("1 1 {R}/Android/media/com.a.chat/1.jpg\n");
+        let says = format!("find: {R}/Android/media/org.b: No such file or directory\n");
+        d.answer_next("find", 1, &list, &says);
+        d.has_no_storage_for(1);
+        let err = list_app_media(&d).unwrap_err();
+        assert!(matches!(err, Error::DeviceGone(_)), "{err:?}");
     }
 }

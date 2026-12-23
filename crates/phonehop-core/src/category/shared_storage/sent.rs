@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::find_files;
-use super::resume::{CLOCK_SLACK_SECS, resume};
+use super::resume::resume;
 use crate::Result;
 use crate::category::phone_tar::{SizeCheck, check_sizes};
 use crate::device::{Device, STORAGE_ROOT};
@@ -85,10 +85,6 @@ impl SentFiles {
         };
         let r = resume(&[last_try], &on_phone, dev.info().sdk);
         let in_last_try: HashSet<&String> = self.stream.iter().collect();
-        let changed_since = |mtime: u64| {
-            self.until
-                .is_some_and(|t| mtime > t.saturating_add(CLOCK_SLACK_SECS))
-        };
         let mut unfinished: HashSet<String> = HashSet::new();
         let mut not_ours: Vec<String> = Vec::new();
         for (key, f) in &self.files {
@@ -102,9 +98,10 @@ impl SentFiles {
             let theirs = there.0 > f.size;
             // The last try sent it, but it never got there: it is what it was before.
             let untouched = in_last_try.contains(key) && f.was == Some(there);
+            // Cut short before, and as it was at the last look: nobody touched it since.
             let still_cut = self.unfinished.contains(key)
                 && !r.reached.contains(key)
-                && !changed_since(there.1);
+                && self.on_phone.get(key) == Some(&there);
             if !theirs && (r.cut_short.contains(key) || still_cut) {
                 unfinished.insert(key.clone());
             } else if theirs || !untouched {

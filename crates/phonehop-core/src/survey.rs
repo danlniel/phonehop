@@ -183,8 +183,8 @@ mod tests {
         assert_eq!(
             of_media,
             [
-                &format!("ls -1a {STORAGE_ROOT}/Android && echo @ok"),
-                &format!("ls -1a {media} && echo @ok"),
+                &format!("ls -1a {STORAGE_ROOT}/Android; echo @end $?"),
+                &format!("ls -1a {media}; echo @end $?"),
                 &format!("du -s -k {media}/com.example.chat {media}/com.maker.gallery"),
             ]
         );

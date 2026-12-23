@@ -559,3 +559,37 @@ fn media_of_an_app_with_another_signer_warns_before_the_app_is_removed() {
         ]
     );
 }
+
+/// The first restore leaves late.jpg empty and stops in the next app's folder. The second one
+/// finishes late.jpg. What the app puts there after that is the user's, whatever its date.
+#[test]
+fn a_broken_file_of_app_media_is_repaired_once_and_then_the_users() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = chat_phone(34);
+    let photo = format!("{R}/Android/media/{CHAT}/late.jpg");
+    source.put_file(&photo, &[7; 20_000], 1_600_000_000);
+    let next = format!("{R}/Android/media/org.zzz/z.jpg");
+    source.put_file(&next, &[8; 20_000], 1_600_000_000);
+    let backup = backup_of(&source, tmp.path(), None);
+    let target = FakeDevice::android(34).with_serial("NEW01");
+    target.empty_after_restore(&photo);
+    target.cut_next_restore_after(usize::MAX);
+    target.cut_next_restore_after(8_000);
+    target.stay_gone();
+    let restore = || {
+        let mut j = restore_job(&target, &backup, None);
+        j.only = Some(vec![CategoryId::AppMedia]);
+        run_restore(j, &mut |_: &Event| {}).unwrap()
+    };
+    let report = restore();
+    assert!(report.stopped.is_some(), "{report:?}");
+    target.come_back();
+    assert_eq!(target.file(&photo).unwrap().0.len(), 0);
+    let report = restore();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert_eq!(target.file(&photo).unwrap().0.len(), 20_000);
+    target.put_file(&photo, b"the app's own", 1_500_000_000);
+    restore();
+    let there = target.file(&photo).unwrap();
+    assert_eq!(there, (b"the app's own".to_vec(), 1_500_000_000));
+}

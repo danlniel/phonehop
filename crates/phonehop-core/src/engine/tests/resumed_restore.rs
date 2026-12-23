@@ -420,3 +420,61 @@ fn an_earlier_runs_cut_file_that_a_try_did_not_reach_is_finished() {
     let b = target.file(&camera("b.mp4")).unwrap();
     assert!(b == (vec![1; 20_000], 1_600_000_001));
 }
+
+/// DCIM/Camera/a.mp4 is empty on the phone after the restore wrote it, and the job then
+/// stops: in another folder, or because the phone is full. The next run repairs a.mp4, as
+/// the report promised.
+#[test]
+fn a_file_found_broken_is_repaired_by_the_next_run_also_when_the_job_stopped() {
+    for full in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = camera_phone(&[("a.mp4", 20_000), ("b.mp4", 20_000)]);
+        src.put_file(&format!("{R}/Pictures/p.jpg"), &[7; 20_000], 1);
+        let backup = backup_of(&src, tmp.path(), None);
+        let target = FakeDevice::android(34);
+        // Not an empty phone: the room is then judged file by file.
+        target.put_file(&format!("{R}/DCIM/other.jpg"), b"o", 1);
+        target.empty_after_restore(&camera("a.mp4"));
+        let mut first = restore_job(&target, &backup, None);
+        if full {
+            // a.mp4 fits, b.mp4 does not.
+            target.set_free_kb(25);
+            first.space_reserve = 0;
+        } else {
+            target.cut_next_restore_after(usize::MAX);
+            target.cut_next_restore_after(2 * 512 + 8_000);
+            target.stay_gone();
+        }
+        let report = run_restore(first, &mut |_: &Event| {}).unwrap();
+        assert!(report.stopped.is_some(), "{report:?}");
+        assert_eq!(target.file(&camera("a.mp4")).unwrap().0.len(), 0, "{full}");
+        target.come_back();
+        target.set_free_kb(50_000_000);
+        let report = restore(&target, &backup);
+        assert_eq!(report.exit_code(), 0, "{full}: {report:?}");
+        let a = target.file(&camera("a.mp4")).unwrap();
+        assert!(a == (vec![0; 20_000], 1_600_000_000), "{full}");
+    }
+}
+
+/// A file vanishes from the phone while phonehop looks whether everything arrived: what
+/// arrived is still there, and the folder is done.
+#[test]
+fn a_file_that_vanishes_while_it_is_listed_does_not_fail_the_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = three_videos(tmp.path());
+    let target = FakeDevice::android(34);
+    let thumb = format!("{R}/DCIM/Camera/.thumb.jpg");
+    target.put_file(&thumb, b"t", 1);
+    let mut armed = false;
+    let report = run_restore(restore_job(&target, &backup, None), &mut |e: &Event| {
+        if matches!(e, Event::ItemStarted { .. }) && !armed {
+            armed = true;
+            target.vanishes_while_listed(&thumb);
+        }
+    })
+    .unwrap();
+    assert!(armed);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert!(!target.exists(&thumb), "the fault did happen");
+}

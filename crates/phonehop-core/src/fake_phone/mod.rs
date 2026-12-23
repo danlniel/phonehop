@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::device::cmd::{CONFIRMATION, Cmd};
+use crate::device::cmd::{CONFIRMATION, Cmd, END_MARK};
 use crate::device::{CmdOutput, Device, STORAGE_ROOT, SinkStream, SourceStream};
 use crate::model::phone::{DeviceInfo, RootMode};
 use crate::{Error, Result};
@@ -152,6 +152,16 @@ fn is_private(path: &str) -> bool {
     path.starts_with("/data/") && !open.iter().any(|o| path.starts_with(o))
 }
 
+/// The shell says how a command ended, also when it failed.
+fn with_end_mark(cmd: &Cmd, mut out: CmdOutput) -> CmdOutput {
+    if cmd.wants_end_mark() {
+        let mark = format!("{END_MARK} {}\n", out.code);
+        out.stdout.extend_from_slice(mark.as_bytes());
+        out.code = 0; // echo's
+    }
+    out
+}
+
 impl Device for FakeDevice {
     fn info(&self) -> &DeviceInfo {
         &self.info
@@ -161,14 +171,14 @@ impl Device for FakeDevice {
         self.enter(cmd)?;
         let line = cmd.render_for(self.info.root);
         if let Some(out) = self.answer_of_fault(&line) {
-            return Ok(out);
+            return Ok(with_end_mark(cmd, out));
         }
         let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
         if let Some(why) = self.root_refused(cmd) {
             return Ok(Self::out(1, "", why));
         }
         if let Some(out) = self.still_locked(&a) {
-            return Ok(out);
+            return Ok(with_end_mark(cmd, out));
         }
         if a.starts_with(&["pm", "install-commit"]) {
             self.commit_wait()?;
@@ -179,6 +189,20 @@ impl Device for FakeDevice {
                 Self::out(0, "uid=0(root) gid=0(root)\n", "")
             }
             ["id"] => Self::out(0, "uid=2000(shell) gid=2000(shell)\n", ""),
+            ["content", "query", ..] => {
+                let left = &mut self.state.lock().unwrap().faults.no_media_for;
+                let is_there = *left == 0;
+                *left = left.saturating_sub(1);
+                if is_there {
+                    Self::out(0, "No result found.\n", "")
+                } else {
+                    Self::out(
+                        0,
+                        "",
+                        "Error while accessing provider:media\njava.lang.IllegalArgumentException: Volume external_primary not found\n",
+                    )
+                }
+            }
             // Spike 2026-12-21: API 28 throws for scan_volume but still exits 0; 29/30 untested.
             // `content` reports the error with System.err + printStackTrace, so it lands on stderr.
             ["content", "call", ..] if self.info.sdk < 31 => Self::out(
@@ -202,7 +226,7 @@ impl Device for FakeDevice {
             out.stdout
                 .extend_from_slice(format!("{CONFIRMATION}\n").as_bytes());
         }
-        self.cut_answer(&line, out)
+        self.cut_answer(&line, with_end_mark(cmd, out))
     }
 
     fn read_stream(&self, cmd: &Cmd) -> Result<Box<dyn SourceStream>> {

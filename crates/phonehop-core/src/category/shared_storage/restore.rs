@@ -7,6 +7,7 @@ use crate::category::phone_tar::{BrokenFile, Sender, Target};
 use crate::category::shared_storage::{PhoneFiles, SentFiles};
 use crate::counting_reader::CountingReader;
 use crate::device::clock::PhoneClock;
+use crate::device::framework::{MEDIA_TIMEOUT, takes_files};
 use crate::device::{Device, STORAGE_ROOT};
 use crate::format::SeriesKind;
 use crate::format::part_reader::SeriesReader;
@@ -336,6 +337,10 @@ pub fn restore(
     clock: &PhoneClock,
 ) -> Result<()> {
     series.verify()?;
+    // That can take minutes, and the phone may have restarted meanwhile.
+    if !takes_files(dev, MEDIA_TIMEOUT)? {
+        return Err(Error::DeviceGone(dev.info().serial.clone()));
+    }
     sent.look_again(dev)?;
     let from = clock.now();
     sent.started(from);
@@ -657,7 +662,13 @@ mod tests {
         let in_c = 2 * 512 + 2 * (512 + 3_072) + 512 + 1_000;
         let rewrote_b = in_c - in_b + 512 + 3_072;
         // An edit dated within the stream's time counts too, once b.jpg was written whole.
-        for (second_cut, edited) in [(rewrote_b, later), (rewrote_b, later - 3_600), (100, later)] {
+        let older = 1_500_000_000;
+        for (second_cut, edited) in [
+            (rewrote_b, later),
+            (rewrote_b, later - 3_600),
+            (100, later),
+            (100, older),
+        ] {
             let tmp = tempfile::tempdir().unwrap();
             let parts = three_photos(tmp.path());
             let dev = FakeDevice::android(34);

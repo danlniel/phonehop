@@ -7,10 +7,15 @@ pub struct Cmd {
     as_root: bool,
     quiet: bool,
     confirmed: bool,
+    end_marked: bool,
 }
 
 /// What the phone answers after a confirmed command: see `Cmd::confirmed`.
 pub const CONFIRMATION: &str = "@ok";
+
+/// The last line of the answer to an end-marked command, before its exit code: see
+/// `Cmd::end_marked`.
+pub const END_MARK: &str = "@end";
 
 impl Cmd {
     pub fn new(program: &str) -> Self {
@@ -19,6 +24,7 @@ impl Cmd {
             as_root: false,
             quiet: false,
             confirmed: false,
+            end_marked: false,
         }
     }
     pub fn arg(mut self, a: impl Into<String>) -> Self {
@@ -47,6 +53,16 @@ impl Cmd {
         self.confirmed = true;
         self
     }
+    /// The phone ends its answer with `@end <exit code>`, whatever the command ended with: an
+    /// answer without it was cut off. For a command whose own failure can still leave a whole
+    /// answer.
+    pub fn end_marked(mut self) -> Self {
+        self.end_marked = true;
+        self
+    }
+    pub fn wants_end_mark(&self) -> bool {
+        self.end_marked
+    }
     pub fn argv(&self) -> &[String] {
         &self.argv
     }
@@ -72,6 +88,11 @@ impl Cmd {
         if self.confirmed {
             s.push_str(" && echo ");
             s.push_str(CONFIRMATION);
+        }
+        if self.end_marked {
+            s.push_str("; echo ");
+            s.push_str(END_MARK);
+            s.push_str(" $?");
         }
         s
     }
@@ -110,6 +131,24 @@ mod tests {
             "su -c 'tar -x -C '\\''a b'\\'' && echo @ok'"
         );
         assert_eq!(c.argv().len(), 4, "not an argument");
+    }
+
+    #[test]
+    fn an_end_mark_comes_whatever_the_command_ends_with() {
+        let c = Cmd::new("find").args(["/a b", "-type", "f"]).end_marked();
+        assert_eq!(c.render(), "find '/a b' -type f; echo @end $?");
+        assert_eq!(
+            c.clone().root().render_for(RootMode::Su),
+            "su -c 'find '\\''/a b'\\'' -type f; echo @end $?'"
+        );
+        let out = |stdout: &str| crate::device::CmdOutput {
+            code: 0,
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: String::new(),
+        };
+        assert_eq!(out("x\ny\n@end 1\n").end_mark(), Some(("x\ny\n".into(), 1)));
+        assert_eq!(out("@end 0\n").end_mark(), Some((String::new(), 0)));
+        assert_eq!(out("x\ny\n").end_mark(), None);
     }
 
     #[test]
