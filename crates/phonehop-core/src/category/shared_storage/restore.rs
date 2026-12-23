@@ -7,6 +7,7 @@ use crate::category::phone_tar::{BrokenFile, Sender, Target};
 use crate::category::shared_storage::{PhoneFiles, SentFiles};
 use crate::counting_reader::CountingReader;
 use crate::device::clock::PhoneClock;
+use crate::device::framework::{MEDIA_TIMEOUT, takes_files};
 use crate::device::{Device, STORAGE_ROOT};
 use crate::format::part_reader::SeriesReader;
 use crate::format::safe_path::safe_rel_path;
@@ -327,6 +328,10 @@ pub fn restore(
     clock: &PhoneClock,
 ) -> Result<()> {
     series.verify()?;
+    // That can take minutes, and the phone may have restarted meanwhile.
+    if !takes_files(dev, MEDIA_TIMEOUT)? {
+        return Err(Error::DeviceGone(dev.info().serial.clone()));
+    }
     sent.look_again(dev)?;
     let from = clock.now();
     sent.started(from);

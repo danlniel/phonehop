@@ -279,6 +279,48 @@ pub fn is_usable(dev: &dyn Device) -> Result<bool> {
     }
 }
 
+/// How long to wait for the media of a phone that has just started.
+pub const MEDIA_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Whether the phone has no shared storage for its media yet. Only a clear no: a phone may
+/// answer this in its own way.
+fn lacks_media(dev: &dyn Device) -> Result<bool> {
+    let out = dev.run(&Cmd::new("content").args([
+        "query",
+        "--uri",
+        "content://media/external_primary/file",
+        "--projection",
+        "_id",
+        "--where",
+        "_id=0",
+    ]))?;
+    // `content` prints an exception and still ends with 0.
+    let text = out.text();
+    Ok([text.as_ref(), out.stderr.as_str()].iter().any(|said| {
+        said.contains("IllegalArgumentException: Volume ")
+            || said.contains("Could not find provider")
+    }))
+}
+
+/// Can files go to the shared storage now? Ask right before they do, when the phone was not
+/// looked at for a while. It may have restarted: a `tar` that it refuses at first can end
+/// minutes later, when nothing tells of the restart any more. Ok(false): it is not usable.
+///
+/// Android 17 says that it is unlocked and lists its storage, but refuses every new file for
+/// 1 to 1.5 seconds more ("Operation not permitted", emulator, 2026-12-23). From Android 11
+/// on, the storage depends on the media provider, so that is asked. After `timeout` the files
+/// go anyway: then the copy itself shows whether the phone takes them.
+pub fn takes_files(dev: &dyn Device, timeout: Duration) -> Result<bool> {
+    if !is_usable(dev)? {
+        return Ok(false);
+    }
+    let deadline = Instant::now() + timeout;
+    while dev.info().sdk >= 30 && lacks_media(dev)? && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200).min(timeout));
+    }
+    Ok(true)
+}
+
 /// Waits until `sys.boot_completed` is 1, the package manager answers and the settings
 /// provider is installed (after `stop` the property stays 1, so the services are what
 /// tell). The package manager answers a moment before settings do; until then
@@ -555,6 +597,53 @@ mod tests {
         assert!(error.to_string().contains("restart the phone"), "{error}");
         assert!(said.len() == 1 && said[0].contains("storage"), "{said:?}");
         assert!(!is_usable(&dev).unwrap());
+    }
+
+    #[test]
+    fn a_phone_takes_files_once_its_media_are_there() {
+        let soon = Duration::from_secs(5);
+        let dev = FakeDevice::android(34);
+        dev.takes_no_new_files_for(3);
+        assert!(takes_files(&dev, soon).unwrap());
+        let asked = |dev: &FakeDevice| {
+            let log = dev.log();
+            log.iter()
+                .filter(|c| c.starts_with("content query"))
+                .count()
+        };
+        assert_eq!(asked(&dev), 4);
+        // Before Android 11 the shared storage does not depend on them.
+        let old = FakeDevice::android(29);
+        old.takes_no_new_files_for(u32::MAX);
+        assert!(takes_files(&old, soon).unwrap());
+        assert_eq!(asked(&old), 0);
+        // A locked phone, or one that starts, is not asked.
+        dev.lock();
+        assert!(!takes_files(&dev, soon).unwrap());
+        let starting = FakeDevice::android(34);
+        starting.is_starting(1);
+        assert!(!takes_files(&starting, soon).unwrap());
+        assert_eq!((asked(&dev), asked(&starting)), (4, 0));
+    }
+
+    /// It may only answer differently. Then the copy shows whether it takes files.
+    #[test]
+    fn a_phone_that_never_has_its_media_gets_the_files_in_the_end() {
+        let dev = FakeDevice::android(34);
+        dev.takes_no_new_files_for(u32::MAX);
+        assert!(takes_files(&dev, Duration::from_millis(50)).unwrap());
+        for (code, stderr) in [
+            (0, "java.lang.SecurityException: Permission Denial"),
+            (0, ""),
+            (127, "content: not found"),
+        ] {
+            let dev = FakeDevice::android(34);
+            dev.fail_next("content query", code, stderr);
+            assert!(takes_files(&dev, Duration::from_secs(5)).unwrap());
+            let log = dev.log();
+            let asked = log.iter().filter(|c| c.starts_with("content query"));
+            assert_eq!(asked.count(), 1, "{code} {stderr}");
+        }
     }
 
     /// adb before 35.0.1 ends with 0 when it loses the phone.

@@ -22,6 +22,9 @@ use crate::test_support::{
     rooted_target, source_phone,
 };
 
+/// Something that happens to the phone.
+type Fault = fn(&FakeDevice);
+
 /// What a job said while it ran.
 #[derive(Default)]
 struct Said {
@@ -452,6 +455,94 @@ fn a_restart_that_the_tar_of_a_restore_notices_is_a_lost_phone() {
     }
 }
 
+/// While phonehop checks a folder of the backup, it does not look at the phone. Right after its
+/// start Android says that it is unlocked, and refuses every new file.
+#[test]
+fn a_restart_while_the_backup_is_checked_is_noticed_before_the_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&three_photos(34), tmp.path(), None);
+    let faults: [(Fault, Option<&str>); 3] = [
+        (|dev| dev.takes_no_new_files_for(3), None),
+        (|dev| dev.is_starting(3), Some("still starting")),
+        (|dev| dev.lock(), Some("Unlock it")),
+    ];
+    for (fault, told) in faults {
+        let target = FakeDevice::android(34);
+        let mut j = restore_job(&target, &backup, None);
+        j.reconnect_timeout = Duration::from_secs(5);
+        let mut said = Said::default();
+        let report = run_restore(j, &mut |e: &Event| {
+            said.note(e);
+            match e {
+                Event::ItemStarted { .. } => fault(&target),
+                Event::Waiting { reason } if reason.contains("Unlock it") => target.unlock(),
+                _ => {}
+            }
+        })
+        .unwrap();
+        assert_eq!(report.exit_code(), 0, "{told:?}: {report:?}");
+        match told {
+            Some(told) => assert!(said.waiting.iter().any(|w| w.contains(told)), "{told}"),
+            None => assert_eq!(said.waiting, Vec::<String>::new()),
+        }
+        for name in ["a.jpg", "b.jpg", "c.jpg"] {
+            let file = target.file(&format!("{R}/DCIM/Camera/{name}")).unwrap();
+            assert_eq!(file.0.len(), 3_000, "{told:?} {name}");
+        }
+        // Nothing was sent to a phone that was not ready.
+        let log = target.log();
+        assert_eq!(log.iter().filter(|c| c.starts_with("tar -x")).count(), 1);
+    }
+}
+
+/// The same with app data. A locked phone hides the app's folder: it would look as if the app
+/// was not installed.
+#[test]
+fn a_restart_while_app_data_is_checked_is_noticed_before_the_old_data_goes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = app_phone();
+    let shared = format!("/data/media/0/Android/data/{CHAT}/files/x.txt");
+    source.put_file(&shared, b"x", 1);
+    let mut j = job(&source, tmp.path());
+    j.password = Some(Password::new("pw"));
+    j.work_factor = Some(10);
+    j.only = Some(vec![CategoryId::AppData]);
+    let backup = run_backup(j, &mut |_: &Event| {}).unwrap().0;
+    let faults: [(&str, Fault); 3] = [
+        ("no new files", |dev| dev.takes_no_new_files_for(3)),
+        ("starting", |dev| dev.is_starting(3)),
+        ("locked", |dev| dev.lock()),
+    ];
+    for (name, fault) in faults {
+        let target = rooted_target();
+        target.install_app(FakeApp::new(CHAT, 7));
+        target.put_file(&format!("/data/data/{CHAT}/files/mine.txt"), b"mine", 1);
+        let mut j = confirmed(&target, &backup);
+        j.only = Some(vec![CategoryId::AppData]);
+        j.reconnect_timeout = Duration::from_secs(5);
+        let mut said = Said::default();
+        let report = run_restore(j, &mut |e: &Event| {
+            said.note(e);
+            match e {
+                Event::ItemStarted { .. } => fault(&target),
+                Event::Waiting { reason } if reason.contains("Unlock it") => target.unlock(),
+                _ => {}
+            }
+        })
+        .unwrap();
+        assert_eq!(report.exit_code(), 0, "{name}: {report:?}");
+        assert_eq!(said.waiting.is_empty(), name == "no new files", "{name}");
+        assert!(target.exists(&format!("/data/data/{CHAT}/files/hello.txt")));
+        assert!(!target.exists(&format!("/data/data/{CHAT}/files/mine.txt")));
+        assert!(target.exists(&shared), "{name}");
+        // Until the phone was ready, nothing was deleted.
+        let log = target.log();
+        let first = |c: &str| log.iter().position(|l| l.contains(c)).unwrap();
+        assert!(first("content query") < first("rm -rf"), "{name}: {log:?}");
+        assert_eq!(log.iter().filter(|c| c.contains("tar -x")).count(), 2);
+    }
+}
+
 #[test]
 fn a_file_that_cannot_be_read_is_no_lost_phone() {
     for sdk in [29, 34] {
@@ -624,7 +715,10 @@ fn a_phone_that_stays_locked_gets_no_gallery_scan() {
     assert!(error_of(item(&report, "files:Download")).contains("locked"));
     assert!(report.items.iter().all(|i| i.item != "media-scan"));
     let log = target.log();
-    assert!(log.iter().all(|c| !c.starts_with("content ")), "{log:?}");
+    assert!(
+        log.iter().all(|c| !c.starts_with("content call")),
+        "{log:?}"
+    );
 }
 
 /// This step only makes a note when it fails. The phone is gone all the same.

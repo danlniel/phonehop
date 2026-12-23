@@ -776,7 +776,10 @@ fn the_gallery_is_not_refreshed_without_a_phone() {
     assert!(matches!(report.items[0].outcome, Outcome::Done { .. }));
     assert_eq!(report.items.last().unwrap().item, "files:Download");
     let log = target.log();
-    assert!(log.iter().all(|c| !c.starts_with("content ")), "{log:?}");
+    assert!(
+        log.iter().all(|c| !c.starts_with("content call")),
+        "{log:?}"
+    );
 }
 
 #[test]
