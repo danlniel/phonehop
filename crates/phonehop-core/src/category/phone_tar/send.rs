@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 
+use crate::category::phone_tar::copy::is_going_away;
 use crate::device::cmd::Cmd;
 use crate::device::root_shell::root_cmd;
 use crate::device::storage::storage_key;
@@ -393,7 +394,14 @@ impl<'a> Sender<'a> {
     /// before 35.0.1 ends with 0 when it lost the phone, so only what the phone confirms is
     /// there. `cmd` names the command in the error.
     fn judge(&self, sent: Result<()>, sink: Box<dyn SinkStream>, cmd: String) -> Result<()> {
-        match (sent, sink.finish()) {
+        let ended = sink.finish().and_then(|out| {
+            if out.code != 0 && is_going_away(self.dev, &out)? {
+                Err(Error::DeviceGone(self.dev.info().serial.clone()))
+            } else {
+                Ok(out)
+            }
+        });
+        match (sent, ended) {
             (_, Err(e @ Error::DeviceGone(_))) => Err(e),
             (sent, Ok(out))
                 if out.code != 0 && sent.as_ref().err().is_none_or(Error::is_broken_pipe) =>

@@ -538,7 +538,14 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream>
     let cut = st.faults.backup_cuts.pop_front();
     let mut errors = Vec::new();
     let mut unopenable = st.faults.unopenable.clone();
-    if let Some(stop) = st.faults.storage_stop.take() {
+    // Android 17 emulator, 2026-12-23. Before Android 11 it is no FUSE file system.
+    let storage_stopped = if dev.info.sdk < 30 {
+        super::tree::NOT_FOUND
+    } else {
+        "Transport endpoint is not connected"
+    };
+    let stop = st.faults.storage_stop.take();
+    if let Some(stop) = stop {
         let files = st.fs.look(STORAGE_ROOT).into_iter().flat_map(|(real, _)| {
             let all = st.fs.under(&real);
             let files = all.filter(|(_, node)| matches!(node, Node::File { .. }));
@@ -551,7 +558,7 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream>
         return Box::new(FakeSource {
             data: Cursor::new(Vec::new()),
             code: 1,
-            errors: vec!["tar: chdir: Transport endpoint is not connected".into()],
+            errors: vec![format!("tar: chdir '{STORAGE_ROOT}': {storage_stopped}")],
             lost: None,
         });
     }
@@ -571,6 +578,11 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream>
                 let bytes;
                 let raw = &st.faults.raw_names;
                 (bytes, errors) = create(&st.fs, root, names, &skips, &unopenable, raw, old);
+                if stop.is_some() {
+                    for e in &mut errors {
+                        *e = e.replace("Permission denied", storage_stopped);
+                    }
+                }
                 let code = if errors.is_empty() {
                     st.faults.tar_exit
                 } else {
@@ -588,7 +600,7 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream>
         bytes.truncate(cut.after);
         match cut.end {
             End::Exit(with) => code = with,
-            End::Gone | End::Unnoticed => lost = Some(dev.info.serial.clone()),
+            End::Gone | End::Unnoticed | End::Restart => lost = Some(dev.info.serial.clone()),
         }
     }
     Box::new(FakeSource {
@@ -781,8 +793,7 @@ impl SourceStream for FakeSource {
             return Err(Error::DeviceGone(serial));
         }
         let stderr = match (self.code, self.errors.as_slice()) {
-            (0, _) => String::new(),
-            (129.., []) => String::new(), // killed
+            (0 | 129.., []) => String::new(), // all well, or killed
             (_, []) => "tar: failed".into(),
             (_, errors) => errors.join("\n"),
         };
@@ -871,6 +882,12 @@ impl SinkStream for FakeSink {
             }
             Some(End::Exit(code)) if self.broken => {
                 return Ok(FakeDevice::out(code, "", "tar: write error"));
+            }
+            Some(End::Restart) if self.broken => {
+                let st = &mut *self.dev.state.lock().unwrap();
+                st.faults.no_storage_for = u32::MAX;
+                st.sys.framework_running = false;
+                return Ok(FakeDevice::out(1, "", "tar: write error"));
             }
             Some(End::Unnoticed) => return Ok(FakeDevice::out(0, "", "")),
             _ => {}

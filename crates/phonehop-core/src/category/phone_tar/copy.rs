@@ -69,6 +69,24 @@ pub fn unopened(stderr: &str) -> Option<Vec<String>> {
     (names.len() == stderr.matches(SAYS).count()).then_some(names)
 }
 
+/// What the shared storage says while it stops, from Android 11 on.
+const STORAGE_STOPPED: &str = "Transport endpoint is not connected";
+
+/// Did a command only fail because the phone restarts? Android ends the storage and tar
+/// before adb, and the storage alone may be back before anybody can look.
+pub(super) fn is_going_away(dev: &dyn Device, out: &CmdOutput) -> Result<bool> {
+    Ok(out.stderr.contains(STORAGE_STOPPED) || !is_usable(dev)?)
+}
+
+/// Tar never ends with 0 when it complains. adb before 35.0.1 does, when it loses the phone
+/// after the last byte.
+fn with_true_code(mut out: CmdOutput) -> CmdOutput {
+    if out.code == 0 && out.stderr.lines().any(|line| line.starts_with("tar: ")) {
+        out.code = 1;
+    }
+    out
+}
+
 /// Runs `cmd`, a `tar -c`, on the phone and writes its entries into the backup. `accept`
 /// says how an entry is stored; None leaves it out.
 ///
@@ -122,12 +140,12 @@ pub fn copy(
         // To the end of the stream, for what tar says about it.
         let _ = io::copy(&mut incoming, &mut io::sink());
     }
-    let finished = stream.finish().and_then(|out| {
-        // A phone that restarts ends tar before adb. What it could not read then is not lost.
-        if out.code == 0 || not_written || is_usable(dev)? {
-            Ok(out)
-        } else {
+    let finished = stream.finish().map(with_true_code).and_then(|out| {
+        // What a phone that goes away could not read is not lost.
+        if out.code != 0 && !not_written && is_going_away(dev, &out)? {
             Err(Error::DeviceGone(dev.info().serial.clone()))
+        } else {
+            Ok(out)
         }
     });
     let unopened = match &finished {
