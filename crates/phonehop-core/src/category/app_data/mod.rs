@@ -13,6 +13,7 @@ mod long_links;
 mod restore;
 
 pub use backup::backup;
+#[cfg(any(test, feature = "fake"))]
 pub use long_links::READ_LINKS_SCRIPT;
 pub use restore::restore;
 

@@ -16,11 +16,15 @@ mod names;
 mod pattern;
 mod send;
 
-pub use check::{BrokenFile, READ_SIZES_SCRIPT, SizeCheck, check_sizes, name_broken};
+#[cfg(any(test, feature = "fake"))]
+pub use check::READ_SIZES_SCRIPT;
+pub use check::{BrokenFile, SizeCheck, check_sizes, name_broken};
 pub use copy::{Copied, copy, unread};
 pub use names::{StoredNames, name_some};
 pub use pattern::{MAX_PATTERN_BYTES, pattern_bytes, tar_pattern};
-pub use send::{MAKE_FOLDER_SCRIPT, MAKE_LINK_SCRIPT, Sender, Target, WRITE_ONE_SCRIPT};
+#[cfg(any(test, feature = "fake"))]
+pub use send::{MAKE_FOLDER_SCRIPT, MAKE_LINK_SCRIPT, WRITE_ONE_SCRIPT};
+pub use send::{Sender, Target};
 
 /// The same as `entry_kind` for a link to `target`.
 pub fn link_kind(
