@@ -8,8 +8,14 @@ use crate::device::parse::{FileStat, parse_stat_listing};
 use crate::model::package_name::valid_package;
 use crate::{Error, Result};
 
-/// `pm path` for many packages in one adb call; packages are the positional arguments.
-pub const APK_PATHS_SCRIPT: &str = "for p in \"$@\"; do echo \"@pkg $p\"; pm path \"$p\"; done";
+/// `pm path` for many packages in one adb call; packages are the positional arguments. Each
+/// package's answer ends with `@end <package>`: adb before 35.0.1 ends with 0 when it loses
+/// the phone, and a cut answer would look like an app without files.
+pub const APK_PATHS_SCRIPT: &str =
+    "for p in \"$@\"; do echo \"@pkg $p\"; pm path \"$p\"; echo \"@end $p\"; done";
+
+/// The phone's owner. phonehop backs up and restores the apps of this user only.
+pub const OWNER: &str = "0";
 
 /// Packages per `pm path` script call.
 pub const PKG_BATCH: usize = 100;
@@ -54,6 +60,12 @@ pub fn parse_list_packages(out: &str) -> Vec<ListedApp> {
             valid_package(&app.package).then_some(app)
         })
         .collect()
+}
+
+/// The packages whose answer in the output of APK_PATHS_SCRIPT is whole.
+fn answered(out: &str) -> BTreeSet<String> {
+    let ends = out.lines().filter_map(|l| l.strip_prefix("@end "));
+    ends.map(|p| p.trim().to_string()).collect()
 }
 
 /// Output of APK_PATHS_SCRIPT: package → APK paths, base first as `pm path` prints them.
@@ -110,27 +122,34 @@ enum List {
     Runtime,
 }
 
-/// The `Package [<pkg>]` block of `dumpsys package <pkg>`.
-pub fn parse_dumpsys_package(out: &str, package: &str) -> Result<PackageDetails> {
-    let header = format!("Package [{package}]");
+/// The lines below `header` (a line that starts with it), up to the next line that is
+/// indented no deeper.
+fn block<'a>(out: &'a str, header: &str) -> Option<Vec<&'a str>> {
     let mut lines = out
         .lines()
-        .skip_while(|l| !l.trim_start().starts_with(&header));
-    let first = lines
-        .next()
-        .ok_or_else(|| Error::Parse(format!("dumpsys package has no {header}")))?;
+        .skip_while(|l| !l.trim_start().starts_with(header));
+    let first = lines.next()?;
     let indent = first.len() - first.trim_start().len();
-    let mut d = PackageDetails::default();
-    let (mut user0, mut list) = (false, None::<(List, usize)>);
+    let inside = |l: &&str| l.trim().is_empty() || l.len() - l.trim_start().len() > indent;
+    Some(lines.take_while(inside).collect())
+}
+
+/// `SharedUserSetting{<hash> <name>/<uid>}` → name.
+fn shared_user_name(v: &str) -> Option<String> {
+    let inner = v.strip_prefix("SharedUserSetting{")?.strip_suffix('}')?;
+    let (_, name_uid) = inner.split_once(' ')?;
+    Some(name_uid.rsplit_once('/')?.0.to_string())
+}
+
+/// Reads the fields of one block into `d`. Returns the shared user ID the block names.
+fn read_block(lines: &[&str], d: &mut PackageDetails) -> Option<String> {
+    let (mut user0, mut list, mut shared) = (false, None::<(List, usize)>, None);
     for l in lines {
         let t = l.trim_end_matches('\r').trim_start();
         if t.is_empty() {
             continue;
         }
         let ind = l.len() - l.trim_start().len();
-        if ind <= indent {
-            break; // the next package or section
-        }
         if let Some((kind, at)) = list {
             if ind > at {
                 match kind {
@@ -153,6 +172,8 @@ pub fn parse_dumpsys_package(out: &str, package: &str) -> Result<PackageDetails>
             list = Some((List::Runtime, ind));
         } else if t.starts_with("requested permissions:") {
             list = Some((List::Requested, ind));
+        } else if let Some(v) = t.strip_prefix("sharedUser=") {
+            shared = shared_user_name(v.trim());
         } else if let Some(v) = t
             .strip_prefix("userId=")
             .or_else(|| t.strip_prefix("appId="))
@@ -179,6 +200,26 @@ pub fn parse_dumpsys_package(out: &str, package: &str) -> Result<PackageDetails>
             d.installer = (v != "null" && !v.is_empty()).then(|| v.to_string());
         }
     }
+    shared
+}
+
+/// The `Package [<pkg>]` block of `dumpsys package <pkg>`. The permissions of an app with a
+/// shared user ID are in the block of that user ID, under "Shared users:".
+pub fn parse_dumpsys_package(out: &str, package: &str) -> Result<PackageDetails> {
+    let header = format!("Package [{package}]");
+    let lines = block(out, &header)
+        .ok_or_else(|| Error::Parse(format!("dumpsys package has no {header}")))?;
+    let mut d = PackageDetails::default();
+    if let Some(name) = read_block(&lines, &mut d) {
+        if let Some(lines) = block(out, &format!("SharedUser [{name}]")) {
+            let mut shared = PackageDetails::default();
+            read_block(&lines, &mut shared);
+            // Android grants a permission only to an app of the user ID that asks for it.
+            let own = shared.runtime_granted.into_iter();
+            d.runtime_granted
+                .extend(own.filter(|p| d.requested.contains(p)));
+        }
+    }
     Ok(d)
 }
 
@@ -187,6 +228,16 @@ pub fn parse_dumpsys_package(out: &str, package: &str) -> Result<PackageDetails>
 pub struct PhoneApp {
     pub listed: ListedApp,
     pub apks: Vec<FileStat>,
+    /// APK files `pm path` names that could not be looked at.
+    pub unseen: Vec<String>,
+}
+
+/// The APK files of an app now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppFiles {
+    pub apks: Vec<FileStat>,
+    /// Files `pm path` names that could not be looked at.
+    pub unseen: Vec<String>,
 }
 
 impl PhoneApp {
@@ -242,23 +293,30 @@ pub fn chunk_args(args: &[String], max_bytes: usize) -> Vec<&[String]> {
     out
 }
 
+/// The apps of the phone's owner, user 0. Without a user, Android 13 and newer list those of
+/// every user, and fail when one of them may not be asked about (Samsung's Secure Folder, a
+/// work profile that does not allow debugging).
 fn list(dev: &dyn Device, flags: &[&str]) -> Result<Vec<ListedApp>> {
     let cmd = Cmd::new("pm")
-        .args(["list", "packages"])
+        .args(["list", "packages", "--user", OWNER])
         .args(flags.iter().copied());
     Ok(parse_list_packages(&dev.run(&cmd)?.check(&cmd)?.text()))
 }
 
-/// Third-party apps of user 0 with their APK files, sorted by package (spec §8.6 listing).
-pub fn list_apps(dev: &dyn Device) -> Result<Vec<PhoneApp>> {
-    let listed = list(dev, &["-3", "-i", "-U", "--show-versioncode"])?;
-    let names: Vec<String> = listed.iter().map(|a| a.package.clone()).collect();
+/// The APK files of `packages` (of user 0), with sizes. An answer that is not whole counts as
+/// a lost phone.
+fn apk_files_of(dev: &dyn Device, packages: &[String]) -> Result<BTreeMap<String, AppFiles>> {
     let mut paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for chunk in names.chunks(PKG_BATCH) {
+    for chunk in packages.chunks(PKG_BATCH) {
         let cmd = Cmd::new("sh")
             .args(["-c", APK_PATHS_SCRIPT, "sh"])
             .args(chunk.iter().cloned());
-        paths.extend(parse_apk_paths(&dev.run(&cmd)?.text()));
+        let out = dev.run(&cmd)?.text();
+        let whole = answered(&out);
+        if chunk.iter().any(|p| !whole.contains(p)) {
+            return Err(Error::DeviceGone(dev.info().serial.clone()));
+        }
+        paths.extend(parse_apk_paths(&out));
     }
     let all: Vec<String> = paths.values().flatten().cloned().collect();
     let mut stats: BTreeMap<String, FileStat> = BTreeMap::new();
@@ -270,18 +328,44 @@ pub fn list_apps(dev: &dyn Device) -> Result<Vec<PhoneApp>> {
             stats.insert(s.path.clone(), s);
         }
     }
+    let files = |ps: Vec<String>| {
+        let (seen, unseen): (Vec<String>, Vec<String>) =
+            ps.into_iter().partition(|p| stats.contains_key(p));
+        let apks = seen.iter().filter_map(|p| stats.get(p).cloned()).collect();
+        AppFiles { apks, unseen }
+    };
+    Ok(paths.into_iter().map(|(p, ps)| (p, files(ps))).collect())
+}
+
+/// Third-party apps of user 0 with their APK files, sorted by package (spec §8.6 listing).
+pub fn list_apps(dev: &dyn Device) -> Result<Vec<PhoneApp>> {
+    let listed = list(dev, &["-3", "-i", "-U", "--show-versioncode"])?;
+    let names: Vec<String> = listed.iter().map(|a| a.package.clone()).collect();
+    let mut files = apk_files_of(dev, &names)?;
     let mut apps: Vec<PhoneApp> = listed
         .into_iter()
         .map(|l| {
-            let apks = paths
-                .get(&l.package)
-                .map(|ps| ps.iter().filter_map(|p| stats.get(p).cloned()).collect())
-                .unwrap_or_default();
-            PhoneApp { listed: l, apks }
+            let f = files.remove(&l.package).unwrap_or_default();
+            PhoneApp {
+                listed: l,
+                apks: f.apks,
+                unseen: f.unseen,
+            }
         })
         .collect();
     apps.sort_by(|a, b| a.listed.package.cmp(&b.listed.package));
     Ok(apps)
+}
+
+/// The APK files of one app now: an update moves them to a new folder, and the old one is
+/// gone. None when the app is no longer installed.
+pub fn apk_files(dev: &dyn Device, package: &str) -> Result<Option<AppFiles>> {
+    let mut files = apk_files_of(dev, &[package.to_string()])?;
+    match files.remove(package) {
+        None => Err(Error::DeviceGone(dev.info().serial.clone())),
+        Some(f) if f.apks.is_empty() && f.unseen.is_empty() => Ok(None),
+        Some(f) => Ok(Some(f)),
+    }
 }
 
 /// Every installed package (system ones too) → version code.
@@ -300,16 +384,24 @@ pub fn uids(dev: &dyn Device) -> Result<BTreeMap<String, u32>> {
         .collect())
 }
 
+/// `dumpsys package`, confirmed by the phone: adb before 35.0.1 ends with 0 when it loses the
+/// phone, and a cut answer could lack permissions the app asks for.
 pub fn package_details(dev: &dyn Device, package: &str) -> Result<PackageDetails> {
-    let cmd = Cmd::new("dumpsys").args(["package", package]);
-    parse_dumpsys_package(&dev.run(&cmd)?.check(&cmd)?.text(), package)
+    let cmd = Cmd::new("dumpsys").args(["package", package]).confirmed();
+    let out = dev.run(&cmd)?.check(&cmd)?;
+    if !out.is_confirmed() {
+        return Err(Error::DeviceGone(dev.info().serial.clone()));
+    }
+    parse_dumpsys_package(&out.text(), package)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fake_phone::{FakeApp, FakeDevice, apk_dir};
-    use crate::test_support::fixture;
+    use crate::test_support::{CAMERA, fixture};
+
+    const CONTACTS: &str = "android.permission.READ_CONTACTS";
 
     #[test]
     fn parses_pm_list_packages_from_the_emulator() {
@@ -443,6 +535,69 @@ mod tests {
                 .version_code,
             7
         );
+    }
+
+    /// Apps with a shared user ID have one set of permissions, which Android prints under
+    /// "Shared users:", not with the app.
+    #[test]
+    fn permissions_of_a_shared_user_id_are_read_where_android_prints_them() {
+        for sdk in [28, 29, 34] {
+            let d = FakeDevice::android(sdk);
+            d.add_user(10);
+            let one = FakeApp::new("com.one", 1).sharing_user("com.shared");
+            d.install_app(one.granted_now(&[CAMERA]));
+            d.install_app(FakeApp::new("com.two", 1).sharing_user("com.shared"));
+            d.install_app(FakeApp::new("com.alone", 1).granted_now(&[CONTACTS]));
+            for (pkg, want) in [
+                ("com.one", &[CAMERA][..]),
+                ("com.two", &[]), // it does not ask for it, so it cannot be granted to it
+                ("com.alone", &[CONTACTS]),
+            ] {
+                let got = package_details(&d, pkg).unwrap().runtime_granted;
+                assert_eq!(got, want, "{sdk} {pkg}");
+            }
+        }
+    }
+
+    /// adb before 35.0.1 ends with 0 when it loses the phone. A cut answer about APK files
+    /// is neither an app that was removed nor one without files.
+    #[test]
+    fn a_cut_answer_about_apk_files_is_a_lost_phone() {
+        let d = FakeDevice::android(34);
+        d.install_app(FakeApp::new("com.example.chat", 7).with_split("config.de"));
+        let script = "sh -c 'for p in";
+        d.cut_next_answer_to(script, "@pkg com.example.chat\n".len(), 0);
+        let cut = apk_files(&d, "com.example.chat");
+        assert!(matches!(cut, Err(Error::DeviceGone(_))), "{cut:?}");
+        d.cut_next_answer_to(script, 0, 0);
+        let cut = list_apps(&d);
+        assert!(matches!(cut, Err(Error::DeviceGone(_))), "{cut:?}");
+
+        // Only the first file of two can be looked at: the app is no app without a split.
+        let whole = apk_files(&d, "com.example.chat").unwrap().unwrap();
+        assert_eq!(whole.apks.len(), 2);
+        let first = &whole.apks[0];
+        let line = format!("{} {} {}\n", first.size, first.mtime, first.path);
+        d.cut_next_answer_to("stat -c", line.len(), 0);
+        let half = apk_files(&d, "com.example.chat").unwrap().unwrap();
+        assert_eq!(half.unseen, [whole.apks[1].path.clone()]);
+    }
+
+    /// Android 13 and newer list the apps of every user unless asked for one.
+    #[test]
+    fn apps_versions_and_uids_are_those_of_the_owner() {
+        let d = FakeDevice::android(34);
+        d.add_user(10);
+        d.install_app(FakeApp::new("com.both", 2).for_users(&[0, 10]));
+        d.install_app(FakeApp::new("com.work", 3).for_users(&[10]));
+        let apps = list_apps(&d).unwrap();
+        let names: Vec<&str> = apps.iter().map(PhoneApp::package).collect();
+        assert_eq!(names, ["com.both"]);
+        let versions = installed_versions(&d).unwrap();
+        assert!(!versions.contains_key("com.work"), "{versions:?}");
+        let uids = uids(&d).unwrap();
+        assert_eq!(uids.keys().collect::<Vec<_>>(), ["com.both"]);
+        assert!(uids["com.both"] < 100_000, "{uids:?}");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use crate::device::cmd::Cmd;
 use crate::device::root_shell::run_root;
-use crate::device::settings::put_setting;
+use crate::device::settings::{get_setting, put_setting};
 use crate::device::{Device, framework};
 use crate::journal::phone_lock::PHONE_BUSY;
 use crate::journal::{Change, Entry, Journal, PHONE_TEMP_ROOT};
@@ -16,13 +16,21 @@ pub fn undo(dev: &dyn Device, change: &Change) -> Result<Option<String>> {
             namespace,
             key,
             old,
-        } => {
-            put_setting(dev, namespace, key, old.as_deref())?;
-            Ok(Some(format!(
+        } => match put_setting(dev, namespace, key, old.as_deref()) {
+            Ok(()) => Ok(Some(format!(
                 "set {namespace} setting {key} back to {}",
                 old.as_deref().unwrap_or("its default")
-            )))
-        }
+            ))),
+            Err(e @ Error::DeviceGone(_)) => Err(e),
+            // A phone that refuses to change settings (Xiaomi without "USB debugging (Security
+            // settings)") may have refused the change too: then nothing is left to undo.
+            Err(e) => match get_setting(dev, namespace, key) {
+                Ok(now) if now == *old => Ok(Some(format!(
+                    "the {namespace} setting {key} has its old value"
+                ))),
+                _ => Err(e),
+            },
+        },
         Change::PhoneTemp { path } => {
             let inside =
                 path.starts_with(&format!("{PHONE_TEMP_ROOT}/")) || path == PHONE_TEMP_ROOT;
@@ -284,6 +292,33 @@ mod tests {
             notices.iter().all(|n| !n.contains("could not")),
             "{notices:?}"
         );
+    }
+
+    /// A Xiaomi phone without "USB debugging (Security settings)" refuses every change of a
+    /// setting, also the one back. A setting that has its old value needs none.
+    #[test]
+    fn a_setting_the_phone_will_not_change_is_forgotten_once_it_has_its_old_value() {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::new(tmp.path());
+        let dev = FakeDevice::android(34);
+        let s = dev.info().serial.clone();
+        dev.refuses_usb_security_settings();
+        dev.set_setting("global", KEY, "1");
+        j.record(&s, setting_change(Some("1"))).unwrap();
+        let notices = recover(&dev, &j).unwrap();
+        assert!(j.pending(&s).unwrap().is_empty(), "{notices:?}");
+        assert!(
+            notices.iter().all(|n| !n.contains("could not undo")),
+            "{notices:?}"
+        );
+        assert!(recover(&dev, &j).unwrap().is_empty(), "said once");
+
+        // Still changed: the entry stays, and the next run tries again.
+        dev.set_setting("global", KEY, "0");
+        j.record(&s, setting_change(Some("1"))).unwrap();
+        let notices = recover(&dev, &j).unwrap();
+        assert_eq!(j.pending(&s).unwrap().len(), 1);
+        assert!(notices[0].contains("could not undo"), "{notices:?}");
     }
 
     #[test]

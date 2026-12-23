@@ -5,11 +5,13 @@ use std::time::Duration;
 
 use crate::counting_reader::CountingReader;
 use crate::device::cmd::Cmd;
+use crate::device::packages::OWNER;
 use crate::device::{CmdOutput, Device};
 use crate::format::AppRecord;
 use crate::format::part_reader::SeriesReader;
 use crate::journal::{Change, Journal, undo_now};
 use crate::model::event::StepProgress;
+use crate::model::package_name::valid_package;
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,12 +114,15 @@ fn write_and_commit(
                 return Err(Error::UnsafePath(format!("{}: {name}", rec.package)));
             }
             let size = e.size();
+            // The phone confirms the whole APK: adb before 35.0.1 ends with 0 when it loses
+            // the phone, and a cut APK would then be committed.
             let cmd = Cmd::new("pm")
                 .args(["install-write", "-S"])
                 .arg(size.to_string())
                 .arg(session.to_string())
                 .arg(name.as_str())
-                .arg("-");
+                .arg("-")
+                .confirmed();
             let mut sink = dev.write_stream(&cmd)?;
             let copied = std::io::copy(
                 &mut CountingReader {
@@ -138,6 +143,9 @@ fn write_and_commit(
                 ))));
             }
             copied?;
+            if !out.is_confirmed() {
+                return Err(Error::DeviceGone(dev.info().serial.clone()));
+            }
             written += 1;
         }
     }
@@ -196,11 +204,13 @@ pub fn install(
 ) -> Result<()> {
     close_earlier_sessions(dev, journal)?;
     series.verify()?;
+    // Without a user, Android installs the app for every user of the phone.
     let mut create = Cmd::new("pm")
-        .args(["install-create", "-r", "-S"])
+        .args(["install-create", "--user", OWNER, "-r", "-S"])
         .arg(rec.apk_bytes.to_string());
     if with_installer {
-        if let Some(i) = &rec.installer {
+        // A backup is untrusted: a name that is no app never reaches the phone.
+        if let Some(i) = rec.installer.as_ref().filter(|i| valid_package(i)) {
             create = create.args(["-i", i.as_str()]);
         }
     }

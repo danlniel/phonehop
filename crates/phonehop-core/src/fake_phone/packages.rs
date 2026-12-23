@@ -159,6 +159,8 @@ pub(super) struct PkgState {
     recent_grants: Vec<(String, String, std::time::Instant)>,
     /// Users besides the owner, and whether they are private.
     more_users: Vec<(u32, bool)>,
+    /// The APK folder of an app that an update moved away from `apk_dir`.
+    folders: BTreeMap<String, String>,
 }
 
 /// The uid of an app for one user.
@@ -276,6 +278,30 @@ impl FakeDevice {
         st.pkg.more_users.push((id, true));
     }
 
+    /// Where the APK files of `package` are now.
+    fn folder_of(&self, package: &str) -> String {
+        let st = self.state.lock().unwrap();
+        let moved = st.pkg.folders.get(package).cloned();
+        moved.unwrap_or_else(|| apk_dir(package))
+    }
+
+    /// Like an update from the store: the next version, in a new folder; the old one is gone.
+    pub(super) fn update_in_a_new_folder(&self, package: &str) {
+        let Some(mut app) = self.app(package) else {
+            return;
+        };
+        self.remove_tree(&self.folder_of(package));
+        app.version_code += 1;
+        app.version_name = format!("1.{}", app.version_code);
+        let dir = format!("/data/app/~~updated==/{package}-updated==");
+        for (name, data) in app.apk_files() {
+            self.put_file(&format!("{dir}/{name}"), &data, 1_700_000_001);
+        }
+        let mut st = self.state.lock().unwrap();
+        st.pkg.folders.insert(package.to_string(), dir);
+        st.pkg.apps.insert(package.to_string(), app);
+    }
+
     pub fn app(&self, package: &str) -> Option<FakeApp> {
         self.state.lock().unwrap().pkg.apps.get(package).cloned()
     }
@@ -293,9 +319,13 @@ impl FakeDevice {
 
     /// Like `pm uninstall`: the app, its APKs and all its data go.
     pub fn uninstall_app(&self, package: &str) {
-        self.state.lock().unwrap().pkg.apps.remove(package);
+        let folder = self.folder_of(package);
+        let mut st = self.state.lock().unwrap();
+        st.pkg.apps.remove(package);
+        st.pkg.folders.remove(package);
+        drop(st);
         for d in [
-            apk_dir(package),
+            folder,
             format!("{CE}/{package}"),
             format!("{DE}/{package}"),
             format!("/data/media/0/Android/data/{package}"),
@@ -407,9 +437,10 @@ fn apk_paths(dev: &FakeDevice, pkgs: &[&str]) -> CmdOutput {
         s.push_str(&format!("@pkg {p}\n"));
         if let Some(a) = dev.app(p).filter(|a| a.users.contains(&0)) {
             for (name, _) in a.apk_files() {
-                s.push_str(&format!("package:{}/{name}\n", apk_dir(p)));
+                s.push_str(&format!("package:{}/{name}\n", dev.folder_of(p)));
             }
         }
+        s.push_str(&format!("@end {p}\n"));
     }
     FakeDevice::out(0, s, "")
 }
@@ -461,7 +492,7 @@ fn dumpsys(dev: &FakeDevice, pkg: &str) -> CmdOutput {
         p = a.package,
         uid = a.uid,
         shared = shared.unwrap_or_default(),
-        dir = apk_dir(&a.package),
+        dir = dev.folder_of(&a.package),
         vc = a.version_code,
         min = a.min_sdk,
         target = a.target_sdk,
@@ -639,11 +670,20 @@ fn install_abandon(dev: &FakeDevice, sid: &str) -> CmdOutput {
     FakeDevice::out(0, "Success\n", "")
 }
 
+/// What a Xiaomi phone answers to `pm grant` without "USB debugging (Security settings)".
+const GRANT_REFUSED: &str = "java.lang.SecurityException: grantRuntimePermission: Neither user 2000 nor current process has android.permission.GRANT_RUNTIME_PERMISSIONS.";
+
 /// GRANT_SCRIPT like API 37: a permission the app asks for is granted; any other one
 /// also answers `@ok` but nothing is granted; an unknown package fails.
 fn grant(dev: &FakeDevice, pkg: &str, perms: &[&str]) -> CmdOutput {
     let mut out = String::new();
     let mut st = dev.state.lock().unwrap();
+    if st.faults.usb_security_off {
+        for p in perms {
+            out.push_str(&format!("@fail {p} {GRANT_REFUSED}\n"));
+        }
+        return FakeDevice::out(0, out + "@end\n", "");
+    }
     let pkgs = &mut st.pkg;
     for p in perms {
         match pkgs.apps.get_mut(pkg) {
@@ -659,7 +699,7 @@ fn grant(dev: &FakeDevice, pkg: &str, perms: &[&str]) -> CmdOutput {
             None => out.push_str(&format!("@fail {p} Failure [package not found]\n")),
         }
     }
-    FakeDevice::out(0, out, "")
+    FakeDevice::out(0, out + "@end\n", "")
 }
 
 pub(super) fn run(dev: &FakeDevice, _cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> {
@@ -676,7 +716,7 @@ pub(super) fn run(dev: &FakeDevice, _cmd: &Cmd, a: &[&str]) -> Option<CmdOutput>
         ["sh", "-c", script, "sh", pkg, perms @ ..] if *script == GRANT_SCRIPT => {
             grant(dev, pkg, perms)
         }
-        ["am", "force-stop", _] => FakeDevice::out(0, "", ""),
+        ["am", "force-stop", .., pkg] => force_stop(dev, pkg),
         ["stat", "-c", "%u %g", path] => {
             if !dev.exists(path) {
                 FakeDevice::out(1, "", &format!("stat: '{path}': No such file or directory"))
@@ -737,6 +777,32 @@ pub(super) fn run(dev: &FakeDevice, _cmd: &Cmd, a: &[&str]) -> Option<CmdOutput>
         _ => return None,
     };
     Some(out)
+}
+
+/// The keyboard Android falls back to.
+const SYSTEM_KEYBOARD: &str = "com.android.inputmethod.latin/.LatinIME";
+
+/// Like Android: a stopped app's keyboard is no longer the default one, and its
+/// accessibility services are switched off (InputMethodManagerService and
+/// AccessibilityManagerService react to the stop).
+fn force_stop(dev: &FakeDevice, pkg: &str) -> CmdOutput {
+    let of_app = |component: &str| component.split('/').next() == Some(pkg);
+    if dev
+        .setting("secure", "default_input_method")
+        .is_some_and(|ime| of_app(&ime))
+    {
+        dev.set_setting("secure", "default_input_method", SYSTEM_KEYBOARD);
+    }
+    if let Some(on) = dev.setting("secure", "enabled_accessibility_services") {
+        let left: Vec<&str> = on.split(':').filter(|c| !of_app(c)).collect();
+        if left.len() != on.split(':').count() {
+            dev.set_setting("secure", "enabled_accessibility_services", &left.join(":"));
+            if left.is_empty() {
+                dev.set_setting("secure", "accessibility_enabled", "0");
+            }
+        }
+    }
+    FakeDevice::out(0, "", "")
 }
 
 /// `<uid>:<gid>`, numbers or the names phonehop uses (`system`, `root`).
@@ -842,6 +908,10 @@ struct InstallWrite {
     size: u64,
     buf: Vec<u8>,
     stops: Option<String>,
+    /// See `Cmd::confirmed`.
+    confirmed: bool,
+    /// See `FakeDevice::lose_next_install_write_after`.
+    lost_after: Option<usize>,
 }
 
 impl Write for InstallWrite {
@@ -849,7 +919,10 @@ impl Write for InstallWrite {
         if self.stops.is_some() {
             return Err(std::io::ErrorKind::BrokenPipe.into());
         }
-        self.buf.extend_from_slice(b);
+        let room = self
+            .lost_after
+            .map_or(b.len(), |n| n.saturating_sub(self.buf.len()));
+        self.buf.extend_from_slice(&b[..room.min(b.len())]);
         Ok(b.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -866,9 +939,14 @@ impl SinkStream for InstallWrite {
             size,
             buf,
             stops,
+            confirmed,
+            lost_after,
         } = *self;
         if let Some(answer) = stops {
             return Ok(FakeDevice::out(1, answer, ""));
+        }
+        if lost_after.is_some() {
+            return Ok(FakeDevice::out(0, "", "")); // pm's answer is lost with the phone
         }
         if buf.len() as u64 != size {
             return Ok(FakeDevice::out(
@@ -882,25 +960,39 @@ impl SinkStream for InstallWrite {
             return Ok(fail("INSTALL_FAILED_INVALID_APK", "no such session"));
         };
         s.files.push((name, buf));
+        let ok = if confirmed { "@ok\n" } else { "" };
         Ok(FakeDevice::out(
             0,
-            format!("Success: streamed {size} bytes\n"),
+            format!("Success: streamed {size} bytes\n{ok}"),
             "",
         ))
     }
 }
 
 /// `pm install-write -S <n> <session> <name> -`: the APK arrives on stdin.
-pub(super) fn write_stream(dev: &FakeDevice, a: &[&str]) -> Option<Box<dyn SinkStream>> {
+pub(super) fn write_stream(
+    dev: &FakeDevice,
+    a: &[&str],
+    confirmed: bool,
+) -> Option<Box<dyn SinkStream>> {
     match a {
-        ["pm", "install-write", "-S", size, sid, name, "-"] => Some(Box::new(InstallWrite {
-            dev: dev.clone(),
-            session: sid.parse().ok()?,
-            name: name.to_string(),
-            size: size.parse().ok()?,
-            buf: Vec::new(),
-            stops: dev.state.lock().unwrap().faults.write_stops.take(),
-        })),
+        ["pm", "install-write", "-S", size, sid, name, "-"] => {
+            let faults = &mut dev.state.lock().unwrap().faults;
+            let (stops, lost_after) = (
+                faults.write_stops.take(),
+                faults.install_write_lost_after.take(),
+            );
+            Some(Box::new(InstallWrite {
+                dev: dev.clone(),
+                session: sid.parse().ok()?,
+                name: name.to_string(),
+                size: size.parse().ok()?,
+                buf: Vec::new(),
+                stops,
+                confirmed,
+                lost_after,
+            }))
+        }
         _ => None,
     }
 }
@@ -971,7 +1063,7 @@ mod tests {
         assert_eq!(
             paths,
             format!(
-                "@pkg com.example.chat\npackage:{dir}/base.apk\npackage:{dir}/split_config.de.apk\n@pkg x.y\n"
+                "@pkg com.example.chat\npackage:{dir}/base.apk\npackage:{dir}/split_config.de.apk\n@end com.example.chat\n@pkg x.y\n@end x.y\n"
             )
         );
         let st = d
@@ -1040,7 +1132,9 @@ mod tests {
         let own = apk_dir("com.own");
         assert_eq!(
             d.run(&cmd).unwrap().text(),
-            format!("@pkg com.work\n@pkg com.own\npackage:{own}/base.apk\n")
+            format!(
+                "@pkg com.work\n@end com.work\n@pkg com.own\npackage:{own}/base.apk\n@end com.own\n"
+            )
         );
         assert!(!d.exists("/data/data/com.work"));
         let dump = d

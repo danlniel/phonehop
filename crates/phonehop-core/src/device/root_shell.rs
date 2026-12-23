@@ -21,15 +21,22 @@ pub fn run_root(dev: &dyn Device, args: &[&str]) -> Result<()> {
 /// Writes stdin to the file named by its argument (as root).
 pub const WRITE_FILE_SCRIPT: &str = "cat > \"$1\"";
 
+/// Writes `data` into the file `path` as root. The phone confirms that it has all of it: adb
+/// before 35.0.1 ends with 0 when it loses the phone.
 pub fn write_file(dev: &dyn Device, path: &str, data: &[u8]) -> Result<()> {
     let cmd = Cmd::new("sh")
         .args(["-c", WRITE_FILE_SCRIPT, "sh", path])
-        .root();
+        .root()
+        .confirmed();
     let mut sink = dev.write_stream(&cmd)?;
     let wrote = sink.write_all(data);
     let out = sink.finish()?;
     wrote?;
-    out.check(&cmd).map(|_| ())
+    let out = out.check(&cmd)?;
+    if !out.is_confirmed() {
+        return Err(Error::DeviceGone(dev.info().serial.clone()));
+    }
+    Ok(())
 }
 
 /// The first bytes of Android's binary XML (ABX, Android 12+).
@@ -55,6 +62,19 @@ mod tests {
     use super::*;
     use crate::fake_phone::FakeDevice;
     use crate::model::phone::RootMode;
+
+    /// adb before 35.0.1 ends with 0 when it loses the phone, also while a file is written:
+    /// the device ID file must not be taken for whole (review R9).
+    #[test]
+    fn a_file_write_that_old_adb_cut_short_is_a_lost_phone() {
+        let dev = FakeDevice::android(34).with_root(RootMode::Adbd);
+        let data = b"<settings version=\"-1\">\n</settings>\n";
+        dev.lose_next_file_write_after(5);
+        let cut = write_file(&dev, "/data/x/new.xml", data);
+        assert!(matches!(cut, Err(Error::DeviceGone(_))), "{cut:?}");
+        write_file(&dev, "/data/x/new.xml", data).unwrap();
+        assert_eq!(dev.file("/data/x/new.xml").unwrap().0, data);
+    }
 
     #[test]
     fn reads_plain_and_binary_files_from_the_phone() {

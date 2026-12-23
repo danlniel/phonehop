@@ -1,4 +1,5 @@
-//! Grants the permissions the apps had on the old phone (spec §8.2 step 2).
+//! Grants the permissions the apps had on the old phone (spec §8.2 step 2). An app the phone
+//! granted none of them has failed; single refusals are warnings (spec §8.6).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,12 +8,15 @@ use crate::device::packages;
 use crate::engine::RestorePlan;
 use crate::engine::job_run::JobRun;
 use crate::model::category::CategoryId;
+use crate::model::report::{ItemReport, Outcome};
 
+/// `installed`: the apps on the phone, and those whose install failed. `usb_hint`: the
+/// reason a phone refuses every grant was told already.
 pub(crate) fn restore_permissions(
     run: &mut JobRun,
     plan: &RestorePlan,
-    installed: &BTreeMap<String, u64>,
-    failed_installs: &BTreeSet<String>,
+    (installed, failed_installs): (&BTreeMap<String, u64>, &BTreeSet<String>),
+    usb_hint: &mut bool,
 ) {
     if !plan.wants(CategoryId::Permissions) {
         return;
@@ -46,6 +50,28 @@ pub(crate) fn restore_permissions(
             permissions::grant_all(dev, &rec.package, &rec.permissions, &requested)
         });
         match granted {
+            Ok(s) if s.sent == 0 => run.skipped(
+                &item,
+                CategoryId::Permissions,
+                "this version of the app asks for none of these permissions".into(),
+            ),
+            Ok(s) if s.granted == 0 => {
+                if !*usb_hint && s.warnings.iter().any(|w| permissions::refused_over_usb(w)) {
+                    *usb_hint = true;
+                    run.notice(format!(
+                        "The phone refused to grant permissions over USB. {}",
+                        permissions::USB_SECURITY_HINT
+                    ));
+                }
+                run.finish(ItemReport {
+                    item,
+                    category: CategoryId::Permissions,
+                    outcome: Outcome::Failed {
+                        error: format!("the phone granted 0 of {} permissions", s.total),
+                    },
+                    warnings: s.warnings,
+                });
+            }
             Ok(s) => run.done(
                 &item,
                 CategoryId::Permissions,
