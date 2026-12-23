@@ -37,13 +37,11 @@ fn a_wrong_command_line_is_one_json_line_with_json() {
 #[cfg(unix)]
 #[test]
 fn a_connected_phone_that_is_not_ready_is_not_called_missing() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let adb = tmp.path().join("adb");
     let state = "no permissions (missing udev rules? user is in the plugdev group); see [http://developer.android.com/tools/device.html] usb:1-2";
     let script = format!("#!/bin/sh\necho 'List of devices attached'\necho 'A1B2C3 {state}'\n");
-    std::fs::write(&adb, script).unwrap();
-    std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+    phonehop_core::fake_phone::make_program(&adb, &script);
     for args in [&["check"][..], &["check", "-d", "A1B2C3"]] {
         let out = bin().arg("--adb").arg(&adb).args(args).output().unwrap();
         let t = text(&out);

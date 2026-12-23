@@ -452,16 +452,13 @@ mod tests {
     /// A stand-in for adb: `devices` prints `listed`, everything else runs `body`.
     #[cfg(unix)]
     fn scripted(dir: &Path, listed: &str, body: &str) -> AdbDevice {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("adb");
-        std::fs::write(
+        crate::fake_phone::make_program(
             &path,
-            format!(
+            &format!(
                 "#!/bin/sh\nif [ \"$1\" = devices ]; then printf 'List of devices attached\\n{listed}'; exit 0; fi\n{body}\n"
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         AdbDevice {
             adb: Adb::new(path),
             info: DeviceInfo {

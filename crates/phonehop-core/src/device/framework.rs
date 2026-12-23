@@ -679,7 +679,6 @@ mod tests {
     /// it printed, and what it did.
     #[cfg(unix)]
     fn swap_with(stop: &str, pidof: &str, start: &str) -> (i32, String, String) {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().display();
         let bin = tmp.path().join("bin");
@@ -692,8 +691,7 @@ mod tests {
         ] {
             let path = bin.join(name);
             let log = format!("[ {name} = pidof ] || echo {name} >> '{dir}/log'");
-            std::fs::write(&path, format!("#!/bin/sh\n{log}\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::fake_phone::make_program(&path, &format!("#!/bin/sh\n{log}\n{body}\n"));
         }
         std::fs::write(tmp.path().join("new"), "new").unwrap();
         std::fs::write(tmp.path().join("old"), "old").unwrap();
