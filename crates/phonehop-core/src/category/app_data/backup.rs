@@ -317,6 +317,29 @@ mod tests {
         }
     }
 
+    /// tar stores a target of up to 99 bytes itself.
+    #[test]
+    fn links_that_tar_can_store_take_no_room_from_longer_ones() {
+        for sdk in [28, 29] {
+            let dev = rooted(sdk);
+            seed(&dev);
+            let files = format!("/data/data/{P}/files");
+            for i in 0..400 {
+                let name = format!("{i}{}", "n".repeat(80));
+                dev.put_link(&format!("{files}/{name}"), &"t".repeat(99));
+            }
+            // Its name needs more room than the others leave.
+            let long = "z".repeat(200);
+            dev.put_link(&format!("{files}/{long}"), &"t".repeat(100));
+            let tmp = tempfile::tempdir().unwrap();
+            let (_, parts) = backup_of(&dev, tmp.path());
+            let names = names(tmp.path(), &parts);
+            assert!(names.contains(&format!("ce/files/{long}")), "{sdk}");
+            let short = names.iter().filter(|n| n.contains("nnn")).count();
+            assert_eq!(short, 400, "{sdk}");
+        }
+    }
+
     /// adb before 35.0.1 ends with 0 when it loses the phone.
     #[test]
     fn a_phone_that_is_lost_while_it_lists_long_links_is_an_error() {

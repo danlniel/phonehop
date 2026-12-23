@@ -16,8 +16,8 @@ use crate::{Error, Result};
 /// record, each with a NUL byte after it.
 pub const READ_LINKS_SCRIPT: &str = "for l; do t=$(stat -c %Y \"$l\") && printf '%s\\0%s\\0' \"$t\" \"$l\" && readlink -n \"$l\" && printf '\\0\\0' || exit 1; done";
 
-/// `find -size` for a target of more than 95 bytes; tar takes up to 99. Hex, because without
-/// a unit a digit at the end means blocks of 512 bytes, and Android 9 fails at every unit.
+/// `find -size` for a target of more than 95 bytes. Hex, because without a unit a digit at the
+/// end means blocks of 512 bytes, and Android 9 fails at every unit. So 99 cannot be written.
 const LONG: &str = "+0x5f";
 
 struct LongLink {
@@ -76,6 +76,9 @@ impl LongLinks {
         };
         let mut room = MAX_PATTERN_BYTES;
         for [date, path, target] in links {
+            if target.len() < 100 {
+                continue; // tar stores it, and it takes no room from the others
+            }
             let path = String::from_utf8_lossy(path);
             let below = path.strip_prefix(folder).unwrap_or_default();
             let Ok(path) = safe_rel_path(below.trim_start_matches('/')) else {
