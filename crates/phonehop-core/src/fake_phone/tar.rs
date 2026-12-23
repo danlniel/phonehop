@@ -866,7 +866,14 @@ impl Write for FakeSink {
 impl SinkStream for FakeSink {
     fn finish(self: Box<Self>) -> Result<CmdOutput> {
         let lost = matches!(self.cut, Some(cut) if self.broken || cut.end == End::Unnoticed);
+        let refuses = self.dev.takes_no_new_files();
         let out = match &self.job {
+            Ok(Job::Extract(at) | Job::WriteOne { path: at, .. })
+                if refuses && at.starts_with(STORAGE_ROOT) =>
+            {
+                let why = "tar: a new file: Operation not permitted\ntar: had errors\n";
+                Some(FakeDevice::out(1, "", why))
+            }
             Ok(Job::Extract(root)) => extract(&self.dev, root, &self.buf),
             Ok(Job::WriteOne {
                 path,

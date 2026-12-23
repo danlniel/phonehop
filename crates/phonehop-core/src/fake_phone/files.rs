@@ -46,6 +46,10 @@ impl FakeDevice {
     pub fn exists(&self, path: &str) -> bool {
         self.state.lock().unwrap().fs.get(path).is_some()
     }
+    pub(super) fn takes_no_new_files(&self) -> bool {
+        self.state.lock().unwrap().faults.no_media_for > 0
+    }
+
     fn is_locked(&self) -> bool {
         self.state.lock().unwrap().fs.locked
     }
@@ -335,6 +339,9 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
                 _ => "missing\n".into(),
             });
             FakeDevice::out(0, sizes.collect::<String>(), "")
+        }
+        ["mkdir", "-p", dir] if dev.takes_no_new_files() && dir.starts_with(STORAGE_ROOT) => {
+            missing("mkdir", dir, "Operation not permitted")
         }
         ["mkdir", "-p", dir] => {
             let made = {

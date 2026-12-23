@@ -7,6 +7,7 @@ use crate::category::phone_tar::{self, Sender, Target, check_sizes, name_broken}
 use crate::counting_reader::CountingReader;
 use crate::device::Device;
 use crate::device::cmd::Cmd;
+use crate::device::framework::{MEDIA_TIMEOUT, takes_files};
 use crate::device::parse::{parse_du_k, parse_stat_listing};
 use crate::device::root_shell::{root_cmd, run_ok};
 use crate::device::storage::{RESTORE_RESERVE_BYTES, free_space_if_told};
@@ -313,6 +314,11 @@ pub fn restore(
 ) -> Result<DataStats> {
     need_root(dev)?;
     series.verify()?;
+    // That can take minutes, and the phone may have restarted meanwhile. A locked one hides the
+    // app's folder.
+    if !takes_files(dev, MEDIA_TIMEOUT)? {
+        return Err(Error::DeviceGone(dev.info().serial.clone()));
+    }
     let Some((app_uid, _)) = owner_of(dev, &DataFolder::Ce.folder(pkg, dev.info().sdk))? else {
         return Err(Error::Phone(format!(
             "{pkg} is not installed on this phone, so its data was not restored"
