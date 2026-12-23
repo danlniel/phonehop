@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::device::cmd::{CONFIRMATION, Cmd};
+use crate::device::cmd::{CONFIRMATION, Cmd, END_MARK};
 use crate::device::{CmdOutput, Device, STORAGE_ROOT, SinkStream, SourceStream};
 use crate::model::phone::{DeviceInfo, RootMode};
 use crate::{Error, Result};
@@ -215,6 +215,11 @@ impl Device for FakeDevice {
         if cmd.wants_confirmation() && out.code == 0 {
             out.stdout
                 .extend_from_slice(format!("{CONFIRMATION}\n").as_bytes());
+        }
+        if cmd.wants_end_mark() {
+            let mark = format!("{END_MARK} {}\n", out.code);
+            out.stdout.extend_from_slice(mark.as_bytes());
+            out.code = 0; // echo's
         }
         self.cut_answer(&line, out)
     }

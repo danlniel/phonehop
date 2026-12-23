@@ -359,3 +359,42 @@ fn a_phone_rooted_with_su_gets_everything_back() {
     assert!(ssaid.contains("abcdef0123456789"), "{ssaid}");
     assert!(target.exists(&format!("{R}/DCIM/Camera/a.jpg")));
 }
+
+/// App data fills the phone before the photos come: their room is measured again.
+#[test]
+fn photos_after_app_data_get_the_room_that_is_left() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = app_phone();
+    for name in ["f1.jpg", "f2.jpg", "f3.jpg"] {
+        dev.put_file(&format!("{R}/DCIM/Camera/{name}"), &[3; 6_000], 1);
+    }
+    let mut j = job(&dev, tmp.path());
+    j.password = Some(Password::new("pw"));
+    j.work_factor = Some(10);
+    j.only = Some(vec![CategoryId::AppData, CategoryId::Photos]);
+    let backup = run_backup(j, &mut |_: &Event| {}).unwrap().0;
+    let target = rooted_target();
+    target.install_app(FakeApp::new(CHAT, 7));
+    let mut j = confirmed(&target, &backup);
+    j.only = Some(vec![CategoryId::AppData, CategoryId::Photos]);
+    j.space_reserve = 0;
+    // Each photo takes 8 KiB: after the app data, room for two.
+    let report = run_restore(j, &mut |e: &Event| {
+        if let Event::ItemFinished { report } = e {
+            if report.item.starts_with("appdata:") {
+                target.set_free_kb(20);
+            }
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        report.stopped.as_deref(),
+        Some("the phone is full"),
+        "{report:?}"
+    );
+    let restored = ["f1.jpg", "f2.jpg", "f3.jpg", "a.jpg"]
+        .iter()
+        .filter(|n| target.exists(&format!("{R}/DCIM/Camera/{n}")))
+        .count();
+    assert!(restored < 4, "{report:?}");
+}

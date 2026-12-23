@@ -214,3 +214,102 @@ fn conflict_policy_is_passed_through() {
         vec![7u8; 3000]
     );
 }
+
+/// Android 10 kept the folders `Ä` and `ä` apart; from Android 11 they are one folder. What
+/// the second one holds goes into the first, and a name the first one had already is not
+/// written over.
+#[test]
+fn two_top_folders_that_are_one_on_the_new_phone_are_compared_with_each_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = FakeDevice::android(29);
+    for (folder, n) in [("Ä", 1u8), ("ä", 2)] {
+        src.put_file(&format!("{R}/{folder}/x.txt"), &[n; 3_000], u64::from(n));
+        src.put_file(&format!("{R}/{folder}/only{n}.txt"), &[n; 10], 5);
+    }
+    let backup = backup_of(&src, tmp.path(), None);
+    for conflict in [Conflict::KeepPhone, Conflict::Overwrite] {
+        let target = FakeDevice::android(34);
+        let mut j = restore_job(&target, &backup, None);
+        j.conflict = conflict;
+        let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        assert!(target.file(&format!("{R}/Ä/x.txt")) == Some((vec![1; 3_000], 1)));
+        assert!(target.exists(&format!("{R}/Ä/only1.txt")));
+        assert!(target.exists(&format!("{R}/Ä/only2.txt")));
+        let second = report.items.iter().find(|i| i.item == "files:ä").unwrap();
+        assert!(
+            second.warnings.len() == 1 && second.warnings[0].contains("ä/x.txt"),
+            "{second:?}"
+        );
+    }
+}
+
+/// The files failed in the backup. Restored weeks later, it says what it does not hold.
+#[test]
+fn restoring_an_incomplete_backup_says_what_it_lacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = source_phone();
+    // Photos go through; the folder of files cannot be read.
+    src.end_next_backup_after(usize::MAX, 0);
+    src.end_next_backup_after(0, 1);
+    let backup = backup_of(&src, tmp.path(), None);
+    let target = FakeDevice::android(34);
+    let mut notes = Vec::new();
+    let report = run_restore(restore_job(&target, &backup, None), &mut |e: &Event| {
+        if let Event::Notice { message } = e {
+            notes.push(message.clone());
+        }
+    })
+    .unwrap();
+    assert!(target.exists(&format!("{R}/DCIM/Camera/a.jpg")));
+    let files = report.items.iter().find(|i| i.item == "files:Download");
+    match files.map(|i| &i.outcome) {
+        Some(Outcome::Skipped { reason }) => {
+            assert!(reason.contains("not in this backup"), "{reason}");
+        }
+        other => panic!("{other:?} {report:?}"),
+    }
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("incomplete") && n.contains("files:Download")),
+        "{notes:?}"
+    );
+}
+
+/// Such a backup, asked only for what it lacks: the answer says why there is nothing.
+#[test]
+fn nothing_to_restore_from_an_incomplete_backup_says_why() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = source_phone();
+    // Photos go through; the folder of files cannot be read.
+    src.end_next_backup_after(usize::MAX, 0);
+    src.end_next_backup_after(0, 1);
+    let backup = backup_of(&src, tmp.path(), None);
+    let target = FakeDevice::android(34);
+    let mut j = restore_job(&target, &backup, None);
+    j.only = Some(vec![CategoryId::Files]);
+    let err = run_restore(j, &mut |_: &Event| {}).unwrap_err().to_string();
+    assert!(
+        err.contains("files:Download") && err.contains("not in this backup"),
+        "{err}"
+    );
+}
+
+/// tar on the phone gave up on one file: the photos it wrote are there, and the gallery is
+/// told about them.
+#[test]
+fn photos_of_a_folder_that_failed_still_reach_the_gallery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&camera_phone(&[("a.jpg", 3_000)]), tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.fail_next_restore_exit(1);
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 2, "{report:?}");
+    assert!(target.exists(&format!("{R}/DCIM/Camera/a.jpg")));
+    assert!(
+        target.log().iter().any(|c| c.starts_with("content call")),
+        "{:?}",
+        target.log()
+    );
+}

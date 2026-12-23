@@ -7,6 +7,7 @@ use crate::{Error, Result};
 
 pub mod adb;
 pub mod adb_program;
+pub mod clock;
 pub mod cmd;
 pub mod framework;
 pub mod packages;
@@ -32,6 +33,22 @@ impl CmdOutput {
     /// The phone said that a `Cmd::confirmed` command ended well.
     pub fn is_confirmed(&self) -> bool {
         self.code == 0 && self.text().trim_end().ends_with(cmd::CONFIRMATION)
+    }
+    /// The answer to a `Cmd::end_marked` command without its end mark, and the command's exit
+    /// code; None when the answer was cut off before the mark.
+    pub fn end_mark(&self) -> Option<(String, i32)> {
+        let text = self.text();
+        let body = text.strip_suffix('\n')?;
+        let (before, last) = match body.rsplit_once('\n') {
+            Some((before, last)) => (format!("{before}\n"), last),
+            None => (String::new(), body),
+        };
+        let code = last
+            .strip_prefix(cmd::END_MARK)?
+            .strip_prefix(' ')?
+            .parse()
+            .ok()?;
+        Some((before, code))
     }
     pub fn check(self, cmd: &Cmd) -> Result<CmdOutput> {
         if self.code == 0 {

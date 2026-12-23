@@ -188,13 +188,20 @@ pub fn app_restore_state(
     target: &DeviceInfo,
 ) -> ItemState {
     let (availability, detail) = if min_sdk > target.sdk {
-        (
-            Availability::Locked(Reason::NeedsNewerAndroid),
-            Some(format!(
+        let detail = match min_sdk {
+            28..=37 => format!(
                 "needs Android {}+, this phone has {}",
                 android_release(min_sdk),
                 target.android_release
-            )),
+            ),
+            _ => format!(
+                "needs a newer Android than this phone's {}",
+                target.android_release
+            ),
+        };
+        (
+            Availability::Locked(Reason::NeedsNewerAndroid),
+            Some(detail),
         )
     } else {
         (Availability::Available, None)
@@ -422,6 +429,24 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Availability::Available).unwrap(),
             r#"{"state":"available"}"#
+        );
+    }
+
+    /// An app for an Android newer than phonehop knows, on an Android 16 phone.
+    #[test]
+    fn an_app_for_a_newer_android_says_so_in_words() {
+        let state = app_restore_state(
+            CategoryId::Apps,
+            "a.b",
+            38,
+            &phone(RootMode::None, 36, "16"),
+        );
+        let detail = state.detail.unwrap();
+        assert_eq!(detail, "needs a newer Android than this phone's 16");
+        let state = app_restore_state(CategoryId::Apps, "a.b", 35, &p14(RootMode::None));
+        assert_eq!(
+            state.detail.unwrap(),
+            "needs Android 15+, this phone has 14"
         );
     }
 }

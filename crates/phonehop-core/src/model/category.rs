@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::storage_name::storage_key;
+
 /// Wi-Fi networks are added with `cmd wifi add-network`, which exists from Android 11.
 pub const WIFI_RESTORE_MIN_SDK: u32 = 30;
 
@@ -149,9 +151,20 @@ impl CategoryId {
 
 pub const PHOTO_DIRS: [&str; 3] = ["DCIM", "Pictures", "Movies"];
 
+/// On some phone this name is the `Android` folder: on the newest ones names compare the
+/// most loosely.
+pub fn may_be_android(name: &str) -> bool {
+    storage_key(name, u32::MAX) == "android"
+}
+
+/// The category of a top-level folder a phone lists; None for `Android` and for `.`, `..`.
+/// Shared storage ignores case: no phone lists `Android` and `android` apart.
 pub fn classify(name: &str) -> Option<CategoryId> {
+    if name.eq_ignore_ascii_case("android") {
+        return None;
+    }
     match name {
-        "." | ".." | "Android" => None,
+        "." | ".." => None,
         n if PHOTO_DIRS.contains(&n) => Some(CategoryId::Photos),
         _ => Some(CategoryId::Files),
     }
@@ -168,5 +181,19 @@ mod tests {
         assert_eq!(classify("Download"), Some(CategoryId::Files));
         assert_eq!(classify("Android"), None);
         assert_eq!(classify(".."), None);
+    }
+
+    /// Shared storage ignores case. A name with an invisible character is the `Android`
+    /// folder only on some phones: where a phone lists it apart, it is a folder of files.
+    #[test]
+    fn android_in_any_case_is_android() {
+        for name in ["android", "ANDROID"] {
+            assert_eq!(classify(name), None, "{name:?}");
+        }
+        assert_eq!(classify("And\u{ad}roid"), Some(CategoryId::Files));
+        for name in ["Android", "android", "And\u{ad}roid", "\u{200b}Android"] {
+            assert!(may_be_android(name), "{name:?}");
+        }
+        assert!(!may_be_android("Androids"));
     }
 }

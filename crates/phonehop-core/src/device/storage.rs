@@ -10,14 +10,8 @@ use crate::device::{Device, STORAGE_ROOT};
 pub const RESTORE_RESERVE_BYTES: u64 = 100 * 1024 * 1024;
 
 /// A path in shared storage as the phone compares it: two paths with the same key are the
-/// same file there. Before Android 11 only the letters a to z are folded.
-pub fn storage_key(path: &str, sdk: u32) -> String {
-    if sdk < 30 {
-        path.to_ascii_lowercase()
-    } else {
-        path.to_lowercase()
-    }
-}
+/// same file there.
+pub use crate::model::storage_name::storage_key;
 
 fn df() -> Cmd {
     Cmd::new("df").args(["-k", STORAGE_ROOT])
@@ -47,5 +41,24 @@ mod tests {
         }
         assert_eq!(storage_key("DCIM/Ä.JPG", 29), "dcim/Ä.jpg");
         assert_eq!(storage_key("DCIM/Ä.JPG", 30), "dcim/ä.jpg");
+    }
+
+    /// From Android 11 the kernel folds case fully, and older kernels also leave out
+    /// characters nobody sees. Android 10 and older fold only a to z.
+    #[test]
+    fn names_fold_fully_from_android_11() {
+        for (a, b) in [
+            ("Download/Straße.pdf", "Download/STRASSE.pdf"),
+            ("Download/ẞ.pdf", "Download/ss.pdf"),
+            ("Download/ΟΔΟΣ", "Download/οδος"),
+            ("Download/ﬁle.txt", "Download/FILE.txt"),
+            ("Download/a\u{ad}b.txt", "Download/ab.txt"),
+            ("Download/a\u{200b}b\u{feff}.txt", "Download/ab.txt"),
+            ("Download/\u{fb13}", "Download/\u{574}\u{576}"),
+            ("Download/\u{1e9a}", "Download/a\u{2be}"),
+        ] {
+            assert_eq!(storage_key(a, 30), storage_key(b, 30), "{a} {b}");
+            assert_ne!(storage_key(a, 29), storage_key(b, 29), "{a} {b}");
+        }
     }
 }

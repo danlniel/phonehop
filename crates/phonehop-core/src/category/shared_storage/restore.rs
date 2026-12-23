@@ -1,16 +1,18 @@
 //! Sends photos and files from the backup to the phone.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::category::phone_tar::{BrokenFile, Sender, Target};
 use crate::category::shared_storage::{PhoneFiles, SentFiles};
 use crate::counting_reader::CountingReader;
+use crate::device::clock::PhoneClock;
 use crate::device::framework::{MEDIA_TIMEOUT, takes_files};
 use crate::device::{Device, STORAGE_ROOT};
 use crate::format::part_reader::SeriesReader;
 use crate::format::safe_path::safe_rel_path;
 use crate::format::tar_entry::{EntryKind, EntryMeta};
-use crate::model::category::classify;
+use crate::model::category::{classify, may_be_android};
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,9 +35,88 @@ pub struct RestoreRules<'a> {
     /// Files (by `storage_key`) an interrupted earlier restore of this backup was writing:
     /// they are phonehop's own, so a different version on the phone is replaced, not kept.
     pub cut_short: &'a HashSet<String>,
+    /// What other folders of the backup put into the same folder of this phone.
+    pub taken: &'a Taken,
+}
+
+/// Names that the other series of a job put into one top-level folder of the phone: an older
+/// phone told `Ä` and `ä` apart, a newer one does not. Path and whether it is a folder, by
+/// `storage_key`.
+#[derive(Debug, Default)]
+pub struct Taken(HashMap<String, (String, bool)>);
+
+impl Taken {
+    /// What a series put there; the first name counts.
+    pub fn add(&mut self, accepted: &[(String, String, bool)]) {
+        for (key, path, is_folder) in accepted {
+            let folders = key.match_indices('/').zip(path.match_indices('/'));
+            for ((k, _), (p, _)) in folders {
+                let folder = (path[..p].to_string(), true);
+                self.0.entry(key[..k].to_string()).or_insert(folder);
+            }
+            let entry = (path.clone(), *is_folder);
+            self.0.entry(key.clone()).or_insert(entry);
+        }
+    }
+
+    /// Why this entry cannot go where another series put a name already.
+    fn refuses(&self, key: &str, is_folder: bool) -> Option<String> {
+        let above = key.match_indices('/').map(|(i, _)| &key[..i]);
+        if let Some((other, _)) = above.filter_map(|k| self.0.get(k)).find(|(_, f)| !f) {
+            return Some(format!("the backup has {other} as a file"));
+        }
+        match self.0.get(key) {
+            Some((_, true)) if is_folder => None,
+            Some((other, _)) => Some(format!("for this phone its name is the same as {other}")),
+            None => None,
+        }
+    }
 }
 
 const BLOCK: u64 = 4096;
+
+/// How often the log notes the phone's time while data flows.
+const NOTE_TIME_EVERY: Duration = Duration::from_secs(10);
+
+/// Notes the phone's time in the log with the first file of a stream, then every few seconds:
+/// a run that is killed has no end to note it at. A time that cannot be noted only makes the
+/// next run go by the order of the files alone.
+fn note_time(log: &mut dyn SendLog, clock: &PhoneClock, noted: &mut Option<Instant>) {
+    if noted.is_none_or(|t| t.elapsed() >= NOTE_TIME_EVERY) {
+        *noted = Some(Instant::now());
+        let _ = clock.now().map(|t| log.until(t));
+    }
+}
+
+/// Where a restore notes what it sends, so that a later run knows which file may be cut
+/// short (see `resume`).
+pub trait SendLog {
+    /// A new stream into this top-level folder begins, at this time of the phone's clock.
+    fn stream(&mut self, folder: &str, from: Option<u64>) -> Result<()>;
+    /// This file goes into the stream next, with its size and date in the backup; `was`: the
+    /// phone's file it is to replace.
+    fn file(&mut self, path: &str, size: u64, mtime: u64, was: Option<(u64, u64)>) -> Result<()>;
+    /// The phone still took data at this time of its clock.
+    fn until(&mut self, phone_secs: u64) -> Result<()>;
+    /// Every file of the stream arrived whole.
+    fn whole(&mut self) -> Result<()>;
+}
+
+/// No log: nobody finishes these streams later.
+impl SendLog for () {
+    fn stream(&mut self, _: &str, _: Option<u64>) -> Result<()> {
+        Ok(())
+    }
+    fn whole(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn file(&mut self, _: &str, _: u64, _: u64, _: Option<(u64, u64)>) -> Result<()> {
+        Ok(())
+    }
+    fn until(&mut self, _: u64) -> Result<()> {
+        Ok(())
+    }
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RestoreStats {
@@ -52,13 +133,17 @@ pub struct RestoreStats {
     pub not_restored: u64,
     /// Files that are not whole on the phone after the end.
     pub broken: Vec<BrokenFile>,
+    /// Every entry this try took: key, path, and whether it is a folder (see `Taken`).
+    pub accepted: Vec<(String, String, bool)>,
 }
 
-/// The top-level folder a media series restores into: one plain name, never `Android`.
+/// The top-level folder a media series restores into: one plain name, never one that is
+/// `Android` on some phone.
 fn series_top(series: &str) -> Result<&str> {
     series
         .strip_prefix("media/")
-        .filter(|t| !t.is_empty() && !t.contains(['/', '\0']) && classify(t).is_some())
+        .filter(|t| !t.is_empty() && !t.contains(['/', '\0']))
+        .filter(|t| classify(t).is_some() && !may_be_android(t))
         .ok_or_else(|| Error::UnsafePath(series.to_string()))
 }
 
@@ -97,6 +182,7 @@ impl BlockedFolders {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_parts(
     sender: &mut Sender,
     series: SeriesReader,
@@ -104,9 +190,12 @@ fn send_parts(
     sent: &mut SentFiles,
     stats: &mut RestoreStats,
     progress: &mut dyn FnMut(u64),
-    log: &mut dyn FnMut(&str) -> Result<()>,
+    log: &mut dyn SendLog,
+    clock: &PhoneClock,
+    moved: &mut SystemTime,
 ) -> Result<()> {
     let mut blocked = BlockedFolders::default();
+    let mut time_noted: Option<Instant> = None;
     for part in series.parts() {
         let top = series_top(&part.series)?;
         let mut ar = series.open(part)?;
@@ -140,10 +229,12 @@ fn send_parts(
                 stats.conflicts += u64::from(is_file);
                 continue;
             }
-            if let Some(why) = sender.accept(&rel, &kind) {
+            let refused = rules.taken.refuses(&key, !is_file);
+            if let Some(why) = refused.or_else(|| sender.accept(&rel, &kind)) {
                 stats.warnings.push(format!("skipped {rel}: {why}"));
                 continue;
             }
+            stats.accepted.push((key.clone(), rel.clone(), !is_file));
             if let EntryKind::File { size } = kind {
                 if rules.on_phone.folders.contains(&key) {
                     stats.conflicts += 1;
@@ -152,14 +243,19 @@ fn send_parts(
                     ));
                     continue;
                 }
-                let have = rules.on_phone.files.get(&key).copied();
-                if let Some((have_size, have_mtime)) = have.or_else(|| sent.new_on_phone(&key)) {
+                // What the phone had before the job, unless this job wrote the file and the
+                // phone has another version since.
+                let changed = sent.changed_on_phone(&key);
+                let before = (!changed).then(|| rules.on_phone.files.get(&key).copied());
+                if let Some((have_size, have_mtime)) =
+                    before.flatten().or_else(|| sent.new_on_phone(&key))
+                {
                     if have_size == size && have_mtime == mtime {
                         stats.identical += 1;
                         continue;
                     }
                     // An earlier restore left at most what the backup has.
-                    let ours = rules.cut_short.contains(&key) && have_size <= size;
+                    let ours = !changed && rules.cut_short.contains(&key) && have_size <= size;
                     if rules.conflict == Conflict::KeepPhone && !ours {
                         stats.conflicts += 1;
                         // A file an interrupted restore cut short looks like this, too.
@@ -184,8 +280,14 @@ fn send_parts(
                     progress(size);
                     continue;
                 }
-                log(&rel)?;
-                sent.write(key, &rel, size, mtime);
+                // What the phone has in its place now: a later run must tell it from what
+                // tar left.
+                let was = sent
+                    .was(&key)
+                    .unwrap_or_else(|| rules.on_phone.files.get(&key).copied());
+                log.file(&rel, size, mtime, was)?;
+                note_time(log, clock, &mut time_noted);
+                sent.write(key, &rel, size, mtime, was);
             }
             if stats.full {
                 continue; // no folders either once the phone is full
@@ -198,7 +300,11 @@ fn send_parts(
             };
             let mut counted = CountingReader {
                 inner: &mut e,
-                progress: &mut *progress,
+                progress: &mut |n| {
+                    *moved = SystemTime::now();
+                    progress(n);
+                    note_time(log, clock, &mut time_noted);
+                },
             };
             sender.send(&meta, &mut counted)?;
         }
@@ -209,7 +315,8 @@ fn send_parts(
 
 /// Streams one series into the phone's `tar -x`, then looks whether every file arrived. A
 /// later try passes the same `sent` and sends only what is missing. `stats` is filled as it
-/// goes, so it also says what was sent when the series fails.
+/// goes, so it also says what was sent when the series fails. `log` learns what is sent.
+#[allow(clippy::too_many_arguments)]
 pub fn restore(
     dev: &dyn Device,
     series: SeriesReader,
@@ -217,7 +324,8 @@ pub fn restore(
     sent: &mut SentFiles,
     stats: &mut RestoreStats,
     progress: &mut dyn FnMut(u64),
-    log: &mut dyn FnMut(&str) -> Result<()>,
+    log: &mut dyn SendLog,
+    clock: &PhoneClock,
 ) -> Result<()> {
     series.verify()?;
     // That can take minutes, and the phone may have restarted meanwhile.
@@ -225,15 +333,38 @@ pub fn restore(
         return Err(Error::DeviceGone(dev.info().serial.clone()));
     }
     sent.look_again(dev)?;
-    let mut sender = Sender::new(dev, STORAGE_ROOT, Target::SharedStorage);
-    send_parts(&mut sender, series, rules, sent, stats, progress, log)?;
-    let ended = sender.finish();
-    // Only a lost phone leaves it open whether the last file arrived.
-    if !matches!(ended, Err(Error::DeviceGone(_))) {
-        sent.written();
+    let from = clock.now();
+    sent.started(from);
+    if let Some(part) = series.parts().first() {
+        log.stream(series_top(&part.series)?, from)?;
     }
-    ended?;
+    let mut sender = Sender::new(dev, STORAGE_ROOT, Target::SharedStorage);
+    // When data last went out: adb may notice a lost phone only much later, and a change
+    // made in between is the user's.
+    let mut moved = SystemTime::now();
+    let sending = send_parts(
+        &mut sender,
+        series,
+        rules,
+        sent,
+        stats,
+        progress,
+        log,
+        clock,
+        &mut moved,
+    );
+    let ended = sending.map(|()| sender.finish());
+    let until = clock.at(moved);
+    sent.ended(until);
+    // The end of the stream; without it the times noted while data flowed count.
+    let _ = until.map(|t| log.until(t));
+    sending_failed_or(ended, sent)?;
     let sizes = sent.check(dev)?;
+    if sizes.broken.is_empty() {
+        // Without this mark the next run looks at the stream as at one that broke: no
+        // worse than without a log.
+        let _ = log.whole();
+    }
     stats.broken = sizes.broken;
     stats.warnings.extend(
         sizes
@@ -242,6 +373,16 @@ pub fn restore(
             .map(|path| format!("{path} has already changed on the phone since it was restored")),
     );
     Ok(())
+}
+
+/// The end of a stream. When sending failed, the file being sent is not whole; when only the
+/// end failed, only a lost phone leaves it open whether the last file arrived.
+fn sending_failed_or(ended: Result<Result<()>>, sent: &mut SentFiles) -> Result<()> {
+    let ended = ended?;
+    if !matches!(ended, Err(Error::DeviceGone(_))) {
+        sent.written();
+    }
+    ended
 }
 
 #[cfg(test)]
@@ -270,6 +411,7 @@ mod tests {
             conflict,
             space_left: u64::MAX,
             cut_short: &none,
+            taken: &Taken::default(),
         };
         let mut s = RestoreStats::default();
         super::restore(
@@ -279,7 +421,8 @@ mod tests {
             &mut SentFiles::default(),
             &mut s,
             &mut |_| {},
-            &mut |_| Ok(()),
+            &mut (),
+            &PhoneClock::default(),
         )
         .map(|()| s)
     }
@@ -306,11 +449,23 @@ mod tests {
             conflict: Conflict::KeepPhone,
             space_left: u64::MAX,
             cut_short: &HashSet::new(),
+            taken: &Taken::default(),
         };
         let mut stats = RestoreStats::default();
         let series = SeriesReader::new(root, parts, None);
-        let (progress, log) = (&mut |_| {}, &mut |_: &str| Ok(()));
-        super::restore(dev, series, &rules, sent, &mut stats, progress, log).map(|()| stats)
+        let clock = PhoneClock::read(dev)?;
+        let progress = &mut |_| {};
+        super::restore(
+            dev,
+            series,
+            &rules,
+            sent,
+            &mut stats,
+            progress,
+            &mut (),
+            &clock,
+        )
+        .map(|()| stats)
     }
 
     /// A photo with this name was taken while phonehop waited for the phone.
@@ -324,8 +479,10 @@ mod tests {
         let first = one_try(&dev, tmp.path(), &parts, &mut sent);
         assert!(matches!(first, Err(Error::DeviceGone(_))));
         dev.wait_until_back(std::time::Duration::ZERO).unwrap();
-        // This one was cut after its last byte: tar had no time to set its date.
-        dev.put_file(&format!("{R}/DCIM/a.jpg"), &[9; 3_000], 77);
+        // This one was cut after its last byte: tar had no time to set its date, so it has
+        // the time it was written.
+        let written = crate::fake_phone::PARTIAL_MTIME;
+        dev.put_file(&format!("{R}/DCIM/a.jpg"), &[9; 3_000], written);
         dev.put_file(&format!("{R}/DCIM/b.jpg"), b"new", 9);
         let stats = one_try(&dev, tmp.path(), &parts, &mut sent).unwrap();
         assert_eq!((stats.files, stats.conflicts), (2, 1), "{stats:?}");
@@ -362,6 +519,175 @@ mod tests {
             (file("\u{fffd}"), file("z")),
             (b"1".to_vec(), b"3".to_vec())
         );
+    }
+
+    /// The first try broke in b.jpg, the second one before any file arrived: b.jpg is still
+    /// this job's to finish in the third.
+    #[test]
+    fn a_file_cut_short_stays_ours_when_the_next_try_gets_nowhere() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = three_photos(tmp.path());
+        let dev = FakeDevice::android(34);
+        dev.cut_next_restore_after(3 * 512 + 3_072 + 512 + 1_000);
+        dev.cut_next_restore_after(100);
+        let mut sent = SentFiles::default();
+        for _ in 0..2 {
+            let r = one_try(&dev, tmp.path(), &parts, &mut sent);
+            assert!(matches!(r, Err(Error::DeviceGone(_))), "{r:?}");
+            dev.wait_until_back(std::time::Duration::ZERO).unwrap();
+        }
+        let stats = one_try(&dev, tmp.path(), &parts, &mut sent).unwrap();
+        assert_eq!(stats.conflicts, 0, "{stats:?}");
+        let b = dev.file(&format!("{R}/DCIM/b.jpg")).unwrap();
+        assert!(b == (vec![2; 3_000], 1), "{} bytes", b.0.len());
+    }
+
+    /// The time is noted with the first file of a stream, also when that file is empty.
+    #[test]
+    fn the_time_is_noted_with_the_first_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = hand_made(
+            tmp.path(),
+            &[
+                ("DCIM", None),
+                ("DCIM/empty", Some(b"")),
+                ("DCIM/a", Some(b"abc")),
+            ],
+        );
+        let dev = FakeDevice::android(34);
+        let rules = RestoreRules {
+            on_phone: &PhoneFiles::default(),
+            conflict: Conflict::KeepPhone,
+            space_left: u64::MAX,
+            cut_short: &HashSet::new(),
+            taken: &Taken::default(),
+        };
+        let mut logged = Lines::default();
+        let clock = PhoneClock::read(&dev).unwrap();
+        let (mut sent, mut stats) = (SentFiles::default(), RestoreStats::default());
+        let series = SeriesReader::new(tmp.path(), &parts, None);
+        let progress = &mut |_| {};
+        super::restore(
+            &dev,
+            series,
+            &rules,
+            &mut sent,
+            &mut stats,
+            progress,
+            &mut logged,
+            &clock,
+        )
+        .unwrap();
+        assert!(logged.0[1].starts_with("file DCIM/empty"), "{logged:?}");
+        assert!(logged.0[2].starts_with("until "), "{logged:?}");
+    }
+
+    /// adb notices a lost phone late (a laptop lid closed, Wi-Fi): the time noted at the end is
+    /// when data last moved, not when the loss was noticed.
+    #[test]
+    fn the_end_of_a_stream_is_when_data_last_moved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = hand_made(tmp.path(), &[("DCIM", None), ("DCIM/a", Some(b"abc"))]);
+        let dev = FakeDevice::android(34);
+        let rules = RestoreRules {
+            on_phone: &PhoneFiles::default(),
+            conflict: Conflict::KeepPhone,
+            space_left: u64::MAX,
+            cut_short: &HashSet::new(),
+            taken: &Taken::default(),
+        };
+        let mut logged = Lines::default();
+        let clock = PhoneClock::read(&dev).unwrap();
+        let (mut sent, mut stats) = (SentFiles::default(), RestoreStats::default());
+        let series = SeriesReader::new(tmp.path(), &parts, None);
+        // The last bytes go out, then nothing moves for two seconds.
+        let progress = &mut |_| std::thread::sleep(std::time::Duration::from_secs(2));
+        super::restore(
+            &dev,
+            series,
+            &rules,
+            &mut sent,
+            &mut stats,
+            progress,
+            &mut logged,
+            &clock,
+        )
+        .unwrap();
+        let times: Vec<u64> = logged
+            .0
+            .iter()
+            .filter_map(|l| l.strip_prefix("until ")?.parse().ok())
+            .collect();
+        assert!(times.len() >= 2, "{logged:?}");
+        assert!(times[times.len() - 1] <= times[0] + 1, "{times:?}");
+    }
+
+    /// The first try broke in b.jpg. The second one sent b.jpg and c.jpg into adb, but none
+    /// of it arrived: b.jpg is still cut short, and the third try finishes it.
+    #[test]
+    fn a_file_the_next_try_did_not_reach_stays_ours() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = three_photos(tmp.path());
+        let dev = FakeDevice::android(34);
+        dev.cut_next_restore_after(2 * 512 + 3_072 + 512 + 1_000);
+        dev.lose_next_restore_after(100);
+        let mut sent = SentFiles::default();
+        for _ in 0..2 {
+            let r = one_try(&dev, tmp.path(), &parts, &mut sent);
+            assert!(matches!(r, Err(Error::DeviceGone(_))), "{r:?}");
+            dev.wait_until_back(std::time::Duration::ZERO).unwrap();
+        }
+        let stats = one_try(&dev, tmp.path(), &parts, &mut sent).unwrap();
+        assert_eq!(stats.conflicts, 0, "{stats:?}");
+        let b = dev.file(&format!("{R}/DCIM/b.jpg")).unwrap();
+        assert!(b == (vec![2; 3_000], 1), "{} bytes", b.0.len());
+    }
+
+    /// b.jpg was cut short in the first try; the user changed it while phonehop waited, once
+    /// after the second try wrote it whole, once while it was still cut short. Both times it
+    /// is the user's now.
+    #[test]
+    fn a_file_cut_short_once_and_changed_by_the_user_is_theirs() {
+        let later = crate::fake_phone::PARTIAL_MTIME + 3_600;
+        let in_b = 2 * 512 + 3_072 + 512 + 1_000;
+        let in_c = 2 * 512 + 2 * (512 + 3_072) + 512 + 1_000;
+        let rewrote_b = in_c - in_b + 512 + 3_072;
+        // An edit dated within the stream's time counts too, once b.jpg was written whole.
+        let older = 1_500_000_000;
+        for (second_cut, edited) in [
+            (rewrote_b, later),
+            (rewrote_b, later - 3_600),
+            (100, later),
+            (100, older),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let parts = three_photos(tmp.path());
+            let dev = FakeDevice::android(34);
+            dev.cut_next_restore_after(in_b);
+            dev.cut_next_restore_after(second_cut);
+            let mut sent = SentFiles::default();
+            for _ in 0..2 {
+                let r = one_try(&dev, tmp.path(), &parts, &mut sent);
+                assert!(matches!(r, Err(Error::DeviceGone(_))), "{r:?}");
+                dev.wait_until_back(std::time::Duration::ZERO).unwrap();
+            }
+            dev.put_file(&format!("{R}/DCIM/b.jpg"), b"mine", edited);
+            let stats = one_try(&dev, tmp.path(), &parts, &mut sent).unwrap();
+            assert_eq!(stats.conflicts, 1, "{second_cut}: {stats:?}");
+            let b = dev.file(&format!("{R}/DCIM/b.jpg")).unwrap();
+            assert_eq!(b, (b"mine".to_vec(), edited), "{second_cut}");
+        }
+    }
+
+    /// Another folder of the backup put a file where this one has a folder.
+    #[test]
+    fn a_name_below_a_file_of_another_folder_is_refused() {
+        let mut taken = Taken::default();
+        taken.add(&[("ä/x".into(), "Ä/x".into(), false)]);
+        let why = taken.refuses("ä/x/y", false).unwrap();
+        assert_eq!(why, "the backup has Ä/x as a file");
+        assert_eq!(taken.refuses("ä", true), None);
+        assert!(taken.refuses("ä/x", true).is_some());
     }
 
     /// adb took every file, but only the first one arrived.
@@ -432,9 +758,10 @@ mod tests {
             conflict: Conflict::KeepPhone,
             space_left: u64::MAX,
             cut_short: &replace,
+            taken: &Taken::default(),
         };
         let mut s = RestoreStats::default();
-        let mut logged = Vec::new();
+        let mut logged = Lines::default();
         super::restore(
             &target,
             SeriesReader::new(tmp.path(), &parts, None),
@@ -442,18 +769,60 @@ mod tests {
             &mut SentFiles::default(),
             &mut s,
             &mut |_| {},
-            &mut |p| {
-                logged.push(p.to_string());
-                Ok(())
-            },
+            &mut logged,
+            &PhoneClock::read(&target).unwrap(),
         )
         .unwrap();
         assert_eq!(
             target.file(&format!("{R}/DCIM/Camera/a.jpg")).unwrap().0,
             b"jpeg-a"
         );
-        assert_eq!(logged, vec!["DCIM/Camera/a.jpg".to_string()]);
+        // The time is noted with the first file already, not only at the end: a run that is
+        // killed has no end.
+        let time = format!("until {}", crate::fake_phone::PARTIAL_MTIME);
+        assert_eq!(logged.0[0], "stream DCIM");
+        assert_eq!(
+            logged.0[1],
+            "file DCIM/Camera/a.jpg 6 1600000000 was Some((2, 1900000000))"
+        );
+        // Every file arrived whole: the stream says so last.
+        assert_eq!(logged.0.len(), 5, "{logged:?}");
+        assert!(
+            logged.0[2..4].iter().all(|l| l.starts_with(&time[..14])),
+            "{logged:?}"
+        );
+        assert_eq!(logged.0[4], "whole");
         assert_eq!(s.conflicts, 0);
+    }
+
+    /// What a restore would write into its log.
+    #[derive(Debug, Default)]
+    struct Lines(Vec<String>);
+
+    impl SendLog for Lines {
+        fn stream(&mut self, folder: &str, _: Option<u64>) -> Result<()> {
+            self.0.push(format!("stream {folder}"));
+            Ok(())
+        }
+        fn whole(&mut self) -> Result<()> {
+            self.0.push("whole".into());
+            Ok(())
+        }
+        fn file(
+            &mut self,
+            path: &str,
+            size: u64,
+            mtime: u64,
+            was: Option<(u64, u64)>,
+        ) -> Result<()> {
+            self.0
+                .push(format!("file {path} {size} {mtime} was {was:?}"));
+            Ok(())
+        }
+        fn until(&mut self, phone_secs: u64) -> Result<()> {
+            self.0.push(format!("until {phone_secs}"));
+            Ok(())
+        }
     }
 
     #[test]
@@ -526,6 +895,9 @@ mod tests {
             ("media/DCIM", "Download/doc.pdf"),
             ("media/DCIM", "DCIMx/a.jpg"),
             ("media/Android", "Android/data/com.x/f"),
+            ("media/android", "android/data/com.x/f"),
+            ("media/ANDROID", "ANDROID/data/com.x/f"),
+            ("media/And\u{ad}roid", "And\u{ad}roid/data/com.x/f"),
         ] {
             let dir = tmp.path().join(path.replace('/', "_"));
             let parts = crafted_part(&dir, series, path);

@@ -60,6 +60,8 @@ pub(super) struct Faults {
     pub(super) no_storage_for: u32,
     /// See `FakeDevice::takes_no_new_files_for`.
     pub(super) no_media_for: u32,
+    /// See `FakeDevice::vanishes_while_listed`.
+    pub(super) vanishes: Option<String>,
     pub(super) restore_cuts: VecDeque<Cut>,
     pub(super) restore_exit: Option<i32>,
     pub(super) fail_next_run: Option<(i32, String)>,
@@ -189,6 +191,12 @@ impl FakeDevice {
     /// 1.5 s after RUNNING_UNLOCKED). Seen with the shell user; taken to be the same for root.
     pub fn takes_no_new_files_for(&self, questions: u32) {
         self.state.lock().unwrap().faults.no_media_for = questions;
+    }
+
+    /// The next listing of a folder that holds this file finds it gone half-way: an app (the
+    /// gallery, a camera) deleted it. `stat` says it is missing, and `find` ends with 1.
+    pub fn vanishes_while_listed(&self, path: &str) {
+        self.state.lock().unwrap().faults.vanishes = Some(path.into());
     }
 
     /// The phone was restarted some time ago, and nobody has unlocked it.

@@ -110,6 +110,7 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 | `storage_stops_in_the_next_backup(1, 5)` | Like `restarts_in_the_next_backup`, but only the shared storage stops, and is back after five looks |
 | `has_no_storage_for(5)` | The shared storage cannot be listed for five looks |
 | `takes_no_new_files_for(3)` | The phone has just started and refuses new files in shared storage, until it was asked three times for its media |
+| `vanishes_while_listed("/storage/…/a.jpg")` | The next listing of its folder finds this file gone half-way: `stat` says it is missing, and `find` ends with 1 |
 | `su_answers_once_unlocked()` | The root app gives no root before the first unlock |
 | `lose_the_phone_in_the_swap(LostSwap::Halfway)` | The phone is lost while the device IDs are put in place, and Android stays stopped. `DoneAfter(3)`: it finishes by itself, seen at the third look |
 | `root_ends_after(4)` | Four more commands run as root, then root is refused |
@@ -138,6 +139,8 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 | `tar_miscounts_from(1024)` | 1 KiB stands for the 2 GiB that `tar` on Android 9 and 10 gets wrong, so the test needs no such file |
 
 The calls for streams queue up: call one four times to break every try.
+
+The fake phone's clock (`date +%s`) stands still at `PARTIAL_MTIME`, the date `tar -x` gives a file it was still writing when the stream broke. A test in which the user changes a file after a restore stopped gives it a later date.
 
 `set_free_kb` in `files.rs` makes a phone nearly full. For the computer's disk, tests in the library have `SmallDisk` in `atomic_file.rs`. In `packages.rs`, `add_user(10)` adds a second user, `add_private_user(150)` one that adb may not ask about, and `FakeApp` has `for_users` and `sharing_user`.
 
