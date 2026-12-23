@@ -477,6 +477,43 @@ mod tests {
         assert!(restarts <= MAX_SETBACKS + 1, "{restarts}");
     }
 
+    /// The storage shows the user's folders all the time: here only the answer counts.
+    #[test]
+    fn a_phone_that_starts_stops_or_unlocks_is_not_ready() {
+        for (code, stdout, stderr) in [
+            (0, "RUNNING_LOCKED\n", ""),
+            (0, "RUNNING_UNLOCKING\n", ""),
+            (0, "BOOTING\n", ""),
+            (0, "STOPPING\n", ""),
+            (0, "SHUTDOWN\n", ""),
+            (0, "User is not started: 0\n", ""),
+            (20, "", "cmd: Can't find service: activity\n"),
+        ] {
+            let dev = FakeDevice::android(34);
+            dev.put_file(&format!("{STORAGE_ROOT}/DCIM/a.jpg"), b"a", 1);
+            dev.is_unclear_about_its_user(1, code, stdout, stderr);
+            assert!(!is_usable(&dev).unwrap(), "{stdout}{stderr}");
+            assert!(is_usable(&dev).unwrap());
+        }
+    }
+
+    /// Android may be stopped then. Only a phone that says why it refuses has not begun.
+    #[test]
+    fn a_swap_without_an_answer_is_not_called_refused() {
+        for (code, stderr, refused) in [
+            (-1, "timed out", false),
+            (255, "", false),
+            (0, "", false),
+            (1, "su: Permission denied", true),
+        ] {
+            let dev = FakeDevice::android(34).with_root(RootMode::Adbd);
+            dev.fail_next("sh -c", code, stderr);
+            let swap = swap_while_stopped(&dev, SSAID_NEW, SSAID_PATH);
+            let was_refused = matches!(swap, Swap::Finished(Err(_)));
+            assert_eq!(was_refused, refused, "{code}: {swap:?}");
+        }
+    }
+
     #[test]
     fn a_storage_that_never_answers_is_an_error() {
         let dev = FakeDevice::android(34);

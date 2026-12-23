@@ -174,6 +174,29 @@ mod tests {
         }
     }
 
+    /// adb before 35.0.1 ends with 0 when it loses the phone. A folder that is there always has
+    /// `.` and `..` in it.
+    #[test]
+    fn a_list_without_anything_is_a_lost_phone_not_an_empty_folder() {
+        for folder in [
+            format!("/data/data/{P}"),
+            format!("/data/user_de/0/{P}"),
+            format!("/data/media/0/Android/data/{P}"),
+            format!("/data/media/0/Android/obb/{P}"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = rooted(34);
+            seed(&d);
+            d.cut_next_answer_to(&format!("ls -1a {folder}"), 0, 0);
+            let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
+            let result = backup(&d, P, &mut w, &mut |_| {});
+            assert!(
+                matches!(result, Err(crate::Error::DeviceGone(_))),
+                "{folder}"
+            );
+        }
+    }
+
     /// Not every app has the other three folders. That they are not there is fine, that the
     /// phone does not say is not.
     #[test]

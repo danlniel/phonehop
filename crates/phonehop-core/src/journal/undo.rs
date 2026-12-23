@@ -240,6 +240,25 @@ mod tests {
         }
     }
 
+    /// Whether the file is there is not known then, so nothing is forgotten.
+    #[test]
+    fn a_phone_lost_while_it_looks_for_the_file_keeps_the_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let j = Journal::new(tmp.path());
+        let dev = FakeDevice::android(34).with_root(RootMode::Adbd);
+        let serial = dev.info().serial.clone();
+        dev.put_file(framework::SSAID_NEW, b"x", 1);
+        j.record(&serial, Change::FrameworkStopped).unwrap();
+        dev.disconnect_on(&format!("ls -d {}", framework::SSAID_NEW), 1);
+        let result = recover(&dev, &j);
+        assert!(matches!(result, Err(Error::DeviceGone(_))), "{result:?}");
+        assert_eq!(j.pending(&serial).unwrap().len(), 1);
+        let notices = recover(&dev, &j).unwrap();
+        assert!(notices[0].contains("device IDs"), "{notices:?}");
+        assert!(j.pending(&serial).unwrap().is_empty());
+        assert!(!dev.exists(framework::SSAID_NEW));
+    }
+
     /// Settings come back a moment after the framework (see `framework::wait_for_framework`):
     /// the setting is put back only once they answer, not lost with a "could not undo".
     #[test]
