@@ -158,6 +158,32 @@ mod tests {
         );
     }
 
+    /// In shared storage `a` and `A` are the same name; in the app's private folders they are two.
+    #[test]
+    fn names_that_differ_only_in_case_get_a_number_only_in_shared_storage() {
+        let media = format!("/data/media/0/Android/{{}}/{P}");
+        for (prefix, folder, second) in [
+            ("ce", format!("/data/data/{P}"), "\u{fffd}A"),
+            ("de", format!("/data/user_de/0/{P}"), "\u{fffd}A"),
+            ("ext", media.replace("{}", "data"), "\u{fffd}A (2)"),
+            ("obb", media.replace("{}", "obb"), "\u{fffd}A (2)"),
+        ] {
+            let dev = seeded();
+            for (file, name) in [("1", b"\xd6a"), ("2", b"\xcaA")] {
+                dev.put_file(&format!("{folder}/{file}"), b"1", 1);
+                dev.name_is_no_text(&format!("{folder}/{file}"), name);
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let (stats, parts) = backup_of(&dev, tmp.path());
+            assert_eq!(stats.warnings.len(), 2, "{stats:?}");
+            let names = names(tmp.path(), &parts);
+            for name in ["\u{fffd}a", second] {
+                let want = format!("{prefix}/{name}");
+                assert!(names.contains(&want), "{want} in {names:?}");
+            }
+        }
+    }
+
     #[test]
     fn an_app_of_which_no_file_could_be_read_is_an_error() {
         let files = format!("/data/data/{P}/files");
