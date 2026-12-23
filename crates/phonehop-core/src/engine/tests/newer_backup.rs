@@ -15,7 +15,7 @@ use crate::model::report::Outcome;
 use crate::test_support::{backup_of, restore_job, source_phone};
 
 /// Changes a JSON file of a plain backup, and its checksum.
-fn edit(backup: &Path, name: &str, change: impl FnOnce(&mut Value)) {
+pub(super) fn edit(backup: &Path, name: &str, change: impl FnOnce(&mut Value)) {
     let path = backup.join(name);
     let before = std::fs::read(&path).unwrap();
     let mut value = serde_json::from_slice(&before).unwrap();

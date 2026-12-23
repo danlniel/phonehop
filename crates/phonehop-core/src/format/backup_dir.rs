@@ -30,10 +30,12 @@ and encrypted with age (passphrase) when its name ends in .age:
   age -d media/0001.0001.tar.zst.age | zstd -d | tar -x     (encrypted)
   zstd -d < media/DCIM.0001.tar.zst | tar -x                 (not encrypted)
 
-In an encrypted backup, the files in media/ have numbers instead of the names
-of folders. The manifest says which folder each number is:
+In an encrypted backup, the files in media/ and appmedia/ have numbers instead
+of the names of folders. The manifest says which folder each number is:
 
   age -d manifest.json.age
+
+appmedia/ holds what apps keep in Android/media, such as chat photos.
 
 Apps: apps/<package name>/apk.0001.tar.zst holds an app's base.apk and split
 APKs (encrypted backups: apps/<number>/apk.0001.tar.zst.age, and the manifest
@@ -512,6 +514,7 @@ mod tests {
             "age -d media/0001.0001.tar.zst.age",
             "The manifest says which folder each number is",
             "adb install-multiple *.apk",
+            "what apps keep in Android/media",
             "only in encrypted backups",
         ] {
             assert!(readme.contains(want), "missing {want:?} in:\n{readme}");

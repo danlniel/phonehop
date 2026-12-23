@@ -2,14 +2,14 @@
 
 use std::collections::BTreeMap;
 
-use crate::Result;
 use crate::category::app_data;
 use crate::category::shared_storage::{self, TopFolder};
 use crate::device::Device;
 use crate::device::framework::{LockState, lock_state};
 use crate::device::packages::{PhoneApp, list_apps};
-use crate::model::capability::{CategoryState, backup_states};
-use crate::model::category::CategoryId;
+use crate::model::capability::{CategoryState, backup_states, not_readable};
+use crate::model::category::{APP_MEDIA_DIR, CategoryId};
+use crate::{Error, Result};
 
 pub struct Survey {
     /// What a backup could take. With a password, as that is the default.
@@ -18,6 +18,8 @@ pub struct Survey {
     pub apps: Vec<PhoneApp>,
     /// Bytes of data per package; empty without root.
     pub app_data: BTreeMap<String, u64>,
+    /// Bytes per folder of `Android/media`, most of them named after an app.
+    pub app_media: BTreeMap<String, u64>,
     /// Nobody can read the user's files while it is locked: their sizes are not known.
     pub lock: LockState,
     folders: Vec<TopFolder>,
@@ -25,18 +27,30 @@ pub struct Survey {
 
 /// Does not wait for a phone that is locked or still starting. The second is an error.
 pub fn survey(dev: &dyn Device) -> Result<Survey> {
-    let states = backup_states(dev.info(), true);
+    let mut states = backup_states(dev.info(), true);
     let lock = lock_state(dev)?;
     let locked = lock == LockState::Locked;
-    let folders = if locked {
-        Vec::new()
-    } else {
-        shared_storage::list_top_folders(dev)?
-    };
+    let mut folders = Vec::new();
+    let mut app_media = BTreeMap::new();
+    if !locked {
+        folders = shared_storage::list_top_folders(dev)?;
+        match shared_storage::measure_app_media(dev) {
+            Ok(Some(found)) => {
+                let named = found.into_iter().map(|f| (name_in_media(&f), f.bytes));
+                app_media.extend(named);
+            }
+            // Also an odd error, of worn-out storage, say: the rest can still be looked at.
+            Ok(None) | Err(Error::Command { .. }) => {
+                not_readable(&mut states, CategoryId::AppMedia);
+            }
+            Err(e) => return Err(e),
+        }
+    }
     let mut survey = Survey {
         states,
         apps: Vec::new(),
         app_data: BTreeMap::new(),
+        app_media,
         lock,
         folders,
     };
@@ -56,6 +70,11 @@ pub fn survey(dev: &dyn Device) -> Result<Survey> {
     Ok(survey)
 }
 
+fn name_in_media(folder: &TopFolder) -> String {
+    let name = folder.name.strip_prefix(APP_MEDIA_DIR).unwrap_or_default();
+    name.trim_start_matches('/').to_string()
+}
+
 impl Survey {
     fn available(&self, category: CategoryId) -> bool {
         self.states
@@ -70,7 +89,7 @@ impl Survey {
     /// None when phonehop does not know the size before a backup.
     pub fn bytes(&self, category: CategoryId) -> Option<u64> {
         match category {
-            CategoryId::Photos | CategoryId::Files | CategoryId::AppData
+            CategoryId::Photos | CategoryId::Files | CategoryId::AppMedia | CategoryId::AppData
                 if self.lock == LockState::Locked =>
             {
                 None
@@ -79,6 +98,7 @@ impl Survey {
                 let folders = self.folders.iter().filter(|f| f.category == category);
                 Some(folders.map(|f| f.bytes).sum())
             }
+            CategoryId::AppMedia if self.available(category) => Some(self.app_media.values().sum()),
             CategoryId::Apps => Some(self.apk_bytes()),
             CategoryId::AppData if self.available(category) => Some(self.app_data.values().sum()),
             _ => None,
@@ -92,6 +112,7 @@ mod tests {
     use crate::Error;
     use crate::device::STORAGE_ROOT;
     use crate::fake_phone::{FakeApp, FakeDevice};
+    use crate::model::capability::Reason;
     use crate::model::phone::RootMode;
 
     fn phone() -> FakeDevice {
@@ -104,7 +125,12 @@ mod tests {
 
     #[test]
     fn a_locked_phone_has_no_sizes_instead_of_zeros() {
-        let user = [CategoryId::Photos, CategoryId::Files, CategoryId::AppData];
+        let user = [
+            CategoryId::Photos,
+            CategoryId::Files,
+            CategoryId::AppMedia,
+            CategoryId::AppData,
+        ];
         let dev = phone();
         let open = survey(&dev).unwrap();
         assert!(open.lock == LockState::Unlocked && user.iter().all(|c| open.bytes(*c).is_some()));
@@ -116,6 +142,57 @@ mod tests {
             assert_eq!(locked.bytes(c), None, "{c:?}");
         }
         assert_eq!(locked.apps.len(), 1, "apps can still be listed");
+    }
+
+    #[test]
+    fn app_media_has_sizes_per_app() {
+        let dev = phone();
+        let media = format!("{STORAGE_ROOT}/Android/media");
+        dev.put_file(&format!("{media}/com.example.chat/a.jpg"), &[1; 100], 1);
+        dev.put_file(&format!("{media}/com.maker.gallery/b.jpg"), &[1; 23], 1);
+        let found = survey(&dev).unwrap();
+        // As the phone's `du` counts: whole kilobytes.
+        assert_eq!(found.bytes(CategoryId::AppMedia), Some(2048));
+        let sizes: Vec<_> = found.app_media.iter().collect();
+        assert_eq!(
+            sizes,
+            [
+                (&"com.example.chat".to_string(), &1024),
+                (&"com.maker.gallery".to_string(), &1024)
+            ]
+        );
+        let says = format!("ls: {media}: Permission denied");
+        dev.fail_next(&format!("ls -1a {media}"), 1, &says);
+        let refused = survey(&dev).unwrap();
+        assert_eq!(refused.bytes(CategoryId::AppMedia), None);
+        let state = refused.states.iter();
+        let state = state.filter(|s| s.category == CategoryId::AppMedia);
+        let reasons: Vec<_> = state.map(|s| s.availability.reason()).collect();
+        assert_eq!(reasons, [Some(Reason::NotReadable)]);
+    }
+
+    /// A chat app can have 100,000 files there, and `check` has to be quick.
+    #[test]
+    fn app_media_is_measured_with_one_du_and_no_file_is_listed() {
+        let dev = FakeDevice::android(34);
+        let media = format!("{STORAGE_ROOT}/Android/media");
+        for app in ["com.example.chat", "com.maker.gallery"] {
+            for n in 0..5 {
+                dev.put_file(&format!("{media}/{app}/{n}.jpg"), b"x", 1);
+            }
+        }
+        survey(&dev).unwrap();
+        let log = dev.log();
+        let of_media: Vec<&String> = log.iter().filter(|c| c.contains("Android")).collect();
+        assert_eq!(
+            of_media,
+            [
+                &format!("ls -1a {STORAGE_ROOT}/Android; echo @end $?"),
+                &format!("ls -1a {media}; echo @end $?"),
+                &format!("du -s -k {media}/com.example.chat {media}/com.maker.gallery"),
+            ]
+        );
+        assert!(log.iter().all(|c| !c.starts_with("find")), "{log:?}");
     }
 
     #[test]

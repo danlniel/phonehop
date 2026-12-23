@@ -12,6 +12,7 @@ pub const WIFI_RESTORE_MIN_SDK: u32 = 30;
 pub enum CategoryId {
     Photos,
     Files,
+    AppMedia,
     Apps,
     Permissions,
     AppData,
@@ -29,9 +30,10 @@ pub enum CategoryId {
 
 impl CategoryId {
     /// The categories this phonehop knows.
-    pub const ALL: [CategoryId; 11] = [
+    pub const ALL: [CategoryId; 12] = [
         CategoryId::Photos,
         CategoryId::Files,
+        CategoryId::AppMedia,
         CategoryId::Apps,
         CategoryId::Permissions,
         CategoryId::AppData,
@@ -47,6 +49,7 @@ impl CategoryId {
         match self {
             CategoryId::Photos => "photos",
             CategoryId::Files => "files",
+            CategoryId::AppMedia => "appmedia",
             CategoryId::Apps => "apps",
             CategoryId::Permissions => "permissions",
             CategoryId::AppData => "appdata",
@@ -73,6 +76,7 @@ impl CategoryId {
         match self {
             CategoryId::Photos => "Photos & videos",
             CategoryId::Files => "Files & downloads",
+            CategoryId::AppMedia => "App media (chat photos, voice notes)",
             CategoryId::Apps => "Apps",
             CategoryId::Permissions => "App permissions",
             CategoryId::AppData => "App data (logins, chats, game saves)",
@@ -125,7 +129,7 @@ impl CategoryId {
     pub fn per_app(self) -> bool {
         matches!(
             self,
-            CategoryId::Apps | CategoryId::Permissions | CategoryId::AppData
+            CategoryId::AppMedia | CategoryId::Apps | CategoryId::Permissions | CategoryId::AppData
         )
     }
 
@@ -135,6 +139,7 @@ impl CategoryId {
             self,
             CategoryId::Photos
                 | CategoryId::Files
+                | CategoryId::AppMedia
                 | CategoryId::Apps
                 | CategoryId::Permissions
                 | CategoryId::AppData
@@ -147,9 +152,43 @@ impl CategoryId {
     pub fn restore_ready(self) -> bool {
         self.backup_ready()
     }
+
+    /// What a backup calls this category for phonehop 0.2.0 and older, which cannot read a
+    /// backup with a category they do not know. They must not be able to restore the one
+    /// named here either: 0.1.0 goes by the category alone, and writes what it finds in the
+    /// parts of a category it knows.
+    pub fn known_to_v020(self) -> CategoryId {
+        match self {
+            CategoryId::AppMedia => CategoryId::Apps,
+            c => c,
+        }
+    }
 }
 
 pub const PHOTO_DIRS: [&str; 3] = ["DCIM", "Pictures", "Movies"];
+
+/// Where apps keep files for the user, each in a folder with its package name.
+pub const APP_MEDIA_DIR: &str = "Android/media";
+
+impl CategoryId {
+    /// What the report calls this folder of shared storage: `photos:DCIM`, and
+    /// `appmedia:<app>` for `Android/media/<app>`.
+    pub fn folder_item(self, folder: &str) -> String {
+        let app = folder.strip_prefix(APP_MEDIA_DIR);
+        self.item(app.and_then(|a| a.strip_prefix('/')).unwrap_or(folder))
+    }
+}
+
+/// The folder of shared storage that one item covers: `DCIM` for `DCIM/Camera/a.jpg`, and
+/// `Android/media/<app>` for everything in it.
+pub fn item_folder(path: &str) -> &str {
+    let names = match path.strip_prefix(APP_MEDIA_DIR) {
+        Some(rest) if rest.starts_with('/') => 3,
+        _ => 1,
+    };
+    let end = path.match_indices('/').nth(names - 1).map(|(i, _)| i);
+    &path[..end.unwrap_or(path.len())]
+}
 
 /// On some phone this name is the `Android` folder: on the newest ones names compare the
 /// most loosely.
@@ -181,6 +220,20 @@ mod tests {
         assert_eq!(classify("Download"), Some(CategoryId::Files));
         assert_eq!(classify("Android"), None);
         assert_eq!(classify(".."), None);
+    }
+
+    #[test]
+    fn the_folder_of_an_item() {
+        for (path, folder) in [
+            ("DCIM/Camera/a.jpg", "DCIM"),
+            ("notes.txt", "notes.txt"),
+            ("Android/media/com.a.b/x/y.jpg", "Android/media/com.a.b"),
+            ("Android/media/com.a.b", "Android/media/com.a.b"),
+            ("Android/mediaX/a", "Android"),
+            ("Android/data/com.a.b/x", "Android"),
+        ] {
+            assert_eq!(item_folder(path), folder, "{path}");
+        }
     }
 
     /// Shared storage ignores case. A name with an invisible character is the `Android`

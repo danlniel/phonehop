@@ -1,10 +1,12 @@
-//! Backs up photos and files, one top-level folder at a time (spec §8.1).
+//! Backs up photos and files, one top-level folder at a time (spec §8.1), and app media, one
+//! app at a time.
 
 use crate::Result;
-use crate::category::shared_storage::{self, PhoneSkips, TopFolder};
+use crate::category::shared_storage::{self, AppMedia, PhoneSkips, TopFolder};
 use crate::device::Device;
 use crate::engine::backup::BackupRun;
 use crate::engine::job_run::megabytes;
+use crate::format::SeriesKind;
 use crate::model::category::CategoryId;
 use crate::model::report::{ItemReport, Outcome};
 
@@ -17,10 +19,11 @@ pub(super) struct FolderPlan {
     pub excluded: Vec<ItemReport>,
 }
 
-/// What to back up of photos and files.
+/// What to back up of photos and files, and of `app_media`.
 pub(super) fn plan_folders(
     dev: &dyn Device,
     selected: &[CategoryId],
+    app_media: &[TopFolder],
     excludes: &[String],
 ) -> Result<FolderPlan> {
     let wants_media = selected
@@ -29,28 +32,30 @@ pub(super) fn plan_folders(
     let mut folders: Vec<(TopFolder, PhoneSkips)> = Vec::new();
     let mut idle_rules = excludes.to_vec();
     let mut excluded = Vec::new();
-    if wants_media {
-        for mut top in shared_storage::list_top_folders(dev)? {
-            if !selected.contains(&top.category) {
-                continue;
-            }
-            if shared_storage::excludes_all_below(&top.name, excludes) {
-                excluded.push(ItemReport {
-                    item: top.category.item(&top.name),
-                    category: top.category,
-                    outcome: Outcome::Skipped {
-                        reason: "left out by the exclude rules".into(),
-                    },
-                    warnings: vec![],
-                });
-                idle_rules.retain(|r| !shared_storage::rule_covers_all_below(r, &top.name));
-                continue;
-            }
-            let (bytes, skips) = shared_storage::plan_excludes(dev, &top, excludes)?;
-            top.bytes = bytes;
-            idle_rules.retain(|r| !skips.used.contains(r));
-            folders.push((top, skips));
+    let mut found = if wants_media {
+        shared_storage::list_top_folders(dev)?
+    } else {
+        Vec::new()
+    };
+    found.retain(|top| selected.contains(&top.category));
+    found.extend(app_media.iter().cloned());
+    for mut top in found {
+        if shared_storage::excludes_all_below(&top.name, excludes) {
+            excluded.push(ItemReport {
+                item: top.category.folder_item(&top.name),
+                category: top.category,
+                outcome: Outcome::Skipped {
+                    reason: "left out by the exclude rules".into(),
+                },
+                warnings: vec![],
+            });
+            idle_rules.retain(|r| !shared_storage::rule_covers_all_below(r, &top.name));
+            continue;
         }
+        let (bytes, skips) = shared_storage::plan_excludes(dev, &top, excludes)?;
+        top.bytes = bytes;
+        idle_rules.retain(|r| !skips.used.contains(r));
+        folders.push((top, skips));
     }
     Ok(FolderPlan {
         folders,
@@ -59,16 +64,57 @@ pub(super) fn plan_folders(
     })
 }
 
+/// What the user asked for of app media and does not get: without an item of its own, nobody
+/// would see that it was not copied.
+pub(super) fn media_left_out(
+    only: Option<&[CategoryId]>,
+    named: Option<&[String]>,
+    media: &AppMedia,
+) -> Vec<ItemReport> {
+    let c = CategoryId::AppMedia;
+    let report = |item: String, outcome| ItemReport {
+        item,
+        category: c,
+        outcome,
+        warnings: vec![],
+    };
+    let skipped = |reason: &str| Outcome::Skipped {
+        reason: reason.into(),
+    };
+    let mut left_out = Vec::new();
+    if let Some(says) = &media.unseen {
+        let error = format!("the phone could not show everything in Android/media: {says}");
+        left_out.push(report(c.id().into(), Outcome::Failed { error }));
+        // Which of the named apps have media is not known either.
+        return left_out;
+    }
+    if only.is_some() && named.is_none() && media.folders.is_empty() {
+        let why = skipped("no app keeps files in Android/media on this phone");
+        left_out.push(report(c.id().into(), why));
+    }
+    let has = |item: &String| {
+        let mut folders = media.folders.iter();
+        folders.any(|f| c.folder_item(&f.name) == *item)
+    };
+    let items = named.unwrap_or_default().iter().map(|app| c.item(app));
+    left_out.extend(
+        items
+            .filter(|item| !has(item))
+            .map(|item| report(item, skipped("this app keeps no files in Android/media"))),
+    );
+    left_out
+}
+
 pub(super) fn backup_folders(backup: &mut BackupRun, folders: &[(TopFolder, PhoneSkips)]) {
     let dev = backup.run.dev;
     let excludes = &backup.job.excludes;
     for (top, skips) in folders {
-        let item = top.category.item(&top.name);
+        let item = top.category.folder_item(&top.name);
         if backup.run.stopped_before(&item, top.category) {
             continue;
         }
         backup.run.started(&item, top.bytes);
-        let series = format!("media/{}", top.name);
+        let series = SeriesKind::of_folder(&top.name).series();
         let written = backup.write_series(&item, &series, top.category, top.bytes, |w, p| {
             shared_storage::backup(dev, top, w, excludes, skips, p)
         });

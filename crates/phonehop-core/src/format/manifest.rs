@@ -5,7 +5,15 @@ use crate::model::capability::{BackupFacts, Reason};
 use crate::model::category::CategoryId;
 use crate::model::phone::DeviceInfo;
 
+/// The note about a backup of a phonehop that did not know app media.
+pub const NO_APP_MEDIA: &str = "The phonehop that made this backup could not copy app media (what apps keep in Android/media, such as chat photos): it is not in this backup.";
+
+/// The note about a backup of a phone that refused to show it.
+const APP_MEDIA_REFUSED: &str = "The phone did not let phonehop read its app media (what apps keep in Android/media, such as chat photos): it is not in this backup.";
+
+/// What a backup holds. The file has it in another shape: see `ManifestFile`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "ManifestFile", into = "ManifestFile")]
 pub struct Manifest {
     pub format_version: u32,
     pub created_at: String,
@@ -15,8 +23,62 @@ pub struct Manifest {
     pub parts: Vec<PartInfo>,
     pub options: BackupOptions,
     /// Slice 1b: one record per app in the backup (absent in 1a backups).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub apps: Vec<AppRecord>,
+}
+
+/// `manifest.json`. phonehop 0.2.0 and older cannot read a manifest that has a category they
+/// do not know, so the records of later ones are in a field of their own, which those versions
+/// ignore, and the parts name such a category in `newer_category`.
+#[derive(Serialize, Deserialize)]
+struct ManifestFile {
+    format_version: u32,
+    created_at: String,
+    tool_version: String,
+    source: DeviceInfo,
+    categories: Vec<CategoryRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    newer_categories: Vec<CategoryRecord>,
+    parts: Vec<PartInfo>,
+    options: BackupOptions,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    apps: Vec<AppRecord>,
+}
+
+impl From<Manifest> for ManifestFile {
+    fn from(m: Manifest) -> Self {
+        let (categories, newer_categories) = m
+            .categories
+            .into_iter()
+            .partition(|r| r.category.known_to_v020() == r.category);
+        ManifestFile {
+            format_version: m.format_version,
+            created_at: m.created_at,
+            tool_version: m.tool_version,
+            source: m.source,
+            categories,
+            newer_categories,
+            parts: m.parts,
+            options: m.options,
+            apps: m.apps,
+        }
+    }
+}
+
+impl From<ManifestFile> for Manifest {
+    fn from(f: ManifestFile) -> Self {
+        let mut categories = f.categories;
+        categories.extend(f.newer_categories);
+        Manifest {
+            format_version: f.format_version,
+            created_at: f.created_at,
+            tool_version: f.tool_version,
+            source: f.source,
+            categories,
+            parts: f.parts,
+            options: f.options,
+            apps: f.apps,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +153,7 @@ impl AppRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "PartInFile", into = "PartInFile")]
 pub struct PartInfo {
     pub path: String,
     pub series: String,
@@ -99,6 +162,52 @@ pub struct PartInfo {
     pub bytes: u64,
     pub entries: u64,
     pub uncompressed_bytes: u64,
+}
+
+/// A part in `manifest.json` (see `ManifestFile`).
+#[derive(Serialize, Deserialize)]
+struct PartInFile {
+    path: String,
+    series: String,
+    /// Always one that phonehop 0.1.0 knows.
+    category: CategoryId,
+    /// The real one, when 0.2.0 and older do not know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    newer_category: Option<CategoryId>,
+    sha256: String,
+    bytes: u64,
+    entries: u64,
+    uncompressed_bytes: u64,
+}
+
+impl From<PartInfo> for PartInFile {
+    fn from(p: PartInfo) -> Self {
+        let category = p.category.known_to_v020();
+        PartInFile {
+            path: p.path,
+            series: p.series,
+            category,
+            newer_category: (category != p.category).then_some(p.category),
+            sha256: p.sha256,
+            bytes: p.bytes,
+            entries: p.entries,
+            uncompressed_bytes: p.uncompressed_bytes,
+        }
+    }
+}
+
+impl From<PartInFile> for PartInfo {
+    fn from(p: PartInFile) -> Self {
+        PartInfo {
+            path: p.path,
+            series: p.series,
+            category: p.newer_category.unwrap_or(p.category),
+            sha256: p.sha256,
+            bytes: p.bytes,
+            entries: p.entries,
+            uncompressed_bytes: p.uncompressed_bytes,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,7 +234,33 @@ impl Manifest {
             contents: self.contents(),
             made_with_root: self.made_with_root(),
             encrypted,
+            unknown_to_maker: self.unknown_to_maker(),
         }
+    }
+
+    /// Categories that the phonehop that made this backup did not have yet: it copied nothing
+    /// of them, and did not say so.
+    pub fn unknown_to_maker(&self) -> Vec<CategoryId> {
+        CategoryId::ALL
+            .into_iter()
+            .filter(|c| c.known_to_v020() != *c)
+            .filter(|c| !self.categories.iter().any(|r| r.category == *c))
+            .collect()
+    }
+
+    /// What this backup lacks without the user's doing, and what only the job that made it said,
+    /// if at all. Nobody may wipe the old phone without knowing. All of it is about app media.
+    pub fn notes(&self) -> Vec<&'static str> {
+        let refused = self.categories.iter().any(|r| {
+            r.category == CategoryId::AppMedia
+                && !r.included
+                && r.why() == Some(Reason::NotReadable)
+        });
+        let unknown = self.unknown_to_maker().contains(&CategoryId::AppMedia);
+        [(unknown, NO_APP_MEDIA), (refused, APP_MEDIA_REFUSED)]
+            .into_iter()
+            .filter_map(|(applies, note)| applies.then_some(note))
+            .collect()
     }
 
     pub fn app(&self, package: &str) -> Option<&AppRecord> {
@@ -285,10 +420,26 @@ mod tests {
     /// a 1b manifest, so 0.1.0 can restore the media of a 1b backup.
     #[allow(dead_code)]
     mod v010 {
-        use crate::format::manifest::{BackupOptions, PartInfo};
-        use crate::model::category::CategoryId;
+        use crate::format::manifest::BackupOptions;
         use crate::model::phone::DeviceInfo;
         use serde::Deserialize;
+
+        /// Its own list, also that of 0.2.0: no name can be added to it.
+        #[derive(Debug, Deserialize, PartialEq, Eq, Clone, Copy)]
+        #[serde(rename_all = "lowercase")]
+        pub enum CategoryId {
+            Photos,
+            Files,
+            Apps,
+            Permissions,
+            AppData,
+            Contacts,
+            Messages,
+            Calls,
+            Calendar,
+            Wifi,
+            DeviceId,
+        }
 
         #[derive(Debug, Deserialize)]
         #[serde(rename_all = "snake_case")]
@@ -298,6 +449,17 @@ mod tests {
             MadeWithoutRoot,
             NotSelectedAtBackup,
             NotYetSupported,
+        }
+
+        #[derive(Debug, Deserialize)]
+        pub struct PartInfo {
+            pub path: String,
+            pub series: String,
+            pub category: CategoryId,
+            pub sha256: String,
+            pub bytes: u64,
+            pub entries: u64,
+            pub uncompressed_bytes: u64,
         }
 
         #[derive(Debug, Deserialize)]
@@ -318,6 +480,99 @@ mod tests {
             pub parts: Vec<PartInfo>,
             pub options: BackupOptions,
         }
+    }
+
+    /// The same for phonehop 0.2.0 (copied from its tag), which knows more reasons.
+    #[allow(dead_code)]
+    mod v020 {
+        pub use super::v010::{CategoryId, PartInfo};
+        use serde::Deserialize;
+
+        #[derive(Debug, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum Reason {
+            NeedsRootHere,
+            TargetNotRooted,
+            MadeWithoutRoot,
+            NotSelectedAtBackup,
+            NotYetSupported,
+            NeedsPassword,
+            MadeWithoutPassword,
+            NeedsNewerAndroid,
+        }
+
+        #[derive(Debug, Deserialize)]
+        pub struct CategoryRecord {
+            pub category: CategoryId,
+            pub included: bool,
+            #[serde(default)]
+            pub reason: Option<Reason>,
+            #[serde(default)]
+            pub newer_reason: Option<Reason>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        pub struct Manifest {
+            pub categories: Vec<CategoryRecord>,
+            pub parts: Vec<PartInfo>,
+        }
+    }
+
+    fn with_app_media(included: bool, why: Option<Reason>) -> Manifest {
+        let mut m = sample();
+        let c = CategoryId::AppMedia;
+        m.categories.push(CategoryRecord::new(c, included, why));
+        if included {
+            m.parts.push(PartInfo {
+                path: "appmedia/com.example.chat.0001.tar.zst".into(),
+                series: "appmedia/com.example.chat".into(),
+                category: c,
+                sha256: "ee".into(),
+                bytes: 10,
+                entries: 2,
+                uncompressed_bytes: 1024,
+            });
+        }
+        m
+    }
+
+    /// Both read the backup, see no category they do not know, and find App media under one
+    /// that they cannot restore from this series: 0.1.0 restores no apps at all, and 0.2.0
+    /// goes by the name of the series.
+    #[test]
+    fn older_versions_read_a_manifest_with_app_media() {
+        for (included, why) in [(true, None), (false, Some(Reason::NotReadable))] {
+            let m = with_app_media(included, why);
+            let json = serde_json::to_string(&m).unwrap();
+            let v010: v010::Manifest = serde_json::from_str(&json).unwrap();
+            let v020: v020::Manifest = serde_json::from_str(&json).unwrap();
+            assert_eq!(v010.categories.len(), 2, "only what they know");
+            assert_eq!(v020.categories.len(), 2);
+            if included {
+                assert_eq!(v010.parts[3].category, v010::CategoryId::Apps);
+                assert_eq!(v020.parts[3].category, v020::CategoryId::Apps);
+            }
+            assert_eq!(serde_json::from_str::<Manifest>(&json).unwrap(), m);
+        }
+    }
+
+    /// What this phonehop knows stays where it was: a manifest without App media has none of
+    /// the new fields.
+    #[test]
+    fn a_manifest_without_app_media_looks_as_before() {
+        let json = serde_json::to_string(&sample()).unwrap();
+        assert!(!json.contains("newer_categor"), "{json}");
+    }
+
+    /// The next category that is added this way, read by this phonehop.
+    #[test]
+    fn a_newer_category_is_read_as_other() {
+        let mut v = serde_json::to_value(with_app_media(true, None)).unwrap();
+        v["newer_categories"][0]["category"] = "holograms".into();
+        v["parts"][3]["newer_category"] = "holograms".into();
+        let m: Manifest = serde_json::from_value(v).unwrap();
+        assert_eq!(m.categories[2].category, CategoryId::Other);
+        assert_eq!(m.parts[3].category, CategoryId::Other);
     }
 
     #[test]

@@ -21,3 +21,5 @@ Run on at least one non-rooted and one rooted phone, on macOS and Windows.
 - [ ] Rooted phone, app data restore onto a nearly full phone: the app's data is left as it is, with the space message. Then, with enough space, once with the cable pulled mid-way: the next run names the half-replaced app, and running the restore again finishes it
 - [ ] Rooted phone, advanced restore with device IDs: pull the cable while the screen restarts, plug it back within 2 minutes: the screen comes back (phonehop starts the framework), or phonehop says what to do (`phonehop check` or restart the phone); `phonehop check` afterwards reports nothing left open
 - [ ] Rooted phone: Wi-Fi networks back up; on a second Android 11+ phone (rooted or not) they appear in saved networks
+- [ ] App media, no root: back up a phone with WhatsApp, restore to a second phone, open WhatsApp there: the old photos and voice notes show in the chats once WhatsApp has restored its own chat backup
+- [ ] The same on Android 16 or newer: WhatsApp photos restored on Android 16+ show in WhatsApp. If they do not, allow WhatsApp to access photos and videos, look again, and note which of the two it was

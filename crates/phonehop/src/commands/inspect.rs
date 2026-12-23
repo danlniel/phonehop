@@ -2,6 +2,7 @@ use std::path::Path;
 
 use phonehop_core::Result;
 use phonehop_core::format::{BackupDir, PartInfo, SeriesKind};
+use phonehop_core::model::capability::Reason;
 
 use crate::cli::Cli;
 use crate::output::{Text, print_json};
@@ -12,7 +13,9 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
     let read = |dir: &BackupDir| Ok((dir.header().clone(), dir.manifest()?));
     let (header, m) = open_backup(cli, backup, password_file, Missing::Stop, read)?;
     if cli.json {
-        print_json(&serde_json::json!({ "header": header, "manifest": m }).to_string())?;
+        let notes = m.notes();
+        let v = serde_json::json!({ "header": header, "manifest": m, "notes": notes });
+        print_json(&v.to_string())?;
         return Ok(0);
     }
     let mut out = Text::default();
@@ -35,15 +38,17 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
     ));
     out.line("");
     for (series, parts) in m.series() {
-        if !series.starts_with("media/") {
-            continue;
-        }
+        let name = match SeriesKind::parse(&series) {
+            SeriesKind::Media { top } => top,
+            SeriesKind::AppMedia { name } => name,
+            _ => continue,
+        };
         let bytes: u64 = parts.iter().map(|p| p.uncompressed_bytes).sum();
         let entries: u64 = parts.iter().map(|p| p.entries).sum();
         out.line(format!(
             "  {:<10} {:<28} {:>10}  {} entries, {} part(s)",
             parts[0].category.id(),
-            series.trim_start_matches("media/"),
+            name,
             human_bytes(bytes),
             entries,
             parts.len()
@@ -58,8 +63,9 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
             .map(|a| AppRow {
                 package: a.package.clone(),
                 version: a.version_name.clone(),
-                apk_bytes: a.apk_bytes,
+                apk_bytes: Some(a.apk_bytes),
                 data_bytes: (a.data_bytes > 0).then_some(a.data_bytes),
+                media_bytes: None,
                 note: if a.permissions.is_empty() {
                     String::new()
                 } else {
@@ -83,15 +89,19 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
         out.line("");
         out.line("This backup also has data from a newer phonehop. Update phonehop to restore it.");
     }
-    let missing: Vec<_> = m.categories.iter().filter(|c| !c.included).collect();
+    let unknown = m.unknown_to_maker().into_iter();
+    let unknown = unknown.map(|c| (c, Some(Reason::UnknownToItsMaker)));
+    let left_out = m.categories.iter().filter(|c| !c.included);
+    let left_out = left_out.map(|c| (c.category, c.why()));
+    let missing: Vec<_> = left_out.chain(unknown).collect();
     if !missing.is_empty() {
         out.line("");
         out.line("Not included:");
-        for c in missing {
+        for (category, why) in missing {
             out.line(format!(
                 "  {:<38} {}",
-                c.category.label(),
-                c.why().map(|r| r.message()).unwrap_or("not selected")
+                category.label(),
+                why.map(|r| r.message()).unwrap_or("not selected")
             ));
         }
     }

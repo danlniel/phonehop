@@ -16,6 +16,11 @@ pub enum Reason {
     NeedsPassword,
     MadeWithoutPassword,
     NeedsNewerAndroid,
+    /// phonehop 0.2.0 cannot read a manifest with this reason, so only a category it does not
+    /// know may have it (`CategoryId::known_to_v020`).
+    NotReadable,
+    /// The backup has no record of this category. Never written.
+    UnknownToItsMaker,
     /// Any other value: a newer phonehop wrote it. Never written.
     #[serde(other)]
     Other,
@@ -34,6 +39,10 @@ impl Reason {
             }
             Reason::MadeWithoutPassword => "Not in this backup (it was made without a password)",
             Reason::NeedsNewerAndroid => "Needs a newer Android version on this phone",
+            Reason::NotReadable => "This phone doesn't let phonehop read it",
+            Reason::UnknownToItsMaker => {
+                "Not in this backup (made by an older phonehop that could not copy it)"
+            }
             Reason::Other => "Not in this backup (a newer version of phonehop can say why)",
         }
     }
@@ -82,6 +91,13 @@ pub fn backup_states(src: &DeviceInfo, encrypted: bool) -> Vec<CategoryState> {
     backup_states_with(src, encrypted, CategoryId::backup_ready)
 }
 
+/// The states once the phone has refused to show what `category` holds.
+pub fn not_readable(states: &mut [CategoryState], category: CategoryId) {
+    for s in states.iter_mut().filter(|s| s.category == category) {
+        s.availability = Availability::Locked(Reason::NotReadable);
+    }
+}
+
 pub fn backup_states_with(
     src: &DeviceInfo,
     encrypted: bool,
@@ -113,6 +129,8 @@ pub struct BackupFacts {
     pub contents: Vec<CategoryId>,
     pub made_with_root: bool,
     pub encrypted: bool,
+    /// Categories that the phonehop that made it did not have yet.
+    pub unknown_to_maker: Vec<CategoryId>,
 }
 
 pub fn restore_states(facts: &BackupFacts, target: &DeviceInfo) -> Vec<CategoryState> {
@@ -130,7 +148,9 @@ pub fn restore_states_with(
             let availability = if !ready(c) {
                 Availability::Locked(Reason::NotYetSupported)
             } else if !facts.contents.contains(&c) {
-                if c.needs_root() && !facts.made_with_root {
+                if facts.unknown_to_maker.contains(&c) {
+                    Availability::NotInBackup(Reason::UnknownToItsMaker)
+                } else if c.needs_root() && !facts.made_with_root {
                     Availability::NotInBackup(Reason::MadeWithoutRoot)
                 } else if c.holds_secrets() && !facts.encrypted {
                     Availability::NotInBackup(Reason::MadeWithoutPassword)
@@ -244,6 +264,7 @@ mod tests {
             contents: contents.to_vec(),
             made_with_root: root,
             encrypted,
+            unknown_to_maker: Vec::new(),
         }
     }
 
@@ -375,6 +396,7 @@ mod tests {
                 .all(|c| c.default_selected())
         );
         assert!(CategoryId::Apps.per_app() && CategoryId::AppData.per_app());
+        assert!(CategoryId::AppMedia.per_app());
         assert!(!CategoryId::Wifi.per_app());
     }
 
@@ -410,6 +432,8 @@ mod tests {
             Reason::NeedsPassword,
             Reason::MadeWithoutPassword,
             Reason::NeedsNewerAndroid,
+            Reason::NotReadable,
+            Reason::UnknownToItsMaker,
         ] {
             assert!(!r.known_to_v010());
         }

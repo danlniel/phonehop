@@ -50,8 +50,12 @@ pub fn windows_safe_name(series: &str) -> String {
 fn stem(series: &str, encrypted: bool, n: u32) -> String {
     // The names of folders say which apps someone uses. In an encrypted backup only the
     // manifest has them, as for apps (`app_key`).
-    if encrypted && matches!(SeriesKind::parse(series), SeriesKind::Media { .. }) {
-        return format!("media/{n:04}");
+    if encrypted {
+        match SeriesKind::parse(series) {
+            SeriesKind::Media { .. } => return format!("media/{n:04}"),
+            SeriesKind::AppMedia { .. } => return format!("appmedia/{n:04}"),
+            _ => {}
+        }
     }
     let name = windows_safe_name(series);
     if n == 1 { name } else { format!("{name}~{n}") }

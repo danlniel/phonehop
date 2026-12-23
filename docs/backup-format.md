@@ -14,6 +14,8 @@ phonehop_20260102-030405Z_Pixel-7/
   README.txt                                how to unpack by hand
   media/<folder>.0001.tar.zst               photos and files, one series per top-level folder
   media/<number>.0001.tar.zst.age           the same in an encrypted backup
+  appmedia/<app>.0001.tar.zst               what one app keeps in Android/media (from 0.2.1 on)
+  appmedia/<number>.0001.tar.zst.age        the same in an encrypted backup
   apps/<key>/apk.0001.tar.zst[.age]         the APK files of one app
   apps/<key>/data.0001.tar.zst.age          the data of one app
   wifi.0001.tar.zst.age                     Wi-Fi networks
@@ -57,14 +59,16 @@ A **series** is all the parts that belong together. Its name is usually the path
 | Series | Holds | Paths inside the tar |
 |---|---|---|
 | `media/<folder>` | One top-level folder of the phone's shared storage | From the storage's root: `DCIM/Camera/a.jpg` |
+| `appmedia/<app>` | App media: one folder of `Android/media`, usually named after an app | From the storage's root: `Android/media/<app>/…` |
 | `apps/<key>/apk` | One app's APK files | `base.apk` and its split APKs |
 | `apps/<key>/data` | One app's data | `ce/…`, `de/…`, `ext/…`, `obb/…` (see below) |
 | `wifi` | Wi-Fi networks | `wifi.json` |
 | `deviceid` | Device IDs | `ssaid.json` |
 
 - **Key.** `<key>` is the package name in a plain backup, and a number (`0001`, `0002`, …) in an encrypted one. The manifest says which app each number is.
-- **Folder names.** In an encrypted backup, the files of `media/DCIM` are not called `DCIM`: they have a number (`media/0001.0001.tar.zst.age`), because the names of folders tell which apps someone uses. The series keeps its name in the manifest. Backups made by 0.2.0 and older have the folder's name in both.
-- **Photos or files.** `DCIM`, `Pictures` and `Movies` belong to the category `photos`, every other folder to `files`. `Android` is never read.
+- **Folder names.** In an encrypted backup, the files of `media/DCIM` are not called `DCIM`: they have a number (`media/0001.0001.tar.zst.age`), because the names of folders tell which apps someone uses. The same goes for `appmedia/<app>`, with numbers of its own. The series keeps its name in the manifest. Backups made by 0.2.0 and older have the folder's name in both.
+- **Photos or files.** `DCIM`, `Pictures` and `Movies` belong to the category `photos`, every other folder to `files`. Of `Android`, only `Android/media` is read in shared storage: it belongs to the category `appmedia`.
+- **App media is not secret-only.** Like photos, it is also in backups without a password. It needs no root.
 - **Splitting.** A new part starts when the current one already holds 2 GiB of tar data, counted as 512 bytes per entry plus the content rounded up to 512. It also starts when the next file would take the part to nearly 4 GiB, because FAT32 drives hold no larger file. One file is never split, so a part with a very big video can still be larger. On a FAT32 drive that folder fails, and the report names the file.
 - **File names.** Part names must also work on Windows. Characters that Windows refuses (`< > : " \ | ? *` and control characters) become `_`, and so does a dot or space at the end. If two folders then share a name, the second one gets `~2`. The real name is in the manifest, in `series`.
 
@@ -116,11 +120,12 @@ Wi-Fi passwords and device IDs are only in these parts, never in the manifest or
 | `tool_version` | The phonehop version that made it |
 | `source` | The phone: `serial`, `model`, `manufacturer`, `android_release`, `sdk`, `abi`, `root` (`None`, `Adbd` or `Su`) |
 | `categories` | One entry per category: `category`, `included`, and why it could not be backed up: `reason` or `newer_reason` |
+| `newer_categories` | The same for categories that 0.2.0 and older do not know: `appmedia`. Absent in their backups |
 | `parts` | One entry per part, in the order they were written |
 | `options` | `compression_level` and `excludes` |
 | `apps` | One entry per app. Absent when there is none |
 
-**A part:** `path`, `series`, `category`, `sha256` and `bytes` of the file on disk, `entries` in the tar, `uncompressed_bytes`.
+**A part:** `path`, `series`, `category`, `sha256` and `bytes` of the file on disk, `entries` in the tar, `uncompressed_bytes`. A part of app media also has `newer_category`, and that one counts: see below.
 
 **An app:**
 
@@ -134,6 +139,15 @@ Wi-Fi passwords and device IDs are only in these parts, never in the manifest or
 | `data_bytes` | Size of the app data. 0 when it was not backed up |
 
 **`reason` and `newer_reason`:** phonehop 0.1.0 cannot read a manifest with a reason it does not know. So `reason` only holds the five it knows (`needs_root_here`, `target_not_rooted`, `made_without_root`, `not_selected_at_backup`, `not_yet_supported`), and every later one goes into `newer_reason`. A reader must expect values it does not know in both, and in `category`.
+
+**`newer_categories` and `newer_category`:** 0.2.0 and older cannot read a manifest with a category they do not know. So the entry for app media is in a list of its own, and each of its parts says:
+
+```json
+{ "path": "appmedia/com.example.chat.0001.tar.zst", "series": "appmedia/com.example.chat",
+  "category": "apps", "newer_category": "appmedia", … }
+```
+
+`apps` is there for the old versions only: it is a category from which they restore nothing in this series. 0.1.0 restores no apps at all, and 0.2.0 goes by the name of the series. With `files`, 0.1.0 would write the parts to the phone.
 
 ## `report.json`
 
@@ -180,7 +194,7 @@ A restore does not use this file. It checks each part against the `sha256` in th
 
 - the phone's model and the date, in the folder's name;
 - how many top-level folders the phone's shared storage has, but not their names (up to 0.2.0, the parts were named after them, such as `media/WhatsApp`);
-- how many apps there are, but not which: their folders are numbers;
+- how many apps there are, and how many have app media, but not which: their folders are numbers;
 - whether there is app data, Wi-Fi or device IDs;
 - the number, the sizes and the checksums of the parts;
 - the phonehop version, in `header.json`.
@@ -202,11 +216,13 @@ A backup may come from anyone, or be damaged. phonehop's reader follows these ru
 
 **The promise: a newer phonehop opens every backup an older one made.** A backup made by 0.1.0 is part of the tests, and `crates/phonehop-core/tests/compat.rs` checks and restores it on every change.
 
-The other way round works as far as possible. An older phonehop ignores manifest fields it does not know, skips a series it does not know with a warning, and restores the rest.
+The other way round works as far as possible. An older phonehop ignores manifest fields it does not know, skips a series it does not know with a warning, and restores the rest. So 0.1.0 and 0.2.0 check a backup with app media and restore all but that. 0.2.0 names what it skips. 0.1.0 does not, as with apps.
+
+A backup made by 0.2.0 or older has no app media, and those versions did not say so. phonehop says it when it checks, shows or restores such a backup.
 
 For a change to the format this means:
 
 - Add optional fields with a default. Never rename a field, remove one or change what it means.
 - New data gets a new series name.
-- `category` and `reason` in the manifest only take values that 0.1.0 knows, or it cannot read the manifest at all. 0.2.0 fails in the same way on a new value in `newer_reason`. From 0.2.1 on, a reader takes a value it does not know as "other": it skips that data with a warning and restores the rest.
+- `category` and `reason` in the manifest only take values that 0.1.0 knows, or it cannot read the manifest at all. A new category goes into `newer_categories` and `newer_category`, next to a `category` from which the old versions restore nothing in the new series. 0.2.0 fails in the same way on a new value in `newer_reason`. From 0.2.1 on, a reader takes a value it does not know as "other": it skips that data with a warning and restores the rest.
 - Raise `version` only when an old reader would do something wrong with the new backup. It then refuses the backup and asks for an update.

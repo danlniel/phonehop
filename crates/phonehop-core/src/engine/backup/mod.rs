@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::category::shared_storage::{AppMedia, list_app_media};
 use crate::device::Device;
 use crate::engine::RECONNECT_TIMEOUT;
 use crate::engine::backup::shared_storage::FolderPlan;
@@ -12,8 +13,8 @@ use crate::format::header::FORMAT_VERSION;
 use crate::format::part_writer::{DEFAULT_SPLIT_BYTES, PartSeriesWriter};
 use crate::format::{BackupDir, BackupOptions, CategoryRecord, Manifest, PartInfo, Password};
 use crate::journal::Journal;
-use crate::model::capability::backup_states;
-use crate::model::category::CategoryId;
+use crate::model::capability::{backup_states, not_readable};
+use crate::model::category::{APP_MEDIA_DIR, CategoryId};
 use crate::model::event::{Event, EventSink};
 use crate::model::report::Report;
 use crate::time::{now_secs, utc_iso};
@@ -36,7 +37,7 @@ pub struct BackupJob<'a> {
     pub device: &'a dyn Device,
     pub dest_parent: PathBuf,
     pub only: Option<Vec<CategoryId>>,
-    /// Packages to back up (None: every third-party app).
+    /// Packages to back up (None: every third-party app, and all app media).
     pub apps: Option<Vec<String>>,
     pub excludes: Vec<String>,
     pub level: i32,
@@ -116,25 +117,52 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
     let _phone = job.journal.lock_phone_for_job(&info.serial)?;
     run.recover(&job.journal)?;
     let (encrypted, only) = (job.password.is_some(), job.only.as_deref());
-    let states = backup_states(&info, encrypted);
-    let (selected, mut left_out) = select(&states, only);
+    let mut states = backup_states(&info, encrypted);
+    let (mut selected, mut left_out) = select(&states, only);
     let with_root = backup_states(&info.with_root(), encrypted);
     run.works_on(selected.iter().copied());
     run.wait_for_ready_phone(root_helps(&with_root, only, &selected))?;
+    let mut app_media = AppMedia::default();
+    let mut refused = false;
+    if selected.contains(&CategoryId::AppMedia) {
+        match run.retry("", || list_app_media(dev)) {
+            Ok(Some(found)) => app_media = found,
+            // Worn-out storage, say: photos and apps have nothing to do with it.
+            Err(e @ Error::Command { .. }) => app_media.unseen = Some(e.to_string()),
+            Err(e) => return Err(e),
+            Ok(None) => {
+                refused = true;
+                not_readable(&mut states, CategoryId::AppMedia);
+                (selected, left_out) = select(&states, only);
+            }
+        }
+    }
+    let unclear = refused || app_media.unseen.is_some();
     if selected.is_empty() {
         return Err(nothing_to_do("back up", &left_out));
+    }
+    let named = job.apps.as_deref();
+    let app_plan = run.retry("", || {
+        apps::plan_backup(dev, &selected, named, &app_media.folders, unclear)
+    })?;
+    if selected.contains(&CategoryId::AppMedia) {
+        left_out.extend(shared_storage::media_left_out(only, named, &app_media));
+    }
+    let mut app_media = app_media.folders;
+    if let Some(named) = named {
+        app_media.retain(|f| {
+            let folder = |app: &String| format!("{APP_MEDIA_DIR}/{app}") == f.name;
+            named.iter().any(folder)
+        });
     }
     let FolderPlan {
         folders,
         idle_rules,
         excluded,
     } = run.retry("", || {
-        shared_storage::plan_folders(dev, &selected, &job.excludes)
+        shared_storage::plan_folders(dev, &selected, &app_media, &job.excludes)
     })?;
     left_out.extend(excluded);
-    let app_plan = run.retry("", || {
-        apps::plan_backup(dev, &selected, job.apps.as_deref())
-    })?;
     let total: u64 = folders.iter().map(|(t, _)| t.bytes).sum::<u64>() + app_plan.bytes();
     BackupDir::make_parent(&job.dest_parent)?;
     let needed = total.saturating_add(job.space_reserve);
@@ -149,7 +177,7 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
     let reserve = dir.reserve_space(job.space_reserve)?;
     let items = folders
         .iter()
-        .map(|(t, _)| t.category.item(&t.name))
+        .map(|(t, _)| t.category.folder_item(&t.name))
         .chain(app_plan.items().into_iter().map(|(item, _)| item))
         .chain(system_items(&selected))
         .collect();
@@ -158,7 +186,7 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
         run.notice(format!("the exclude rule `{rule}` left nothing out"));
     }
 
-    // Photos and files, then apps, Wi-Fi and device IDs (spec §8.1).
+    // Photos, files and app media, then apps, Wi-Fi and device IDs (spec §8.1).
     let mut backup = BackupRun {
         run,
         job: &job,

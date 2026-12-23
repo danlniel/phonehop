@@ -1,11 +1,13 @@
 //! The files an interrupted restore was sending, for the next run (spec §8.5).
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::journal::Journal;
+use crate::model::category::item_folder;
 use crate::{Result, private};
 
 /// What a restore sends to the phone, one JSON value per line, each line flushed before its
@@ -52,7 +54,7 @@ enum Line {
 /// short.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoggedStream {
-    /// The top-level folder; None in a log of phonehop 0.2 and older, which has no streams.
+    /// The folder of one item, such as `DCIM`; None in a log of phonehop 0.2 and older, which has no streams.
     pub folder: Option<String>,
     pub files: Vec<LoggedFile>,
     /// The phone's time when it began.
@@ -74,6 +76,32 @@ pub struct LoggedFile {
 }
 
 impl RestoreLog {
+    /// A new log and its name, which no other log has. Two restores that begin in the same
+    /// second must not share one: the first to end deletes it, and with it what the other one
+    /// left cut short.
+    pub fn start(journal: &Journal, stem: &str) -> Result<(RestoreLog, String)> {
+        let mut name = format!("{stem}.log");
+        let mut more = 1;
+        loop {
+            let path = journal.log_path(&name);
+            if let Some(parent) = path.parent() {
+                private::create_dir_all(parent)?;
+            }
+            let made = private::file_options()
+                .create_new(true)
+                .append(true)
+                .open(&path);
+            match made {
+                Ok(file) => return Ok((RestoreLog { file }, name)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    more += 1;
+                    name = format!("{stem}-{more}.log");
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
     /// A new log, or more lines for one an earlier run left, perhaps with a cut last line.
     pub fn create(path: &Path) -> Result<RestoreLog> {
         if let Some(parent) = path.parent() {
@@ -95,7 +123,7 @@ impl RestoreLog {
         Ok(RestoreLog { file })
     }
 
-    /// A new stream into this top-level folder begins, at this time of the phone's clock.
+    /// A new stream into this folder begins, at this time of the phone's clock.
     pub fn stream(&mut self, folder: &str, from: Option<u64>) -> Result<()> {
         self.line(&Line::Stream {
             stream: folder.to_string(),
@@ -132,7 +160,7 @@ impl RestoreLog {
     /// A stream read from another log, as it was. One of an older log gets a mark of its
     /// own too, or it would run into the stream before it.
     pub fn copy(&mut self, s: &LoggedStream) -> Result<()> {
-        let first = s.files.first().map(|f| top_folder(&f.path));
+        let first = s.files.first().map(|f| item_folder(&f.path));
         if let Some(folder) = s.folder.as_deref().or(first) {
             self.stream(folder, s.from)?;
         }
@@ -158,10 +186,6 @@ impl RestoreLog {
         self.file.flush()?;
         Ok(())
     }
-}
-
-fn top_folder(path: &str) -> &str {
-    path.split('/').next().unwrap_or(path)
 }
 
 /// The streams in a restore log, oldest first; a line cut off by a crash is skipped. A log of
@@ -206,7 +230,7 @@ pub fn read_log(path: &Path) -> Result<Vec<LoggedStream>> {
                 let other_folder = s.folder.is_none()
                     && s.files
                         .last()
-                        .is_some_and(|f| top_folder(&f.path) != top_folder(&path));
+                        .is_some_and(|f| item_folder(&f.path) != item_folder(&path));
                 let file = LoggedFile {
                     path,
                     size: None,
@@ -233,7 +257,6 @@ pub fn read_log(path: &Path) -> Result<Vec<LoggedStream>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::journal::Journal;
 
     fn append(path: &Path, bytes: &[u8]) {
         std::fs::OpenOptions::new()
@@ -242,6 +265,20 @@ mod tests {
             .unwrap()
             .write_all(bytes)
             .unwrap();
+    }
+
+    #[test]
+    fn two_restores_in_one_second_have_logs_of_their_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = Journal::new(tmp.path());
+        let (mut first, a) = RestoreLog::start(&journal, "restore-1-2").unwrap();
+        let (mut second, b) = RestoreLog::start(&journal, "restore-1-2").unwrap();
+        assert_ne!(a, b);
+        first.file("DCIM/a.jpg", 1, 1, None).unwrap();
+        second.file("DCIM/b.jpg", 1, 1, None).unwrap();
+        std::fs::remove_file(journal.log_path(&a)).unwrap();
+        let left = read_log(&journal.log_path(&b)).unwrap();
+        assert_eq!(paths(&left), ["DCIM/b.jpg"]);
     }
 
     fn paths(streams: &[LoggedStream]) -> Vec<&str> {

@@ -152,6 +152,16 @@ fn is_private(path: &str) -> bool {
     path.starts_with("/data/") && !open.iter().any(|o| path.starts_with(o))
 }
 
+/// The shell says how a command ended, also when it failed.
+fn with_end_mark(cmd: &Cmd, mut out: CmdOutput) -> CmdOutput {
+    if cmd.wants_end_mark() {
+        let mark = format!("{END_MARK} {}\n", out.code);
+        out.stdout.extend_from_slice(mark.as_bytes());
+        out.code = 0; // echo's
+    }
+    out
+}
+
 impl Device for FakeDevice {
     fn info(&self) -> &DeviceInfo {
         &self.info
@@ -161,14 +171,14 @@ impl Device for FakeDevice {
         self.enter(cmd)?;
         let line = cmd.render_for(self.info.root);
         if let Some(out) = self.answer_of_fault(&line) {
-            return Ok(out);
+            return Ok(with_end_mark(cmd, out));
         }
         let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
         if let Some(why) = self.root_refused(cmd) {
             return Ok(Self::out(1, "", why));
         }
         if let Some(out) = self.still_locked(&a) {
-            return Ok(out);
+            return Ok(with_end_mark(cmd, out));
         }
         if a.starts_with(&["pm", "install-commit"]) {
             self.commit_wait()?;
@@ -216,12 +226,7 @@ impl Device for FakeDevice {
             out.stdout
                 .extend_from_slice(format!("{CONFIRMATION}\n").as_bytes());
         }
-        if cmd.wants_end_mark() {
-            let mark = format!("{END_MARK} {}\n", out.code);
-            out.stdout.extend_from_slice(mark.as_bytes());
-            out.code = 0; // echo's
-        }
-        self.cut_answer(&line, out)
+        self.cut_answer(&line, with_end_mark(cmd, out))
     }
 
     fn read_stream(&self, cmd: &Cmd) -> Result<Box<dyn SourceStream>> {

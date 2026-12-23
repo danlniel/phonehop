@@ -50,6 +50,9 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
         if let Some(why) = &r.stopped {
             out.line(format!("  Stopped early: {why}"));
         }
+        for note in &r.notes {
+            out.line(format!("  note: {note}"));
+        }
         out.line(verdict(&r));
         out.print()?;
     }

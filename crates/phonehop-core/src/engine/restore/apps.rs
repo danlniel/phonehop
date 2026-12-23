@@ -26,13 +26,52 @@ pub(crate) fn installed_apps(
         Ok(v) => Some(v),
         Err(e) => {
             for (item, category) in plan.items() {
-                if category.per_app() {
+                // App media does not need the list: it is restored, and reported, later.
+                if category.per_app() && category != CategoryId::AppMedia {
                     run.fail(&item, category, &e);
                 }
             }
             None
         }
     }
+}
+
+/// What the user has to know about app media whose app is not on the phone, or is there but
+/// is not the backup's: a warning by item name.
+pub(crate) fn media_warnings(
+    run: &mut JobRun,
+    plan: &RestorePlan,
+    failed_installs: &BTreeSet<String>,
+) -> BTreeMap<String, &'static str> {
+    let items = plan.items().into_iter();
+    // Something else in the folder belongs to no app.
+    let apps: Vec<(String, String)> = items
+        .filter(|(_, c)| *c == CategoryId::AppMedia)
+        .filter_map(|(item, _)| {
+            let app = item.split_once(':')?.1.to_string();
+            valid_package(&app).then_some((item, app))
+        })
+        .collect();
+    if apps.is_empty() {
+        return BTreeMap::new();
+    }
+    let dev = run.dev;
+    // A phone that does not say is no reason for a warning.
+    let installed = run.retry("", || packages::installed_versions(dev)).ok();
+    let warning = |app: &String| {
+        if installed.as_ref().is_some_and(|i| !i.contains_key(app)) {
+            Some("the app is not on this phone: install it before you open its media")
+        } else if failed_installs.contains(app) {
+            Some(
+                "the backup's version of this app was not installed: if you remove the app from the phone, Android deletes these files too, so run the restore again afterwards",
+            )
+        } else {
+            None
+        }
+    };
+    apps.into_iter()
+        .filter_map(|(item, app)| Some((item, warning(&app)?)))
+        .collect()
 }
 
 /// A store in the backup goes before the apps it installed, so that they are linked to it;

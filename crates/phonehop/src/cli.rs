@@ -70,11 +70,12 @@ pub struct BackupArgs {
     /// Folder to create the backup in
     #[arg(long, default_value = ".")]
     pub to: PathBuf,
-    /// Only these categories (comma-separated): photos, files, apps, permissions, appdata,
-    /// wifi, deviceid
+    /// Only these categories (comma-separated): photos, files, appmedia, apps,
+    /// permissions, appdata, wifi, deviceid
     #[arg(long)]
     pub only: Option<String>,
-    /// Only these apps (comma-separated package names), for apps, permissions and app data
+    /// Only these apps (comma-separated package names), for apps, permissions, app
+    /// data and app media
     #[arg(long)]
     pub apps: Option<String>,
     /// Skip paths matching this pattern (repeatable), e.g. --exclude 'Download/*.iso'
@@ -98,11 +99,12 @@ pub struct RestoreArgs {
     /// Phone serial (see `phonehop devices`); needed when several phones are connected
     #[arg(short = 'd', long)]
     pub device: Option<String>,
-    /// Only these categories (comma-separated): photos, files, apps, permissions, appdata,
-    /// wifi, deviceid
+    /// Only these categories (comma-separated): photos, files, appmedia, apps,
+    /// permissions, appdata, wifi, deviceid
     #[arg(long)]
     pub only: Option<String>,
-    /// Only these apps (comma-separated package names), for apps, permissions and app data
+    /// Only these apps (comma-separated package names), for apps, permissions, app
+    /// data and app media
     #[arg(long)]
     pub apps: Option<String>,
     /// Pause Play Protect's "Verify apps over USB" while apps install (switched back on after)

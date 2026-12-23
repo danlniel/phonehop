@@ -19,7 +19,7 @@ mod send;
 #[cfg(any(test, feature = "fake"))]
 pub use check::READ_SIZES_SCRIPT;
 pub use check::{BrokenFile, SizeCheck, check_sizes, name_broken};
-pub use copy::{Copied, copy, unread};
+pub use copy::{Copied, copy, is_going_away, unread};
 pub use names::{StoredNames, name_some};
 pub use pattern::{MAX_PATTERN_BYTES, pattern_bytes, tar_pattern};
 #[cfg(any(test, feature = "fake"))]

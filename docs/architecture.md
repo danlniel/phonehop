@@ -104,7 +104,7 @@ crates/phonehop-core/src/
 
   category/
     phone_tar/        the phone's tar: copy (reading), send (writing), check (sizes afterwards), names (as stored), pattern (--exclude)
-    shared_storage/   photos and files
+    shared_storage/   photos, files and app media (one folder of Android/media per app)
     apps/             APK files, installing, Play Protect
     app_data/         app data (root); long_links reads what tar on Android 9 and 10 cannot;
                       kept_settings puts back what Android switches off when it stops an app
@@ -149,7 +149,7 @@ Three rules hold for everything it prints and asks:
 
 | Word | Meaning |
 |---|---|
-| category | A kind of data: `photos`, `files`, `apps`, `permissions`, `appdata`, `wifi`, `deviceid` |
+| category | A kind of data: `photos`, `files`, `appmedia`, `apps`, `permissions`, `appdata`, `wifi`, `deviceid` |
 | item | One line of the report: `photos:DCIM`, `apps:com.example.chat`, `wifi` |
 | part | One file of a backup: a tar archive, compressed, and encrypted if there is a password |
 | series | The parts that belong together, such as `media/DCIM` |
@@ -165,7 +165,7 @@ Three rules hold for everything it prints and asks:
 | 3. Decide which categories run, and why others do not | `engine/selection`, `model/capability` |
 | 4. List folders and apps, with sizes | `category`, `device/packages` |
 | 5. Check the free space, create the backup folder, reserve room for step 9 | `engine/backup`, `format/backup_dir` |
-| 6. Photos and files: one series per top-level folder | `engine/backup/shared_storage` |
+| 6. Photos and files: one series per top-level folder. App media: one per app | `engine/backup/shared_storage` |
 | 7. Each app: APK files, permissions, data | `engine/backup/apps` |
 | 8. Wi-Fi networks, then device IDs | `engine/backup/wifi`, `device_id` |
 | 9. Give the reserved room back; write the manifest, the checksums, the report | `format/backup_dir` |
@@ -188,7 +188,7 @@ The report is written last. A backup without one was interrupted.
 | 4. Check the free space | `engine/restore` |
 | 5. Install apps | `engine/restore/apps`, `category/apps/install` |
 | 6. Grant permissions, then restore app data | `engine/restore/permissions`, `app_data` |
-| 7. Photos and files, then refresh the gallery | `engine/restore/shared_storage` |
+| 7. Photos, files and app media, then refresh the gallery. App media needs its app first: Android deletes the folder with the app | `engine/restore/shared_storage` |
 | 8. Wi-Fi networks; before device IDs, wait until Android has saved them | `engine/restore/wifi` |
 | 9. Device IDs, last, because Android restarts for them | `engine/restore/device_id` |
 
@@ -261,6 +261,7 @@ Every item ends as **done**, **skipped** (with a reason) or **failed** (with an 
 - **A lost phone is not an error at first.** `engine/job_run.rs` waits for it, then tries the step again from its start: `MAX_TRIES_PER_ITEM` tries in all, for a copy and for a short command (`retry`) alike. So a step must do no harm when it runs twice. No other module tries again. A phone that restarts stops its storage first and adb last, so after a `tar` that failed, in a backup or a restore, phonehop asks once whether the phone can still be used (`is_going_away` in `phone_tar/copy.rs`); if not, or if tar says itself that the storage stopped, it is a lost phone, and not a phone with files that cannot be read. Only the switch to new device IDs waits by itself, because Android may be stopped then.
 - **A phone that answers is not yet a phone that can be used.** After a restart it is locked, and to adb its storage looks like an empty folder. `wait_until_usable` in `device/framework.rs` waits until Android has started, the user has unlocked the phone, its storage can be listed and, if the job needs it, root answers. Every job calls it before it begins and after each lost phone. A phone that restarts again during the wait gets its time again. If the phone stays locked, the job stops. A phone that answers something unknown is asked until the time is up; then its storage decides: the user's folders show only after the unlock. If only root stays away, the items that need it fail and the rest goes on.
 - **A restore looks at the phone once more, right before it writes.** It first checks the checksums of a folder or of an app's data. That can take minutes, and nothing notices when the phone restarts meanwhile. So `takes_files` in `device/framework.rs` comes between the check and the first change. A phone that is not usable then counts as lost. And for a moment after its start Android refuses new files in its shared storage, although it says that it is unlocked. From Android 11 on, `takes_files` waits until the phone has its media, for at most 20 seconds.
+- **What is kept goes by the folder as it is right before it is sent,** not as it was when the job began. Meanwhile apps were installed, or the phone was lost and used, and an app may have made files under names that the backup has too. So `restore` in `category/shared_storage/restore.rs` lists the folder after `takes_files`, in every try until a file was sent. An answer of `find` that calls something missing counts only when a second `find` says so too: a storage that stopped for a moment looks the same.
 - A problem that does not spoil the item is a warning in its report.
 - Never ignore an error without a comment that says why it is safe.
 

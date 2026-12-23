@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::category::shared_storage::TopFolder;
 use crate::category::{app_data, apps, permissions};
 use crate::device::{Device, packages};
 use crate::engine::backup::BackupRun;
@@ -53,30 +54,49 @@ impl AppBackupPlan {
     }
 }
 
+/// `media_unclear`: the phone does not say which apps have media, or not of all.
 pub(crate) fn plan_backup(
     dev: &dyn Device,
     selected: &[CategoryId],
     only_apps: Option<&[String]>,
+    app_media: &[TopFolder],
+    media_unclear: bool,
 ) -> Result<AppBackupPlan> {
     let with_apks = selected.contains(&CategoryId::Apps);
     let with_permissions = selected.contains(&CategoryId::Permissions);
     let with_data = selected.contains(&CategoryId::AppData);
     let need_list =
         with_apks || with_permissions || with_data || selected.contains(&CategoryId::DeviceId);
-    if !need_list {
+    // Also an app of the phone's maker, or one that was removed, can have media.
+    let has_media = |app: &String| {
+        let item = CategoryId::AppMedia.item(app);
+        app_media
+            .iter()
+            .any(|f| f.category.folder_item(&f.name) == item)
+    };
+    let mut named = only_apps.unwrap_or_default().iter();
+    let unproven = selected.contains(&CategoryId::AppMedia) && named.any(|app| !has_media(app));
+    if !need_list && !unproven {
         return Ok(AppBackupPlan::default());
     }
     let mut list = packages::list_apps(dev)?;
     if let Some(only) = only_apps {
-        if let Some(p) = only
-            .iter()
-            .find(|p| !list.iter().any(|a| a.package() == p.as_str()))
-        {
+        let listed = |p: &String| list.iter().any(|a| a.package() == p.as_str());
+        let mut unknown: Vec<&String> = only.iter().collect();
+        unknown.retain(|p| !has_media(p) && !listed(p));
+        if media_unclear && !unknown.is_empty() {
+            let on_phone = packages::installed_versions(dev)?;
+            unknown.retain(|p| !on_phone.contains_key(*p));
+        }
+        if let Some(p) = unknown.first() {
             return Err(Error::Usage(format!(
                 "app {p} is not on this phone (see `phonehop check --apps`)"
             )));
         }
         list.retain(|a| only.iter().any(|p| p == a.package()));
+    }
+    if !need_list {
+        return Ok(AppBackupPlan::default());
     }
     let data_bytes = if with_data {
         let names: Vec<String> = list.iter().map(|a| a.package().to_string()).collect();

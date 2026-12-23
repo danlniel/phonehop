@@ -1,7 +1,9 @@
-//! Photos & videos and Files & downloads: everything under /storage/emulated/0 except Android/.
+//! Photos & videos, Files & downloads and App media: everything under /storage/emulated/0,
+//! but of Android/ only Android/media.
 
 use std::collections::{HashMap, HashSet};
 
+use crate::category::phone_tar::is_going_away;
 use crate::device::cmd::Cmd;
 use crate::device::parse::{parse_du_k, parse_ls, parse_stat_listing};
 use crate::device::storage::storage_key;
@@ -9,6 +11,7 @@ use crate::device::{Device, STORAGE_ROOT};
 use crate::model::category::{CategoryId, classify};
 use crate::{Error, Result};
 
+mod app_media;
 mod backup;
 mod exclude;
 pub mod gallery;
@@ -16,6 +19,7 @@ mod restore;
 mod resume;
 mod sent;
 
+pub use app_media::{AppMedia, list_app_media, measure_app_media};
 pub use backup::backup;
 pub use exclude::{PhoneSkips, excludes_all_below, plan_excludes, rule_covers_all_below};
 pub use restore::{Conflict, RestoreRules, RestoreStats, SendLog, Taken, restore};
@@ -24,9 +28,17 @@ pub use sent::SentFiles;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopFolder {
+    /// Its path below the storage: `DCIM`, or `Android/media/<app>`.
     pub name: String,
     pub category: CategoryId,
     pub bytes: u64,
+}
+
+fn no_storage_yet() -> Error {
+    Error::PhoneNotReady(
+        "the phone shows no folder at all, as if it was still locked: unlock it, then run this again"
+            .into(),
+    )
 }
 
 pub fn list_top_folders(dev: &dyn Device) -> Result<Vec<TopFolder>> {
@@ -35,39 +47,35 @@ pub fn list_top_folders(dev: &dyn Device) -> Result<Vec<TopFolder>> {
         .ok_or_else(|| Error::DeviceGone(dev.info().serial.clone()))?;
     // Android makes some folders itself, on every phone.
     if names.is_empty() {
-        return Err(Error::PhoneNotReady(
-            "the phone shows no folder at all, as if it was still locked: unlock it, then run this again"
-                .into(),
-        ));
+        return Err(no_storage_yet());
     }
-    let folders: Vec<(String, CategoryId)> = names
-        .into_iter()
-        .filter_map(|n| classify(&n).map(|c| (n, c)))
-        .collect();
+    let folder = |name: String| {
+        classify(&name).map(|category| TopFolder {
+            name,
+            category,
+            bytes: 0,
+        })
+    };
+    let mut folders: Vec<TopFolder> = names.into_iter().filter_map(folder).collect();
+    measure(dev, &mut folders)?;
+    Ok(folders)
+}
+
+/// Asks the phone for the size of each folder, all with one `du`.
+fn measure(dev: &dyn Device, folders: &mut [TopFolder]) -> Result<()> {
     if folders.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
+    let path = |f: &TopFolder| format!("{STORAGE_ROOT}/{}", f.name);
     let du = Cmd::new("du")
         .args(["-s", "-k"])
-        .args(folders.iter().map(|(n, _)| format!("{STORAGE_ROOT}/{n}")));
+        .args(folders.iter().map(path));
     // du exits non-zero when a subfolder is unreadable but still prints totals.
-    let sizes = parse_du_k(&dev.run(&du)?.text());
-    Ok(folders
-        .into_iter()
-        .map(|(name, category)| {
-            let path = format!("{STORAGE_ROOT}/{name}");
-            let kb = sizes
-                .iter()
-                .find(|(p, _)| *p == path)
-                .map(|(_, k)| *k)
-                .unwrap_or(0);
-            TopFolder {
-                name,
-                category,
-                bytes: kb * 1024,
-            }
-        })
-        .collect())
+    let sizes: HashMap<String, u64> = parse_du_k(&dev.run(&du)?.text()).into_iter().collect();
+    for f in folders {
+        f.bytes = sizes.get(&path(f)).map_or(0, |kb| kb * 1024);
+    }
+    Ok(())
 }
 
 /// What shared storage holds, by `storage_key`.
@@ -78,11 +86,40 @@ pub struct PhoneFiles {
     pub folders: HashSet<String>,
 }
 
-/// `find <top folder> <what>`, the whole answer; None when the phone has no such folder.
+impl PhoneFiles {
+    pub fn extend(&mut self, more: PhoneFiles) {
+        self.files.extend(more.files);
+        self.folders.extend(more.folders);
+    }
+}
+
+/// `find <folder> <what>`, the whole answer; None when the phone has no such folder.
 /// Only a whole list can say what the phone does not have: a restore would replace files
 /// that are missing from a list that stopped early. The phone ends its answer with a mark
 /// and `find`'s exit code; an answer without the mark was cut off.
+///
+/// A storage that stopped and is back when phonehop asks also makes `find` call files missing.
+/// So when it does, it looks once more: what is missing twice, with a usable phone in between,
+/// is missing.
 fn find(dev: &dyn Device, top: &str, what: &[&str]) -> Result<Option<String>> {
+    match find_once(dev, top, what)? {
+        Found::Whole(list) => Ok(Some(list)),
+        Found::Missing | Found::Gaps(_) => Ok(match find_once(dev, top, what)? {
+            Found::Whole(list) | Found::Gaps(list) => Some(list),
+            Found::Missing => None,
+        }),
+    }
+}
+
+enum Found {
+    Whole(String),
+    /// Without files that were gone when `find` came to them.
+    Gaps(String),
+    /// The phone has no such folder.
+    Missing,
+}
+
+fn find_once(dev: &dyn Device, top: &str, what: &[&str]) -> Result<Found> {
     let cmd = Cmd::new("find")
         .arg(format!("{STORAGE_ROOT}/{top}"))
         .args(what.iter().copied())
@@ -100,15 +137,19 @@ fn find(dev: &dyn Device, top: &str, what: &[&str]) -> Result<Option<String>> {
         }
         return Err(failed(o.code));
     };
+    // A storage that stops makes every folder look missing: that is no empty phone.
+    if code != 0 && is_going_away(dev, &o)? {
+        return Err(Error::DeviceGone(dev.info().serial.clone()));
+    }
     let gone = |line: &str| line.ends_with("No such file or directory");
     match code {
-        0 => Ok(Some(list)),
+        0 => Ok(Found::Whole(list)),
         // No such folder; any other complaint is an error, also with an empty list.
         _ if list.is_empty() && !o.stderr.trim().is_empty() && o.stderr.lines().all(gone) => {
-            Ok(None)
+            Ok(Found::Missing)
         }
         // An app deleted a file while `find` listed the folder: `find` went on to its end.
-        1 if !o.stderr.trim().is_empty() && o.stderr.lines().all(gone) => Ok(Some(list)),
+        1 if !o.stderr.trim().is_empty() && o.stderr.lines().all(gone) => Ok(Found::Gaps(list)),
         // Anything else (permission, a broken file system).
         code => Err(failed(code)),
     }
@@ -116,7 +157,7 @@ fn find(dev: &dyn Device, top: &str, what: &[&str]) -> Result<Option<String>> {
 
 const LIST_FILES: [&str; 8] = ["-type", "f", "-exec", "stat", "-c", "%s %Y %n", "{}", "+"];
 
-/// Path as the phone compares it → size and time, of each file in this top-level folder;
+/// Path as the phone compares it → size and time, of each file in this folder;
 /// None when the phone has no such folder.
 fn find_files(dev: &dyn Device, top: &str) -> Result<Option<HashMap<String, (u64, u64)>>> {
     let sdk = dev.info().sdk;
@@ -138,7 +179,7 @@ fn find_files(dev: &dyn Device, top: &str) -> Result<Option<HashMap<String, (u64
     Ok(Some(files))
 }
 
-/// The files and folders in these top-level folders of the phone.
+/// The files and folders in these folders of the phone.
 pub fn list_files(dev: &dyn Device, folders: &[String]) -> Result<PhoneFiles> {
     let sdk = dev.info().sdk;
     let mut found = PhoneFiles::default();

@@ -21,6 +21,7 @@ pub struct RestorePlan {
     pub root_helps: bool,
     /// App records in scope (every app, or those named with --apps).
     pub apps: Vec<AppRecord>,
+    /// Photos, files and app media, by series name.
     pub media: Vec<(String, Vec<PartInfo>)>,
     pub wifi: Vec<PartInfo>,
     pub deviceid: Vec<PartInfo>,
@@ -76,8 +77,8 @@ impl RestorePlan {
             items.extend(self.apps_with(c).map(|a| (c.item(&a.package), c)));
         }
         for (series, parts) in &self.media {
-            let folder = series.strip_prefix("media/").unwrap_or(series);
-            items.push((parts[0].category.item(folder), parts[0].category));
+            let c = parts[0].category;
+            items.push((c.folder_item(&folder_of(series)), c));
         }
         for (c, parts) in [
             (CategoryId::Wifi, &self.wifi),
@@ -98,6 +99,12 @@ impl RestorePlan {
             && self.wifi.is_empty()
             && self.deviceid.is_empty()
     }
+}
+
+/// The folder of shared storage that a series holds.
+pub(super) fn folder_of(series: &str) -> String {
+    let folder = SeriesKind::parse(series).folder();
+    folder.unwrap_or_else(|| series.to_string())
 }
 
 pub fn plan_restore(
@@ -125,11 +132,17 @@ pub fn plan_restore(
     // A backup of device IDs alone has no app records: its IDs are picked by name later.
     let ids_alone =
         manifest.apps.is_empty() && manifest.parts.iter().any(|p| p.series == "deviceid");
+    // Also an app of the phone's maker can have media, and there is no record of those.
+    let has_media = |app: &String| {
+        let series = SeriesKind::AppMedia { name: app.clone() }.series();
+        selected.contains(&CategoryId::AppMedia)
+            && manifest.parts.iter().any(|p| p.series == series)
+    };
     if let Some(names) = apps {
         invalid.retain(|a| names.contains(&a.package));
         if let Some(n) = names
             .iter()
-            .find(|n| !ids_alone && !records.iter().any(|a| &a.package == *n))
+            .find(|n| !ids_alone && !has_media(n) && !records.iter().any(|a| &a.package == *n))
         {
             return Err(Error::Usage(format!(
                 "app {n} is not in this backup (see `phonehop inspect`)"
@@ -174,7 +187,10 @@ pub fn plan_restore(
         match kind {
             SeriesKind::Unknown => plan.unknown.push((series, category)),
             _ if !wanted => {}
-            SeriesKind::Media { .. } => plan.media.push((series, parts)),
+            SeriesKind::AppMedia { name } if apps.is_some_and(|a| !a.contains(&name)) => {}
+            SeriesKind::Media { .. } | SeriesKind::AppMedia { .. } => {
+                plan.media.push((series, parts));
+            }
             SeriesKind::AppApk { .. } | SeriesKind::AppData { .. } => {
                 plan.app_parts.insert(series, parts);
             }
