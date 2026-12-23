@@ -209,8 +209,10 @@ pub struct DataStats {
     pub warnings: Vec<String>,
 }
 
+/// Without a user, Android stops the app for every user of the phone: a work profile's copy
+/// too, which then gets no messages until it is opened there.
 fn force_stop(dev: &dyn Device, pkg: &str) -> Result<()> {
-    run_ok(dev, &root_cmd("am", &["force-stop", pkg])).map(|_| ())
+    run_ok(dev, &root_cmd("am", &["force-stop", "--user", "0", pkg])).map(|_| ())
 }
 
 #[cfg(test)]
@@ -272,7 +274,7 @@ mod tests {
         assert!(
             dev.log()
                 .iter()
-                .any(|c| c == "am force-stop com.example.chat")
+                .any(|c| c == "am force-stop --user 0 com.example.chat")
         );
         (st, w.finish().unwrap())
     }
