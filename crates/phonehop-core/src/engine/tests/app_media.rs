@@ -593,3 +593,62 @@ fn a_broken_file_of_app_media_is_repaired_once_and_then_the_users() {
     let there = target.file(&photo).unwrap();
     assert_eq!(there, (b"the app's own".to_vec(), 1_500_000_000));
 }
+
+/// As above, but the first restore runs to its end.
+#[test]
+fn a_broken_file_is_forgotten_once_repaired_also_after_a_whole_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = chat_phone(34);
+    let photo = media(CHAT, "late.jpg");
+    source.put_file(&photo, &[7; 20_000], 1_600_000_000);
+    let backup = backup_of(&source, tmp.path(), None);
+    let target = FakeDevice::android(34).with_serial("NEW01");
+    target.empty_after_restore(&photo);
+    let restore = || {
+        let mut j = restore_job(&target, &backup, None);
+        j.only = Some(vec![CategoryId::AppMedia]);
+        run_restore(j, &mut |_: &Event| {}).unwrap().exit_code()
+    };
+    assert_eq!((restore(), restore()), (2, 0));
+    assert_eq!(target.file(&photo).unwrap().0.len(), 20_000);
+    target.put_file(&photo, b"the app's own", 1_500_000_000);
+    restore();
+    assert_eq!(target.file(&photo).unwrap().0, b"the app's own");
+}
+
+/// Worn-out storage, say. Photos and apps have nothing to do with it.
+#[test]
+fn an_odd_error_in_android_media_fails_app_media_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = chat_phone(34);
+    let path = format!("{R}/Android/media");
+    let breaks = || {
+        let says = format!("ls: {path}: Input/output error");
+        d.fail_next(&format!("ls -1a {path}"), 1, &says);
+    };
+    for apps in [None, Some(vec![CHAT.to_string()])] {
+        breaks();
+        let mut j = job(&d, tmp.path());
+        j.apps = apps;
+        let (backup, report) = backed_up(j);
+        assert_eq!(report.exit_code(), 2, "{report:?}");
+        assert!(is_done(&report, "photos:DCIM"), "{report:?}");
+        assert!(is_done(&report, "apps:com.example.chat"), "{report:?}");
+        let of_media = report.items.iter();
+        let of_media: Vec<&ItemReport> = of_media
+            .filter(|i| i.category == CategoryId::AppMedia)
+            .collect();
+        assert_eq!(of_media.len(), 1, "{of_media:?}");
+        let outcome = &of_media[0].outcome;
+        assert!(
+            matches!(outcome, Outcome::Failed { error } if error.contains("Input/output error")),
+            "{outcome:?}"
+        );
+        let dir = BackupDir::open(&backup, None).unwrap();
+        assert!(!verify(&dir).unwrap().ok());
+    }
+    breaks();
+    let found = crate::survey::survey(&d).unwrap();
+    assert!(found.bytes(CategoryId::Photos).is_some_and(|b| b > 0));
+    assert_eq!(found.bytes(CategoryId::AppMedia), None);
+}

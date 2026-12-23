@@ -54,13 +54,13 @@ impl AppBackupPlan {
     }
 }
 
-/// `media_refused`: the phone does not say which apps have media.
+/// `media_unclear`: the phone does not say which apps have media, or not of all.
 pub(crate) fn plan_backup(
     dev: &dyn Device,
     selected: &[CategoryId],
     only_apps: Option<&[String]>,
     app_media: &[TopFolder],
-    media_refused: bool,
+    media_unclear: bool,
 ) -> Result<AppBackupPlan> {
     let with_apks = selected.contains(&CategoryId::Apps);
     let with_permissions = selected.contains(&CategoryId::Permissions);
@@ -84,7 +84,7 @@ pub(crate) fn plan_backup(
         let listed = |p: &String| list.iter().any(|a| a.package() == p.as_str());
         let mut unknown: Vec<&String> = only.iter().collect();
         unknown.retain(|p| !has_media(p) && !listed(p));
-        if media_refused && !unknown.is_empty() {
+        if media_unclear && !unknown.is_empty() {
             let on_phone = packages::installed_versions(dev)?;
             unknown.retain(|p| !on_phone.contains_key(*p));
         }

@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 
-use crate::Result;
 use crate::category::app_data;
 use crate::category::shared_storage::{self, TopFolder};
 use crate::device::Device;
@@ -10,6 +9,7 @@ use crate::device::framework::{LockState, lock_state};
 use crate::device::packages::{PhoneApp, list_apps};
 use crate::model::capability::{CategoryState, backup_states, not_readable};
 use crate::model::category::{APP_MEDIA_DIR, CategoryId};
+use crate::{Error, Result};
 
 pub struct Survey {
     /// What a backup could take. With a password, as that is the default.
@@ -34,12 +34,16 @@ pub fn survey(dev: &dyn Device) -> Result<Survey> {
     let mut app_media = BTreeMap::new();
     if !locked {
         folders = shared_storage::list_top_folders(dev)?;
-        match shared_storage::measure_app_media(dev)? {
-            Some(found) => {
+        match shared_storage::measure_app_media(dev) {
+            Ok(Some(found)) => {
                 let named = found.into_iter().map(|f| (name_in_media(&f), f.bytes));
                 app_media.extend(named);
             }
-            None => not_readable(&mut states, CategoryId::AppMedia),
+            // Also an odd error, of worn-out storage, say: the rest can still be looked at.
+            Ok(None) | Err(Error::Command { .. }) => {
+                not_readable(&mut states, CategoryId::AppMedia);
+            }
+            Err(e) => return Err(e),
         }
     }
     let mut survey = Survey {

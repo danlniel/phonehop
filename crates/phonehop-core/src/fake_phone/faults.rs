@@ -65,8 +65,7 @@ pub(super) struct Faults {
     pub(super) restore_cuts: VecDeque<Cut>,
     pub(super) restore_exit: Option<i32>,
     pub(super) fail_next_run: Option<(i32, String)>,
-    /// (start of the command line, exit code, stderr)
-    /// Command, exit code, stdout, stderr.
+    /// (start of the command line, exit code, stdout, stderr)
     answer_next: Option<(String, i32, String, String)>,
     /// The phone runs this command line, and is gone before it can answer.
     lost_answer: Option<String>,

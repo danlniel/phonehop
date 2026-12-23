@@ -85,7 +85,10 @@ pub(super) fn media_left_out(
     if let Some(says) = &media.unseen {
         let error = format!("the phone could not show everything in Android/media: {says}");
         left_out.push(report(c.id().into(), Outcome::Failed { error }));
-    } else if only.is_some() && named.is_none() && media.folders.is_empty() {
+        // Which of the named apps have media is not known either.
+        return left_out;
+    }
+    if only.is_some() && named.is_none() && media.folders.is_empty() {
         let why = skipped("no app keeps files in Android/media on this phone");
         left_out.push(report(c.id().into(), why));
     }

@@ -125,21 +125,25 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
     let mut app_media = AppMedia::default();
     let mut refused = false;
     if selected.contains(&CategoryId::AppMedia) {
-        match run.retry("", || list_app_media(dev))? {
-            Some(found) => app_media = found,
-            None => {
+        match run.retry("", || list_app_media(dev)) {
+            Ok(Some(found)) => app_media = found,
+            // Worn-out storage, say: photos and apps have nothing to do with it.
+            Err(e @ Error::Command { .. }) => app_media.unseen = Some(e.to_string()),
+            Err(e) => return Err(e),
+            Ok(None) => {
                 refused = true;
                 not_readable(&mut states, CategoryId::AppMedia);
                 (selected, left_out) = select(&states, only);
             }
         }
     }
+    let unclear = refused || app_media.unseen.is_some();
     if selected.is_empty() {
         return Err(nothing_to_do("back up", &left_out));
     }
     let named = job.apps.as_deref();
     let app_plan = run.retry("", || {
-        apps::plan_backup(dev, &selected, named, &app_media.folders, refused)
+        apps::plan_backup(dev, &selected, named, &app_media.folders, unclear)
     })?;
     if selected.contains(&CategoryId::AppMedia) {
         left_out.extend(shared_storage::media_left_out(only, named, &app_media));
