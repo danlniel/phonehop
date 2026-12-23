@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::engine::selection::select;
+use crate::engine::selection::{root_helps, select};
 use crate::format::{AppRecord, Manifest, PartInfo, SeriesKind};
 use crate::model::capability::{CategoryState, restore_states};
 use crate::model::category::CategoryId;
@@ -17,6 +17,8 @@ pub struct RestorePlan {
     pub states: Vec<CategoryState>,
     pub selected: Vec<CategoryId>,
     pub skipped: Vec<ItemReport>,
+    /// Some of it only because the phone has no root.
+    pub root_helps: bool,
     /// App records in scope (every app, or those named with --apps).
     pub apps: Vec<AppRecord>,
     pub media: Vec<(String, Vec<PartInfo>)>,
@@ -105,8 +107,14 @@ pub fn plan_restore(
     only: Option<&[CategoryId]>,
     apps: Option<&[String]>,
 ) -> Result<RestorePlan> {
-    let states = restore_states(&manifest.facts(encrypted), target);
+    let facts = manifest.facts(encrypted);
+    let states = restore_states(&facts, target);
     let (selected, skipped) = select(&states, only);
+    let root_helps = root_helps(
+        &restore_states(&facts, &target.with_root()),
+        only,
+        &selected,
+    );
     // A backup is untrusted input: its package and installer names go into phone commands
     // and root paths, so only valid ones are used.
     let (mut records, mut invalid): (Vec<AppRecord>, Vec<AppRecord>) = manifest
@@ -133,6 +141,7 @@ pub fn plan_restore(
         states,
         selected,
         skipped,
+        root_helps,
         apps: records,
         media: Vec::new(),
         wifi: Vec::new(),

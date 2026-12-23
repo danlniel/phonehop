@@ -7,7 +7,7 @@ use crate::device::Device;
 use crate::engine::RECONNECT_TIMEOUT;
 use crate::engine::backup::shared_storage::FolderPlan;
 use crate::engine::job_run::JobRun;
-use crate::engine::selection::{nothing_to_do, select};
+use crate::engine::selection::{nothing_to_do, root_helps, select};
 use crate::format::header::FORMAT_VERSION;
 use crate::format::part_writer::{DEFAULT_SPLIT_BYTES, PartSeriesWriter};
 use crate::format::{BackupDir, BackupOptions, CategoryRecord, Manifest, PartInfo, Password};
@@ -115,10 +115,12 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
     let mut run = JobRun::new("backup", dev, &mut *sink, job.reconnect_timeout);
     let _phone = job.journal.lock_phone_for_job(&info.serial)?;
     run.recover(&job.journal)?;
-    let states = backup_states(&info, job.password.is_some());
-    let (selected, mut left_out) = select(&states, job.only.as_deref());
+    let (encrypted, only) = (job.password.is_some(), job.only.as_deref());
+    let states = backup_states(&info, encrypted);
+    let (selected, mut left_out) = select(&states, only);
+    let with_root = backup_states(&info.with_root(), encrypted);
     run.works_on(selected.iter().copied());
-    run.wait_for_ready_phone(&left_out)?;
+    run.wait_for_ready_phone(root_helps(&with_root, only, &selected))?;
     if selected.is_empty() {
         return Err(nothing_to_do("back up", &left_out));
     }
