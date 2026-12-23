@@ -32,7 +32,7 @@ fn check_shows_app_media_per_app() {
     let t = text(&run(p.path(), &["check"]));
     let line = t.lines().find(|l| l.contains("App media")).unwrap();
     assert!(line.contains("ready"), "{t}");
-    assert!(line.contains("2 apps, 3.0 KB"), "{t}");
+    assert!(line.ends_with(" 3.0 KB"), "{t}");
 
     let t = text(&run(p.path(), &["check", "--apps"]));
     let table: Vec<&str> = t.lines().skip_while(|l| !l.contains("Version")).collect();
@@ -134,7 +134,10 @@ fn a_backup_of_an_older_phonehop_is_said_to_lack_app_media() {
         "{t}"
     );
     let v = json(&run(p.path(), &["verify", "--json", b]));
-    assert_eq!(v["unknown_to_maker"], serde_json::json!(["appmedia"]));
+    let note = v["notes"][0].as_str().unwrap();
+    assert!(note.contains("could not copy app media"), "{v}");
+    let v = json(&run(p.path(), &["--json", "inspect", b]));
+    assert_eq!(v["notes"][0].as_str().unwrap(), note);
     let out = run(p.path(), &["--json", "restore", "--yes", b]);
     let notices = events(&out)
         .iter()

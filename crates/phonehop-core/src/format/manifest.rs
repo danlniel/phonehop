@@ -5,8 +5,11 @@ use crate::model::capability::{BackupFacts, Reason};
 use crate::model::category::CategoryId;
 use crate::model::phone::DeviceInfo;
 
-/// What to tell the user when App media is among `Manifest::unknown_to_maker`.
+/// The note about a backup of a phonehop that did not know app media.
 pub const NO_APP_MEDIA: &str = "The phonehop that made this backup could not copy app media (what apps keep in Android/media, such as chat photos): it is not in this backup.";
+
+/// The note about a backup of a phone that refused to show it.
+const APP_MEDIA_REFUSED: &str = "The phone did not let phonehop read its app media (what apps keep in Android/media, such as chat photos): it is not in this backup.";
 
 /// What a backup holds. The file has it in another shape: see `ManifestFile`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +245,21 @@ impl Manifest {
             .into_iter()
             .filter(|c| c.known_to_v020() != *c)
             .filter(|c| !self.categories.iter().any(|r| r.category == *c))
+            .collect()
+    }
+
+    /// What this backup lacks without the user's doing, and what only the job that made it said,
+    /// if at all. Nobody may wipe the old phone without knowing. All of it is about app media.
+    pub fn notes(&self) -> Vec<&'static str> {
+        let refused = self.categories.iter().any(|r| {
+            r.category == CategoryId::AppMedia
+                && !r.included
+                && r.why() == Some(Reason::NotReadable)
+        });
+        let unknown = self.unknown_to_maker().contains(&CategoryId::AppMedia);
+        [(unknown, NO_APP_MEDIA), (refused, APP_MEDIA_REFUSED)]
+            .into_iter()
+            .filter_map(|(applies, note)| applies.then_some(note))
             .collect()
     }
 

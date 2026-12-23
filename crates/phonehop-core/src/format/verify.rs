@@ -38,8 +38,8 @@ pub struct VerifyReport {
     pub stopped: Option<String>,
     pub not_done: Vec<ItemReport>,
     pub gaps: Vec<Gap>,
-    /// Categories that the phonehop that made it could not copy yet.
-    pub unknown_to_maker: Vec<CategoryId>,
+    /// What it lacks without the user's doing (`Manifest::notes`).
+    pub notes: Vec<String>,
     /// Items that were backed up with warnings, e.g. files the phone could not read.
     pub with_warnings: Vec<ItemReport>,
 }
@@ -188,7 +188,7 @@ pub fn verify(dir: &BackupDir) -> Result<VerifyReport> {
     let Some(manifest) = manifest else {
         return Ok(r);
     };
-    r.unknown_to_maker = manifest.unknown_to_maker();
+    r.notes = manifest.notes().into_iter().map(str::to_string).collect();
     for part in &manifest.parts {
         let absent = if has_checksums {
             !listed.iter().any(|(_, p)| p == &part.path)
@@ -273,7 +273,7 @@ mod tests {
         let (_tmp, d) = make(None);
         let r = verify(&d).unwrap();
         assert!(r.ok(), "what it has is whole");
-        assert_eq!(r.unknown_to_maker, [CategoryId::AppMedia]);
+        assert_eq!(r.notes, [crate::format::manifest::NO_APP_MEDIA]);
     }
 
     fn make(pw: Option<&str>) -> (tempfile::TempDir, BackupDir) {

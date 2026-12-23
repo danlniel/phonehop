@@ -1,6 +1,6 @@
 //! Restores photos, files and app media, one folder at a time (spec §8.2 step 4, §8.5).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::category::phone_tar::{BrokenFile, name_broken};
 use crate::category::shared_storage::{
@@ -118,14 +118,14 @@ impl Folders {
     }
 
     /// `after_apps`: apps or their data took room since `check` looked at the free space.
-    /// `not_installed`: the items of app media whose app is not on the phone.
+    /// `media_warnings`: what to say about items of app media (`apps::media_warnings`).
     pub fn restore(
         &self,
         run: &mut JobRun,
         dir: &BackupDir,
         job: &RestoreJob<'_>,
         after_apps: bool,
-        not_installed: &BTreeSet<String>,
+        media_warnings: &BTreeMap<String, &'static str>,
         backup_id: String,
     ) {
         let dev = run.dev;
@@ -211,12 +211,7 @@ impl Folders {
             // Whatever an attempt wrote takes space, even when the folder then failed.
             space_left = space_left.saturating_sub(space_used);
             let mut warnings = stats.warnings;
-            if not_installed.contains(item) {
-                warnings.push(
-                    "the app is not on this phone: once it is installed, it finds these files"
-                        .into(),
-                );
-            }
+            warnings.extend(media_warnings.get(item).map(|w| w.to_string()));
             match result {
                 Ok(()) => {
                     warnings.extend(cut_short_warnings(sent.cut_short()));

@@ -3,9 +3,7 @@ use std::path::Path;
 use phonehop_core::Result;
 use phonehop_core::engine::Outcome;
 use phonehop_core::format::BackupDir;
-use phonehop_core::format::manifest::NO_APP_MEDIA;
 use phonehop_core::format::verify::{VerifyReport, verify};
-use phonehop_core::model::category::CategoryId;
 
 use crate::cli::Cli;
 use crate::output::{Text, print_json};
@@ -52,8 +50,8 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
         if let Some(why) = &r.stopped {
             out.line(format!("  Stopped early: {why}"));
         }
-        if r.unknown_to_maker.contains(&CategoryId::AppMedia) {
-            out.line(format!("  note: {NO_APP_MEDIA}"));
+        for note in &r.notes {
+            out.line(format!("  note: {note}"));
         }
         out.line(verdict(&r));
         out.print()?;

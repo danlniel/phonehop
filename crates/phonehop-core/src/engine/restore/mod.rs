@@ -14,7 +14,6 @@ use crate::engine::restore::incomplete::Incomplete;
 use crate::engine::restore::plan::plan_restore;
 use crate::engine::restore::shared_storage::Folders;
 use crate::engine::selection::nothing_to_do;
-use crate::format::manifest::NO_APP_MEDIA;
 use crate::format::{BackupDir, Password};
 use crate::journal::Journal;
 use crate::model::category::CategoryId;
@@ -105,10 +104,10 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         run.notice(sentence);
     }
     let only = job.only.as_ref();
-    if manifest.unknown_to_maker().contains(&CategoryId::AppMedia)
-        && only.is_none_or(|only| only.contains(&CategoryId::AppMedia))
-    {
-        run.notice(NO_APP_MEDIA.into());
+    if only.is_none_or(|only| only.contains(&CategoryId::AppMedia)) {
+        for note in manifest.notes() {
+            run.notice(note.into());
+        }
     }
     // What this restore would have done, had the backup held it.
     let planned: Vec<String> = plan.items().into_iter().map(|(item, _)| item).collect();
@@ -126,6 +125,21 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
             .filter(|i| !i.category.per_app() || picked_app(&i.item))
             .map(Incomplete::as_skipped),
     );
+    if plan.wants(CategoryId::AppMedia) {
+        for app in job.apps.iter().flatten() {
+            let item = CategoryId::AppMedia.item(app);
+            if !planned.contains(&item) && !left_out.iter().any(|i| i.item == item) {
+                left_out.push(ItemReport {
+                    item,
+                    category: CategoryId::AppMedia,
+                    outcome: Outcome::Skipped {
+                        reason: "this app has no media in this backup".into(),
+                    },
+                    warnings: Vec::new(),
+                });
+            }
+        }
+    }
     // What the user did not agree to is skipped, so it needs no root.
     let agreed = |c: &CategoryId| match c {
         CategoryId::AppData => job.confirm_app_data,
@@ -180,17 +194,17 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         permissions::restore_permissions(&mut run, &plan, given, &mut usb_hint);
         app_data::restore_app_data(&mut run, &dir, &job, &plan, &installed);
     }
-    // App media after the apps: Android deletes it with the app when one has to be replaced.
+    // App media after the apps, so that the app is there when its files come.
     if !folders.is_empty() {
         // Installs and app data took room since the phone was looked at.
         let apps_took_room = plan.installs() > 0 || (plan.data_apps() > 0 && job.confirm_app_data);
-        let not_installed = apps::media_without_app(&mut run, &plan);
+        let media_warnings = apps::media_warnings(&mut run, &plan, &failed_installs);
         folders.restore(
             &mut run,
             &dir,
             &job,
             apps_took_room,
-            &not_installed,
+            &media_warnings,
             backup_id,
         );
     }

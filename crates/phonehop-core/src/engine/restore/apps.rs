@@ -26,7 +26,8 @@ pub(crate) fn installed_apps(
         Ok(v) => Some(v),
         Err(e) => {
             for (item, category) in plan.items() {
-                if category.per_app() {
+                // App media does not need the list: it is restored, and reported, later.
+                if category.per_app() && category != CategoryId::AppMedia {
                     run.fail(&item, category, &e);
                 }
             }
@@ -35,26 +36,42 @@ pub(crate) fn installed_apps(
     }
 }
 
-/// The items of app media whose app is not on the phone. Empty when the phone does not say.
-pub(crate) fn media_without_app(run: &mut JobRun, plan: &RestorePlan) -> BTreeSet<String> {
-    let media = plan.items().into_iter();
-    let media: Vec<String> = media
+/// What the user has to know about app media whose app is not on the phone, or is there but
+/// is not the backup's: a warning by item name.
+pub(crate) fn media_warnings(
+    run: &mut JobRun,
+    plan: &RestorePlan,
+    failed_installs: &BTreeSet<String>,
+) -> BTreeMap<String, &'static str> {
+    let items = plan.items().into_iter();
+    // Something else in the folder belongs to no app.
+    let apps: Vec<(String, String)> = items
         .filter(|(_, c)| *c == CategoryId::AppMedia)
-        .map(|(item, _)| item)
+        .filter_map(|(item, _)| {
+            let app = item.split_once(':')?.1.to_string();
+            valid_package(&app).then_some((item, app))
+        })
         .collect();
-    if media.is_empty() {
-        return BTreeSet::new();
+    if apps.is_empty() {
+        return BTreeMap::new();
     }
     let dev = run.dev;
-    let Ok(installed) = run.retry("", || packages::installed_versions(dev)) else {
-        return BTreeSet::new();
+    // A phone that does not say is no reason for a warning.
+    let installed = run.retry("", || packages::installed_versions(dev)).ok();
+    let warning = |app: &String| {
+        if installed.as_ref().is_some_and(|i| !i.contains_key(app)) {
+            Some("the app is not on this phone: install it before you open its media")
+        } else if failed_installs.contains(app) {
+            Some(
+                "the backup's version of this app was not installed: if you remove the app from the phone, Android deletes these files too, so run the restore again afterwards",
+            )
+        } else {
+            None
+        }
     };
-    let installed = |item: &String| {
-        let app = item.split_once(':').map_or("", |(_, app)| app);
-        // Something else in the folder belongs to no app.
-        !valid_package(app) || installed.contains_key(app)
-    };
-    media.into_iter().filter(|item| !installed(item)).collect()
+    apps.into_iter()
+        .filter_map(|(item, app)| Some((item, warning(&app)?)))
+        .collect()
 }
 
 /// A store in the backup goes before the apps it installed, so that they are linked to it;

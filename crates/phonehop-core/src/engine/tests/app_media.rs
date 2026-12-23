@@ -271,8 +271,7 @@ fn exclude_rules_apply_to_app_media() {
     assert!(!target.exists(&media(CHAT, "Chat/Databases/old.crypt")));
 }
 
-/// Android deletes the folder together with the app, and an app may have to go before the
-/// backup's can be installed: its media comes after it.
+/// So that the app is there when its files come.
 #[test]
 fn app_media_is_restored_after_the_apps() {
     let tmp = tempfile::tempdir().unwrap();
@@ -297,7 +296,7 @@ fn media_of_an_app_that_is_not_on_the_phone_is_restored_with_a_warning() {
     let warnings = &item(&report, CHAT_ITEM).warnings;
     assert_eq!(
         warnings,
-        &["the app is not on this phone: once it is installed, it finds these files"]
+        &["the app is not on this phone: install it before you open its media"]
     );
 }
 
@@ -420,4 +419,143 @@ fn a_backup_of_an_older_phonehop_says_that_app_media_is_missing() {
     j.only = Some(vec![CategoryId::AppMedia]);
     let err = run_restore(j, &mut |_: &Event| {}).unwrap_err().to_string();
     assert!(err.contains("made by an older phonehop"), "{err}");
+}
+
+/// Each item ends once: the phone did not list its apps, but it takes the media.
+#[test]
+fn app_media_is_reported_once_when_the_phone_does_not_list_its_apps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&chat_phone(34), tmp.path(), None);
+    let target = FakeDevice::android(34).with_serial("NEW01");
+    target.fail_next("pm list packages", 1, "Error: no package manager");
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    let items = report.items.iter();
+    let of_media: Vec<&ItemReport> = items.filter(|i| i.item == CHAT_ITEM).collect();
+    assert_eq!(of_media.len(), 1, "{report:?}");
+    assert!(is_done(&report, CHAT_ITEM), "{report:?}");
+    assert!(!is_done(&report, "apps:com.example.chat"), "{report:?}");
+}
+
+/// The backup says so only while it runs. Who checks or restores it later must hear it too.
+#[test]
+fn a_backup_of_a_phone_that_refused_says_so_later() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = chat_phone(34);
+    refuses(&d);
+    let (backup, _) = backed_up(job(&d, tmp.path()));
+    let want = "The phone did not let phonehop read its app media (what apps keep in Android/media, such as chat photos): it is not in this backup.";
+    let r = verify(&BackupDir::open(&backup, None).unwrap()).unwrap();
+    assert_eq!(r.notes, [want]);
+    let target = FakeDevice::android(34).with_serial("NEW01");
+    let mut notices = Vec::new();
+    run_restore(restore_job(&target, &backup, None), &mut |e: &Event| {
+        if let Event::Notice { message } = e {
+            notices.push(message.clone());
+        }
+    })
+    .unwrap();
+    assert_eq!(notices, [want]);
+}
+
+/// `--apps` names nothing that such a job looks at, so an app that is gone is no mistake.
+#[test]
+fn app_names_do_not_matter_to_a_backup_of_photos() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = chat_phone(34);
+    let mut j = job(&d, tmp.path());
+    j.only = Some(vec![CategoryId::Photos]);
+    j.apps = Some(vec!["com.was.removed".into()]);
+    assert_eq!(backed_up(j).1.exit_code(), 0);
+}
+
+/// An app that came with the phone can only have media here. Whether it has any, this phone
+/// does not say: that is no wrong name, and the photos are still copied.
+#[test]
+fn an_app_of_the_phone_named_on_a_phone_that_refuses_is_no_wrong_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = chat_phone(34);
+    with_gallery(&d);
+    refuses(&d);
+    let mut j = job(&d, tmp.path());
+    j.apps = Some(vec!["com.maker.gallery".into()]);
+    let (_, report) = backed_up(j);
+    assert!(is_done(&report, "photos:DCIM"), "{report:?}");
+    let left_out = &item(&report, "appmedia").outcome;
+    assert!(matches!(left_out, Outcome::Skipped { .. }), "{report:?}");
+    refuses(&d);
+    let mut j = job(&d, tmp.path());
+    j.apps = Some(vec!["org.not.there".into()]);
+    assert!(run_backup(j, &mut |_: &Event| {}).is_err());
+}
+
+#[test]
+fn what_the_phone_could_not_show_makes_the_backup_incomplete() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = chat_phone(34);
+    let path = format!("{R}/Android/media");
+    let says = format!("ls: {path}/com.odd: Permission denied\n");
+    d.answer_next(&format!("ls -1a {path}"), 1, "com.example.chat\n", &says);
+    let (backup, report) = backed_up(job(&d, tmp.path()));
+    assert_eq!(report.exit_code(), 2, "{report:?}");
+    assert!(is_done(&report, CHAT_ITEM), "{report:?}");
+    let error = &item(&report, "appmedia").outcome;
+    assert!(
+        matches!(error, Outcome::Failed { error } if error.contains("com.odd")),
+        "{report:?}"
+    );
+    let dir = BackupDir::open(&backup, None).unwrap();
+    assert!(!verify(&dir).unwrap().ok());
+}
+
+/// Asked for by name: an empty backup with exit code 0 would look as if it was copied.
+#[test]
+fn only_app_media_on_a_phone_without_any_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = source_phone();
+    let mut j = job(&d, tmp.path());
+    j.only = Some(vec![CategoryId::AppMedia]);
+    let (_, report) = backed_up(j);
+    let reason = "no app keeps files in Android/media on this phone";
+    let skipped = Outcome::Skipped {
+        reason: reason.into(),
+    };
+    assert_eq!(item(&report, "appmedia").outcome, skipped);
+}
+
+#[test]
+fn a_restore_names_the_apps_without_media_in_the_backup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = chat_phone(34);
+    d.install_app(FakeApp::new("org.no.media", 1));
+    let backup = backup_of(&d, tmp.path(), None);
+    let target = FakeDevice::android(34).with_serial("NEW01");
+    let mut j = restore_job(&target, &backup, None);
+    j.only = Some(vec![CategoryId::AppMedia]);
+    j.apps = Some(vec![CHAT.into(), "org.no.media".into()]);
+    let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+    assert!(is_done(&report, CHAT_ITEM));
+    let none = &item(&report, "appmedia:org.no.media").outcome;
+    assert!(
+        matches!(none, Outcome::Skipped { reason } if reason.contains("no media in this backup")),
+        "{report:?}"
+    );
+}
+
+/// The user is told to remove that app, and Android then deletes what was restored into it.
+#[test]
+fn media_of_an_app_with_another_signer_warns_before_the_app_is_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&chat_phone(34), tmp.path(), None);
+    let target = FakeDevice::android(34).with_serial("NEW01");
+    let mut other = chat().signed_by("somebody else");
+    other.version_code = 1;
+    target.install_app(other);
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert!(!is_done(&report, "apps:com.example.chat"), "{report:?}");
+    assert_eq!(
+        item(&report, CHAT_ITEM).warnings,
+        [
+            "the backup's version of this app was not installed: if you remove the app from the phone, Android deletes these files too, so run the restore again afterwards"
+        ]
+    );
 }

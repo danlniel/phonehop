@@ -13,7 +13,9 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
     let read = |dir: &BackupDir| Ok((dir.header().clone(), dir.manifest()?));
     let (header, m) = open_backup(cli, backup, password_file, Missing::Stop, read)?;
     if cli.json {
-        print_json(&serde_json::json!({ "header": header, "manifest": m }).to_string())?;
+        let notes = m.notes();
+        let v = serde_json::json!({ "header": header, "manifest": m, "notes": notes });
+        print_json(&v.to_string())?;
         return Ok(0);
     }
     let mut out = Text::default();
