@@ -168,9 +168,15 @@ impl Blocker {
     }
 }
 
+/// So often a phone may fall back while phonehop waits for it, and still gets new time. A
+/// phone that only restarts must not keep a job waiting for ever. One restart can be three of
+/// these: Android stops, then adb, and adb once more while Android starts.
+const MAX_SETBACKS: u32 = 10;
+
 /// Waits until the phone has started, its user has unlocked it once and, if asked for, root
-/// answers. A phone that was only unplugged is ready at once. Every stage gets `timeout`;
-/// `waiting` is called at most once for each.
+/// answers. A phone that was only unplugged is ready at once. Every stage gets `timeout`, and
+/// when the phone restarts during the wait, it gets that again. `waiting` is called at most
+/// once for each stage of a start.
 pub fn wait_until_usable(
     dev: &dyn Device,
     with_root: bool,
@@ -178,8 +184,11 @@ pub fn wait_until_usable(
     waiting: &mut dyn FnMut(String),
 ) -> Result<Usable> {
     let mut deadline = Instant::now() + timeout;
-    // The furthest stage so far, and whether the user knows about it.
-    let mut stage: Option<(Blocker, bool)> = None;
+    // The furthest stage since the phone started.
+    let mut stage: Option<Blocker> = None;
+    // What the user knows.
+    let mut told: Vec<Blocker> = Vec::new();
+    let mut setbacks = 0;
     // Only after the phone had its time to say it. Looked at again each time: while phonehop
     // waits for root, the phone may restart.
     let mut by_storage = false;
@@ -196,13 +205,26 @@ pub fn wait_until_usable(
             Err(Error::DeviceGone(_)) => Blocker::Gone,
             Err(e) => return Err(e),
         };
-        let is_new = stage.is_none_or(|(before, _)| found > before);
+        // Only a restart leads back, but one odd answer about the lock means nothing.
+        let fell_back = stage.is_some_and(|before| found < before)
+            && found != Blocker::Unclear
+            && setbacks < MAX_SETBACKS;
+        if fell_back {
+            setbacks += 1;
+            // While Android starts, adb comes and goes: nothing new to say. But a phone that
+            // was unlocked, or could have been, has to be unlocked again.
+            if stage > Some(Blocker::Starting) {
+                told.clear();
+            }
+        }
+        let is_new = fell_back || stage.is_none_or(|before| found > before);
         if is_new {
-            stage = Some((found, false));
+            stage = Some(found);
             deadline = Instant::now() + timeout;
         }
-        if stage == Some((found, false)) && !(is_new && found.may_pass_at_once()) {
-            stage = Some((found, true));
+        let is_told = told.contains(&found);
+        if stage == Some(found) && !is_told && !(is_new && found.may_pass_at_once()) {
+            told.push(found);
             waiting(found.waiting(dev.info().root, timeout));
         }
         if !is_new && Instant::now() >= deadline {
@@ -415,6 +437,44 @@ mod tests {
         let (result, said) = waits(&dev, Duration::from_secs(4));
         user.join().unwrap();
         assert!(!result.unwrap().lacks_root, "{said:?}");
+    }
+
+    /// The user restarts the phone, or it does so by itself, while phonehop waits for the PIN.
+    #[test]
+    fn a_second_restart_during_the_wait_gets_its_own_time() {
+        let dev = FakeDevice::android(34);
+        dev.lock();
+        let user = dev.clone();
+        let user = std::thread::spawn(move || {
+            // Each of the three takes less than the wait, any two together take longer.
+            let step = Duration::from_millis(2_400);
+            std::thread::sleep(step);
+            user.is_starting(u32::MAX);
+            std::thread::sleep(step);
+            user.is_starting(0);
+            std::thread::sleep(step);
+            user.unlock();
+        });
+        let (result, said) = waits(&dev, Duration::from_secs(4));
+        user.join().unwrap();
+        assert!(result.is_ok(), "{result:?} {said:?}");
+        let about: Vec<bool> = said.iter().map(|w| w.contains("Unlock")).collect();
+        assert_eq!(about, [true, false, true], "{said:?}");
+    }
+
+    #[test]
+    fn a_phone_that_only_restarts_is_not_waited_for_for_ever() {
+        let dev = FakeDevice::android(34);
+        dev.lock();
+        let mut restarts = 0;
+        let result = wait_until_usable(&dev, false, Duration::from_millis(100), &mut |w| {
+            if w.contains("Unlock") {
+                restarts += 1;
+                dev.is_starting(2);
+            }
+        });
+        assert!(matches!(result, Err(Error::PhoneNotReady(_))), "{result:?}");
+        assert!(restarts <= MAX_SETBACKS + 1, "{restarts}");
     }
 
     #[test]
