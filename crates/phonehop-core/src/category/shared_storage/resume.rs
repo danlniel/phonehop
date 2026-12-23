@@ -3,16 +3,17 @@
 //! The phone's `tar` writes one file after the other, each to its final name, and gives it
 //! the backup's date only after its last byte. So in a stream that broke, every file before
 //! the one it was writing arrived whole. Walking back from the last file sent, that one is
-//! the first file tar got to: one that is on the phone, not larger than the backup's (a
+//! the first file tar got to: the backup's file itself, size and date (then the stream broke
+//! after it, and nothing is cut short), or one that is not larger than the backup's (a
 //! larger one is somebody else's), not what the phone had there before (tar never reached
-//! it), and not dated after the stream (somebody changed it since). It is cut short unless
-//! it is the backup's file, size and date. A file that arrived whole and was changed
-//! afterwards is the user's, like any other file of the phone.
+//! it) and dated while the stream ran (an older or later date: somebody put it there). A
+//! stream that ended with every file whole has nothing cut short, and a file that a later
+//! stream reached is that stream's to judge. Any other file that differs is the user's.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::device::storage::storage_key;
-use crate::journal::LoggedStream;
+use crate::journal::{LoggedFile, LoggedStream};
 
 /// How far the phone's clock may be from what the log says: a log notes the time every few
 /// seconds while data flows, and adb takes a moment.
@@ -36,21 +37,34 @@ pub fn resume(
     let mut r = Resumed::default();
     for s in streams.iter().rev() {
         let keys: Vec<String> = s.files.iter().map(|f| storage_key(&f.path, sdk)).collect();
-        let after = |mtime: u64| {
-            s.until
-                .is_some_and(|until| mtime > until.saturating_add(CLOCK_SLACK_SECS))
+        if s.whole {
+            r.reached.extend(keys);
+            continue;
+        }
+        let while_it_ran = |mtime: u64| {
+            let after = s
+                .until
+                .is_some_and(|t| mtime > t.saturating_add(CLOCK_SLACK_SECS));
+            let before = s
+                .from
+                .is_some_and(|t| mtime.saturating_add(CLOCK_SLACK_SECS) < t);
+            !after && !before
         };
+        let whole =
+            |f: &LoggedFile, there: (u64, u64)| (f.size, f.mtime) == (Some(there.0), Some(there.1));
         let last = s.files.iter().zip(&keys).rposition(|(f, key)| {
             on_phone.get(key).is_some_and(|&there| {
-                f.size.is_none_or(|of| there.0 <= of) && f.was != Some(there) && !after(there.1)
+                whole(f, there)
+                    || (f.size.is_none_or(|of| there.0 <= of)
+                        && f.was != Some(there)
+                        && while_it_ran(there.1))
             })
         });
         let Some(last) = last else {
             continue;
         };
-        let (f, key) = (&s.files[last], &keys[last]);
-        let (size, mtime) = on_phone[key];
-        if f.size != Some(size) || f.mtime != Some(mtime) {
+        let key = &keys[last];
+        if !whole(&s.files[last], on_phone[key]) && !r.reached.contains(key) {
             r.cut_short.insert(key.clone());
         }
         r.reached.extend(keys[..=last].iter().cloned());
@@ -61,7 +75,6 @@ pub fn resume(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::journal::LoggedFile;
 
     const T: u64 = 1_900_000_000;
 
@@ -78,7 +91,9 @@ mod tests {
                     was: None,
                 })
                 .collect(),
+            from: Some(T - 600),
             until: Some(T),
+            whole: false,
         }
     }
 
@@ -185,6 +200,45 @@ mod tests {
             cut(&[stream(&["a.jpg", "b.jpg", "c.jpg"])], &on_phone),
             ["dcim/a.jpg"]
         );
+    }
+
+    /// A file dated before the stream began was not written by it: somebody put an older
+    /// version there.
+    #[test]
+    fn a_file_dated_before_the_stream_is_not_its_cut() {
+        let on_phone = [("a.jpg", 3_000, 1), ("b.jpg", 1_200, T - 7_200)];
+        assert!(cut(&[stream(&["a.jpg", "b.jpg"])], &on_phone).is_empty());
+    }
+
+    /// A stream in which every file arrived whole has nothing cut short, whatever the phone
+    /// holds now.
+    #[test]
+    fn a_whole_stream_has_no_cut() {
+        let mut s = stream(&["a.jpg", "b.jpg"]);
+        s.whole = true;
+        let on_phone = [("a.jpg", 3_000, 1), ("b.jpg", 1_200, T)];
+        assert!(cut(&[s], &on_phone).is_empty());
+    }
+
+    /// A newer stream wrote b.jpg whole; the older log's word about it no longer counts.
+    #[test]
+    fn a_file_a_later_stream_reached_is_not_cut_by_an_earlier_one() {
+        let mut old = stream(&["a.jpg", "b.jpg"]);
+        (old.folder, old.from, old.until) = (None, None, None);
+        for f in &mut old.files {
+            (f.size, f.mtime) = (None, None);
+        }
+        for whole in [false, true] {
+            let mut newer = stream(&["b.jpg", "c.jpg"]);
+            newer.whole = whole;
+            // c.jpg arrived whole; then the user changed b.jpg.
+            let on_phone = [
+                ("a.jpg", 3_000, 1),
+                ("b.jpg", 10, T + 3_600),
+                ("c.jpg", 3_000, 1),
+            ];
+            assert!(cut(&[old.clone(), newer], &on_phone).is_empty(), "{whole}");
+        }
     }
 
     /// Without the phone's time, only the order tells.

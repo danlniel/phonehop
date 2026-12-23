@@ -12,11 +12,13 @@ use crate::{Result, private};
 /// What a restore sends to the phone, one JSON value per line, each line flushed before its
 /// file goes out (spec §8.5). Not fsynced: it only has to outlive phonehop.
 ///
-/// A line is one of: a new stream into the phone's `tar` (`{"stream": folder}`); a file that
+/// A line is one of: a new stream into the phone's `tar`, with the phone's time when it began
+/// (`{"stream": folder, "from": seconds}`); a file that
 /// goes into it next, with its size and time in the backup and, when it takes the place of a
 /// file the phone had, that file's size and time (`{"path", "size", "mtime", "was"}`); the
-/// phone's clock while it still took data (`{"until": seconds}`). phonehop 0.2 and older wrote
-/// only paths, as JSON strings, and skip the other lines.
+/// phone's clock while it still took data (`{"until": seconds}`); the end of a stream in which
+/// every file arrived whole (`{"whole": true}`). phonehop 0.2 and older wrote only paths, as
+/// JSON strings, and skip the other lines.
 pub struct RestoreLog {
     file: File,
 }
@@ -33,9 +35,14 @@ enum Line {
     },
     Stream {
         stream: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<u64>,
     },
     Until {
         until: u64,
+    },
+    Whole {
+        whole: bool,
     },
     /// From phonehop 0.2 and older.
     Path(String),
@@ -49,8 +56,12 @@ pub struct LoggedStream {
     /// The folder of one item, such as `DCIM`; None in a log of phonehop 0.2 and older, which has no streams.
     pub folder: Option<String>,
     pub files: Vec<LoggedFile>,
+    /// The phone's time when it began.
+    pub from: Option<u64>,
     /// The phone still took data at this time of its own clock (seconds).
     pub until: Option<u64>,
+    /// Every file of it arrived whole: nothing of it is cut short.
+    pub whole: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,11 +96,17 @@ impl RestoreLog {
         Ok(RestoreLog { file })
     }
 
-    /// A new stream into this folder begins.
-    pub fn stream(&mut self, folder: &str) -> Result<()> {
+    /// A new stream into this folder begins, at this time of the phone's clock.
+    pub fn stream(&mut self, folder: &str, from: Option<u64>) -> Result<()> {
         self.line(&Line::Stream {
             stream: folder.to_string(),
+            from,
         })
+    }
+
+    /// Every file of the stream arrived whole.
+    pub fn whole(&mut self) -> Result<()> {
+        self.line(&Line::Whole { whole: true })
     }
 
     /// This file goes into the stream next.
@@ -118,7 +135,7 @@ impl RestoreLog {
     pub fn copy(&mut self, s: &LoggedStream) -> Result<()> {
         let first = s.files.first().map(|f| item_folder(&f.path));
         if let Some(folder) = s.folder.as_deref().or(first) {
-            self.stream(folder)?;
+            self.stream(folder, s.from)?;
         }
         for f in &s.files {
             match (f.size, f.mtime) {
@@ -126,9 +143,12 @@ impl RestoreLog {
                 _ => self.line(&Line::Path(f.path.clone()))?,
             }
         }
-        match s.until {
-            Some(t) => self.until(t),
-            None => Ok(()),
+        if let Some(t) = s.until {
+            self.until(t)?;
+        }
+        match s.whole {
+            true => self.whole(),
+            false => Ok(()),
         }
     }
 
@@ -155,9 +175,10 @@ pub fn read_log(path: &Path) -> Result<Vec<LoggedStream>> {
         let Ok(line) = serde_json::from_slice::<Line>(line) else {
             continue;
         };
-        if let Line::Stream { stream } = line {
+        if let Line::Stream { stream, from } = line {
             streams.push(LoggedStream {
                 folder: Some(stream),
+                from,
                 ..LoggedStream::default()
             });
             continue;
@@ -199,6 +220,7 @@ pub fn read_log(path: &Path) -> Result<Vec<LoggedStream>> {
                 }
             }
             Line::Until { until } => s.until = Some(s.until.map_or(until, |t| t.max(until))),
+            Line::Whole { whole } => s.whole |= whole,
             Line::Stream { .. } => {}
         }
     }
@@ -230,10 +252,10 @@ mod tests {
         let j = Journal::new(tmp.path());
         let path = j.log_path("restore-1.log");
         let mut log = RestoreLog::create(&path).unwrap();
-        log.stream("DCIM").unwrap();
+        log.stream("DCIM", None).unwrap();
         log.file("DCIM/a b.jpg", 3, 7, None).unwrap();
         log.until(100).unwrap();
-        log.stream("Download").unwrap();
+        log.stream("Download", None).unwrap();
         log.file("Download/new\nline.txt", 4, 8, None).unwrap();
         log.until(200).unwrap();
         log.until(150).unwrap();
@@ -251,6 +273,7 @@ mod tests {
                         was: None,
                     }],
                     until: Some(100),
+                    ..LoggedStream::default()
                 },
                 LoggedStream {
                     folder: Some("Download".into()),
@@ -261,6 +284,7 @@ mod tests {
                         was: None,
                     }],
                     until: Some(200),
+                    ..LoggedStream::default()
                 },
             ]
         );
@@ -300,7 +324,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("restore-1.log");
         let mut log = RestoreLog::create(&path).unwrap();
-        log.stream("DCIM").unwrap();
+        log.stream("DCIM", None).unwrap();
         log.file("DCIM/a.jpg", 3, 7, Some((1, 2))).unwrap();
         log.file("DCIM/b.jpg", 3, 7, None).unwrap();
         let s = &read_log(&path).unwrap()[0];
@@ -322,7 +346,7 @@ mod tests {
         // After a stream of DCIM, as in a log of what was left: each stays a stream of its own.
         let copy = tmp.path().join("restore-2.log");
         let mut log = RestoreLog::create(&copy).unwrap();
-        log.stream("DCIM").unwrap();
+        log.stream("DCIM", None).unwrap();
         log.file("DCIM/x", 1, 1, None).unwrap();
         for s in &streams {
             log.copy(s).unwrap();

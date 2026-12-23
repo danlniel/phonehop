@@ -33,12 +33,13 @@ pub fn select(
             .find(|s| s.category == c)
             .map(|s| s.availability)
             .unwrap_or(Availability::Available);
-        // Asked for by name, it fails: a script must see that it is missing.
-        let outcome = |reason: &str| match only {
-            Some(_) => Outcome::Failed {
+        // Asked for by name and locked here, it fails: a script must see that it is missing.
+        // What a backup does not hold is skipped, as are its items that it lacks.
+        let outcome = |reason: &str| match (only, a) {
+            (Some(_), Availability::Locked(_)) => Outcome::Failed {
                 error: reason.into(),
             },
-            None => Outcome::Skipped {
+            _ => Outcome::Skipped {
                 reason: reason.into(),
             },
         };
@@ -100,7 +101,8 @@ mod tests {
         assert_eq!(why, "Nothing to back up. appdata: Needs a rooted phone");
     }
 
-    /// Asked for by name and not possible: a script must be able to tell.
+    /// Asked for by name and not possible here: a script must be able to tell. What a backup
+    /// does not hold is skipped, as before.
     #[test]
     fn a_locked_category_asked_for_by_name_fails() {
         let states = [
@@ -112,12 +114,20 @@ mod tests {
                 category: CategoryId::AppData,
                 availability: Availability::Locked(Reason::NeedsRootHere),
             },
+            CategoryState {
+                category: CategoryId::Wifi,
+                availability: Availability::NotInBackup(Reason::NotSelectedAtBackup),
+            },
         ];
-        let (selected, left_out) =
-            select(&states, Some(&[CategoryId::Photos, CategoryId::AppData]));
+        let named = [CategoryId::Photos, CategoryId::AppData, CategoryId::Wifi];
+        let (selected, left_out) = select(&states, Some(&named));
         assert_eq!(selected, vec![CategoryId::Photos]);
         assert!(
             matches!(left_out[0].outcome, Outcome::Failed { .. }),
+            "{left_out:?}"
+        );
+        assert!(
+            matches!(left_out[1].outcome, Outcome::Skipped { .. }),
             "{left_out:?}"
         );
         // Left out when nobody named it: skipped, as before.
