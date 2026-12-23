@@ -231,7 +231,7 @@ Choose DataBackup if your phone is rooted and you want backups without a compute
 
 **Not enough space.** Free up space on the phone and run the same restore again; files that are already there are skipped. For a backup, use another drive with `--to`, or copy less with `--only` or `--exclude`.
 
-**An app does not show its restored photos (Android 16 or newer).** Such a phone may treat the photos and videos in app media like those of another app, because phonehop wrote them. Allow the app to access photos and videos in the phone's settings.
+**An app does not show its restored photos (Android 16 or newer).** With apps made for Android 16 or newer, such a phone may treat the photos and videos in app media like those of another app, because phonehop wrote them. Allow the app to access photos and videos in the phone's settings.
 
 **The cable was pulled.** Plug it back in within 2 minutes and phonehop carries on. If it stops anyway, run the same command again. A restore skips what is already on the phone and finishes the files it was writing. A backup starts again in a new folder, so you can delete the unfinished one.
 
