@@ -18,7 +18,7 @@ mod sent;
 
 pub use backup::backup;
 pub use exclude::{PhoneSkips, excludes_all_below, plan_excludes, rule_covers_all_below};
-pub use restore::{Conflict, RestoreRules, RestoreStats, SendLog, restore};
+pub use restore::{Conflict, RestoreRules, RestoreStats, SendLog, Taken, restore};
 pub use resume::resume;
 pub use sent::SentFiles;
 

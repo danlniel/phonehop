@@ -1,6 +1,6 @@
 //! Sends photos and files from the backup to the phone.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::category::phone_tar::{BrokenFile, Sender, Target};
@@ -34,6 +34,42 @@ pub struct RestoreRules<'a> {
     /// Files (by `storage_key`) an interrupted earlier restore of this backup was writing:
     /// they are phonehop's own, so a different version on the phone is replaced, not kept.
     pub cut_short: &'a HashSet<String>,
+    /// What other folders of the backup put into the same folder of this phone.
+    pub taken: &'a Taken,
+}
+
+/// Names that the other series of a job put into one top-level folder of the phone: an older
+/// phone told `Ä` and `ä` apart, a newer one does not. Path and whether it is a folder, by
+/// `storage_key`.
+#[derive(Debug, Default)]
+pub struct Taken(HashMap<String, (String, bool)>);
+
+impl Taken {
+    /// What a series put there; the first name counts.
+    pub fn add(&mut self, accepted: &[(String, String, bool)]) {
+        for (key, path, is_folder) in accepted {
+            let folders = key.match_indices('/').zip(path.match_indices('/'));
+            for ((k, _), (p, _)) in folders {
+                let folder = (path[..p].to_string(), true);
+                self.0.entry(key[..k].to_string()).or_insert(folder);
+            }
+            let entry = (path.clone(), *is_folder);
+            self.0.entry(key.clone()).or_insert(entry);
+        }
+    }
+
+    /// Why this entry cannot go where another series put a name already.
+    fn refuses(&self, key: &str, is_folder: bool) -> Option<String> {
+        let above = key.match_indices('/').map(|(i, _)| &key[..i]);
+        if let Some((other, _)) = above.filter_map(|k| self.0.get(k)).find(|(_, f)| !f) {
+            return Some(format!("the backup has {other} as a file"));
+        }
+        match self.0.get(key) {
+            Some((_, true)) if is_folder => None,
+            Some((other, _)) => Some(format!("for this phone its name is the same as {other}")),
+            None => None,
+        }
+    }
 }
 
 const BLOCK: u64 = 4096;
@@ -80,6 +116,8 @@ pub struct RestoreStats {
     pub not_restored: u64,
     /// Files that are not whole on the phone after the end.
     pub broken: Vec<BrokenFile>,
+    /// Every entry this try took: key, path, and whether it is a folder (see `Taken`).
+    pub accepted: Vec<(String, String, bool)>,
 }
 
 /// The top-level folder a media series restores into: one plain name, never `Android`.
@@ -171,10 +209,12 @@ fn send_parts(
                 stats.conflicts += u64::from(is_file);
                 continue;
             }
-            if let Some(why) = sender.accept(&rel, &kind) {
+            let refused = rules.taken.refuses(&key, !is_file);
+            if let Some(why) = refused.or_else(|| sender.accept(&rel, &kind)) {
                 stats.warnings.push(format!("skipped {rel}: {why}"));
                 continue;
             }
+            stats.accepted.push((key.clone(), rel.clone(), !is_file));
             if let EntryKind::File { size } = kind {
                 if rules.on_phone.folders.contains(&key) {
                     stats.conflicts += 1;
@@ -334,6 +374,7 @@ mod tests {
             conflict,
             space_left: u64::MAX,
             cut_short: &none,
+            taken: &Taken::default(),
         };
         let mut s = RestoreStats::default();
         super::restore(
@@ -371,6 +412,7 @@ mod tests {
             conflict: Conflict::KeepPhone,
             space_left: u64::MAX,
             cut_short: &HashSet::new(),
+            taken: &Taken::default(),
         };
         let mut stats = RestoreStats::default();
         let series = SeriesReader::new(root, parts, None);
@@ -508,6 +550,7 @@ mod tests {
             conflict: Conflict::KeepPhone,
             space_left: u64::MAX,
             cut_short: &replace,
+            taken: &Taken::default(),
         };
         let mut s = RestoreStats::default();
         let mut logged = Lines::default();

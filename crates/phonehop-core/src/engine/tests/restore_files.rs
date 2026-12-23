@@ -214,3 +214,32 @@ fn conflict_policy_is_passed_through() {
         vec![7u8; 3000]
     );
 }
+
+/// Android 10 kept the folders `Ä` and `ä` apart; from Android 11 they are one folder. What
+/// the second one holds goes into the first, and a name the first one had already is not
+/// written over.
+#[test]
+fn two_top_folders_that_are_one_on_the_new_phone_are_compared_with_each_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = FakeDevice::android(29);
+    for (folder, n) in [("Ä", 1u8), ("ä", 2)] {
+        src.put_file(&format!("{R}/{folder}/x.txt"), &[n; 3_000], u64::from(n));
+        src.put_file(&format!("{R}/{folder}/only{n}.txt"), &[n; 10], 5);
+    }
+    let backup = backup_of(&src, tmp.path(), None);
+    for conflict in [Conflict::KeepPhone, Conflict::Overwrite] {
+        let target = FakeDevice::android(34);
+        let mut j = restore_job(&target, &backup, None);
+        j.conflict = conflict;
+        let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        assert!(target.file(&format!("{R}/Ä/x.txt")) == Some((vec![1; 3_000], 1)));
+        assert!(target.exists(&format!("{R}/Ä/only1.txt")));
+        assert!(target.exists(&format!("{R}/Ä/only2.txt")));
+        let second = report.items.iter().find(|i| i.item == "files:ä").unwrap();
+        assert!(
+            second.warnings.len() == 1 && second.warnings[0].contains("ä/x.txt"),
+            "{second:?}"
+        );
+    }
+}

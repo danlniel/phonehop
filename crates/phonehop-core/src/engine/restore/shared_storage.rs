@@ -1,10 +1,10 @@
 //! Restores photos and files, one top-level folder at a time (spec §8.2 step 4, §8.5).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::category::phone_tar::{BrokenFile, name_broken};
 use crate::category::shared_storage::{
-    self, PhoneFiles, RestoreRules, RestoreStats, SendLog, SentFiles,
+    self, PhoneFiles, RestoreRules, RestoreStats, SendLog, SentFiles, Taken,
 };
 use crate::device::Device;
 use crate::device::clock::PhoneClock;
@@ -147,11 +147,15 @@ impl Folders {
         let mut broken: Vec<String> = Vec::new();
         let mut finished_folders: HashSet<String> = HashSet::new();
         let mut whole_folders: Vec<SentFiles> = Vec::new();
+        // By top-level folder as this phone compares names.
+        let mut taken: HashMap<String, Taken> = HashMap::new();
         for (item, parts) in &self.items {
             let category = parts[0].category;
             if run.stopped_before(item, category) {
                 continue;
             }
+            let top = storage_key(folder_of(parts), dev.info().sdk);
+            let others = taken.remove(&top).unwrap_or_default();
             let total = size_of(parts);
             run.started(item, total);
             let rules = RestoreRules {
@@ -159,6 +163,7 @@ impl Folders {
                 conflict: job.conflict,
                 space_left,
                 cut_short: &self.earlier.cut_short,
+                taken: &others,
             };
             // Over all tries: what was sent, and the most space that one took.
             let mut sent = SentFiles::default();
@@ -179,6 +184,9 @@ impl Folders {
                 space_used = space_used.max(stats.space_used);
                 result
             });
+            let mut others = others;
+            others.add(&stats.accepted);
+            taken.insert(top, others);
             unfinished |= !sent.is_empty() && (result.is_err() || stats.full);
             broken.extend(stats.broken.iter().map(|f| f.path.clone()));
             if result.is_ok() && !stats.full {
