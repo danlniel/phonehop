@@ -180,10 +180,11 @@ cargo run -p phonehop --features fake -- check
 Green tests are not enough to prove that a refactor changes nothing. `tests/compare.sh` runs an old and a new program on the same fake phones. It compares every text, JSON event, exit code, backup file and restored phone:
 
 ```bash
-git worktree add --detach /tmp/phonehop-old origin/main
-(cd /tmp/phonehop-old && CARGO_TARGET_DIR=/tmp/phonehop-old/target cargo build -p phonehop --features fake)
-CARGO_TARGET_DIR=$PWD/target cargo build -p phonehop --features fake
-tests/compare.sh /tmp/phonehop-old/target/debug/phonehop target/debug/phonehop
+git worktree add --detach /tmp/phonehop-old origin/main &&
+  (cd /tmp/phonehop-old && CARGO_TARGET_DIR=/tmp/phonehop-old/target cargo build -p phonehop --features fake) &&
+  CARGO_TARGET_DIR=$PWD/target cargo build -p phonehop --features fake &&
+  tests/compare.sh /tmp/phonehop-old/target/debug/phonehop target/debug/phonehop
+echo "exit code $?"
 git worktree remove /tmp/phonehop-old
 ```
 
@@ -191,7 +192,15 @@ git worktree remove /tmp/phonehop-old
 
 The same goes for a check with an older version, such as whether 0.2.0 still reads a new backup: check out its tag (`v0.2.0`) in place of `origin/main`, with a build folder of its own.
 
-It prints `same: …` or the differences. It needs `zstd`. It does not cover root, app data or a pulled cable; the tests of the engine do.
+| Exit code | Meaning |
+|---|---|
+| 0 | Same outputs: it prints `same: …` |
+| 1 | The outputs differ: it prints the differences |
+| 2 | It cannot compare: a program is missing, both are identical, one has no fake phone, or a command did not run to its end |
+
+The `&&` matter: when a build fails, an older program can still be in its folder, and you would compare that one.
+
+It needs `zstd`. It does not cover root, app data or a pulled cable; the tests of the engine do.
 
 ## Emulator tests
 
