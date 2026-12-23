@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::Error;
 use crate::category::shared_storage::Conflict;
+use crate::device::framework::{SSAID_NEW, SSAID_PATH, swap_cmd};
 use crate::device::{Device, STORAGE_ROOT as R};
 use crate::engine::{run_backup, run_restore};
 use crate::fake_phone::{FakeApp, FakeDevice};
@@ -46,10 +47,10 @@ fn one_disconnect_is_retried() {
 }
 
 #[test]
-fn a_second_disconnect_stops_the_job_with_a_report() {
+fn a_fourth_disconnect_stops_the_job_with_a_report() {
     let tmp = tempfile::tempdir().unwrap();
     let dev = source_phone();
-    dev.disconnect_next_stream(2);
+    dev.disconnect_next_stream(4);
     let (_dir, report) = run_backup(job(&dev, tmp.path()), &mut |_: &Event| {}).unwrap();
     assert!(report.stopped.is_some());
     assert_eq!(report.exit_code(), 1);
@@ -175,11 +176,12 @@ fn a_tar_that_was_killed_or_never_ran_is_never_done() {
 }
 
 #[test]
-fn a_backup_cut_twice_stops_and_leaves_no_parts() {
+fn a_backup_cut_on_every_try_stops_and_leaves_no_parts() {
     for (category, dev) in streams() {
         let tmp = tempfile::tempdir().unwrap();
-        dev.cut_next_backup_after(1_540);
-        dev.cut_next_backup_after(700);
+        for at in [1_540, 700, 0, 1_024] {
+            dev.cut_next_backup_after(at);
+        }
         let (dir, report, _) = backup_one(&dev, tmp.path(), category);
         assert_eq!(report.exit_code(), 1, "{category:?}");
         assert!(report.stopped.is_some(), "{category:?}");
@@ -189,7 +191,7 @@ fn a_backup_cut_twice_stops_and_leaves_no_parts() {
 }
 
 #[test]
-fn folders_that_were_not_reached_are_reported_without_an_event() {
+fn folders_that_were_not_reached_are_reported_with_an_event() {
     let tmp = tempfile::tempdir().unwrap();
     let backup = backup_of(&source_phone(), tmp.path(), None);
     let dest = tempfile::tempdir().unwrap();
@@ -216,15 +218,14 @@ fn folders_that_were_not_reached_are_reported_without_an_event() {
             "{last:?}"
         );
     }
-    assert!(finished.contains(&"photos:DCIM".to_string()));
-    assert!(
-        !finished.contains(&"files:Download".to_string()),
-        "{finished:?}"
-    );
+    for item in ["photos:DCIM", "files:Download"] {
+        let events = finished.iter().filter(|f| *f == item).count();
+        assert_eq!(events, 2, "{item}: {finished:?}");
+    }
 }
 
 #[test]
-fn restore_retries_once_after_disconnect() {
+fn restore_retries_after_a_disconnect() {
     let tmp = tempfile::tempdir().unwrap();
     let backup = backup_of(&source_phone(), tmp.path(), None);
     let target = FakeDevice::android(34);
@@ -701,10 +702,13 @@ fn a_file_the_retry_finished_is_not_named() {
     whole.cut_next_restore_after(3 * 512 + 8_000);
     let report = run_restore(restore_job(&whole, &backup, None), &mut |_: &Event| {}).unwrap();
     assert_eq!(report.items[0].warnings, Vec::<String>::new());
-    // The same, but the retry breaks inside b.mp4.
+    // The same, but every retry breaks inside b.mp4. After the second one a.mp4 is whole, and
+    // only b.mp4 is sent.
     let target = FakeDevice::android(34).with_serial("NEW01");
     target.cut_next_restore_after(3 * 512 + 8_000);
     target.cut_next_restore_after(3 * 512 + 20_480 + 512 + 8_000);
+    target.cut_next_restore_after(3 * 512 + 8_000);
+    target.cut_next_restore_after(3 * 512 + 8_000);
     let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
     let w = &report.items[0].warnings;
     assert!(w.len() == 1 && w[0].contains("DCIM/Camera/b.mp4"), "{w:?}");
@@ -1068,50 +1072,125 @@ fn a_damaged_journal_stops_a_job_before_any_command() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "[{");
 }
 
-/// The report, whether a wait was announced, whether the framework runs afterwards.
-fn device_id_after_a_pulled_cable(command: &str, stay_gone: bool) -> (Report, bool, bool) {
+/// A restore of device IDs that loses the phone at the switch to the new file: the report,
+/// and how often the user was asked to plug the phone in.
+fn device_ids_with_a_cable_pulled_at_the_switch(
+    switched: bool,
+    stay_gone: bool,
+) -> (Report, usize, FakeDevice) {
     let tmp = tempfile::tempdir().unwrap();
     let backup = full_backup(tmp.path());
     let target = rooted_target();
     target.install_app(FakeApp::new(CHAT, 7));
-    target.disconnect_on(command, 1);
+    let switch = swap_cmd(SSAID_NEW, SSAID_PATH).render();
+    if switched {
+        target.lose_the_answer_to(&switch);
+    } else {
+        target.disconnect_on(&switch, 1);
+    }
     if stay_gone {
         target.stay_gone();
     }
     let mut j = confirmed(&target, &backup);
     j.only = Some(vec![CategoryId::DeviceId]);
-    let mut waited = false;
+    let mut waited = 0;
     let report = run_restore(j, &mut |e: &Event| {
-        waited |= matches!(e, Event::Waiting { reason } if reason.contains("Plug it back in"));
+        let asks = matches!(e, Event::Waiting { reason } if reason.contains("Plug it back in"));
+        waited += usize::from(asks);
     })
     .unwrap();
-    (report, waited, target.framework_running())
+    (report, waited, target)
+}
+
+/// The phone finishes the switch without the cable, so the IDs are in.
+#[test]
+fn device_ids_that_are_in_are_not_called_missing() {
+    let (report, waited, target) = device_ids_with_a_cable_pulled_at_the_switch(true, false);
+    assert_eq!((report.exit_code(), waited), (0, 1), "{report:?}");
+    assert!(target.framework_running());
+    assert_eq!(target.framework_stops(), 1);
 }
 
 #[test]
-fn a_black_screen_is_announced_and_explained() {
-    let (report, waited, running) = device_id_after_a_pulled_cable("start", false);
-    assert!(waited && running);
-    assert_eq!(report.exit_code(), 0, "{report:?}");
-
-    let (report, waited, running) = device_id_after_a_pulled_cable("start", true);
-    assert!(waited && !running);
-    assert_eq!(report.exit_code(), 1, "{report:?}");
+fn device_ids_that_are_missing_say_so() {
+    let (report, waited, target) = device_ids_with_a_cable_pulled_at_the_switch(false, false);
     assert!(
-        report.items[0]
-            .warnings
-            .iter()
-            .any(|w| w.contains("run phonehop check")),
+        matches!(&report.items[0].outcome, Outcome::Failed { error } if error.contains("run the restore again")),
+        "{report:?}"
+    );
+    assert_eq!(waited, 1);
+    assert!(target.framework_running());
+    assert!(!target.exists(SSAID_NEW));
+}
+
+#[test]
+fn a_black_screen_is_explained_when_nobody_knows() {
+    for switched in [false, true] {
+        let (report, waited, target) = device_ids_with_a_cable_pulled_at_the_switch(switched, true);
+        assert_eq!((report.exit_code(), waited), (1, 1), "{report:?}");
+        let warnings = &report.items[0].warnings;
+        assert!(
+            warnings.iter().any(|w| w.contains("run phonehop check")),
+            "{report:?}"
+        );
+        assert!(target.framework_running());
+    }
+}
+
+/// The user saw a black screen and restarted the phone: `adb root` is over, and nobody can
+/// look into the file. The IDs are there.
+#[test]
+fn device_ids_nobody_can_look_at_are_not_called_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = full_backup(tmp.path());
+    let target = rooted_target();
+    target.install_app(FakeApp::new(CHAT, 7));
+    target.lose_the_answer_to(&swap_cmd(SSAID_NEW, SSAID_PATH).render());
+    target.come_back_locked();
+    let mut j = confirmed(&target, &backup);
+    j.only = Some(vec![CategoryId::DeviceId]);
+    let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+    let Outcome::Failed { error } = &report.items[0].outcome else {
+        panic!("{report:?}");
+    };
+    assert!(
+        error.contains("could not check") && error.contains("root"),
+        "{error}"
+    );
+    assert!(!error.contains("not there"), "{error}");
+}
+
+#[test]
+fn an_android_that_returns_late_has_its_device_ids() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = full_backup(tmp.path());
+    let target = rooted_target();
+    target.install_app(FakeApp::new(CHAT, 7));
+    target.settings_late_after_start(100_000);
+    let mut j = confirmed(&target, &backup);
+    j.only = Some(vec![CategoryId::DeviceId]);
+    j.framework_timeout = std::time::Duration::from_millis(100);
+    let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+    assert!(
+        matches!(&report.items[0].outcome, Outcome::Failed { error }
+            if error.contains("are in place") && error.contains("restart the phone")),
         "{report:?}"
     );
 }
 
+/// An adb before 35.0.1 ends with 0 when it loses the phone, so a list that never arrived
+/// looks like an empty phone.
 #[test]
-fn device_ids_that_may_be_missing_say_so() {
-    let (report, _, running) = device_id_after_a_pulled_cable("stop", false);
-    assert!(running);
+fn a_lost_list_of_folders_is_asked_for_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = source_phone();
+    dev.cut_next_answer_to("ls -1a", 0, 0);
+    let mut j = job(&dev, tmp.path());
+    j.only = Some(vec![CategoryId::Photos]);
+    let (_, report) = run_backup(j, &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 0);
     assert!(
-        matches!(&report.items[0].outcome, Outcome::Failed { error } if error.contains("run the restore again")),
+        report.items.iter().any(|i| i.item == "photos:DCIM"),
         "{report:?}"
     );
 }

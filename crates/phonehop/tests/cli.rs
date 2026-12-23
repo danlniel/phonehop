@@ -69,6 +69,33 @@ mod with_fake_phone {
     }
 
     #[test]
+    fn check_says_that_a_locked_phone_shows_no_sizes() {
+        let p = phone_dir();
+        let check = |args: &[&str]| {
+            fake(&mut bin(), p.path())
+                .env("PHONEHOP_FAKE_LOCKED", "1")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let out = check(&["check"]);
+        let t = text(&out);
+        assert!(out.status.success(), "{t}");
+        assert_eq!(t.matches("the phone is locked").count(), 1, "{t}");
+        let photos = t.lines().find(|l| l.contains("Photos & videos")).unwrap();
+        assert!(photos.trim_end().ends_with("ready"), "no size: {photos}");
+        let v: serde_json::Value =
+            serde_json::from_slice(&check(&["check", "--json"]).stdout).unwrap();
+        let photos = v["categories"].as_array().unwrap().iter();
+        let photos = photos.clone().find(|c| c["category"] == "photos").unwrap();
+        assert!(photos["bytes"].is_null(), "{photos}");
+        assert!(
+            v["notices"][0].as_str().unwrap().contains("unlock it"),
+            "{v}"
+        );
+    }
+
+    #[test]
     fn check_works_while_another_phonehop_holds_the_phone_and_backup_does_not() {
         let p = phone_dir();
         let journal = phonehop_core::journal::Journal::new(state_dir());

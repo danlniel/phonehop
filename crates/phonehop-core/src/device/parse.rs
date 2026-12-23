@@ -72,7 +72,14 @@ pub fn parse_devices_l(out: &str) -> Vec<ListedDevice> {
         .collect()
 }
 
-pub fn parse_ls(out: &str) -> Vec<String> {
+/// The names that `ls -1a` printed. None when it printed nothing at all, which is an answer
+/// that got lost: a folder shows at least `.`, and the shared storage, where Android 11 and
+/// newer leave that out, always holds `Android`.
+pub fn parse_ls(out: &str) -> Option<Vec<String>> {
+    (!out.is_empty()).then(|| names(out))
+}
+
+fn names(out: &str) -> Vec<String> {
     out.lines()
         .map(|l| l.trim_end_matches('\r'))
         .filter(|l| !l.is_empty() && *l != "." && *l != "..")
@@ -194,11 +201,16 @@ mod tests {
     #[test]
     fn ls_du_df_stat() {
         assert_eq!(
-            parse_ls(".\n..\nDCIM\nMy Music\n\n"),
+            parse_ls(".\n..\nDCIM\nMy Music\n\n").unwrap(),
             vec!["DCIM", "My Music"]
         );
         // Trailing spaces are part of a name; only a CR line ending is dropped.
-        assert_eq!(parse_ls("Notes \nDCIM\r\n"), vec!["Notes ", "DCIM"]);
+        assert_eq!(
+            parse_ls("Notes \nDCIM\r\n").unwrap(),
+            vec!["Notes ", "DCIM"]
+        );
+        assert_eq!(parse_ls(".\n..\n"), Some(vec![]));
+        assert_eq!(parse_ls(""), None);
         assert_eq!(
             parse_du_k("12\t/sdcard/DCIM\n3 /sdcard/My Music\n"),
             vec![
@@ -251,7 +263,10 @@ mod tests {
             let info = info_from_props("x", &props, RootMode::None).unwrap();
             assert_eq!(info.sdk, api, "{name}");
             assert!(
-                parse_ls(&read("ls-root.txt")).iter().any(|n| n == "DCIM"),
+                parse_ls(&read("ls-root.txt"))
+                    .unwrap()
+                    .iter()
+                    .any(|n| n == "DCIM"),
                 "{name}"
             );
             assert!(!parse_du_k(&read("du.txt")).is_empty(), "{name}");

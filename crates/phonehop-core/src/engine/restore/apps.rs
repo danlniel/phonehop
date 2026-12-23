@@ -19,7 +19,8 @@ pub(crate) fn installed_apps(
     if plan.installs() == 0 && plan.permission_apps() == 0 && plan.data_apps() == 0 {
         return None;
     }
-    match packages::installed_versions(run.dev) {
+    let dev = run.dev;
+    match run.retry("", || packages::installed_versions(dev)) {
         Ok(v) => Some(v),
         Err(e) => {
             for (item, category) in plan.items() {
@@ -60,9 +61,11 @@ pub(crate) fn restore_apps(
         .count();
     let mut paused = None;
     if job.pause_play_protect && installs > 0 {
-        match apps::pause_play_protect(dev, &job.journal) {
-            Ok(id) => paused = id,
-            Err(e) => run.notice(format!("Play Protect could not be paused: {e}")),
+        let result = run.retry("", || {
+            apps::pause_play_protect(dev, &job.journal, &mut paused)
+        });
+        if let Err(e) = result {
+            run.notice(format!("Play Protect could not be paused: {e}"));
         }
     }
     for rec in todo {
@@ -129,7 +132,8 @@ pub(crate) fn restore_apps(
         }
     }
     if let Some(id) = paused {
-        if let Err(e) = apps::resume_play_protect(dev, &job.journal, id) {
+        let result = run.retry("", || apps::resume_play_protect(dev, &job.journal, id));
+        if let Err(e) = result {
             run.notice(format!(
                 "Play Protect could not be switched back on: {e}; the next phonehop run does it"
             ));

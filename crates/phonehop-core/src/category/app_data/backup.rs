@@ -1,12 +1,12 @@
 //! Copies an app's data folders into the backup.
 
 use crate::Result;
-use crate::category::app_data::{DataFolder, DataStats, force_stop, need_root};
+use crate::category::app_data::{
+    DataFolder, DataStats, cannot_list, force_stop, list_folder, need_root,
+};
 use crate::category::phone_tar;
-use crate::device::Device;
 use crate::device::cmd::Cmd;
-use crate::device::parse::parse_ls;
-use crate::device::root_shell::root_cmd;
+use crate::device::{Device, STORAGE_ROOT};
 use crate::format::part_writer::PartSeriesWriter;
 use crate::format::safe_path::safe_rel_path;
 use crate::format::tar_entry::EntryMeta;
@@ -20,15 +20,27 @@ pub fn backup(
 ) -> Result<DataStats> {
     need_root(dev)?;
     force_stop(dev, pkg)?;
-    let sdk = dev.info().sdk;
     let mut stats = DataStats::default();
     for loc in DataFolder::ALL {
-        let folder = loc.folder(pkg, sdk);
-        let ls = dev.run(&root_cmd("ls", &["-1a", &folder]))?;
-        if ls.code != 0 {
-            continue; // this app has no such folder
+        let folder = loc.find(dev, pkg)?;
+        let Some(names) = list_folder(dev, &folder)? else {
+            // Not every app has the others, but each has this one: Android made it when it
+            // installed the app.
+            if loc == DataFolder::Ce {
+                return Err(cannot_list(&folder, "No such file or directory"));
+            }
+            continue;
+        };
+        // In shared storage `lib` is no link to the app's code: it may hold the user's files.
+        if let Some(view) = loc.view(pkg).filter(|_| names.iter().any(|n| n == "lib")) {
+            let shown = view
+                .trim_start_matches(STORAGE_ROOT)
+                .trim_start_matches('/');
+            stats.warnings.push(format!(
+                "left out {shown}/lib: phonehop never touches lib, cache and code_cache folders"
+            ));
         }
-        let names: Vec<String> = parse_ls(&ls.text())
+        let names: Vec<String> = names
             .into_iter()
             .filter(|n| !loc.never_touches(n))
             .map(|n| format!("./{n}"))
@@ -111,6 +123,110 @@ mod tests {
                 .iter()
                 .any(|p| n.starts_with(p))
         }));
+    }
+
+    /// In the app's private folder `lib` is the link to its code. In shared storage it is a
+    /// folder like any other. Caches are left out without a word.
+    #[test]
+    fn a_lib_folder_in_shared_storage_is_not_left_out_in_silence() {
+        for (place, prefix) in [("data", "ext"), ("obb", "obb")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = rooted(34);
+            seed(&d);
+            let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
+            let stats = backup(&d, P, &mut w, &mut |_| {}).unwrap();
+            assert_eq!(stats.warnings, Vec::<String>::new());
+            d.put_file(&format!("/data/media/0/Android/{place}/{P}/lib/a"), b"a", 1);
+            let mut w = writer(tmp.path(), &format!("apps/{P}/more"));
+            let stats = backup(&d, P, &mut w, &mut |_| {}).unwrap();
+            let left_out = format!("left out Android/{place}/{P}/lib: ");
+            assert_eq!(stats.warnings.len(), 1, "{:?}", stats.warnings);
+            assert!(
+                stats.warnings[0].starts_with(&left_out),
+                "{:?}",
+                stats.warnings
+            );
+            let names = names(tmp.path(), &w.finish().unwrap());
+            assert!(
+                names
+                    .iter()
+                    .all(|n| !n.starts_with(&format!("{prefix}/lib")))
+            );
+        }
+    }
+
+    /// Every app has a `ce` folder. When it cannot be listed (not unlocked since the restart,
+    /// root taken away, the app moved to an SD card), the backup would lack the app's data.
+    #[test]
+    fn app_data_that_cannot_be_listed_is_an_error_not_an_empty_app() {
+        for (code, why) in [
+            (1, "No such file or directory"),
+            (1, "Permission denied"),
+            (-1, "timed out"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = rooted(34);
+            seed(&d);
+            d.fail_next(&format!("ls -1a /data/data/{P}"), code, why);
+            let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
+            let err = backup(&d, P, &mut w, &mut |_| {}).unwrap_err().to_string();
+            assert!(err.contains(why) && err.contains("/data/data/"), "{err}");
+        }
+    }
+
+    /// adb before 35.0.1 ends with 0 when it loses the phone. A folder that is there always has
+    /// `.` and `..` in it.
+    #[test]
+    fn a_list_without_anything_is_a_lost_phone_not_an_empty_folder() {
+        for folder in [
+            format!("/data/data/{P}"),
+            format!("/data/user_de/0/{P}"),
+            format!("/data/media/0/Android/data/{P}"),
+            format!("/data/media/0/Android/obb/{P}"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = rooted(34);
+            seed(&d);
+            d.cut_next_answer_to(&format!("ls -1a {folder}"), 0, 0);
+            let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
+            let result = backup(&d, P, &mut w, &mut |_| {});
+            assert!(
+                matches!(result, Err(crate::Error::DeviceGone(_))),
+                "{folder}"
+            );
+        }
+    }
+
+    /// Not every app has the other three folders. That they are not there is fine, that the
+    /// phone does not say is not.
+    #[test]
+    fn only_a_folder_that_is_not_there_is_left_out() {
+        for folder in [
+            format!("/data/user_de/0/{P}"),
+            format!("/data/media/0/Android/data/{P}"),
+            format!("/data/media/0/Android/obb/{P}"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = rooted(34);
+            seed(&d);
+            d.fail_next(
+                &format!("ls -1a {folder}"),
+                1,
+                &format!("ls: {folder}: No such file or directory"),
+            );
+            let (stats, _) = backup_of(&d, tmp.path());
+            assert!(stats.files >= 2 && stats.warnings.is_empty(), "{stats:?}");
+
+            let tmp = tempfile::tempdir().unwrap();
+            d.fail_next(
+                &format!("ls -1a {folder}"),
+                1,
+                &format!("ls: {folder}: Permission denied"),
+            );
+            let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
+            let err = backup(&d, P, &mut w, &mut |_| {}).unwrap_err().to_string();
+            assert!(err.contains("Permission denied"), "{folder}: {err}");
+        }
     }
 
     #[test]

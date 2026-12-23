@@ -4,6 +4,7 @@ Run on at least one non-rooted and one rooted phone, on macOS and Windows.
 
 - [ ] `phonehop devices` lists the phone; with two phones, `backup` without `-d` stops and lists both serials
 - [ ] `phonehop check` sizes roughly match Settings > Storage
+- [ ] A phone from a maker (e.g. Samsung, Xiaomi), unlocked: `phonehop check` runs without a note about the lock state. Locked after a restart: `phonehop check` says so and shows no sizes, and `phonehop backup` waits and says to unlock it
 - [ ] `phonehop backup` with a password; pull the cable mid-way, plug back within 2 minutes: the backup continues
 - [ ] `phonehop verify` with the password says OK; without it, it says the parts are intact and asks for the password (exit 2)
 - [ ] `phonehop backup`, pull the cable and leave it out until the backup stops: `phonehop verify` names what is missing (exit 2)

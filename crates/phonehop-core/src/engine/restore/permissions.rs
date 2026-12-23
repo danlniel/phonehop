@@ -41,14 +41,11 @@ pub(crate) fn restore_permissions(
         }
         // Only what the installed version asks for can be granted (API 37: `pm grant` of
         // anything else exits 0 and grants nothing).
-        let requested = match packages::package_details(dev, &rec.package) {
-            Ok(d) => d.requested,
-            Err(e) => {
-                run.fail(&item, CategoryId::Permissions, &e);
-                continue;
-            }
-        };
-        match permissions::grant_all(dev, &rec.package, &rec.permissions, &requested) {
+        let granted = run.retry(&item, || {
+            let requested = packages::package_details(dev, &rec.package)?.requested;
+            permissions::grant_all(dev, &rec.package, &rec.permissions, &requested)
+        });
+        match granted {
             Ok(s) => run.done(
                 &item,
                 CategoryId::Permissions,

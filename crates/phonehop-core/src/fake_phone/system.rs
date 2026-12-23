@@ -2,8 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use super::FakeDevice;
+use super::{FakeDevice, LostSwap};
 use crate::device::cmd::Cmd;
+use crate::device::framework::SWAP_SCRIPT;
 use crate::device::root_shell::WRITE_FILE_SCRIPT;
 use crate::device::{CmdOutput, SinkStream};
 
@@ -13,8 +14,16 @@ pub type FakeWifi = (String, String, Option<String>, bool);
 #[derive(Debug)]
 pub(super) struct SysState {
     settings: BTreeMap<String, String>,
-    framework_running: bool,
+    pub(super) framework_running: bool,
+    framework_stops: u32,
     settings_down: u32,
+    /// See `FakeDevice::starts_slowly`.
+    pub(super) starting_for: u32,
+    pub(super) unlocks_itself_after: Option<u32>,
+    pub(super) unlocking_for: u32,
+    pub(super) unclear: (u32, Option<CmdOutput>),
+    /// A swap that goes on without adb: from, to, looks until it is done.
+    late_swap: Option<(String, String, u32)>,
     wifi: Vec<FakeWifi>,
 }
 
@@ -23,7 +32,13 @@ impl Default for SysState {
         SysState {
             settings: BTreeMap::new(),
             framework_running: true,
+            framework_stops: 0,
             settings_down: 0,
+            starting_for: 0,
+            unlocks_itself_after: None,
+            unlocking_for: 0,
+            unclear: Default::default(),
+            late_swap: None,
             wifi: Vec::new(),
         }
     }
@@ -58,10 +73,15 @@ impl FakeDevice {
         self.state.lock().unwrap().sys.framework_running
     }
 
+    /// How often Android was stopped.
+    pub fn framework_stops(&self) -> u32 {
+        self.state.lock().unwrap().sys.framework_stops
+    }
+
     /// No settings service: the framework is stopped, or just started (see above).
     fn settings_missing(&self) -> bool {
         let mut st = self.state.lock().unwrap();
-        if !st.sys.framework_running {
+        if !st.sys.framework_running || st.sys.starting_for > 0 {
             return true;
         }
         if st.sys.settings_down > 0 {
@@ -103,6 +123,7 @@ pub(super) fn run(dev: &FakeDevice, cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> 
         ["stop"] if cmd.is_root() => {
             let mut st = dev.state.lock().unwrap();
             st.sys.framework_running = false;
+            st.sys.framework_stops += 1;
             let delay = st.faults.grant_write_delay;
             st.pkg.drop_unwritten_grants(delay);
             drop(st);
@@ -111,13 +132,78 @@ pub(super) fn run(dev: &FakeDevice, cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> 
         ["start"] if cmd.is_root() => {
             let mut st = dev.state.lock().unwrap();
             st.sys.framework_running = true;
+            // Android has read the old file by now, and writes it over the new one later.
+            if let Some((from, ..)) = st.sys.late_swap.take() {
+                drop(st);
+                dev.remove_tree(&from);
+                st = dev.state.lock().unwrap();
+            }
             st.sys.settings_down = std::mem::take(&mut st.faults.settings_late);
             drop(st);
             FakeDevice::out(0, "", "")
         }
+        // In one shell: once it runs, neither the cable nor root can stop it halfway.
+        ["sh", "-c", script, "sh", from, to] if *script == SWAP_SCRIPT => {
+            run(dev, cmd, &["stop"]);
+            let lost = dev.state.lock().unwrap().faults.swap.take();
+            if let Some(LostSwap::DoneAfter(looks)) = lost {
+                let late = (from.to_string(), to.to_string(), looks);
+                dev.state.lock().unwrap().sys.late_swap = Some(late);
+            }
+            if lost.is_some() {
+                return Some(FakeDevice::out(0, "", "")); // nobody hears this
+            }
+            let moved = run(dev, cmd, &["mv", from, to])?;
+            run(dev, cmd, &["start"]);
+            FakeDevice::out(moved.code, "@stopping\n@started\n", &moved.stderr)
+        }
+        ["ls", "-d", path] => {
+            let mut st = dev.state.lock().unwrap();
+            let late = st.sys.late_swap.take_if(|(from, _, looks)| {
+                *looks = looks.saturating_sub(u32::from(from == path));
+                *looks == 0
+            });
+            drop(st);
+            if let Some((from, to, _)) = late {
+                run(dev, cmd, &["mv", &from, &to]);
+                run(dev, cmd, &["start"]);
+            }
+            if dev.exists(path) {
+                FakeDevice::out(0, format!("{path}\n"), "")
+            } else {
+                FakeDevice::out(1, "", &format!("ls: {path}: No such file or directory\n"))
+            }
+        }
         ["getprop", "sys.boot_completed"] => {
-            let up = dev.framework_running();
+            let mut st = dev.state.lock().unwrap();
+            let up = st.sys.starting_for == 0; // it stays 1 after a `stop`
+            st.sys.starting_for = st.sys.starting_for.saturating_sub(1);
             FakeDevice::out(0, if up { "1\n" } else { "\n" }, "")
+        }
+        ["am", "get-started-user-state", "0"] => {
+            let mut st = dev.state.lock().unwrap();
+            if st.sys.unclear.0 > 0 {
+                st.sys.unclear.0 -= 1;
+                return st.sys.unclear.1.clone();
+            }
+            if let Some(looks) = st.sys.unlocks_itself_after.as_mut() {
+                *looks = looks.saturating_sub(1);
+            }
+            if !st.sys.framework_running {
+                FakeDevice::out(20, "", "cmd: Can't find service: activity")
+            } else if st.sys.starting_for > 0 {
+                FakeDevice::out(0, "BOOTING\n", "")
+            } else if st.fs.locked {
+                if st.sys.unlocks_itself_after == Some(0) {
+                    st.fs.locked = false;
+                }
+                FakeDevice::out(0, "RUNNING_LOCKED\n", "")
+            } else if st.sys.unlocking_for > 0 {
+                st.sys.unlocking_for -= 1;
+                FakeDevice::out(0, "RUNNING_UNLOCKING\n", "")
+            } else {
+                FakeDevice::out(0, "RUNNING_UNLOCKED\n", "")
+            }
         }
         ["cat", path] => match dev.file(path) {
             Some((data, _)) => FakeDevice::out(0, data, ""),
@@ -167,6 +253,9 @@ pub(super) fn run(dev: &FakeDevice, cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> 
         ["rm", "-f", path] => {
             dev.remove_tree(path);
             FakeDevice::out(0, "", "")
+        }
+        ["pm", ..] if dev.state.lock().unwrap().sys.starting_for > 0 => {
+            FakeDevice::out(20, "", "cmd: Can't find service: package")
         }
         ["pm", "path", "android"] => {
             if dev.framework_running() {

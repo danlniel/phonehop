@@ -537,6 +537,24 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream>
     let mut st = dev.state.lock().unwrap();
     let cut = st.faults.backup_cuts.pop_front();
     let mut errors = Vec::new();
+    let mut unopenable = st.faults.unopenable.clone();
+    if let Some(stop) = st.faults.storage_stop.take() {
+        let files = st.fs.look(STORAGE_ROOT).into_iter().flat_map(|(real, _)| {
+            let all = st.fs.under(&real);
+            let files = all.filter(|(_, node)| matches!(node, Node::File { .. }));
+            files.map(|(path, _)| path.to_string()).collect::<Vec<_>>()
+        });
+        unopenable.extend(files.skip(stop.files));
+        st.faults.no_storage_for = stop.looks;
+        st.sys.framework_running &= !stop.restart;
+    } else if st.faults.no_storage_for > 0 && a.get(5) == Some(&STORAGE_ROOT) {
+        return Box::new(FakeSource {
+            data: Cursor::new(Vec::new()),
+            code: 1,
+            errors: vec!["tar: chdir: Transport endpoint is not connected".into()],
+            lost: None,
+        });
+    }
     let (mut bytes, mut code) = match a.as_slice() {
         _ if !skips.is_empty() && st.faults.no_tar_exclude => (Vec::new(), 1),
         // Real tar reads an operand starting with `-` as options and fails.
@@ -551,8 +569,8 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream>
             if st.fs.look(root).is_ok() {
                 let old = dev.info.sdk < 30;
                 let bytes;
-                let (unopenable, raw) = (&st.faults.unopenable, &st.faults.raw_names);
-                (bytes, errors) = create(&st.fs, root, names, &skips, unopenable, raw, old);
+                let raw = &st.faults.raw_names;
+                (bytes, errors) = create(&st.fs, root, names, &skips, &unopenable, raw, old);
                 let code = if errors.is_empty() {
                     st.faults.tar_exit
                 } else {
@@ -878,6 +896,7 @@ mod tests {
     use super::*;
     use crate::device::Device;
     use crate::device::cmd::Cmd;
+    use crate::model::phone::RootMode;
     use std::collections::BTreeMap;
 
     const R: &str = "/storage/emulated/0";
@@ -919,7 +938,7 @@ mod tests {
     }
 
     fn phone(sdk: u32) -> FakeDevice {
-        let d = FakeDevice::android(sdk);
+        let d = FakeDevice::android(sdk).with_root(RootMode::Adbd);
         d.put_dir(APP, 0);
         d
     }

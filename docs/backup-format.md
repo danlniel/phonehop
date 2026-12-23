@@ -84,7 +84,7 @@ A **series** is all the parts that belong together. Its name is usually the path
 | `ext/` | `Android/data/<package>` in the shared storage |
 | `obb/` | `Android/obb/<package>` in the shared storage |
 
-The folders `cache`, `code_cache` and `lib` are left out; in `ext` and `obb` also `Cache` or any other spelling of the first two, because shared storage takes it for the same folder.
+The folders `cache`, `code_cache` and `lib` are left out; in `ext` and `obb` also `Cache` or any other spelling of the first two, because shared storage takes it for the same folder. A `lib` folder in `ext` or `obb` can hold the user's own files, so the report of the backup names it.
 
 ### `wifi.json` and `ssaid.json`
 

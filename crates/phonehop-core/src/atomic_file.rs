@@ -87,6 +87,10 @@ impl AtomicFile {
         self.file = None;
         fs::rename(partial_path(&self.path), &self.path)?;
         self.committed = true;
+        // The new name is on the disk only when the folder is, too. Not every drive can do
+        // this for a folder (Windows never), and the file itself is safe already.
+        #[cfg(unix)]
+        let _ = File::open(self.folder()).and_then(|folder| folder.sync_all());
         Ok(())
     }
 }

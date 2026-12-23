@@ -80,7 +80,7 @@ struct BackupRun<'a, 's> {
 }
 
 impl BackupRun<'_, '_> {
-    /// Writes one part series, with the one retry. The parts of a failed attempt are removed.
+    /// Writes one part series, with the retries. The parts of a failed attempt are removed.
     fn write_series<T>(
         &mut self,
         item: &str,
@@ -117,14 +117,22 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
     run.recover(&job.journal)?;
     let states = backup_states(&info, job.password.is_some());
     let (selected, mut left_out) = select(&states, job.only.as_deref());
+    run.works_on(selected.iter().copied());
+    run.wait_for_ready_phone(&left_out)?;
     if selected.is_empty() {
         return Err(nothing_to_do("back up", &left_out));
     }
     let FolderPlan {
         folders,
         idle_rules,
-    } = shared_storage::plan_folders(dev, &selected, &job.excludes, &mut left_out)?;
-    let app_plan = apps::plan_backup(dev, &selected, job.apps.as_deref())?;
+        excluded,
+    } = run.retry("", || {
+        shared_storage::plan_folders(dev, &selected, &job.excludes)
+    })?;
+    left_out.extend(excluded);
+    let app_plan = run.retry("", || {
+        apps::plan_backup(dev, &selected, job.apps.as_deref())
+    })?;
     let total: u64 = folders.iter().map(|(t, _)| t.bytes).sum::<u64>() + app_plan.bytes();
     std::fs::create_dir_all(&job.dest_parent)?;
     let needed = total.saturating_add(job.space_reserve);

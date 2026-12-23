@@ -7,7 +7,6 @@ use crate::category::device_id;
 use crate::engine::job_run::JobRun;
 use crate::engine::{RestoreJob, RestorePlan};
 use crate::format::BackupDir;
-use crate::journal::Change;
 use crate::model::category::CategoryId;
 
 pub(crate) fn restore_device_ids(
@@ -31,6 +30,7 @@ pub(crate) fn restore_device_ids(
     }
     run.started("deviceid", 0);
     let mut left_out = Vec::new();
+    let mut underway = device_id::Underway::default();
     let lost = format!(
         "Phone {} disconnected while its screen was restarting. Plug it back in; waiting up to {} seconds.",
         dev.info().serial,
@@ -52,18 +52,29 @@ pub(crate) fn restore_device_ids(
             }
             keep
         });
-        device_id::restore(
-            dev,
-            &job.journal,
-            &ids,
-            job.framework_settle,
-            job.framework_timeout,
-            job.reconnect_timeout,
-            &mut || run.waiting(lost.clone()),
-        )
+        let (journal, settle) = (&job.journal, job.framework_settle);
+        let written = run.retry("deviceid", || {
+            device_id::write_new_file(dev, journal, &ids, settle, &mut underway)
+        });
+        match written {
+            Ok(s) if s.restored > 0 => device_id::put_in_place(
+                dev,
+                journal,
+                &mut underway,
+                job.framework_timeout,
+                job.reconnect_timeout,
+                &mut || run.waiting(lost.clone()),
+            )
+            .map(|warning| (s, warning)),
+            Ok(s) => Ok((s, None)),
+            Err(e) => {
+                device_id::clean_up(dev, journal, &mut underway);
+                Err(e)
+            }
+        }
     });
     match result {
-        Ok(s) => {
+        Ok((s, warning)) => {
             let detail = if s.restored > 0 {
                 format!(
                     "{} app device IDs (the phone's screen restarted)",
@@ -78,6 +89,7 @@ pub(crate) fn restore_device_ids(
                 .map(|p| format!("{p}: the app is not installed"))
                 .collect();
             warnings.append(&mut left_out);
+            warnings.extend(warning);
             if s.invalid > 0 {
                 warnings.push(format!(
                     "{} device IDs in the backup are not valid and were left out",
@@ -87,13 +99,7 @@ pub(crate) fn restore_device_ids(
             run.done("deviceid", CategoryId::DeviceId, detail, warnings);
         }
         Err(e) => {
-            let stopped = job
-                .journal
-                .pending(&dev.info().serial)
-                .unwrap_or_default()
-                .iter()
-                .any(|e| matches!(e.change, Change::FrameworkStopped));
-            let warnings = if stopped {
+            let warnings = if underway.android_may_be_stopped {
                 vec!["Android may still be stopped on the phone, so its screen can stay black: connect the phone and run phonehop check, or restart the phone".into()]
             } else {
                 Vec::new()

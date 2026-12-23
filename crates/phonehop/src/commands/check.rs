@@ -1,4 +1,5 @@
 use phonehop_core::Result;
+use phonehop_core::device::framework::{LOCK_UNCLEAR, LockState};
 use phonehop_core::journal::{self, Journal};
 use phonehop_core::model::capability::{Availability, CategoryState, Reason};
 use phonehop_core::model::category::CategoryId;
@@ -29,8 +30,13 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
     let phone = open_phone(cli, serial)?;
     let dev = phone.device();
     let info = dev.info();
-    let notices = journal::recover_unless_busy(dev, &Journal::in_state_dir())?;
+    let mut notices = journal::recover_unless_busy(dev, &Journal::in_state_dir())?;
     let phone_has = survey(dev)?;
+    match phone_has.lock {
+        LockState::Unlocked => {}
+        LockState::Unclear => notices.push(LOCK_UNCLEAR.into()),
+        LockState::Locked => notices.push("the phone is locked since it was restarted, so the sizes of its files cannot be read: unlock it, then run check again".into()),
+    }
     let apps = &phone_has.apps;
     let note = |s: &CategoryState| -> Option<String> {
         if !s.availability.is_available() {

@@ -13,28 +13,29 @@ pub(super) struct FolderPlan {
     pub folders: Vec<(TopFolder, PhoneSkips)>,
     /// The exclude rules that leave nothing out.
     pub idle_rules: Vec<String>,
+    /// The folders that are left out altogether.
+    pub excluded: Vec<ItemReport>,
 }
 
-/// What to back up of photos and files. A folder that is left out altogether goes to
-/// `left_out`.
+/// What to back up of photos and files.
 pub(super) fn plan_folders(
     dev: &dyn Device,
     selected: &[CategoryId],
     excludes: &[String],
-    left_out: &mut Vec<ItemReport>,
 ) -> Result<FolderPlan> {
     let wants_media = selected
         .iter()
         .any(|c| matches!(c, CategoryId::Photos | CategoryId::Files));
     let mut folders: Vec<(TopFolder, PhoneSkips)> = Vec::new();
     let mut idle_rules = excludes.to_vec();
+    let mut excluded = Vec::new();
     if wants_media {
         for mut top in shared_storage::list_top_folders(dev)? {
             if !selected.contains(&top.category) {
                 continue;
             }
             if shared_storage::excludes_all_below(&top.name, excludes) {
-                left_out.push(ItemReport {
+                excluded.push(ItemReport {
                     item: top.category.item(&top.name),
                     category: top.category,
                     outcome: Outcome::Skipped {
@@ -54,6 +55,7 @@ pub(super) fn plan_folders(
     Ok(FolderPlan {
         folders,
         idle_rules,
+        excluded,
     })
 }
 
@@ -62,7 +64,7 @@ pub(super) fn backup_folders(backup: &mut BackupRun, folders: &[(TopFolder, Phon
     let excludes = &backup.job.excludes;
     for (top, skips) in folders {
         let item = top.category.item(&top.name);
-        if backup.run.stopped_before_folder(&item, top.category) {
+        if backup.run.stopped_before(&item, top.category) {
             continue;
         }
         backup.run.started(&item, top.bytes);

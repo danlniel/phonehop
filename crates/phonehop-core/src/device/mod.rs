@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 use std::time::Duration;
 
 use crate::device::cmd::Cmd;
-use crate::model::phone::DeviceInfo;
+use crate::model::phone::{DeviceInfo, RootMode};
 use crate::{Error, Result};
 
 pub mod adb;
@@ -62,6 +62,9 @@ pub trait Device: Send + Sync {
     fn read_stream(&self, cmd: &Cmd) -> Result<Box<dyn SourceStream>>;
     /// Long-running command fed through its stdin.
     fn write_stream(&self, cmd: &Cmd) -> Result<Box<dyn SinkStream>>;
+    /// Does the phone give root this way? Its user may have to allow it on the screen, so a
+    /// question that nobody answers counts as no after some seconds.
+    fn root_answers(&self, how: RootMode) -> Result<bool>;
     /// Block until the same phone is reachable again, or fail with DeviceGone.
     fn wait_until_back(&self, timeout: Duration) -> Result<()>;
 }

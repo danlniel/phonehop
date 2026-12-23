@@ -1,6 +1,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,8 @@ use crate::{Error, Result};
 #[derive(Debug, Clone)]
 pub struct Adb {
     path: PathBuf,
+    /// See `hides_a_lost_phone`; asked once.
+    hides_a_lost_phone: Arc<OnceLock<bool>>,
 }
 
 pub fn shell_args(serial: &str, remote: &str) -> Vec<String> {
@@ -25,24 +28,64 @@ pub fn shell_args(serial: &str, remote: &str) -> Vec<String> {
     ]
 }
 
-pub fn classify_failure(serial: &str, stderr: &str) -> Option<Error> {
-    let s = stderr.to_ascii_lowercase();
-    let gone = (s.contains("device '") && s.contains("not found"))
-        || s.contains("no devices/emulators found")
-        || s.contains("device offline")
-        || s.trim() == "error: closed";
+/// Is this line adb's own word that it has no phone (any more)? adb starts its messages with
+/// `error: ` in small letters or with the name of its file: `adb: `, on Windows `adb.exe: `.
+/// What a program on the phone writes comes the same way, but looks different.
+fn says_phone_is_gone(adb: &Path, line: &str) -> bool {
+    let Some((who, says)) = line.trim().split_once(": ") else {
+        return false;
+    };
+    let is_adb =
+        who.to_ascii_lowercase().contains("adb") || adb.file_name().is_some_and(|name| name == who);
+    if who != "error" && !is_adb {
+        return false;
+    }
+    (says.contains("device '") && says.contains("not found"))
+        || says == "closed"
+        || [
+            "no devices/emulators found",
+            "device offline",
+            "device unauthorized",
+            "device still ", // "authorizing", "connecting"
+            "protocol fault",
+            "cannot connect to daemon",
+        ]
+        .iter()
+        .any(|text| says.contains(text))
+}
+
+/// `adb` is the program that wrote it.
+pub fn classify_failure(adb: &Path, serial: &str, stderr: &str) -> Option<Error> {
+    let gone = stderr.lines().any(|line| says_phone_is_gone(adb, line));
     gone.then(|| Error::DeviceGone(serial.to_string()))
 }
 
-/// adb ends like this when the phone goes away while a command runs: exit 255, no message.
-/// A program on the phone that exits 255 says why on stdout or stderr.
-fn silent_loss(code: i32, stdout: &[u8], stderr: &str) -> bool {
-    code == 255 && stdout.is_empty() && stderr.trim().is_empty()
+/// adb ends with this code when the phone goes away while a command runs. It says nothing
+/// about it, but some of the command's own output may have arrived before.
+const LOST_CODE: i32 = 255;
+
+/// The first version that ends with `LOST_CODE`. An older one ends with 0.
+const TELLS_A_LOST_PHONE: [u32; 3] = [35, 0, 1];
+
+/// Reads `Version 35.0.1-11580240` in the output of `adb version`; zeros without such a line.
+fn parse_adb_version(text: &str) -> [u32; 3] {
+    let number = text.lines().find_map(|l| l.trim().strip_prefix("Version "));
+    let mut parts = number
+        .unwrap_or_default()
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|part| part.parse().unwrap_or(0));
+    std::array::from_fn(|_| parts.next().unwrap_or(0))
 }
+
+/// How long the phone's user has to allow root on the screen.
+const ROOT_QUESTION_LIMIT: Duration = Duration::from_secs(15);
 
 impl Adb {
     pub fn new(path: PathBuf) -> Self {
-        Adb { path }
+        Adb {
+            path,
+            hides_a_lost_phone: Arc::default(),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -55,6 +98,24 @@ impl Adb {
         let mut c = Command::new(&self.path);
         c.env_remove("PHONEHOP_PASSWORD");
         c
+    }
+
+    /// Does this adb end with 0 when the phone goes away while a command runs? One that does
+    /// not say its version counts as old.
+    fn hides_a_lost_phone(&self) -> bool {
+        *self.hides_a_lost_phone.get_or_init(|| {
+            let version = self.command().arg("version").output();
+            let text = version.map(|o| o.stdout).unwrap_or_default();
+            parse_adb_version(&String::from_utf8_lossy(&text)) < TELLS_A_LOST_PHONE
+        })
+    }
+
+    /// Is the phone there, and ready for commands?
+    fn lists(&self, serial: &str) -> bool {
+        self.devices().is_ok_and(|list| {
+            list.iter()
+                .any(|d| d.serial == serial && d.state == "device")
+        })
     }
 
     pub fn devices(&self) -> Result<Vec<ListedDevice>> {
@@ -108,6 +169,52 @@ fn drain<R: Read + Send + 'static>(mut r: R) -> JoinHandle<Vec<u8>> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Short,
+    Stream,
+}
+
+/// An adb process that runs a command on the phone.
+struct Running {
+    adb: Adb,
+    serial: String,
+    child: Child,
+    stderr: JoinHandle<Vec<u8>>,
+}
+
+impl Running {
+    /// Waits for its end, and tells an answer of the phone from a lost phone.
+    fn finish(mut self, kind: Kind, stdout: Vec<u8>) -> Result<CmdOutput> {
+        let status = self.child.wait()?;
+        let stderr = self.stderr.join().unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&stderr).to_string();
+        let code = status.code().unwrap_or(-1);
+        if code != 0 {
+            if let Some(e) = classify_failure(self.adb.path(), &self.serial, &stderr) {
+                return Err(e);
+            }
+        }
+        // A phone that is back by now is not noticed here: what must be complete says so itself.
+        if code == 0 && self.adb.hides_a_lost_phone() && !self.adb.lists(&self.serial) {
+            return Err(Error::DeviceGone(self.serial));
+        }
+        if code == LOST_CODE {
+            // What reads or writes a stream says why it fails. Without a word it was adb, also
+            // when the phone is back by now. A short command may really answer this.
+            let silent = stdout.is_empty() && stderr.trim().is_empty();
+            if (kind == Kind::Stream && silent) || !self.adb.lists(&self.serial) {
+                return Err(Error::DeviceGone(self.serial));
+            }
+        }
+        Ok(CmdOutput {
+            code,
+            stdout,
+            stderr,
+        })
+    }
+}
+
 impl AdbDevice {
     fn command(&self, cmd: &Cmd) -> Command {
         let mut c = self.adb.command();
@@ -118,56 +225,30 @@ impl AdbDevice {
         c
     }
 
-    fn spawn(&self, cmd: &Cmd, stdin: Stdio) -> Result<Child> {
-        self.command(cmd)
+    fn spawn(&self, cmd: &Cmd, stdin: Stdio) -> Result<Running> {
+        let mut child = self
+            .command(cmd)
             .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| Error::AdbFailed(e.to_string()))
-    }
-
-    fn finish_child(
-        &self,
-        mut child: Child,
-        stdout: Vec<u8>,
-        stderr: JoinHandle<Vec<u8>>,
-    ) -> Result<CmdOutput> {
-        let status = child.wait()?;
-        let stderr = String::from_utf8_lossy(&stderr.join().unwrap_or_default()).to_string();
-        let code = status.code().unwrap_or(-1);
-        if code != 0 {
-            if let Some(e) = classify_failure(&self.info.serial, &stderr) {
-                return Err(e);
-            }
-            // A short command may also really answer 255 with nothing: ask adb.
-            if silent_loss(code, &stdout, &stderr) && !self.connected() {
-                return Err(Error::DeviceGone(self.info.serial.clone()));
-            }
-        }
-        Ok(CmdOutput {
-            code,
-            stdout,
-            stderr,
-        })
-    }
-
-    fn connected(&self) -> bool {
-        self.adb.devices().is_ok_and(|list| {
-            list.iter()
-                .any(|d| d.serial == self.info.serial && d.state == "device")
+            .map_err(|e| Error::AdbFailed(e.to_string()))?;
+        Ok(Running {
+            adb: self.adb.clone(),
+            serial: self.info.serial.clone(),
+            stderr: drain(child.stderr.take().unwrap()),
+            child,
         })
     }
 
     fn run_with_timeout(&self, cmd: &Cmd, timeout: Duration) -> Result<CmdOutput> {
-        let mut child = self.spawn(cmd, Stdio::null())?;
-        let out = drain(child.stdout.take().unwrap());
-        let err = drain(child.stderr.take().unwrap());
+        let mut run = self.spawn(cmd, Stdio::null())?;
+        let out = drain(run.child.stdout.take().unwrap());
         let deadline = Instant::now() + timeout;
-        while child.try_wait()?.is_none() {
+        while run.child.try_wait()?.is_none() {
             if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = run.child.kill();
+                let _ = run.child.wait();
                 return Ok(CmdOutput {
                     code: -1,
                     stdout: Vec::new(),
@@ -176,20 +257,23 @@ impl AdbDevice {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let stdout = out.join().unwrap_or_default();
-        self.finish_child(child, stdout, err)
+        run.finish(Kind::Short, out.join().unwrap_or_default())
+    }
+
+    fn root_answers_within(&self, how: RootMode, limit: Duration) -> Result<bool> {
+        let id = match how {
+            RootMode::None => return Ok(false),
+            RootMode::Adbd => Cmd::new("id"),
+            RootMode::Su => Cmd::new("su").args(["-c", "id"]),
+        };
+        Ok(is_root_id(&self.run_with_timeout(&id, limit)?.text()))
     }
 
     fn detect_root(&self) -> RootMode {
-        if let Ok(o) = self.run(&Cmd::new("id")) {
-            if is_root_id(&o.text()) {
-                return RootMode::Adbd;
-            }
-        }
-        match self.run_with_timeout(&Cmd::new("su").args(["-c", "id"]), Duration::from_secs(15)) {
-            Ok(o) if is_root_id(&o.text()) => RootMode::Su,
-            _ => RootMode::None,
-        }
+        [RootMode::Adbd, RootMode::Su]
+            .into_iter()
+            .find(|how| self.root_answers(*how).unwrap_or(false))
+            .unwrap_or(RootMode::None)
     }
 }
 
@@ -203,35 +287,26 @@ impl Device for AdbDevice {
     }
 
     fn read_stream(&self, cmd: &Cmd) -> Result<Box<dyn SourceStream>> {
-        let mut child = self.spawn(cmd, Stdio::null())?;
-        let stdout = child.stdout.take().unwrap();
-        let stderr = drain(child.stderr.take().unwrap());
-        Ok(Box::new(AdbSource {
-            serial: self.info.serial.clone(),
-            child,
-            stdout,
-            stderr,
-        }))
+        let mut run = self.spawn(cmd, Stdio::null())?;
+        let stdout = run.child.stdout.take().unwrap();
+        Ok(Box::new(AdbSource { run, stdout }))
     }
 
     fn write_stream(&self, cmd: &Cmd) -> Result<Box<dyn SinkStream>> {
-        let mut child = self.spawn(cmd, Stdio::piped())?;
-        let stdin = child.stdin.take().unwrap();
-        let stdout = drain(child.stdout.take().unwrap());
-        let stderr = drain(child.stderr.take().unwrap());
-        Ok(Box::new(AdbSink {
-            serial: self.info.serial.clone(),
-            child,
-            stdin: Some(stdin),
-            stdout,
-            stderr,
-        }))
+        let mut run = self.spawn(cmd, Stdio::piped())?;
+        let stdin = run.child.stdin.take().unwrap();
+        let stdout = drain(run.child.stdout.take().unwrap());
+        Ok(Box::new(AdbSink { run, stdin, stdout }))
+    }
+
+    fn root_answers(&self, how: RootMode) -> Result<bool> {
+        self.root_answers_within(how, ROOT_QUESTION_LIMIT)
     }
 
     fn wait_until_back(&self, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            if self.connected() {
+            if self.adb.lists(&self.info.serial) {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_secs(1));
@@ -241,10 +316,8 @@ impl Device for AdbDevice {
 }
 
 struct AdbSource {
-    serial: String,
-    child: Child,
+    run: Running,
     stdout: ChildStdout,
-    stderr: JoinHandle<Vec<u8>>,
 }
 
 impl Read for AdbSource {
@@ -255,82 +328,33 @@ impl Read for AdbSource {
 
 impl SourceStream for AdbSource {
     fn finish(self: Box<Self>) -> Result<CmdOutput> {
-        let AdbSource {
-            serial,
-            mut child,
-            stdout,
-            stderr,
-        } = *self;
-        drop(stdout);
-        let status = child.wait()?;
-        let stderr = String::from_utf8_lossy(&stderr.join().unwrap_or_default()).to_string();
-        let code = status.code().unwrap_or(-1);
-        if code != 0 {
-            if let Some(e) = classify_failure(&serial, &stderr) {
-                return Err(e);
-            }
-            if silent_loss(code, &[], &stderr) {
-                return Err(Error::DeviceGone(serial));
-            }
-        }
-        Ok(CmdOutput {
-            code,
-            stdout: Vec::new(),
-            stderr,
-        })
+        // adb must not wait for someone to read the rest.
+        drop(self.stdout);
+        self.run.finish(Kind::Stream, Vec::new())
     }
 }
 
 struct AdbSink {
-    serial: String,
-    child: Child,
-    stdin: Option<ChildStdin>,
+    run: Running,
+    stdin: ChildStdin,
     stdout: JoinHandle<Vec<u8>>,
-    stderr: JoinHandle<Vec<u8>>,
 }
 
 impl Write for AdbSink {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.stdin
-            .as_mut()
-            .expect("stdin open until finish")
-            .write(buf)
+        self.stdin.write(buf)
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        self.stdin
-            .as_mut()
-            .expect("stdin open until finish")
-            .flush()
+        self.stdin.flush()
     }
 }
 
 impl SinkStream for AdbSink {
     fn finish(self: Box<Self>) -> Result<CmdOutput> {
-        let AdbSink {
-            serial,
-            mut child,
-            stdin,
-            stdout,
-            stderr,
-        } = *self;
-        drop(stdin);
-        let status = child.wait()?;
-        let stdout = stdout.join().unwrap_or_default();
-        let stderr = String::from_utf8_lossy(&stderr.join().unwrap_or_default()).to_string();
-        let code = status.code().unwrap_or(-1);
-        if code != 0 {
-            if let Some(e) = classify_failure(&serial, &stderr) {
-                return Err(e);
-            }
-            if silent_loss(code, &stdout, &stderr) {
-                return Err(Error::DeviceGone(serial));
-            }
-        }
-        Ok(CmdOutput {
-            code,
-            stdout,
-            stderr,
-        })
+        // The end of the input: the command on the phone waits for it.
+        drop(self.stdin);
+        let stdout = self.stdout.join().unwrap_or_default();
+        self.run.finish(Kind::Stream, stdout)
     }
 }
 
@@ -379,20 +403,50 @@ mod tests {
         }
     }
 
+    /// The texts are from adb's source (`transport.cpp`, `adb_client.cpp`).
     #[test]
-    fn classifies_disconnects() {
+    fn everything_adb_says_about_a_lost_phone_is_understood() {
         for msg in [
             "error: device 'ABC' not found",
+            "adb: device 'ABC' not found",
             "adb: no devices/emulators found",
             "error: device offline",
+            "error: device still connecting",
+            "error: device still authorizing",
+            "error: device unauthorized.\nThis adb server's $ADB_VENDOR_KEYS is not set\nTry 'adb kill-server' if that seems wrong.",
             "error: closed",
+            "error: protocol fault (couldn't read status): Connection reset by peer",
+            "error: protocol fault (no status)",
+            "adb: failed to get feature set: device offline",
+            "error: cannot connect to daemon at tcp:5037: Connection refused",
+            "tar: DCIM/a.jpg: Permission denied\nerror: closed\r\n",
+            // adb starts with the name of its own file: on Windows, wrapped, or renamed.
+            "adb.exe: device 'ABC' not found\r\n",
+            "adb.exe: device offline\r\n",
+            "adb.exe: no devices/emulators found\r\n",
+            "ADB.EXE: device unauthorized.\r\n",
+            ".adb-wrapped: device offline",
+            "bridge-34: device offline",
         ] {
+            let found = classify_failure(Path::new("/opt/bridge-34"), "ABC", msg);
             assert!(
-                matches!(classify_failure("ABC", msg), Some(Error::DeviceGone(s)) if s == "ABC"),
+                matches!(found, Some(Error::DeviceGone(s)) if s == "ABC"),
                 "{msg}"
             );
         }
-        assert!(classify_failure("ABC", "tar: DCIM: No such file or directory").is_none());
+        // Programs on the phone talk about closed files and lost connections, too.
+        for msg in [
+            "tar: DCIM: No such file or directory",
+            "Error: java.io.IOException: closed",
+            "tar: device offline.jpg: Permission denied",
+            "cat: protocol fault: No such file or directory",
+            "ls: /data/data/com.x: Permission denied",
+            "tar: adb.exe: device offline: Permission denied",
+            "",
+        ] {
+            let found = classify_failure(Path::new("/usr/bin/adb"), "ABC", msg);
+            assert!(found.is_none(), "{msg}");
+        }
     }
 
     /// A stand-in for adb: `devices` prints `listed`, everything else runs `body`.
@@ -451,6 +505,130 @@ mod tests {
         assert_eq!((out.code, out.text().trim()), (255, "Failure"));
         let dev = scripted(tmp.path(), "S1 device\\n", "exit 255");
         assert_eq!(dev.run(&cmd).unwrap().code, 255);
+    }
+
+    /// Part of the answer had arrived, or `tar` had complained, when the phone went away: adb
+    /// ends with 255 all the same, and no longer lists the phone.
+    #[cfg(unix)]
+    #[test]
+    fn a_phone_lost_in_the_middle_of_an_answer_is_a_lost_phone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let body =
+            "cat >/dev/null; echo package:com.a; echo 'tar: x: Permission denied' >&2; exit 255";
+        let cmd = Cmd::new("pm");
+        let gone = |r: Result<CmdOutput>| matches!(r, Err(Error::DeviceGone(s)) if s == "S1");
+        let away = scripted(tmp.path(), "", body);
+        assert!(gone(away.run(&cmd)));
+        assert!(gone(away.write_stream(&cmd).unwrap().finish()));
+        let mut source = away.read_stream(&cmd).unwrap();
+        std::io::copy(&mut source, &mut std::io::sink()).unwrap();
+        assert!(gone(source.finish()));
+        // Still there: then it is what the program answered.
+        let here = scripted(tmp.path(), "S1 device\\n", body);
+        assert_eq!(here.run(&cmd).unwrap().code, 255);
+        let mut source = here.read_stream(&cmd).unwrap();
+        std::io::copy(&mut source, &mut std::io::sink()).unwrap();
+        assert_eq!(source.finish().unwrap().code, 255);
+    }
+
+    /// adb before 35.0.1 ends with 0 when it loses the phone, whatever had arrived.
+    #[cfg(unix)]
+    #[test]
+    fn an_old_adb_that_ends_with_0_is_asked_for_the_phone() {
+        let cmd = Cmd::new("pm");
+        for (version, asked) in [
+            ("Version 34.0.5-10900879", true),
+            ("Version 29.0.6-debian", true),
+            ("something else", true),
+            ("Version 35.0.1-11580240", false),
+            ("Version 37.0.0-14910828", false),
+        ] {
+            for listed in ["", "S1 device\\n"] {
+                let tmp = tempfile::tempdir().unwrap();
+                let body = format!(
+                    "if [ \"$1\" = version ]; then echo 'Android Debug Bridge version 1.0.41'; echo '{version}'; exit 0; fi\ncat >/dev/null; echo package:com.a"
+                );
+                let dev = scripted(tmp.path(), listed, &body);
+                let lost = asked && listed.is_empty();
+                let is_lost = |r: Result<CmdOutput>| match r {
+                    Err(Error::DeviceGone(_)) => true,
+                    Ok(out) => {
+                        assert_eq!(out.code, 0);
+                        false
+                    }
+                    Err(e) => panic!("{e}"),
+                };
+                assert_eq!(is_lost(dev.run(&cmd)), lost, "{version} {listed}");
+                let sink = dev.write_stream(&cmd).unwrap();
+                assert_eq!(is_lost(sink.finish()), lost, "{version} {listed}");
+                let mut source = dev.read_stream(&cmd).unwrap();
+                std::io::copy(&mut source, &mut std::io::sink()).unwrap();
+                assert_eq!(is_lost(source.finish()), lost, "{version} {listed}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_is_found_through_adb_and_through_su() {
+        let props = "[ro.build.version.sdk]: [34]\\n[ro.product.model]: [P]\\n[ro.product.manufacturer]: [G]\\n[ro.build.version.release]: [14]\\n[ro.product.cpu.abi]: [arm64-v8a]\\n";
+        for (id, su, want) in [
+            ("uid=0(root)", "exit 1", RootMode::Adbd),
+            ("uid=2000(shell)", "echo 'uid=0(root)'", RootMode::Su),
+            (
+                "uid=2000(shell)",
+                "echo 'Permission denied' >&2; exit 13",
+                RootMode::None,
+            ),
+            ("uid=2000(shell)", "echo 'uid=2000(shell)'", RootMode::None),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let body = format!(
+                "case \"$5\" in\n getprop) printf '{props}';;\n id) echo '{id}';;\n 'su -c id') {su};;\n *) exit 127;;\nesac"
+            );
+            let dev = scripted(tmp.path(), "S1 device\\n", &body);
+            assert_eq!(dev.adb.open("S1").unwrap().info().root, want, "{id} {su}");
+        }
+    }
+
+    /// A phone that hangs (or a root question nobody answers) must not hold up phonehop for
+    /// ever.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_never_ends_is_given_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = scripted(tmp.path(), "S1 device\\n", "exec sleep 60");
+        let start = Instant::now();
+        let out = dev
+            .run_with_timeout(&Cmd::new("su"), Duration::from_millis(200))
+            .unwrap();
+        assert_eq!((out.code, out.stderr.as_str()), (-1, "timed out"));
+        for how in [RootMode::Adbd, RootMode::Su] {
+            let root = dev.root_answers_within(how, Duration::from_millis(200));
+            assert!(!root.unwrap(), "{how:?}");
+        }
+        assert!(start.elapsed() < Duration::from_secs(20));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_phone_that_is_plugged_in_again_is_noticed() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The first look finds no phone, the second one a phone that is not ready.
+        let listed = format!(
+            "'; echo x >> '{0}/looks'; case $(wc -l < '{0}/looks') in *1) ;; *2) echo 'S1 offline';; *) echo 'S1 device';; esac; printf '",
+            tmp.path().display()
+        );
+        let dev = scripted(tmp.path(), &listed, "exit 1");
+        dev.wait_until_back(Duration::from_secs(60)).unwrap();
+        let looks = std::fs::read_to_string(tmp.path().join("looks")).unwrap();
+        assert_eq!(looks.lines().count(), 3);
+
+        let other = scripted(tmp.path(), "S2 device\\n", "exit 1");
+        let err = other
+            .wait_until_back(Duration::from_millis(10))
+            .unwrap_err();
+        assert!(matches!(err, Error::DeviceGone(s) if s == "S1"));
     }
 
     #[test]

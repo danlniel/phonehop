@@ -108,7 +108,10 @@ pub(crate) fn backup_apps(backup: &mut BackupRun, plan: &AppBackupPlan) -> Vec<A
             }
             continue;
         }
-        let details = match packages::package_details(dev, &pkg) {
+        let details = match backup
+            .run
+            .retry("", || packages::package_details(dev, &pkg))
+        {
             Ok(d) => d,
             Err(e) => {
                 for (item, c) in &items {
