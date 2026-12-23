@@ -663,13 +663,20 @@ fn root_that_answers_only_after_the_unlock_is_not_overlooked() {
             dev.unlock();
         }
     };
-    for (only, stops) in [(None, true), (Some(vec![CategoryId::Photos]), false)] {
+    // Without a password app data is left out anyway, also with root.
+    for (only, password, stops) in [
+        (None, true, true),
+        (None, false, false),
+        (Some(vec![CategoryId::Photos]), true, false),
+    ] {
         let tmp = tempfile::tempdir().unwrap();
         let dev = source_phone();
         dev.lock();
         dev.su_answers_once_unlocked();
         let mut j = job(&dev, tmp.path());
         j.only = only;
+        j.password = password.then(|| Password::new("pw"));
+        j.work_factor = Some(10);
         j.reconnect_timeout = Duration::from_secs(5);
         let result = run_backup(j, &mut |e: &Event| unlock(&dev, e));
         if stops {
@@ -694,6 +701,18 @@ fn root_that_answers_only_after_the_unlock_is_not_overlooked() {
     j.reconnect_timeout = Duration::from_secs(5);
     let err = run_restore(j, &mut |e: &Event| unlock(&target, e)).unwrap_err();
     assert!(matches!(err, Error::PhoneNotReady(_)), "{err:?}");
+
+    // A backup made without root holds nothing that needs it.
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&source_phone(), tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.lock();
+    target.su_answers_once_unlocked();
+    let mut j = restore_job(&target, &backup, None);
+    j.only = Some(vec![CategoryId::Photos, CategoryId::AppData]);
+    j.reconnect_timeout = Duration::from_secs(5);
+    let report = run_restore(j, &mut |e: &Event| unlock(&target, e)).unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
 }
 
 /// Settings cannot be put back while Android starts.

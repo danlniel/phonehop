@@ -17,6 +17,13 @@ impl DeviceInfo {
     pub fn rooted(&self) -> bool {
         self.root != RootMode::None
     }
+    /// The same phone, if it had root.
+    pub fn with_root(&self) -> DeviceInfo {
+        DeviceInfo {
+            root: RootMode::Su,
+            ..self.clone()
+        }
+    }
     pub fn display_name(&self) -> String {
         format!("{} {}", self.manufacturer, self.model)
     }

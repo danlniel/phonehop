@@ -48,6 +48,15 @@ pub fn select(
     (selected, skipped)
 }
 
+/// Would a rooted phone, with these `states`, do more than what is `selected` now?
+pub fn root_helps(
+    states: &[CategoryState],
+    only: Option<&[CategoryId]>,
+    selected: &[CategoryId],
+) -> bool {
+    select(states, only).0.len() > selected.len()
+}
+
 /// The job has no work; says why.
 pub(crate) fn nothing_to_do(verb: &str, skipped: &[ItemReport]) -> Error {
     if skipped.is_empty() {
