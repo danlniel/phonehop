@@ -6,7 +6,7 @@ Everything uses common formats: tar, zstd, [age](https://age-encryption.org), JS
 
 ## The folder
 
-A backup is one folder, `phonehop_<date>-<time>Z_<model>`, for example `phonehop_20260102-030405Z_Pixel-7`. The time is UTC. Every character of the model other than `A-Z a-z 0-9 -` becomes `-`.
+A backup is one folder, `phonehop_<date>-<time>Z_<model>`, for example `phonehop_20260102-030405Z_Pixel-7`. The time is UTC. Every character of the model other than `A-Z a-z 0-9 -` becomes `-`. When that folder exists already, the backup goes into `…-2`, then `…-3`, and so on.
 
 ```
 phonehop_20260102-030405Z_Pixel-7/

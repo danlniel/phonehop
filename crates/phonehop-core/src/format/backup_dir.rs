@@ -47,6 +47,13 @@ header.json says whether the backup is encrypted. manifest.json(.age) lists
 everything inside. report.json(.age) says what was backed up, skipped or failed.
 ";
 
+fn could_not_make(what: &str, path: &Path, e: std::io::Error) -> Error {
+    Error::File {
+        path: path.to_path_buf(),
+        problem: format!("could not make {what}: {e}"),
+    }
+}
+
 pub struct BackupDir {
     root: PathBuf,
     header: Header,
@@ -70,15 +77,38 @@ impl BackupDir {
         format!("phonehop_{}Z_{model}", utc_stamp(now))
     }
 
+    /// The folder that backups go into, made if it is missing.
+    pub fn make_parent(parent: &Path) -> Result<()> {
+        if parent.exists() && !parent.is_dir() {
+            return Err(Error::File {
+                path: parent.to_path_buf(),
+                problem: "this is a file, not a folder: backups go into a folder".into(),
+            });
+        }
+        fs::create_dir_all(parent).map_err(|e| could_not_make("this folder", parent, e))
+    }
+
     pub fn create(
         parent: &Path,
         info: &DeviceInfo,
         now: u64,
         password: Option<Password>,
     ) -> Result<Self> {
-        fs::create_dir_all(parent)?;
-        let root = parent.join(Self::folder_name(info, now));
-        private::create_dir(&root)?;
+        Self::make_parent(parent)?;
+        // Two phones of one model, backed up in the same second, get two folders.
+        let name = Self::folder_name(info, now);
+        let mut n = 1;
+        let root = loop {
+            let root = match n {
+                1 => parent.join(&name),
+                n => parent.join(format!("{name}-{n}")),
+            };
+            match private::create_dir(&root) {
+                Ok(()) => break root,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => n += 1,
+                Err(e) => return Err(could_not_make("the backup's folder", &root, e)),
+            }
+        };
         let header = Header::new(password.is_some());
         let json = serde_json::to_vec_pretty(&header)?;
         atomic_file::write(&root.join("header.json"), |mut w| {
@@ -241,7 +271,13 @@ impl BackupDir {
     }
 
     pub fn manifest(&self) -> Result<Manifest> {
-        self.read_json("manifest.json")
+        self.read_json("manifest.json").map_err(|e| match e {
+            Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => Error::File {
+                path: self.root.clone(),
+                problem: "this backup was interrupted before it finished (it has no manifest), so it cannot be restored. Make a new backup.".into(),
+            },
+            e => e,
+        })
     }
 
     pub fn report(&self) -> Result<Report> {
@@ -305,6 +341,46 @@ mod tests {
         device_info("Pixel 7 Pro/X")
     }
 
+    /// Two phones of one model, backed up in the same second into one folder.
+    #[test]
+    fn two_backups_in_the_same_second_get_two_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = BackupDir::create(tmp.path(), &info(), 1_577_934_245, None).unwrap();
+        let second = BackupDir::create(tmp.path(), &info(), 1_577_934_245, None).unwrap();
+        assert_ne!(first.root(), second.root());
+        let name = second
+            .root()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(name.ends_with("-2"), "{name}");
+    }
+
+    /// Where a backup cannot go, the error names the place.
+    #[test]
+    fn a_place_for_backups_that_is_a_file_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("not-a-folder");
+        std::fs::write(&file, b"x").unwrap();
+        let Err(err) = BackupDir::create(&file, &info(), 1, None) else {
+            panic!("a file is no place for a backup");
+        };
+        let text = err.to_string();
+        assert!(text.contains(&file.display().to_string()), "{text}");
+        assert!(text.contains("not a folder"), "{text}");
+    }
+
+    /// A backup without its manifest was stopped while it was made.
+    #[test]
+    fn an_interrupted_backup_says_so_when_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = BackupDir::create(tmp.path(), &info(), 1, None).unwrap();
+        let text = dir.manifest().unwrap_err().to_string();
+        assert!(text.contains(&dir.root().display().to_string()), "{text}");
+        assert!(text.contains("interrupted before it finished"), "{text}");
+    }
+
     #[test]
     fn creates_named_folder_with_header_and_readme() {
         let tmp = tempfile::tempdir().unwrap();
@@ -317,10 +393,8 @@ mod tests {
             serde_json::from_slice(&std::fs::read(d.root().join("header.json")).unwrap()).unwrap();
         assert!(!h.encrypted);
         assert!(d.root().join("README.txt").is_file());
-        assert!(
-            BackupDir::create(tmp.path(), &info(), 1_577_934_245, None).is_err(),
-            "never reuse a folder"
-        );
+        let again = BackupDir::create(tmp.path(), &info(), 1_577_934_245, None).unwrap();
+        assert_ne!(again.root(), d.root(), "never reuse a folder");
     }
 
     fn manifest_and_report() -> (Manifest, Report) {

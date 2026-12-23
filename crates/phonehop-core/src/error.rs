@@ -30,6 +30,11 @@ pub enum Error {
     Phone(String),
     /// The cleanup journal is not a JSON list; phonehop never deletes or moves it.
     JournalDamaged(PathBuf),
+    /// A file or folder on the computer, and what is wrong with it.
+    File {
+        path: PathBuf,
+        problem: String,
+    },
 }
 
 impl Error {
@@ -84,6 +89,7 @@ impl fmt::Display for Error {
             Error::Download(m) => write!(f, "download failed: {m}"),
             Error::Usage(m) => write!(f, "{m}"),
             Error::Phone(m) | Error::PhoneNotReady(m) => write!(f, "{m}"),
+            Error::File { path, problem } => write!(f, "{}: {problem}", path.display()),
             Error::JournalDamaged(p) => write!(
                 f,
                 "phonehop's cleanup journal {} is damaged, so changes an earlier run made to a phone cannot be undone; look at it, then move it away to continue",
