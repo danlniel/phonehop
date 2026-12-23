@@ -5,6 +5,7 @@ It is one program for the computer. It talks to the phone through `adb` and inst
 
 This page is for people who want to change the code. It says where things are, what may use what, and where new code goes.
 What a backup looks like on disk is in [backup-format.md](backup-format.md).
+What must hold for the user when a cable is pulled or a disk is full, and the known gaps, are in [how-phonehop-keeps-data-safe.md](how-phonehop-keeps-data-safe.md).
 
 ## Two crates
 

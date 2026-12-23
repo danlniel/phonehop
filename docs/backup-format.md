@@ -29,7 +29,7 @@ On macOS and Linux, only the owner of a new backup can open its folder (mode 700
 
 `.age` is there only in an encrypted backup. App data, Wi-Fi networks and device IDs hold passwords and logins, so they are only ever written to an encrypted backup.
 
-The files are written in this order: `header.json`, `README.txt`, the parts, `manifest.json`, `checksums.sha256`, `report.json`. **A backup without a report was interrupted.**
+The files are written in this order: `header.json`, `README.txt`, the parts, `manifest.json`, `checksums.sha256`, `report.json`. **A backup without a report was interrupted.** What it is still good for is in [How phonehop keeps your data safe](how-phonehop-keeps-data-safe.md#backups).
 
 Every file except `README.txt` is first written under a name that ends in `.partial`, then synced to the disk, then renamed. A file with its final name is a whole file. When a series cannot be finished, for example because the disk is full, all its parts are removed.
 

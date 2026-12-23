@@ -2,8 +2,19 @@
 # Runs an old and a new phonehop (built with --features fake) on the same fake phones and
 # compares texts, JSON events, exit codes, backups and the restored phone.
 # Usage: compare.sh OLD_BINARY NEW_BINARY
+# Exit code, as with diff: 0 same outputs, 1 they differ, 2 cannot compare.
 set -euo pipefail
-old=$1 new=$2 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
+stop() { echo "cannot compare: $*" >&2; exit 2; }
+[ $# = 2 ] || stop "usage: compare.sh OLD_BINARY NEW_BINARY"
+old=$1 new=$2
+for b in "$old" "$new"; do [ -f "$b" ] && [ -x "$b" ] || stop "$b is no program; did its build fail?"; done
+if cmp -s "$old" "$new"; then
+  stop "OLD and NEW are the same program, which would prove nothing. The second build probably wrote over the first: give each build its own CARGO_TARGET_DIR."
+fi
+command -v zstd > /dev/null || stop "zstd is not installed"
+# Whatever ends the script before the comparison is a 2, never a "same" or a "differs".
+w=$(mktemp -d) || stop "no temporary folder"
+result=2; trap 'rm -rf "$w"; exit $result' EXIT
 p=$w/phone; mkdir -p "$p/DCIM/Camera" "$p/Download/a b" "$p/Notes" "$w/empty"
 head -c 3000000 /dev/zero | tr '\0' 'x' > "$p/DCIM/Camera/big.mp4"
 echo one > "$p/DCIM/Camera/it's.jpg"; echo two > "$p/Download/a b/x.iso"; echo three > "$p/Notes/n.txt"
@@ -14,8 +25,8 @@ tidy() { sed -E "s#$w/(old|new)#OUT#g; s/20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z
 one() { # one SIDE BINARY: every command, its output and exit code
   local o=$w/$1 b=$2; mkdir -p "$o/state" "$o/out" "$o/restored"
   export PHONEHOP_STATE_DIR=$o/state PHONEHOP_FAKE_DEVICE=$p
-  run() { local n=$1; shift; set +e; "$b" "$@" > "$o/out/$n.out" 2> "$o/out/$n.err" < /dev/null; echo "exit $?" >> "$o/out/$n.out"; set -e; }
-  run devices devices; grep -q FAKE01 "$o/out/devices.out" || { echo "not the fake phone: stop"; exit 1; }
+  run() { local n=$1; shift; set +e; "$b" "$@" > "$o/out/$n.out" 2> "$o/out/$n.err" < /dev/null; local c=$?; echo "exit $c" >> "$o/out/$n.out"; set -e; [ $c -lt 126 ] || stop "$b was killed or did not start ($n, exit $c)"; }
+  run devices devices; grep -q FAKE01 "$o/out/devices.out" || stop "$b does not find the fake phone; build it with --features fake"
   export PHONEHOP_FAKE_APPS=$w/apps.json
   run check check; run check-apps check --apps; run check-json check --json
   run plain backup --no-encrypt --exclude 'Download/*/*.iso' --to "$o/plain"
@@ -36,6 +47,10 @@ one() { # one SIDE BINARY: every command, its output and exit code
   for f in "$o"/json/phonehop_*/media/*.zst "$o"/json/phonehop_*/apps/*/*.zst; do echo "$f" | tidy; zstd -dc "$f" | tar -tvf -; done > "$o/out/parts.txt" 2>&1
   for f in "$o"/out/*; do tidy < "$f" > "$f.t" && mv "$f.t" "$f"; done
 }
-(one old "$old") & a=$!; (one new "$new") & b=$!; wait $a; wait $b
-diff -r "$w/old/out" "$w/new/out" && echo "same: $(ls "$w/new/out" | wc -l | tr -d ' ') outputs, $(cat "$w"/new/out/* | wc -l | tr -d ' ') lines"
+(one old "$old") & a=$!; (one new "$new") & b=$!
+ended=; wait $a || ended="OLD"; wait $b || ended="${ended:+$ended and }NEW"
+[ -z "$ended" ] || stop "the commands did not run to their end with $ended"
+code=0; diff -r "$w/old/out" "$w/new/out" || code=$?
+[ $code != 0 ] || echo "same: $(ls "$w/new/out" | wc -l | tr -d ' ') outputs, $(cat "$w"/new/out/* | wc -l | tr -d ' ') lines"
 [ -z "${SHOW:-}" ] || (cd "$w/new/out"; grep -H '^exit' *.out; head -5 restore.err files.txt parts.txt)
+result=$code
