@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::device::cmd::Cmd;
+use crate::device::cmd::{CONFIRMATION, Cmd};
 use crate::device::parse::{parse_du_k, parse_ls, parse_stat_listing};
 use crate::device::storage::storage_key;
 use crate::device::{Device, STORAGE_ROOT};
@@ -76,20 +76,28 @@ pub struct PhoneFiles {
     pub folders: HashSet<String>,
 }
 
-/// `find <top folder> <what>`; None when the phone has no such folder.
+/// `find <top folder> <what>`, the whole answer; None when the phone has no such folder.
+/// Only a whole list can say what the phone does not have: a restore would replace files
+/// that are missing from a list that stopped early.
 fn find(dev: &dyn Device, top: &str, what: &[&str]) -> Result<Option<String>> {
     let cmd = Cmd::new("find")
         .arg(format!("{STORAGE_ROOT}/{top}"))
-        .args(what.iter().copied());
+        .args(what.iter().copied())
+        .confirmed();
     let o = dev.run(&cmd)?;
-    if o.code == 0 || !o.stdout.is_empty() {
-        return Ok(Some(o.text()));
+    if o.is_confirmed() {
+        let text = o.text();
+        let listing = text.trim_end_matches('\n').strip_suffix(CONFIRMATION);
+        return Ok(Some(listing.unwrap_or_default().to_string()));
     }
-    if o.stderr.contains("No such file or directory") {
+    if o.code != 0 && o.stdout.is_empty() && o.stderr.contains("No such file or directory") {
         return Ok(None);
     }
-    // Anything else (timeout, permission): an empty list would let the restore overwrite
-    // files the phone already has.
+    if o.code == 0 {
+        // adb before 35.0.1 lost the phone and did not say so.
+        return Err(Error::DeviceGone(dev.info().serial.clone()));
+    }
+    // Anything else (timeout, permission, a file that went away while it was listed).
     Err(Error::Command {
         cmd: cmd.render(),
         code: o.code,
@@ -283,6 +291,22 @@ mod tests {
                 Some(&(6, 5)),
                 "{larger:?}"
             );
+        }
+    }
+
+    /// The answer to `find` stops after the first file: adb lost the phone, and before
+    /// 35.0.1 it still ends with 0.
+    #[test]
+    fn a_listing_that_stops_early_is_never_taken_for_the_whole_folder() {
+        for code in [0, 1, 255] {
+            let d = FakeDevice::android(34);
+            d.put_file(&format!("{R}/DCIM/a.jpg"), b"a", 1);
+            d.put_file(&format!("{R}/DCIM/b.jpg"), b"b", 1);
+            let first_line = format!("1 1 {R}/DCIM/a.jpg\n").len();
+            d.cut_next_answer_to("find", first_line, code);
+            let listed = list_files(&d, &["DCIM".into()]);
+            assert!(listed.is_err(), "{code}: {listed:?}");
+            assert_eq!(list_files(&d, &["DCIM".into()]).unwrap().files.len(), 2);
         }
     }
 
