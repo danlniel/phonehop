@@ -97,6 +97,13 @@ pub(super) fn run(dev: &FakeDevice, cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> 
         ["settings", ..] if dev.settings_missing() => {
             FakeDevice::out(20, "", "cmd: Can't find service: settings")
         }
+        ["settings", "put" | "delete", ..] if dev.state.lock().unwrap().faults.usb_security_off => {
+            FakeDevice::out(
+                255,
+                "",
+                "\nException occurred while executing 'put':\njava.lang.SecurityException: Permission denial: writing to settings requires:android.permission.WRITE_SECURE_SETTINGS\n",
+            )
+        }
         ["settings", "get", ns, key] => {
             let v = dev.setting(ns, key).unwrap_or_else(|| "null".into());
             FakeDevice::out(0, format!("{v}\n"), "")

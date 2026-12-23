@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::category::apps::{self, InstallDecision};
+use crate::category::permissions;
 use crate::device::packages;
 use crate::engine::job_run::JobRun;
 use crate::engine::{RestoreJob, RestorePlan};
@@ -65,7 +66,11 @@ pub(crate) fn restore_apps(
             apps::pause_play_protect(dev, &job.journal, &mut paused)
         });
         if let Err(e) = result {
-            run.notice(format!("Play Protect could not be paused: {e}"));
+            let mut notice = format!("Play Protect could not be paused: {e}");
+            if permissions::refused_over_usb(&e.to_string()) {
+                notice = format!("{notice}. {}", permissions::USB_SECURITY_HINT);
+            }
+            run.notice(notice);
         }
     }
     for rec in todo {

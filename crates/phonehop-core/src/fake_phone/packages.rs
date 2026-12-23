@@ -639,11 +639,20 @@ fn install_abandon(dev: &FakeDevice, sid: &str) -> CmdOutput {
     FakeDevice::out(0, "Success\n", "")
 }
 
+/// What a Xiaomi phone answers to `pm grant` without "USB debugging (Security settings)".
+const GRANT_REFUSED: &str = "java.lang.SecurityException: grantRuntimePermission: Neither user 2000 nor current process has android.permission.GRANT_RUNTIME_PERMISSIONS.";
+
 /// GRANT_SCRIPT like API 37: a permission the app asks for is granted; any other one
 /// also answers `@ok` but nothing is granted; an unknown package fails.
 fn grant(dev: &FakeDevice, pkg: &str, perms: &[&str]) -> CmdOutput {
     let mut out = String::new();
     let mut st = dev.state.lock().unwrap();
+    if st.faults.usb_security_off {
+        for p in perms {
+            out.push_str(&format!("@fail {p} {GRANT_REFUSED}\n"));
+        }
+        return FakeDevice::out(0, out, "");
+    }
     let pkgs = &mut st.pkg;
     for p in perms {
         match pkgs.apps.get_mut(pkg) {

@@ -108,6 +108,8 @@ pub(super) struct Faults {
     /// After the next `start`, this many `settings` calls find no settings service yet.
     pub(super) settings_late: u32,
     pub(super) fail_xml2abx: bool,
+    /// See `FakeDevice::refuses_usb_security_settings`.
+    pub(super) usb_security_off: bool,
 }
 
 impl FakeDevice {
@@ -442,6 +444,12 @@ impl FakeDevice {
     /// The next `install-write` stops reading at once and answers this.
     pub fn stop_next_install_write(&self, answer: &str) {
         self.state.lock().unwrap().faults.write_stops = Some(answer.into());
+    }
+
+    /// Like a Xiaomi phone with "USB debugging (Security settings)" off: the shell may not
+    /// grant permissions or change settings (`pm grant`, `settings put` and `delete`).
+    pub fn refuses_usb_security_settings(&self) {
+        self.state.lock().unwrap().faults.usb_security_off = true;
     }
 
     /// The next `xml2abx -i` fails (and leaves its file as it was).

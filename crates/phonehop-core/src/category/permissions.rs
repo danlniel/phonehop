@@ -33,10 +33,23 @@ pub fn recorded(details: &PackageDetails) -> Vec<String> {
     grant_order(&v)
 }
 
+/// What to do when the phone refuses grants and settings over USB.
+pub const USB_SECURITY_HINT: &str = "On a Xiaomi, Redmi or POCO phone, turn on \"USB debugging (Security settings)\" in Developer options, then restore again.";
+
+/// The phone's words when the shell may not grant permissions or change settings: a Xiaomi
+/// phone without "USB debugging (Security settings)".
+pub fn refused_over_usb(message: &str) -> bool {
+    ["GRANT_RUNTIME_PERMISSIONS", "WRITE_SECURE_SETTINGS"]
+        .iter()
+        .any(|p| message.contains(p))
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct GrantStats {
     pub granted: u64,
     pub total: u64,
+    /// How many the phone was asked for: the others the app does not ask for.
+    pub sent: u64,
     pub warnings: Vec<String>,
 }
 
@@ -89,6 +102,7 @@ pub fn grant_all(
         let out = dev.run(&cmd)?;
         parse_grant_output(&out.text(), &ask)
     };
+    st.sent = ask.len() as u64;
     st.total += skip.len() as u64;
     for p in skip {
         st.warnings.push(format!(
