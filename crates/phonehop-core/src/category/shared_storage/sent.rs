@@ -9,6 +9,7 @@ use crate::Result;
 use crate::category::phone_tar::{SizeCheck, check_sizes};
 use crate::device::{Device, STORAGE_ROOT};
 use crate::journal::{LoggedFile, LoggedStream};
+use crate::model::category::item_folder;
 
 struct SentFile {
     path: String,
@@ -52,8 +53,8 @@ impl SentFiles {
         let Some(any) = self.files.values().next() else {
             return Ok(None);
         };
-        let top = any.path.split('/').next().unwrap_or_default();
-        Ok(Some(find_files(dev, top)?.unwrap_or_default()))
+        let folder = item_folder(&any.path);
+        Ok(Some(find_files(dev, folder)?.unwrap_or_default()))
     }
 
     /// Before each try: what did the earlier ones leave on the phone? Only the file the

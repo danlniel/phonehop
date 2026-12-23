@@ -55,26 +55,31 @@ pub fn category_lines(states: &[(CategoryState, Option<String>)]) -> Text {
 pub struct AppRow {
     pub package: String,
     pub version: String,
-    pub apk_bytes: u64,
+    pub apk_bytes: Option<u64>,
     pub data_bytes: Option<u64>,
+    /// Shown when at least one row has it.
+    pub media_bytes: Option<u64>,
     pub note: String,
 }
 
 pub fn app_table(rows: &[AppRow]) -> Text {
     let mut s = Text::default();
-    let mut line = |a: &str, b: &str, c: &str, d: &str, e: &str| {
-        s.line(format!("  {a:<40} {b:<12} {c:>10} {d:>10}  {e}").trim_end());
+    let with_media = rows.iter().any(|r| r.media_bytes.is_some());
+    let mut line = |a: &str, b: &str, sizes: [&str; 3], note: &str| {
+        let [apks, data, media] = sizes;
+        let media = if with_media {
+            format!(" {media:>10}")
+        } else {
+            String::new()
+        };
+        s.line(format!("  {a:<40} {b:<12} {apks:>10} {data:>10}{media}  {note}").trim_end());
     };
-    line("App", "Version", "APKs", "Data", "");
+    line("App", "Version", ["APKs", "Data", "Media"], "");
+    let size = |bytes: Option<u64>| bytes.map_or_else(|| "-".into(), human_bytes);
     for r in rows {
-        let data = r.data_bytes.map(human_bytes).unwrap_or_else(|| "-".into());
-        line(
-            &r.package,
-            &r.version,
-            &human_bytes(r.apk_bytes),
-            &data,
-            &r.note,
-        );
+        let sizes = [r.apk_bytes, r.data_bytes, r.media_bytes].map(size);
+        let [apks, data, media] = &sizes;
+        line(&r.package, &r.version, [apks, data, media], &r.note);
     }
     s
 }

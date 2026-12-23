@@ -8,6 +8,7 @@ use crate::category::shared_storage::{PhoneFiles, SentFiles};
 use crate::counting_reader::CountingReader;
 use crate::device::clock::PhoneClock;
 use crate::device::{Device, STORAGE_ROOT};
+use crate::format::SeriesKind;
 use crate::format::part_reader::SeriesReader;
 use crate::format::safe_path::safe_rel_path;
 use crate::format::tar_entry::{EntryKind, EntryMeta};
@@ -38,7 +39,7 @@ pub struct RestoreRules<'a> {
     pub taken: &'a Taken,
 }
 
-/// Names that the other series of a job put into one top-level folder of the phone: an older
+/// Names that the other series of a job put into one folder of the phone: an older
 /// phone told `Ä` and `ä` apart, a newer one does not. Path and whether it is a folder, by
 /// `storage_key`.
 #[derive(Debug, Default)]
@@ -90,7 +91,7 @@ fn note_time(log: &mut dyn SendLog, clock: &PhoneClock, noted: &mut Option<Insta
 /// Where a restore notes what it sends, so that a later run knows which file may be cut
 /// short (see `resume`).
 pub trait SendLog {
-    /// A new stream into this top-level folder begins.
+    /// A new stream into this folder begins.
     fn stream(&mut self, folder: &str) -> Result<()>;
     /// This file goes into the stream next, with its size and date in the backup; `was`: the
     /// phone's file it is to replace.
@@ -131,13 +132,20 @@ pub struct RestoreStats {
     pub accepted: Vec<(String, String, bool)>,
 }
 
-/// The top-level folder a media series restores into: one plain name, never one that is
-/// `Android` on some phone.
-fn series_top(series: &str) -> Result<&str> {
-    series
-        .strip_prefix("media/")
-        .filter(|t| !t.is_empty() && !t.contains(['/', '\0']))
-        .filter(|t| classify(t).is_some() && !may_be_android(t))
+/// The folder a series restores into: one plain name, never one that is `Android` on some
+/// phone, or the folder of one app in `Android/media`.
+fn series_folder(series: &str) -> Result<String> {
+    let kind = SeriesKind::parse(series);
+    let safe = match &kind {
+        SeriesKind::Media { top } => {
+            !top.contains(['/', '\0']) && classify(top).is_some() && !may_be_android(top)
+        }
+        // `parse` takes one plain name only.
+        SeriesKind::AppMedia { .. } => true,
+        _ => false,
+    };
+    kind.folder()
+        .filter(|_| safe)
         .ok_or_else(|| Error::UnsafePath(series.to_string()))
 }
 
@@ -190,13 +198,14 @@ fn send_parts(
     let mut blocked = BlockedFolders::default();
     let mut time_noted: Option<Instant> = None;
     for part in series.parts() {
-        let top = series_top(&part.series)?;
+        let top = series_folder(&part.series)?;
         let mut ar = series.open(part)?;
         for entry in ar.entries()? {
             let mut e = entry?;
             let rel = safe_rel_path(&e.path()?.to_string_lossy())?;
-            // Only `on_phone` (the series' own folder) guards against overwriting, and
-            // Android/ is never restored: an entry anywhere else is refused.
+            // Only `on_phone` (the series' own folder) guards against overwriting, and of
+            // Android/ only the series' own media folder is restored: an entry anywhere else
+            // is refused.
             if rel != top && !rel.starts_with(&format!("{top}/")) {
                 return Err(Error::UnsafePath(rel));
             }
@@ -322,7 +331,7 @@ pub fn restore(
     series.verify()?;
     sent.look_again(dev)?;
     if let Some(part) = series.parts().first() {
-        log.stream(series_top(&part.series)?)?;
+        log.stream(&series_folder(&part.series)?)?;
     }
     let mut sender = Sender::new(dev, STORAGE_ROOT, Target::SharedStorage);
     let sending = send_parts(

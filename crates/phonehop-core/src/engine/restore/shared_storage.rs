@@ -1,4 +1,4 @@
-//! Restores photos and files, one top-level folder at a time (spec §8.2 step 4, §8.5).
+//! Restores photos, files and app media, one folder at a time (spec §8.2 step 4, §8.5).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -10,10 +10,11 @@ use crate::device::Device;
 use crate::device::clock::PhoneClock;
 use crate::device::storage::{free_space, free_space_if_told, storage_key};
 use crate::engine::job_run::{JobRun, megabytes};
+use crate::engine::restore::plan::folder_of;
 use crate::engine::{RestoreJob, RestorePlan};
 use crate::format::{BackupDir, PartInfo};
 use crate::journal::{self, Change, Journal, LoggedFile, LoggedStream, RestoreLog};
-use crate::model::category::CategoryId;
+use crate::model::category::{CategoryId, item_folder};
 use crate::model::report::{ItemReport, Outcome};
 use crate::time::now_secs;
 use crate::{Error, Result};
@@ -49,6 +50,9 @@ fn not_whole(broken: &[BrokenFile]) -> String {
 pub(super) struct Folders {
     /// Item name and parts of each folder.
     items: Vec<(String, Vec<PartInfo>)>,
+    /// App media that the phone does not let phonehop look at, by item name: nothing is sent
+    /// there, and the rest of the backup is still restored.
+    refused: HashMap<String, Error>,
     /// Identical files are skipped, others are kept or replaced. Later tries compare with
     /// this, too: a file that an earlier one left half-written is ours to replace, not the
     /// phone's own version.
@@ -69,19 +73,25 @@ impl Folders {
         journal: &Journal,
         backup_id: &str,
     ) -> Result<Folders> {
-        let names: Vec<String> = plan
-            .media
-            .iter()
-            .map(|(_, parts)| folder_of(parts).to_string())
-            .collect();
-        let on_phone = shared_storage::list_files(dev, &names)?;
-        let items = plan.media.iter().zip(&names).map(|((_, parts), name)| {
-            let item = parts[0].category.item(name);
-            (item, parts.clone())
-        });
+        let mut items = Vec::new();
+        let mut on_phone = PhoneFiles::default();
+        let mut refused = HashMap::new();
+        for (series, parts) in &plan.media {
+            let (folder, category) = (folder_of(series), parts[0].category);
+            let item = category.folder_item(&folder);
+            match shared_storage::list_files(dev, &[folder]) {
+                Ok(found) => on_phone.extend(found),
+                Err(e @ Error::Command { .. }) if category == CategoryId::AppMedia => {
+                    refused.insert(item.clone(), e);
+                }
+                Err(e) => return Err(e),
+            }
+            items.push((item, parts.clone()));
+        }
         let earlier = EarlierLogs::read(journal, dev, backup_id, &on_phone)?;
         let folders = Folders {
-            items: items.collect(),
+            items,
+            refused,
             on_phone,
             free: free_space(dev)?,
             clock: PhoneClock::read(dev)?,
@@ -108,12 +118,14 @@ impl Folders {
     }
 
     /// `after_apps`: apps or their data took room since `check` looked at the free space.
+    /// `not_installed`: the items of app media whose app is not on the phone.
     pub fn restore(
         &self,
         run: &mut JobRun,
         dir: &BackupDir,
         job: &RestoreJob<'_>,
         after_apps: bool,
+        not_installed: &BTreeSet<String>,
         backup_id: String,
     ) {
         let dev = run.dev;
@@ -147,14 +159,18 @@ impl Folders {
         let mut broken: Vec<String> = Vec::new();
         let mut finished_folders: HashSet<String> = HashSet::new();
         let mut whole_folders: Vec<SentFiles> = Vec::new();
-        // By top-level folder as this phone compares names.
+        // By folder as this phone compares names.
         let mut taken: HashMap<String, Taken> = HashMap::new();
         for (item, parts) in &self.items {
             let category = parts[0].category;
             if run.stopped_before(item, category) {
                 continue;
             }
-            let top = storage_key(folder_of(parts), dev.info().sdk);
+            if let Some(e) = self.refused.get(item) {
+                run.fail(item, category, e);
+                continue;
+            }
+            let top = storage_key(&folder_of(&parts[0].series), dev.info().sdk);
             let others = taken.remove(&top).unwrap_or_default();
             let total = size_of(parts);
             run.started(item, total);
@@ -186,15 +202,21 @@ impl Folders {
             });
             let mut others = others;
             others.add(&stats.accepted);
-            taken.insert(top, others);
+            taken.insert(top.clone(), others);
             unfinished |= !sent.is_empty() && (result.is_err() || stats.full);
             broken.extend(stats.broken.iter().map(|f| f.path.clone()));
             if result.is_ok() && !stats.full {
-                finished_folders.insert(storage_key(folder_of(parts), dev.info().sdk));
+                finished_folders.insert(top);
             }
             // Whatever an attempt wrote takes space, even when the folder then failed.
             space_left = space_left.saturating_sub(space_used);
             let mut warnings = stats.warnings;
+            if not_installed.contains(item) {
+                warnings.push(
+                    "the app is not on this phone: once it is installed, it finds these files"
+                        .into(),
+                );
+            }
             match result {
                 Ok(()) => {
                     warnings.extend(cut_short_warnings(sent.cut_short()));
@@ -259,7 +281,7 @@ impl Folders {
             let mut left: Vec<LoggedStream> = broken
                 .iter()
                 .map(|path| LoggedStream {
-                    folder: path.split('/').next().map(str::to_string),
+                    folder: Some(item_folder(path).to_string()),
                     files: vec![LoggedFile {
                         path: path.clone(),
                         size: None,
@@ -278,12 +300,6 @@ impl Folders {
             }
         }
     }
-}
-
-/// The top-level folder that these parts hold.
-fn folder_of(parts: &[PartInfo]) -> &str {
-    let series = &parts[0].series;
-    series.strip_prefix("media/").unwrap_or(series)
 }
 
 fn size_of(parts: &[PartInfo]) -> u64 {
@@ -365,7 +381,7 @@ impl EarlierLogs {
 
     /// What they say about other folders than these (by `storage_key`), as it was.
     fn outside(&self, folders: &HashSet<String>, sdk: u32) -> Vec<LoggedStream> {
-        let top = |path: &str| storage_key(path.split('/').next().unwrap_or(path), sdk);
+        let top = |path: &str| storage_key(item_folder(path), sdk);
         let mut out = Vec::new();
         for s in &self.streams {
             let mut s = s.clone();

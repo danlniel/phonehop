@@ -1,4 +1,5 @@
-//! Photos & videos and Files & downloads: everything under /storage/emulated/0 except Android/.
+//! Photos & videos, Files & downloads and App media: everything under /storage/emulated/0,
+//! but of Android/ only Android/media.
 
 use std::collections::{HashMap, HashSet};
 
@@ -9,6 +10,7 @@ use crate::device::{Device, STORAGE_ROOT};
 use crate::model::category::{CategoryId, classify};
 use crate::{Error, Result};
 
+mod app_media;
 mod backup;
 mod exclude;
 pub mod gallery;
@@ -16,6 +18,7 @@ mod restore;
 mod resume;
 mod sent;
 
+pub use app_media::list_app_media;
 pub use backup::backup;
 pub use exclude::{PhoneSkips, excludes_all_below, plan_excludes, rule_covers_all_below};
 pub use restore::{Conflict, RestoreRules, RestoreStats, SendLog, Taken, restore};
@@ -24,6 +27,7 @@ pub use sent::SentFiles;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopFolder {
+    /// Its path below the storage: `DCIM`, or `Android/media/<app>`.
     pub name: String,
     pub category: CategoryId,
     pub bytes: u64,
@@ -78,7 +82,14 @@ pub struct PhoneFiles {
     pub folders: HashSet<String>,
 }
 
-/// `find <top folder> <what>`, the whole answer; None when the phone has no such folder.
+impl PhoneFiles {
+    pub fn extend(&mut self, more: PhoneFiles) {
+        self.files.extend(more.files);
+        self.folders.extend(more.folders);
+    }
+}
+
+/// `find <folder> <what>`, the whole answer; None when the phone has no such folder.
 /// Only a whole list can say what the phone does not have: a restore would replace files
 /// that are missing from a list that stopped early.
 fn find(dev: &dyn Device, top: &str, what: &[&str]) -> Result<Option<String>> {
@@ -109,7 +120,7 @@ fn find(dev: &dyn Device, top: &str, what: &[&str]) -> Result<Option<String>> {
 
 const LIST_FILES: [&str; 8] = ["-type", "f", "-exec", "stat", "-c", "%s %Y %n", "{}", "+"];
 
-/// Path as the phone compares it → size and time, of each file in this top-level folder;
+/// Path as the phone compares it → size and time, of each file in this folder;
 /// None when the phone has no such folder.
 fn find_files(dev: &dyn Device, top: &str) -> Result<Option<HashMap<String, (u64, u64)>>> {
     let sdk = dev.info().sdk;
@@ -131,7 +142,7 @@ fn find_files(dev: &dyn Device, top: &str) -> Result<Option<HashMap<String, (u64
     Ok(Some(files))
 }
 
-/// The files and folders in these top-level folders of the phone.
+/// The files and folders in these folders of the phone.
 pub fn list_files(dev: &dyn Device, folders: &[String]) -> Result<PhoneFiles> {
     let sdk = dev.info().sdk;
     let mut found = PhoneFiles::default();

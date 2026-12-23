@@ -14,6 +14,7 @@ use crate::engine::restore::incomplete::Incomplete;
 use crate::engine::restore::plan::plan_restore;
 use crate::engine::restore::shared_storage::Folders;
 use crate::engine::selection::nothing_to_do;
+use crate::format::manifest::NO_APP_MEDIA;
 use crate::format::{BackupDir, Password};
 use crate::journal::Journal;
 use crate::model::category::CategoryId;
@@ -103,6 +104,12 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     if let Some(sentence) = incomplete.sentence() {
         run.notice(sentence);
     }
+    let only = job.only.as_ref();
+    if manifest.unknown_to_maker().contains(&CategoryId::AppMedia)
+        && only.is_none_or(|only| only.contains(&CategoryId::AppMedia))
+    {
+        run.notice(NO_APP_MEDIA.into());
+    }
     // What this restore would have done, had the backup held it.
     let planned: Vec<String> = plan.items().into_iter().map(|(item, _)| item).collect();
     let picked_app = |item: &str| {
@@ -173,10 +180,19 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         permissions::restore_permissions(&mut run, &plan, given, &mut usb_hint);
         app_data::restore_app_data(&mut run, &dir, &job, &plan, &installed);
     }
+    // App media after the apps: Android deletes it with the app when one has to be replaced.
     if !folders.is_empty() {
         // Installs and app data took room since the phone was looked at.
         let apps_took_room = plan.installs() > 0 || (plan.data_apps() > 0 && job.confirm_app_data);
-        folders.restore(&mut run, &dir, &job, apps_took_room, backup_id);
+        let not_installed = apps::media_without_app(&mut run, &plan);
+        folders.restore(
+            &mut run,
+            &dir,
+            &job,
+            apps_took_room,
+            &not_installed,
+            backup_id,
+        );
     }
     wifi::restore_wifi(&mut run, &dir, &job, &plan);
     device_id::restore_device_ids(&mut run, &dir, &job, &plan, &failed_installs);

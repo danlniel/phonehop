@@ -35,6 +35,28 @@ pub(crate) fn installed_apps(
     }
 }
 
+/// The items of app media whose app is not on the phone. Empty when the phone does not say.
+pub(crate) fn media_without_app(run: &mut JobRun, plan: &RestorePlan) -> BTreeSet<String> {
+    let media = plan.items().into_iter();
+    let media: Vec<String> = media
+        .filter(|(_, c)| *c == CategoryId::AppMedia)
+        .map(|(item, _)| item)
+        .collect();
+    if media.is_empty() {
+        return BTreeSet::new();
+    }
+    let dev = run.dev;
+    let Ok(installed) = run.retry("", || packages::installed_versions(dev)) else {
+        return BTreeSet::new();
+    };
+    let installed = |item: &String| {
+        let app = item.split_once(':').map_or("", |(_, app)| app);
+        // Something else in the folder belongs to no app.
+        !valid_package(app) || installed.contains_key(app)
+    };
+    media.into_iter().filter(|item| !installed(item)).collect()
+}
+
 /// A store in the backup goes before the apps it installed, so that they are linked to it;
 /// also a store that came from another store. Otherwise the order stays.
 fn stores_first(apps: Vec<&AppRecord>) -> Vec<&AppRecord> {

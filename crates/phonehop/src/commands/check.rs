@@ -49,6 +49,10 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
                 apps_word(apps.len()),
                 human_bytes(phone_has.apk_bytes())
             )),
+            CategoryId::AppMedia => parts.extend(phone_has.bytes(s.category).map(|bytes| {
+                let apps = apps_word(phone_has.app_media.len());
+                format!("{apps}, {}", human_bytes(bytes))
+            })),
             CategoryId::Permissions => parts.push(format!("for {}", apps_word(apps.len()))),
             c => parts.extend(phone_has.bytes(c).map(human_bytes)),
         }
@@ -85,15 +89,23 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
                     "installer": a.listed.installer,
                     "apk_bytes": a.apk_bytes(),
                     "data_bytes": phone_has.app_data.get(a.package()),
+                    "media_bytes": phone_has.app_media.get(a.package()),
                     "availability": Availability::Available,
                 })
             })
+            .collect();
+        // Also of apps that are not in `apps`: those that came with the phone, or are gone.
+        let app_media: Vec<_> = phone_has
+            .app_media
+            .iter()
+            .map(|(package, bytes)| serde_json::json!({ "package": package, "bytes": bytes }))
             .collect();
         print_json(
             &serde_json::json!({
                 "device": info,
                 "categories": cats,
                 "apps": apps_json,
+                "app_media": app_media,
                 "notices": notices
             })
             .to_string(),
@@ -118,18 +130,30 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
         out.line("");
         let rows: Vec<_> = phone_has.states.iter().map(|s| (*s, note(s))).collect();
         out.add(category_lines(&rows));
-        if show_apps && !apps.is_empty() {
+        if show_apps && !(apps.is_empty() && phone_has.app_media.is_empty()) {
             out.line("");
-            let rows: Vec<AppRow> = apps
+            let mut rows: Vec<AppRow> = apps
                 .iter()
                 .map(|a| AppRow {
                     package: a.package().to_string(),
                     version: a.listed.version_code.to_string(),
-                    apk_bytes: a.apk_bytes(),
+                    apk_bytes: Some(a.apk_bytes()),
                     data_bytes: phone_has.app_data.get(a.package()).copied(),
+                    media_bytes: phone_has.app_media.get(a.package()).copied(),
                     note: String::new(),
                 })
                 .collect();
+            // Apps that came with the phone, or are gone: only their media can be copied.
+            let listed = |package: &String| apps.iter().any(|a| a.package() == package);
+            let others = phone_has.app_media.iter().filter(|(p, _)| !listed(p));
+            rows.extend(others.map(|(package, bytes)| AppRow {
+                package: package.clone(),
+                version: "-".into(),
+                apk_bytes: None,
+                data_bytes: None,
+                media_bytes: Some(*bytes),
+                note: String::new(),
+            }));
             out.add(app_table(&rows));
         }
         if needs_root_hint(&phone_has.states) {

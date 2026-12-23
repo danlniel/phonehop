@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::category::shared_storage::TopFolder;
 use crate::category::{app_data, apps, permissions};
 use crate::device::{Device, packages};
 use crate::engine::backup::BackupRun;
@@ -57,26 +58,39 @@ pub(crate) fn plan_backup(
     dev: &dyn Device,
     selected: &[CategoryId],
     only_apps: Option<&[String]>,
+    app_media: &[TopFolder],
 ) -> Result<AppBackupPlan> {
     let with_apks = selected.contains(&CategoryId::Apps);
     let with_permissions = selected.contains(&CategoryId::Permissions);
     let with_data = selected.contains(&CategoryId::AppData);
     let need_list =
         with_apks || with_permissions || with_data || selected.contains(&CategoryId::DeviceId);
-    if !need_list {
+    // Also an app of the phone's maker, or one that was removed, can have media.
+    let has_media = |app: &String| {
+        let item = CategoryId::AppMedia.item(app);
+        app_media
+            .iter()
+            .any(|f| f.category.folder_item(&f.name) == item)
+    };
+    let mut unproven = only_apps.unwrap_or_default().iter();
+    let unproven = unproven.any(|app| !has_media(app));
+    if !need_list && !unproven {
         return Ok(AppBackupPlan::default());
     }
     let mut list = packages::list_apps(dev)?;
     if let Some(only) = only_apps {
         if let Some(p) = only
             .iter()
-            .find(|p| !list.iter().any(|a| a.package() == p.as_str()))
+            .find(|p| !has_media(p) && !list.iter().any(|a| a.package() == p.as_str()))
         {
             return Err(Error::Usage(format!(
                 "app {p} is not on this phone (see `phonehop check --apps`)"
             )));
         }
         list.retain(|a| only.iter().any(|p| p == a.package()));
+    }
+    if !need_list {
+        return Ok(AppBackupPlan::default());
     }
     let data_bytes = if with_data {
         let names: Vec<String> = list.iter().map(|a| a.package().to_string()).collect();
