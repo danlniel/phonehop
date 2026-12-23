@@ -180,23 +180,24 @@ cargo run -p phonehop --features fake -- check
 Green tests are not enough to prove that a refactor changes nothing. `tests/compare.sh` runs an old and a new program on the same fake phones. It compares every text, JSON event, exit code, backup file and restored phone:
 
 ```bash
-git worktree add --detach /tmp/phonehop-old origin/main &&
+git fetch origin && git worktree add --detach /tmp/phonehop-old origin/main &&
   (cd /tmp/phonehop-old && CARGO_TARGET_DIR=/tmp/phonehop-old/target cargo build -p phonehop --features fake) &&
   CARGO_TARGET_DIR=$PWD/target cargo build -p phonehop --features fake &&
   tests/compare.sh /tmp/phonehop-old/target/debug/phonehop target/debug/phonehop
-echo "exit code $?"
 git worktree remove /tmp/phonehop-old
 ```
 
 **Give each build its own `CARGO_TARGET_DIR`.** With one folder for both, for example because the variable is set in your shell, the second build writes over the first. You would then compare a program with itself and find no difference. The script refuses two identical programs, but it cannot tell whether you built the right commits.
 
-The same goes for a check with an older version, such as whether 0.2.0 still reads a new backup: check out its tag (`v0.2.0`) in place of `origin/main`, with a build folder of its own.
+Do the same when you check by hand whether an older version still reads a new backup: check out its tag, such as `v0.2.0`, and give it a build folder of its own. The script does not check that.
 
 | Exit code | Meaning |
 |---|---|
 | 0 | Same outputs: it prints `same: …` |
 | 1 | The outputs differ: it prints the differences |
-| 2 | It cannot compare: a program is missing, both are identical, one has no fake phone, or a command did not run to its end |
+| 2 | It cannot compare: a program is missing, both are identical, one has no fake phone, one was killed or did not start, a step that later ones need failed, or `zstd` is missing |
+
+A panic of phonehop counts as an output, so it shows as a difference unless both programs panic.
 
 The `&&` matter: when a build fails, an older program can still be in its folder, and you would compare that one.
 

@@ -13,7 +13,8 @@ if cmp -s "$old" "$new"; then
 fi
 command -v zstd > /dev/null || stop "zstd is not installed"
 # Whatever ends the script before the comparison is a 2, never a "same" or a "differs".
-result=2 w=$(mktemp -d); trap 'rm -rf "$w"; exit $result' EXIT
+w=$(mktemp -d) || stop "no temporary folder"
+result=2; trap 'rm -rf "$w"; exit $result' EXIT
 p=$w/phone; mkdir -p "$p/DCIM/Camera" "$p/Download/a b" "$p/Notes" "$w/empty"
 head -c 3000000 /dev/zero | tr '\0' 'x' > "$p/DCIM/Camera/big.mp4"
 echo one > "$p/DCIM/Camera/it's.jpg"; echo two > "$p/Download/a b/x.iso"; echo three > "$p/Notes/n.txt"
@@ -24,7 +25,7 @@ tidy() { sed -E "s#$w/(old|new)#OUT#g; s/20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z
 one() { # one SIDE BINARY: every command, its output and exit code
   local o=$w/$1 b=$2; mkdir -p "$o/state" "$o/out" "$o/restored"
   export PHONEHOP_STATE_DIR=$o/state PHONEHOP_FAKE_DEVICE=$p
-  run() { local n=$1; shift; set +e; "$b" "$@" > "$o/out/$n.out" 2> "$o/out/$n.err" < /dev/null; echo "exit $?" >> "$o/out/$n.out"; set -e; }
+  run() { local n=$1; shift; set +e; "$b" "$@" > "$o/out/$n.out" 2> "$o/out/$n.err" < /dev/null; local c=$?; echo "exit $c" >> "$o/out/$n.out"; set -e; [ $c -lt 126 ] || stop "$b was killed or did not start ($n, exit $c)"; }
   run devices devices; grep -q FAKE01 "$o/out/devices.out" || stop "$b does not find the fake phone; build it with --features fake"
   export PHONEHOP_FAKE_APPS=$w/apps.json
   run check check; run check-apps check --apps; run check-json check --json
