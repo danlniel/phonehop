@@ -16,14 +16,15 @@ phonehop is one small command-line program for macOS, Linux and Windows. It copi
 - **Nothing to install on the phone.** It works over USB with Android's own debugging connection.
 - **Your backups stay yours.** They are encrypted with a password you choose, in standard formats you can open without phonehop.
 - **Copes with a pulled cable.** It waits for the phone to come back. A restore that was stopped carries on when you run it again.
-- **Careful with what is already there.** It never replaces files on the phone unless you ask.
+- **Careful with what is already there.** It keeps the files your phone has, unless you ask to replace them. [How phonehop keeps your data safe](docs/how-phonehop-keeps-data-safe.md)
 - **Complete apps.** The apps you installed come back with their split files and the permissions you had granted, still linked to their original store if the phone has it.
 - **More on a rooted phone.** App data, Wi-Fi networks and device IDs too.
 
 > [!WARNING]
-> **phonehop is in pre-release. Do not use it as your only backup yet.** An audit of the code found problems that are being fixed before the next release.
+> **phonehop is in pre-release. Do not use it as your only backup yet.**
 >
-> Backup and restore without root have been tested on a real Android 16 phone from macOS. Root features, Linux and Windows have had only automated tests, with Android 9 to 17 emulators and simulated phones. Please [report](https://github.com/danlniel/phonehop/issues/new/choose) how it works on your phone.
+> - **It needs more tests on real phones.** Version 0.2.0 was tested on one: Android 16, not rooted, from macOS. The changes since then, app media, root features, Linux and Windows have had only automated tests, with Android 9 to 17 emulators and simulated phones. Please [report](https://github.com/danlniel/phonehop/issues/new/choose) how it works on your phone.
+> - **In rare cases a restore replaces a file it should keep,** for example one that an app saves at the same moment. So leave the phone alone while a restore runs. [All known gaps](docs/how-phonehop-keeps-data-safe.md#known-gaps)
 
 ## Quick start
 
@@ -233,7 +234,7 @@ Choose DataBackup if your phone is rooted and you want backups without a compute
 
 **An app does not show its restored photos (Android 16 or newer).** With apps made for Android 16 or newer, such a phone may treat the photos and videos in app media like those of another app, because phonehop wrote them. Allow the app to access photos and videos in the phone's settings.
 
-**The cable was pulled.** Plug it back in within 2 minutes and phonehop carries on. If it stops anyway, run the same command again. A restore skips what is already on the phone and finishes the files it was writing. A backup starts again in a new folder, so you can delete the unfinished one.
+**The cable was pulled.** Plug it back in within 2 minutes and phonehop carries on. If it stops anyway, run the same command again. A restore skips what is already on the phone and finishes the file it was writing; use the same computer and the same kind of connection for that. A backup starts again in a new folder, so you can delete the unfinished one. [More about interruptions](docs/how-phonehop-keeps-data-safe.md#when-something-goes-wrong)
 
 ## Roadmap
 

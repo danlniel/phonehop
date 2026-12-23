@@ -33,8 +33,9 @@ cargo build --release
 
 The code has two parts: `crates/phonehop-core` does the work, and `crates/phonehop` is the command line on top of it.
 
-Two pages help you find your way:
+Three pages help you find your way:
 
+- [docs/how-phonehop-keeps-data-safe.md](docs/how-phonehop-keeps-data-safe.md): what must hold when a cable is pulled, a disk is full or phonehop is killed. Read it before you change a backup or a restore.
 - [docs/architecture.md](docs/architecture.md): where things are, and where new code goes.
 - [docs/development.md](docs/development.md): how to test a change, with the fake phone and with emulators.
 
