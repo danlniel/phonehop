@@ -19,11 +19,31 @@ pub(super) enum End {
     Unnoticed,
 }
 
+/// See `FakeDevice::restarts_in_the_next_backup`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StorageStop {
+    /// So many files `tar -c` still reads.
+    pub(super) files: usize,
+    /// Android stops, too.
+    pub(super) restart: bool,
+    /// The storage is back after so many looks.
+    pub(super) looks: u32,
+}
+
 /// A stream that ends after `after` bytes.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Cut {
     pub(super) after: usize,
     pub(super) end: End,
+}
+
+/// The phone is lost while it puts a new file in place with Android stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LostSwap {
+    /// The command dies with the connection: Android stays stopped.
+    Halfway,
+    /// It goes on by itself, and is done after so many looks at the new file.
+    DoneAfter(u32),
 }
 
 #[derive(Debug, Default)]
@@ -33,21 +53,35 @@ pub(super) struct Faults {
     /// (command line, how often the phone is gone when it is sent)
     pub(super) gone_on: Option<(String, u32)>,
     pub(super) backup_cuts: VecDeque<Cut>,
+    pub(super) storage_stop: Option<StorageStop>,
+    /// So many looks at the shared storage still fail.
+    pub(super) no_storage_for: u32,
     pub(super) restore_cuts: VecDeque<Cut>,
     pub(super) restore_exit: Option<i32>,
     pub(super) fail_next_run: Option<(i32, String)>,
     /// (start of the command line, exit code, stderr)
     fail_next: Option<(String, i32, String)>,
+    /// The phone runs this command line, and is gone before it can answer.
+    lost_answer: Option<String>,
     /// (start of the command line, bytes of its answer that arrive, exit code)
     cut_answer: Option<(String, usize, i32)>,
     pub(super) tar_int_limit: Option<u64>,
     pub(super) stays_gone: bool,
     /// The next disconnect is a restart.
     pub(super) restarts: bool,
+    /// So often `sys.boot_completed` is still empty after the restart.
+    pub(super) starting_for: u32,
     /// `adb root` is over: root commands run as the shell user.
     pub(super) adb_root_lost: bool,
+    /// See `FakeDevice::su_answers_once_unlocked`.
+    pub(super) su_once_unlocked: bool,
+    pub(super) swap: Option<LostSwap>,
+    /// So many root commands still work, then no more.
+    root_commands_left: Option<u32>,
     /// An old toybox: its tar does not know `--exclude`.
     pub(super) no_tar_exclude: bool,
+    /// See `FakeDevice::has_the_kernel_of_android_9`.
+    pub(super) shared_obb: bool,
     /// Exit code of every `tar -c` that finds its folder.
     pub(super) tar_exit: i32,
     /// Files that `tar -c` finds but cannot open.
@@ -91,6 +125,12 @@ impl FakeDevice {
         self.state.lock().unwrap().faults.gone_on = Some((command.into(), times));
     }
 
+    /// The phone does what the next command that starts with `command` says, and is gone
+    /// before it can answer.
+    pub fn lose_the_answer_to(&self, command: &str) {
+        self.state.lock().unwrap().faults.lost_answer = Some(command.into());
+    }
+
     /// After a disconnect the phone does not come back within the wait.
     pub fn stay_gone(&self) {
         self.state.lock().unwrap().faults.stays_gone = true;
@@ -102,9 +142,105 @@ impl FakeDevice {
         self.state.lock().unwrap().faults.restarts = true;
     }
 
+    /// The phone restarts during the next `tar -c`. Android stops the storage first and adb
+    /// last: tar reads `files` files, names the others and ends by itself, and the phone still
+    /// answers until somebody waits for it. Then it comes back locked.
+    pub fn restarts_in_the_next_backup(&self, files: usize) {
+        let faults = &mut self.state.lock().unwrap().faults;
+        faults.restarts = true;
+        faults.storage_stop = Some(StorageStop {
+            files,
+            restart: true,
+            looks: u32::MAX,
+        });
+    }
+
+    /// The same, but only the shared storage stops, and is back after `looks` looks. Android
+    /// goes on and says that the phone is unlocked.
+    pub fn storage_stops_in_the_next_backup(&self, files: usize, looks: u32) {
+        self.state.lock().unwrap().faults.storage_stop = Some(StorageStop {
+            files,
+            restart: false,
+            looks,
+        });
+    }
+
+    /// The shared storage is not there for the first `looks` looks.
+    pub fn has_no_storage_for(&self, looks: u32) {
+        self.state.lock().unwrap().faults.no_storage_for = looks;
+    }
+
+    /// The phone was restarted some time ago, and nobody has unlocked it.
+    pub fn lock(&self) {
+        self.state.lock().unwrap().fs.locked = true;
+    }
+
+    /// The phone was restarted just now: the first `looks` looks find Android still starting.
+    pub fn is_starting(&self, looks: u32) {
+        self.state.lock().unwrap().sys.starting_for = looks;
+    }
+
+    /// A phone without a PIN: for the first `looks` looks after its start it is locked.
+    pub fn unlocks_itself_after(&self, looks: u32) {
+        let mut st = self.state.lock().unwrap();
+        st.fs.locked = true;
+        st.sys.unlocks_itself_after = Some(looks);
+    }
+
+    /// Asked for the state of its user, the phone gives this answer instead, so many times.
+    pub fn is_unclear_about_its_user(&self, times: u32, code: i32, stdout: &str, stderr: &str) {
+        let answer = Self::out(code, stdout, stderr);
+        self.state.lock().unwrap().sys.unclear = (times, Some(answer));
+    }
+
+    /// After the PIN, so many looks find the phone still getting its files ready.
+    pub fn unlocks_slowly(&self, looks: u32) {
+        self.state.lock().unwrap().sys.unlocking_for = looks;
+    }
+
+    /// The root app of a phone without `adb root` cannot answer before the first unlock.
+    pub fn su_answers_once_unlocked(&self) {
+        self.state.lock().unwrap().faults.su_once_unlocked = true;
+    }
+
+    /// `adb root` ends, without a restart.
+    pub fn end_adb_root(&self) {
+        self.state.lock().unwrap().faults.adb_root_lost = true;
+    }
+
+    /// The phone is lost in the middle of the next swap (`framework::SWAP_SCRIPT`).
+    pub fn lose_the_phone_in_the_swap(&self, how: LostSwap) {
+        let faults = &mut self.state.lock().unwrap().faults;
+        faults.swap = Some(how);
+        faults.lost_answer = Some("sh -c 'trap ".into());
+    }
+
+    /// After the next restart, the first `looks` looks find Android still starting.
+    pub fn starts_slowly(&self, looks: u32) {
+        self.state.lock().unwrap().faults.starting_for = looks;
+    }
+
     /// The user enters the PIN. A test can do this when a `Waiting` event asks for it.
     pub fn unlock(&self) {
         self.state.lock().unwrap().fs.locked = false;
+    }
+
+    /// The next `commands` root commands work. Then the user takes root away.
+    pub fn root_ends_after(&self, commands: u32) {
+        self.state.lock().unwrap().faults.root_commands_left = Some(commands);
+    }
+
+    /// Counts a root command; says whether it comes too late.
+    pub(super) fn root_has_ended(&self) -> bool {
+        let left = &mut self.state.lock().unwrap().faults.root_commands_left;
+        match left {
+            Some(0) => true,
+            Some(n) => {
+                *n -= 1;
+                false
+            }
+            None => false,
+        }
     }
 
     /// Someone runs `adb root` again after a restart.
@@ -197,6 +333,12 @@ impl FakeDevice {
     /// Behaves like a phone whose tar has no `--exclude`.
     pub fn no_tar_exclude(&self) {
         self.state.lock().unwrap().faults.no_tar_exclude = true;
+    }
+
+    /// An Android 10 on a kernel that is too old for obb files per user: they stay where
+    /// Android 9 has them.
+    pub fn has_the_kernel_of_android_9(&self) {
+        self.state.lock().unwrap().faults.shared_obb = true;
     }
 
     pub fn set_tar_exit(&self, code: i32) {
@@ -346,8 +488,12 @@ impl FakeDevice {
     }
 
     /// What arrives of the phone's answer.
-    pub(super) fn cut_answer(&self, line: &str, mut out: CmdOutput) -> CmdOutput {
+    pub(super) fn cut_answer(&self, line: &str, mut out: CmdOutput) -> Result<CmdOutput> {
         let faults = &mut self.state.lock().unwrap().faults;
+        let lost = faults.lost_answer.take_if(|c| line.starts_with(c.as_str()));
+        if lost.is_some() {
+            return Err(Error::DeviceGone(self.info.serial.clone()));
+        }
         if let Some((_, bytes, code)) = faults
             .cut_answer
             .take_if(|(command, ..)| line.starts_with(command.as_str()))
@@ -355,7 +501,7 @@ impl FakeDevice {
             out.stdout.truncate(bytes);
             out.code = code;
         }
-        out
+        Ok(out)
     }
 
     pub(super) fn enter_stream(&self, cmd: &Cmd) -> Result<()> {
@@ -467,10 +613,10 @@ mod tests {
         let d = camera();
         d.put_file(&format!("{R}/DCIM/b.jpg"), b"b", 5);
         let ls = Cmd::new("ls").args(["-1a", &format!("{R}/DCIM")]);
-        d.cut_next_answer_to("ls ", 11, 255);
+        d.cut_next_answer_to("ls ", 6, 255);
         assert_eq!(d.run(&Cmd::new("id")).unwrap().code, 0);
         let out = d.run(&ls).unwrap();
-        assert_eq!((out.code, out.text().as_str()), (255, ".\n..\na.jpg\n"));
+        assert_eq!((out.code, out.text().as_str()), (255, "a.jpg\n"));
         d.fail_next("ls -1a", 1, "Permission denied");
         assert_eq!(d.run(&Cmd::new("id")).unwrap().code, 0);
         let out = d.run(&ls).unwrap();
@@ -497,7 +643,8 @@ mod tests {
             d.install_app(FakeApp::new("com.x", 1));
             let ls = |path: &str| {
                 let cmd = Cmd::new("ls").args(["-1a", path]);
-                d.run(&if path == R { cmd } else { cmd.root() }).unwrap()
+                d.run(&if path.starts_with(R) { cmd } else { cmd.root() })
+                    .unwrap()
             };
             d.come_back_locked();
             d.disconnect_next(1);
@@ -505,15 +652,21 @@ mod tests {
             d.wait_until_back(Duration::ZERO).unwrap();
 
             // What is encrypted with the PIN is not there, whoever asks.
-            assert_eq!(ls(R).code, 1);
-            assert!(ls(R).stderr.contains("No such file or directory"));
+            // The storage itself looks empty, and nothing can be put there.
+            assert_eq!((ls(R).code, ls(R).text().as_str()), (0, ".\n..\n"));
+            let photos = ls(&format!("{R}/DCIM"));
+            assert_eq!(photos.code, 1);
+            assert!(photos.stderr.contains("No such file or directory"));
+            let mkdir = Cmd::new("mkdir").args(["-p", &format!("{R}/new")]);
+            assert!(d.run(&mkdir).unwrap().stderr.contains("Permission denied"));
+            assert_eq!(user_state(&d), "RUNNING_LOCKED");
             assert_ne!(ls("/data/data/com.x").code, 0);
             // An archive that is whole, with nothing in it (Android 17, 2026-12-22).
             let (bytes, end) = read_photos(&d);
             assert_eq!((bytes.len(), end.unwrap().code), (1_024, 1));
             assert_eq!(send_photos(&d).1.unwrap().code, 1);
             let du = Cmd::new("du").args(["-s", "-k", R]);
-            assert_eq!(d.run(&du).unwrap().text(), "");
+            assert_eq!(d.run(&du).unwrap().text(), format!("0\t{R}\n"));
             // The rest is.
             assert_eq!(ls("/data/user_de/0/com.x").code == 0, keeps_root);
             let list = Cmd::new("pm").args(["list", "packages"]);
@@ -522,12 +675,18 @@ mod tests {
             assert!(id.contains("uid=2000"), "{id}");
 
             d.unlock();
-            assert_eq!(ls(R).code, 0);
+            assert_eq!(user_state(&d), "RUNNING_UNLOCKED");
+            assert!(ls(R).text().contains("DCIM"));
             assert_eq!(photo_bytes(&d), 2_000, "nothing was lost");
             assert_eq!(ls("/data/data/com.x").code == 0, keeps_root);
             d.adb_root_again();
             assert_eq!(ls("/data/data/com.x").code, 0);
         }
+    }
+
+    fn user_state(d: &FakeDevice) -> String {
+        let cmd = Cmd::new("am").args(["get-started-user-state", "0"]);
+        d.run(&cmd).unwrap().text().trim().to_string()
     }
 
     #[test]

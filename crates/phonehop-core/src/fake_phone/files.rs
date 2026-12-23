@@ -46,6 +46,18 @@ impl FakeDevice {
     pub fn exists(&self, path: &str) -> bool {
         self.state.lock().unwrap().fs.get(path).is_some()
     }
+    fn is_locked(&self) -> bool {
+        self.state.lock().unwrap().fs.locked
+    }
+
+    /// One look at the shared storage, which may have stopped.
+    fn storage_is_gone(&self) -> bool {
+        let looks = &mut self.state.lock().unwrap().faults.no_storage_for;
+        let gone = *looks > 0;
+        *looks = looks.saturating_sub(1);
+        gone
+    }
+
     pub fn set_free_kb(&self, kb: u64) {
         self.state.lock().unwrap().free_kb = kb;
     }
@@ -158,6 +170,23 @@ fn missing(program: &str, path: &str, why: &str) -> CmdOutput {
 
 pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
     let out = match a {
+        // Before the first unlock the storage is an empty folder that nobody may write to
+        // (Android 17 emulator with a PIN, 2026-12-23).
+        ["ls", "-1a", STORAGE_ROOT] if dev.storage_is_gone() => {
+            missing("ls", STORAGE_ROOT, "Transport endpoint is not connected")
+        }
+        ["ls", "-1a", STORAGE_ROOT] if dev.is_locked() => FakeDevice::out(0, ".\n..\n", ""),
+        ["du", "-s", "-k", STORAGE_ROOT] if dev.is_locked() => {
+            FakeDevice::out(0, format!("0\t{STORAGE_ROOT}\n"), "")
+        }
+        ["df", "-k", STORAGE_ROOT] if dev.is_locked() => FakeDevice::out(
+            0,
+            "Filesystem 1K-blocks Used Available Use% Mounted on\ntmpfs 2004252 0 2004252 0% /storage\n",
+            "",
+        ),
+        ["mkdir", "-p", dir] if dev.is_locked() && dir.starts_with(STORAGE_ROOT) => {
+            missing("mkdir", dir, "Permission denied")
+        }
         ["ls", "-1a", dir] => {
             let st = dev.state.lock().unwrap();
             let real = match st.fs.look(dir) {
@@ -165,7 +194,10 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
                 Err(why) => return Some(missing("ls", dir, why)),
             };
             let below = format!("{real}/");
-            let mut s = String::from(".\n..\n");
+            // Recorded: Android 9 shows both for the shared storage, 12 to 17 do not (since 11
+            // the storage is Android's own file system).
+            let dots = dev.info.sdk < 30 || !dir.starts_with(STORAGE_ROOT);
+            let mut s = String::from(if dots { ".\n..\n" } else { "" });
             for (p, _) in st.fs.under(&real) {
                 if let Some(name) = p.strip_prefix(&below).filter(|n| !n.contains('/')) {
                     s.push_str(name);
@@ -330,6 +362,7 @@ mod tests {
     use super::*;
     use crate::device::Device;
     use crate::device::cmd::Cmd;
+    use crate::model::phone::RootMode;
 
     const R: &str = "/storage/emulated/0";
 
@@ -343,7 +376,10 @@ mod tests {
         );
         d.put_file(&format!("{R}/Download/b c.pdf"), b"pdf", 1_600_000_001);
         let ls = d.run(&Cmd::new("ls").args(["-1a", R])).unwrap().text();
-        assert_eq!(ls, ".\n..\nDCIM\nDownload\n");
+        assert_eq!(ls, "Android\nDCIM\nDownload\n");
+        let ls = Cmd::new("ls").args(["-1a", R]);
+        let old = FakeDevice::android(28).run(&ls).unwrap().text();
+        assert_eq!(old, ".\n..\nAndroid\n");
         let du = d
             .run(&Cmd::new("du").args(["-s", "-k", &format!("{R}/DCIM")]))
             .unwrap()
@@ -372,7 +408,7 @@ mod tests {
     #[test]
     fn find_reads_a_size_the_way_its_android_version_does() {
         for sdk in [28, 29] {
-            let d = FakeDevice::android(sdk);
+            let d = FakeDevice::android(sdk).with_root(RootMode::Adbd);
             for bytes in [95, 96, 99, 100, 512, 513] {
                 d.put_link(&format!("/data/l/{bytes}"), &"t".repeat(bytes));
             }
@@ -412,7 +448,7 @@ mod tests {
         assert_eq!(run("ls", &["-1a", &none]).code, 1);
         // The folder is found whatever its case; `ls` shows the names as they were written.
         let out = run("ls", &["-1a", &format!("{R}/dcim")]);
-        assert_eq!((out.code, out.text().as_str()), (0, ".\n..\na.jpg\n"));
+        assert_eq!((out.code, out.text().as_str()), (0, "a.jpg\n"));
         assert_eq!(run("mkdir", &["-p", &format!("{dcim}/A.jpg")]).code, 1);
         assert_eq!(run("mkdir", &["-p", &format!("{dcim}/b/c")]).code, 0);
         assert!(d.exists(&format!("{dcim}/b/c")));

@@ -4,6 +4,7 @@ use std::io::{self, Read};
 
 use crate::counting_reader::CountingReader;
 use crate::device::cmd::Cmd;
+use crate::device::framework::is_usable;
 use crate::device::{CmdOutput, Device};
 use crate::format::part_writer::PartSeriesWriter;
 use crate::format::tar_entry::EntryMeta;
@@ -137,7 +138,14 @@ pub fn copy(
         // To the end of the stream, for what tar says about it.
         let _ = io::copy(&mut incoming, &mut io::sink());
     }
-    let finished = stream.finish();
+    let finished = stream.finish().and_then(|out| {
+        // A phone that restarts ends tar before adb. What it could not read then is not lost.
+        if out.code == 0 || not_written || is_usable(dev)? {
+            Ok(out)
+        } else {
+            Err(Error::DeviceGone(dev.info().serial.clone()))
+        }
+    });
     let unopened = match &finished {
         Ok(out) if out.code != 0 && sends_a_header_first(dev) => unopened(&out.stderr),
         _ => Some(Vec::new()),

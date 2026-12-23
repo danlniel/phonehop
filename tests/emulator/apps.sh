@@ -159,6 +159,11 @@ forget_wifi() {
 sh_phone "pm uninstall $PKG" >/dev/null || true
 install_test_app
 sh_phone "pm grant $PKG android.permission.CAMERA"
+# phonehop can also work when Android does not say whether it is unlocked, but only after a long
+# wait. So a new Android that says it in other words must not go unnoticed.
+"$PH" check -d "$S" > "$OUT/check.txt" 2>&1 || { cat "$OUT/check.txt"; fail "phonehop check"; }
+! grep -q "lock state" "$OUT/check.txt" || { cat "$OUT/check.txt"; fail "phonehop cannot read the lock state of this Android"; }
+
 "$PH" backup -d "$S" --only apps,permissions --apps "$PKG" --no-encrypt --to "$OUT/plain"
 B="$(latest "$OUT/plain")"
 "$PH" verify "$B"
@@ -194,11 +199,6 @@ long_names() { sh_phone "cd $CE/files/long && find . | sort && cat $LONG.txt $LO
 sh_phone "mkdir -p $CE/files/long && cd $CE/files/long && mkdir -p $LONG ${LONG:0:60}/${LONG:0:70} && echo one > $LONG.txt && echo two > $LONG/$LONG.txt && echo deep > ${LONG:0:60}/${LONG:0:70}/deep.txt && ln -s ${LONG:0:60} $LONG.link && ln -s $LONG.txt link"
 NAMES=$(long_names)
 [ "$(grep -c . <<<"$NAMES")" = 14 ] || fail "could not make files with long names: $NAMES"
-RESTORED="ce de ext obb"
-if [ "$SDK" = 29 ]; then
-  RESTORED="ce de ext"
-  known_bug "obb files are missing from a backup of Android 10. phonehop looks for them where Android 9 keeps them."
-fi
 OWN_ID=$(field android_id "$BEFORE")
 [ -n "$OWN_ID" ] && [ "$OWN_ID" != null ] || fail "the test app has no ANDROID_ID: $BEFORE"
 # The settings provider writes the new device ID to its file a little later.
@@ -250,15 +250,9 @@ same_owner_and_label "$DE" "$DE/files/de.txt"
 same_owner_and_label "$CE" "$CE/files/long/$LONG/$LONG.txt"
 [ "$(long_names)" = "$NAMES" ] || fail "files with long names differ. Before: $NAMES. Now: $(long_names)"
 same_owner_and_label "$EXT" "$EXT/files/ext.txt"
-if [ "$SDK" = 29 ]; then
-  [ "$(sh_phone "[ -e $OBB/obb.txt ] && echo there || echo missing")" = missing ] ||
-    fail "obb files come back on Android 10 now: remove this known bug from apps.sh and check them like the others"
-else
-  same_owner_and_label "$OBB" "$OBB/obb.txt"
-fi
+same_owner_and_label "$OBB" "$OBB/obb.txt"
 AFTER=$(probe)
-# shellcheck disable=SC2086  # a list of words
-check_places "$AFTER" $RESTORED
+check_places "$AFTER" ce de ext obb
 [ "$(field android_id "$AFTER")" = "$OLD_ID" ] || fail "the app sees device ID $(field android_id "$AFTER") after the restore, not the backup's"
 echo "  the app reads its restored files and sees its old device ID"
 if [ "$SDK" -gt 30 ]; then

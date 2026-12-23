@@ -63,7 +63,9 @@ fn backup_writes_everything_and_reports_done() {
             cmd.starts_with("ls ")
                 || cmd.starts_with("du ")
                 || cmd.starts_with("tar -c")
-                || cmd.starts_with("pm list packages"),
+                || cmd.starts_with("pm list packages")
+                || cmd == "getprop sys.boot_completed"
+                || cmd == "am get-started-user-state 0",
             "backup must only read: {cmd}"
         );
     }

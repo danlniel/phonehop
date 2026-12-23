@@ -15,6 +15,7 @@ mod system;
 mod tar;
 mod tree;
 
+pub use faults::LostSwap;
 pub use packages::{FakeApp, apk_dir};
 pub use system::FakeWifi;
 pub use tar::PARTIAL_MTIME;
@@ -72,6 +73,7 @@ impl FakeDevice {
             })),
         };
         d.put_dir(STORAGE_ROOT, 0);
+        d.put_dir(&format!("{STORAGE_ROOT}/Android"), 0); // on every phone
         d
     }
 
@@ -100,10 +102,16 @@ impl FakeDevice {
         self.info.root == RootMode::Adbd && !self.state.lock().unwrap().faults.adb_root_lost
     }
 
-    /// Why this root command does not run as root, if so.
+    /// Why the phone does not do this: the command asks for root and does not get it, or it
+    /// needs root and does not ask. The second only shows with `su`: after `adb root`, every
+    /// command runs as root.
     fn root_refused(&self, cmd: &Cmd) -> Option<&'static str> {
         if !cmd.is_root() {
-            return None;
+            let private = cmd.argv().iter().any(|a| is_private(a));
+            return (private && !self.adb_is_root()).then_some("Permission denied");
+        }
+        if self.root_has_ended() {
+            return Some("Permission denied");
         }
         match self.info.root {
             RootMode::None => Some("su: not found"),
@@ -111,14 +119,15 @@ impl FakeDevice {
             RootMode::Adbd if self.adb_is_root() => None,
             // The shell user runs it instead, and may do this much.
             RootMode::Adbd if cmd.argv().starts_with(&["am".into(), "force-stop".into()]) => None,
+            RootMode::Adbd if cmd.argv() == ["id"] => None,
             RootMode::Adbd => Some("Permission denied"),
         }
     }
 
-    /// The answer about a path that only the first unlock makes readable. `ls`, `du`, `mkdir`
-    /// and `tar` look for themselves.
+    /// The answer about a path that only the first unlock makes readable. `ls`, `du`, `df`,
+    /// `mkdir` and `tar` look for themselves.
     fn still_locked(&self, a: &[&str]) -> Option<CmdOutput> {
-        let looks = ["ls", "du", "mkdir", "tar"].contains(&a[0]);
+        let looks = ["ls", "du", "df", "mkdir", "tar"].contains(&a[0]);
         if looks || !self.state.lock().unwrap().fs.locked {
             return None;
         }
@@ -135,6 +144,12 @@ impl FakeDevice {
             i.model, i.manufacturer, i.android_release, i.sdk, i.abi
         )
     }
+}
+
+/// A path the shell user may not read. APK files and its own folder it may.
+fn is_private(path: &str) -> bool {
+    let open = ["/data/app/", "/data/local/tmp"];
+    path.starts_with("/data/") && !open.iter().any(|o| path.starts_with(o))
 }
 
 impl Device for FakeDevice {
@@ -160,7 +175,9 @@ impl Device for FakeDevice {
         }
         let mut out = match a.as_slice() {
             ["getprop"] => Self::out(0, self.getprop(), ""),
-            ["id"] if self.adb_is_root() => Self::out(0, "uid=0(root) gid=0(root)\n", ""),
+            ["id"] if self.adb_is_root() || (cmd.is_root() && self.info.root == RootMode::Su) => {
+                Self::out(0, "uid=0(root) gid=0(root)\n", "")
+            }
             ["id"] => Self::out(0, "uid=2000(shell) gid=2000(shell)\n", ""),
             // Spike 2026-12-21: API 28 throws for scan_volume but still exits 0; 29/30 untested.
             // `content` reports the error with System.err + printStackTrace, so it lands on stderr.
@@ -185,7 +202,7 @@ impl Device for FakeDevice {
             out.stdout
                 .extend_from_slice(format!("{CONFIRMATION}\n").as_bytes());
         }
-        Ok(self.cut_answer(&line, out))
+        self.cut_answer(&line, out)
     }
 
     fn read_stream(&self, cmd: &Cmd) -> Result<Box<dyn SourceStream>> {
@@ -218,6 +235,15 @@ impl Device for FakeDevice {
         Ok(tar::write_stream(self, &a, cmd.wants_confirmation()))
     }
 
+    fn root_answers(&self, how: RootMode) -> Result<bool> {
+        if how != RootMode::None && how == self.info.root {
+            let id = self.run(&Cmd::new("id").root())?;
+            return Ok(id.text().starts_with("uid=0"));
+        }
+        let st = self.state.lock().unwrap();
+        Ok(how == RootMode::Su && st.faults.su_once_unlocked && !st.fs.locked)
+    }
+
     fn wait_until_back(&self, _timeout: Duration) -> Result<()> {
         let mut st = self.state.lock().unwrap();
         if st.faults.stays_gone {
@@ -226,6 +252,9 @@ impl Device for FakeDevice {
         st.faults.gone_for = 0;
         if std::mem::take(&mut st.faults.restarts) {
             st.fs.locked = true;
+            st.faults.no_storage_for = 0;
+            st.sys.framework_running = true;
+            st.sys.starting_for = std::mem::take(&mut st.faults.starting_for);
             st.faults.adb_root_lost = self.info.root == RootMode::Adbd;
         }
         Ok(())
@@ -246,6 +275,27 @@ mod tests {
         assert!(d.run(&Cmd::new("id")).unwrap().text().contains("uid=2000"));
         let d = FakeDevice::android(34).with_root(RootMode::Adbd);
         assert!(d.run(&Cmd::new("id")).unwrap().text().contains("uid=0"));
+    }
+
+    #[test]
+    fn a_private_path_needs_a_root_command() {
+        let read = |mode, cmd: Cmd| {
+            let d = FakeDevice::android(34).with_root(mode);
+            d.put_file("/data/data/com.a.b/x", b"x", 1);
+            d.put_file("/data/app/com.a.b/base.apk", b"a", 1);
+            d.run(&cmd).unwrap().code == 0
+        };
+        let private = || Cmd::new("cat").arg("/data/data/com.a.b/x");
+        let apk = || Cmd::new("cat").arg("/data/app/com.a.b/base.apk");
+        for (mode, plain, root) in [
+            (RootMode::None, false, false),
+            (RootMode::Su, false, true),
+            (RootMode::Adbd, true, true),
+        ] {
+            assert_eq!(read(mode, private()), plain, "{mode:?}");
+            assert_eq!(read(mode, private().root()), root, "{mode:?}");
+            assert!(read(mode, apk()), "{mode:?}");
+        }
     }
 
     #[test]

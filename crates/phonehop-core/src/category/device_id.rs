@@ -2,11 +2,14 @@
 //! kept by the settings provider in settings_ssaid.xml under the app's uid.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::device::framework::{start_framework, wait_for_framework};
+pub use crate::device::framework::SSAID_PATH;
+use crate::device::framework::{
+    SSAID_NEW, Swap, start_framework, swap_while_stopped, wait_for_framework,
+};
 use crate::device::root_shell::{run_root, write_file};
 use crate::device::{Device, packages, root_shell};
 use crate::format::crypto::Hidden;
@@ -17,7 +20,6 @@ use crate::model::package_name::valid_package;
 use crate::xml::{self, Element, Node};
 use crate::{Error, Result};
 
-pub const SSAID_PATH: &str = "/data/system/users/0/settings_ssaid.xml";
 pub const ENTRY: &str = "ssaid.json";
 
 /// One app's device ID. Its Debug output hides the value (spec §10).
@@ -141,21 +143,34 @@ pub struct DeviceIdStats {
     pub invalid: u64,
 }
 
-/// Spec §8.6: the settings provider rewrites this file from memory while it runs, so the
-/// framework is stopped (journaled first), the file replaced, the framework started.
-/// `settle` passes first, so the installs and grants just made are written to disk before
-/// the stop (see `SETTLE_BEFORE_STOP`); `wait` bounds the framework's return, `reconnect`
-/// the wait for a phone that was unplugged while its framework is stopped.
-pub fn restore(
+/// What a restore of device IDs has begun on the phone.
+#[derive(Debug, Default)]
+pub struct Underway {
+    /// Its journal entry. While there is one, the new file may be on the phone.
+    entry: Option<u64>,
+    /// What the new file gives to installed apps.
+    ids: Vec<Ssaid>,
+    /// Nobody has heard that Android started again.
+    pub android_may_be_stopped: bool,
+}
+
+/// First step (spec §8.6), while Android runs: writes the new file next to the old one. It
+/// can be run again after a lost phone. When there is nothing to set (`restored` is 0), it
+/// changes nothing. `settle` passes before the old file is read: Android writes the installs
+/// and grants just made, and the IDs of new apps, some time later (see `SETTLE_BEFORE_STOP`).
+pub fn write_new_file(
     dev: &dyn Device,
     journal: &Journal,
     ids: &[Ssaid],
     settle: Duration,
-    wait: Duration,
-    reconnect: Duration,
-    waiting: &mut dyn FnMut(),
+    underway: &mut Underway,
 ) -> Result<DeviceIdStats> {
     let uids = packages::uids(dev)?;
+    let to_set = |s: &&Ssaid| valid(s) && uids.contains_key(&s.package);
+    underway.ids = ids.iter().filter(to_set).cloned().collect();
+    if !underway.ids.is_empty() {
+        std::thread::sleep(settle);
+    }
     let (text, abx) = root_shell::read_phone_xml(dev, SSAID_PATH)?;
     let mut doc = xml::parse(&text)?;
     let (restored, not_installed) = apply(&mut doc, ids, &uids);
@@ -167,45 +182,112 @@ pub fn restore(
     if restored == 0 {
         return Ok(stats);
     }
-    let new_path = format!("{SSAID_PATH}.phonehop-new");
-    std::thread::sleep(settle);
-    let id = journal.record(&dev.info().serial, Change::FrameworkStopped)?;
-    let written = run_root(dev, &["stop"])
-        .and_then(|()| write_file(dev, &new_path, xml::write(&doc).as_bytes()))
-        .and_then(|()| {
-            if abx {
-                run_root(dev, &["xml2abx", "-i", &new_path])
-            } else {
-                Ok(())
-            }
-        })
-        .and_then(|()| run_root(dev, &["chown", "system:system", &new_path]))
-        .and_then(|()| run_root(dev, &["chmod", "600", &new_path]))
-        .and_then(|()| run_root(dev, &["restorecon", &new_path]))
-        .and_then(|()| run_root(dev, &["mv", &new_path, SSAID_PATH]));
-    // Whatever failed above. A phone that stays away keeps the journal entry: the next run
-    // starts its framework.
-    start_framework(dev, reconnect, waiting)?;
-    if written.is_err() {
-        let _ = run_root(dev, &["rm", "-f", &new_path]);
+    if underway.entry.is_none() {
+        underway.entry = Some(journal.record(&dev.info().serial, Change::FrameworkStopped)?);
     }
-    journal.clear(id)?;
-    written.map_err(|e| match e {
-        // The phone is back by now, so this is no longer a lost phone.
-        Error::DeviceGone(_) => Error::Phone(
-            "the phone was disconnected while its device IDs were written, so they may be missing: run the restore again".into(),
-        ),
-        e => e,
-    })?;
-    wait_for_framework(dev, wait)?;
+    write_file(dev, SSAID_NEW, xml::write(&doc).as_bytes())?;
+    if abx {
+        run_root(dev, &["xml2abx", "-i", SSAID_NEW])?;
+    }
+    run_root(dev, &["chown", "system:system", SSAID_NEW])?;
+    run_root(dev, &["chmod", "600", SSAID_NEW])?;
+    run_root(dev, &["restorecon", SSAID_NEW])?;
     Ok(stats)
+}
+
+/// Second step: puts the new file in place while Android is stopped, because the settings
+/// provider would write over it. `wait` bounds Android's return, `reconnect` the wait for a
+/// phone that was unplugged meanwhile; `waiting` is called before that wait. Returns a
+/// warning when the IDs are in place and only the phone was lost afterwards.
+pub fn put_in_place(
+    dev: &dyn Device,
+    journal: &Journal,
+    underway: &mut Underway,
+    wait: Duration,
+    reconnect: Duration,
+    waiting: &mut dyn FnMut(),
+) -> Result<Option<String>> {
+    underway.android_may_be_stopped = true;
+    let moved = match swap_while_stopped(dev, SSAID_NEW, SSAID_PATH) {
+        Swap::Finished(moved) => {
+            underway.android_may_be_stopped = false;
+            moved
+        }
+        Swap::Unknown => {
+            start_after_a_lost_swap(dev, wait, reconnect, waiting)?;
+            underway.android_may_be_stopped = false;
+            has_ids(dev, &underway.ids).and_then(|in_place| {
+                in_place.then_some(()).ok_or_else(|| Error::Phone(
+                    "the phone was disconnected while its device IDs were written, and they are not there: run the restore again".into(),
+                ))
+            })
+        }
+    };
+    clean_up(dev, journal, underway);
+    moved?;
+    match wait_for_framework(dev, wait) {
+        Ok(()) => Ok(None),
+        Err(Error::DeviceGone(_)) => Ok(Some(
+            "the phone was disconnected while its screen restarted; the device IDs are in place"
+                .into(),
+        )),
+        Err(e) => Err(Error::Phone(format!(
+            "the device IDs are in place, but {e}"
+        ))),
+    }
+}
+
+/// Nobody knows how far the phone came. It goes on without the cable, so it gets some time
+/// to finish; then Android is started in any case.
+fn start_after_a_lost_swap(
+    dev: &dyn Device,
+    wait: Duration,
+    reconnect: Duration,
+    waiting: &mut dyn FnMut(),
+) -> Result<()> {
+    waiting();
+    dev.wait_until_back(reconnect)?;
+    let deadline = Instant::now() + wait / 8;
+    while run_root(dev, &["ls", "-d", SSAID_NEW]).is_ok() && Instant::now() < deadline {
+        std::thread::sleep((wait / 80).min(Duration::from_secs(1)));
+    }
+    let started = start_framework(dev, reconnect, waiting);
+    if let Err(Error::DeviceGone(_)) = started {
+        return started;
+    }
+    // A phone that restarted has no root any more, but Android runs: that is what counts.
+    wait_for_framework(dev, wait).map_err(|e| started.err().unwrap_or(e))
+}
+
+/// An error when nobody can look: `adb root` ends when the phone restarts.
+fn has_ids(dev: &dyn Device, ids: &[Ssaid]) -> Result<bool> {
+    let packages: Vec<String> = ids.iter().map(|i| i.package.clone()).collect();
+    let on_phone = root_shell::read_phone_xml(dev, SSAID_PATH)
+        .and_then(|(text, _)| parse_ssaids(&text, &packages))
+        .map_err(|e| match e {
+            Error::DeviceGone(_) => e,
+            e => Error::Phone(format!(
+                "the phone was disconnected while its device IDs were written, and phonehop could not check whether they are in place ({e}): make sure that the phone gives root access, then run the restore again"
+            )),
+        })?;
+    Ok(ids.iter().all(|i| on_phone.contains(i)))
+}
+
+/// Removes a new file that is not needed any more. When the phone does not let us, the
+/// journal entry stays, and the next run does it.
+pub fn clean_up(dev: &dyn Device, journal: &Journal, underway: &mut Underway) {
+    let Some(id) = underway.entry else { return };
+    if run_root(dev, &["rm", "-f", SSAID_NEW]).is_ok() && journal.clear(id).is_ok() {
+        underway.entry = None;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::device::cmd::Cmd;
-    use crate::fake_phone::{FakeApp, FakeDevice};
+    use crate::device::framework::swap_cmd;
+    use crate::fake_phone::{FakeApp, FakeDevice, LostSwap};
     use crate::model::category::CategoryId;
     use crate::model::phone::RootMode;
     use crate::test_support::{fixture, part_spec};
@@ -233,6 +315,39 @@ mod tests {
         Ssaid {
             package: package.into(),
             value: value.into(),
+        }
+    }
+
+    /// Both steps, as a job runs them, without its retries.
+    fn restore(dev: &FakeDevice, journal: &Journal, ids: &[Ssaid]) -> Result<DeviceIdStats> {
+        restore_after(dev, journal, ids, Duration::ZERO)
+    }
+
+    fn restore_after(
+        dev: &FakeDevice,
+        journal: &Journal,
+        ids: &[Ssaid],
+        settle: Duration,
+    ) -> Result<DeviceIdStats> {
+        let mut underway = Underway::default();
+        let written = write_new_file(dev, journal, ids, settle, &mut underway);
+        match written {
+            Ok(s) if s.restored > 0 => {
+                let wait = Duration::from_secs(1);
+                put_in_place(
+                    dev,
+                    journal,
+                    &mut underway,
+                    wait,
+                    Duration::ZERO,
+                    &mut || {},
+                )
+                .map(|_| s)
+            }
+            other => {
+                clean_up(dev, journal, &mut underway);
+                other
+            }
         }
     }
 
@@ -340,16 +455,7 @@ mod tests {
         dev.put_file(SSAID_PATH, &abx(&provider()), 1);
         let journal = Journal::new(tmp.path());
         let ids = vec![id(E2E, "0123456789abcdef")];
-        let st = restore(
-            &dev,
-            &journal,
-            &ids,
-            Duration::ZERO,
-            Duration::from_secs(1),
-            Duration::ZERO,
-            &mut || {},
-        )
-        .unwrap();
+        let st = restore(&dev, &journal, &ids).unwrap();
         assert_eq!((st.restored, st.not_installed.len()), (1, 0));
         let (data, _) = dev.file(SSAID_PATH).unwrap();
         assert!(data.starts_with(b"ABX\0"), "binary again");
@@ -372,17 +478,18 @@ mod tests {
                 .position(|c| c == needle)
                 .unwrap_or_else(|| panic!("{needle} in {log:?}"))
         };
-        let mv = format!("mv {SSAID_PATH}.phonehop-new {SSAID_PATH}");
-        assert!(at("stop") < at(&format!("xml2abx -i {SSAID_PATH}.phonehop-new")));
-        assert!(at("stop") < at(&mv));
-        assert!(at(&mv) < at("start"));
+        // All that can fail comes first; Android is down for the move only.
+        let swap = swap_cmd(SSAID_NEW, SSAID_PATH).render();
+        assert!(at(&format!("xml2abx -i {SSAID_NEW}")) < at(&swap));
+        assert!(at(&format!("restorecon {SSAID_NEW}")) < at(&swap));
+        assert_eq!(dev.framework_stops(), 1);
         assert!(dev.framework_running());
         assert!(journal.pending(&dev.info().serial).unwrap().is_empty());
         assert!(!dev.exists(&format!("{SSAID_PATH}.phonehop-new")));
     }
 
     #[test]
-    fn a_failed_write_starts_the_framework_again_and_leaves_no_temp_file() {
+    fn a_failed_write_never_stops_android_and_leaves_no_temp_file() {
         let tmp = tempfile::tempdir().unwrap();
         let dev = FakeDevice::android(34).with_root(RootMode::Adbd);
         dev.install_app(FakeApp::new(E2E, 1));
@@ -391,19 +498,8 @@ mod tests {
         dev.fail_next_xml2abx();
         let journal = Journal::new(tmp.path());
         let ids = vec![id(E2E, "0123456789abcdef")];
-        assert!(
-            restore(
-                &dev,
-                &journal,
-                &ids,
-                Duration::ZERO,
-                Duration::from_secs(1),
-                Duration::ZERO,
-                &mut || {}
-            )
-            .is_err()
-        );
-        assert!(dev.framework_running());
+        assert!(restore(&dev, &journal, &ids).is_err());
+        assert_eq!(dev.framework_stops(), 0);
         assert_eq!(dev.file(SSAID_PATH).map(|f| f.0), Some(old));
         assert!(!dev.exists(&format!("{SSAID_PATH}.phonehop-new")));
         assert!(journal.pending(&dev.info().serial).unwrap().is_empty());
@@ -428,56 +524,146 @@ mod tests {
         assert_eq!(xml::write(&doc), before);
     }
 
-    /// The worst moment to pull the cable: the framework is stopped, the screen is black.
-    #[test]
-    fn a_cable_pulled_while_the_framework_is_stopped_is_waited_for() {
-        let tmp = tempfile::tempdir().unwrap();
+    /// A phone with one app and no ID for it yet, and the ID it gets.
+    fn phone_without_the_id() -> (FakeDevice, Vec<Ssaid>) {
         let dev = FakeDevice::android(34).with_root(RootMode::Adbd);
         dev.install_app(FakeApp::new(E2E, 1));
         dev.put_file(SSAID_PATH, &abx(&provider()), 1);
-        dev.disconnect_on("start", 1);
+        (dev, vec![id(E2E, "0123456789abcdef")])
+    }
+
+    /// The worst moment to pull the cable: Android is stopped, the screen is black.
+    #[test]
+    fn a_cable_pulled_at_the_switch_leaves_android_running() {
+        let swap = swap_cmd(SSAID_NEW, SSAID_PATH).render();
+        for switched in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let journal = Journal::new(tmp.path());
+            let (dev, ids) = phone_without_the_id();
+            if switched {
+                dev.lose_the_answer_to(&swap);
+            } else {
+                dev.disconnect_on(&swap, 1);
+            }
+            let result = restore(&dev, &journal, &ids);
+            // What it says is what is on the phone.
+            assert_eq!(result.is_ok(), switched, "{result:?}");
+            assert_eq!(has_ids(&dev, &ids).unwrap(), switched);
+            assert!(dev.framework_running());
+            assert!(!dev.exists(SSAID_NEW));
+            assert!(journal.pending(&dev.info().serial).unwrap().is_empty());
+        }
+    }
+
+    /// The phone may also stop halfway, or go on after it is plugged in again.
+    #[test]
+    fn a_phone_lost_in_the_middle_of_the_switch_is_started() {
+        for (how, switched) in [(LostSwap::Halfway, false), (LostSwap::DoneAfter(3), true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let journal = Journal::new(tmp.path());
+            let (dev, ids) = phone_without_the_id();
+            dev.lose_the_phone_in_the_swap(how);
+            let result = restore(&dev, &journal, &ids);
+            assert!(dev.framework_running(), "{how:?}");
+            assert_eq!(result.is_ok(), switched, "{how:?}: {result:?}");
+            assert_eq!(has_ids(&dev, &ids).unwrap(), switched, "{how:?}");
+            assert!(!dev.exists(SSAID_NEW), "{how:?}");
+            assert!(journal.pending(&dev.info().serial).unwrap().is_empty());
+        }
+    }
+
+    /// An adb before 35.0.1 ends with 0 and half an answer when it loses the phone.
+    #[test]
+    fn half_an_answer_is_not_taken_for_a_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dev, ids) = phone_without_the_id();
+        dev.cut_next_answer_to("sh -c", "@stopping\n".len(), 0);
+        assert!(matches!(
+            swap_while_stopped(&dev, SSAID_NEW, SSAID_PATH),
+            Swap::Unknown
+        ));
+        dev.cut_next_answer_to("sh -c", 0, 0);
         let journal = Journal::new(tmp.path());
-        let ids = vec![id(E2E, "0123456789abcdef")];
-        restore(
+        restore(&dev, &journal, &ids).unwrap();
+        assert!(has_ids(&dev, &ids).unwrap() && dev.framework_running());
+        // A newer one ends with 255, without a word, also when the phone is back at once. A
+        // phone that refuses root says so.
+        let (dev, ids) = phone_without_the_id();
+        dev.cut_next_answer_to("sh -c", 0, 255);
+        restore(&dev, &journal, &ids).unwrap();
+        assert!(has_ids(&dev, &ids).unwrap() && dev.framework_running());
+    }
+
+    #[test]
+    fn a_phone_that_stays_away_is_put_right_by_the_next_run() {
+        let swap = swap_cmd(SSAID_NEW, SSAID_PATH).render();
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = Journal::new(tmp.path());
+        let (dev, ids) = phone_without_the_id();
+        dev.disconnect_on(&swap, 1);
+        dev.stay_gone();
+        let err = restore(&dev, &journal, &ids).unwrap_err();
+        assert!(matches!(err, Error::DeviceGone(_)), "{err}");
+        assert_eq!(journal.pending(&dev.info().serial).unwrap().len(), 1);
+        assert!(dev.exists(SSAID_NEW));
+        dev.come_back();
+        dev.run(&Cmd::new("stop").root()).unwrap();
+        crate::journal::recover(&dev, &journal).unwrap();
+        assert!(dev.framework_running());
+        assert!(!dev.exists(SSAID_NEW), "it holds device IDs");
+        assert!(journal.pending(&dev.info().serial).unwrap().is_empty());
+    }
+
+    /// The user takes root away, or a root app asks and gets no answer.
+    #[test]
+    fn root_refused_at_any_moment_leaves_android_running() {
+        for (root, commands) in [(RootMode::Adbd, 0..12), (RootMode::Su, 0..12)] {
+            let mut worked = 0;
+            for n in commands {
+                let tmp = tempfile::tempdir().unwrap();
+                let journal = Journal::new(tmp.path());
+                let (dev, ids) = phone_without_the_id();
+                let dev = dev.with_root(root);
+                dev.root_ends_after(n);
+                let result = restore(&dev, &journal, &ids);
+                assert!(dev.framework_running(), "{root:?} {n}");
+                let on_phone = dev.file(SSAID_PATH).unwrap().0;
+                let switched = String::from_utf8_lossy(&on_phone).contains(&ids[0].value);
+                assert_eq!(result.is_ok(), switched, "{root:?} {n}: {result:?}");
+                if let Err(e) = result {
+                    let e = e.to_string();
+                    assert!(e.contains("Permission denied"), "{root:?} {n}: {e}");
+                    assert!(!e.contains("system_server"), "{root:?} {n}: {e}");
+                }
+                worked += u32::from(switched);
+                // Without root the new file cannot be removed: the next run does it.
+                let noted = journal.pending(&dev.info().serial).unwrap().len() == 1;
+                assert!(noted || !dev.exists(SSAID_NEW), "{root:?} {n}");
+            }
+            assert!((1..12).contains(&worked), "{root:?} {worked}");
+        }
+    }
+
+    #[test]
+    fn a_phone_lost_after_the_switch_has_its_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = Journal::new(tmp.path());
+        let (dev, ids) = phone_without_the_id();
+        let mut underway = Underway::default();
+        write_new_file(&dev, &journal, &ids, Duration::ZERO, &mut underway).unwrap();
+        dev.disconnect_on("pm path android", 1);
+        dev.stay_gone();
+        let wait = Duration::from_secs(1);
+        let warning = put_in_place(
             &dev,
             &journal,
-            &ids,
-            Duration::ZERO,
-            Duration::from_secs(1),
+            &mut underway,
+            wait,
             Duration::ZERO,
             &mut || {},
         )
         .unwrap();
-        assert!(dev.framework_running());
-        assert!(journal.pending(&dev.info().serial).unwrap().is_empty());
-    }
-
-    #[test]
-    fn a_phone_that_stays_away_is_started_by_the_next_run() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dev = FakeDevice::android(34).with_root(RootMode::Adbd);
-        dev.install_app(FakeApp::new(E2E, 1));
-        dev.put_file(SSAID_PATH, &abx(&provider()), 1);
-        dev.disconnect_on("start", 1);
-        dev.stay_gone();
-        let journal = Journal::new(tmp.path());
-        let ids = vec![id(E2E, "0123456789abcdef")];
-        let err = restore(
-            &dev,
-            &journal,
-            &ids,
-            Duration::ZERO,
-            Duration::from_secs(1),
-            Duration::ZERO,
-            &mut || {},
-        )
-        .unwrap_err();
-        assert!(matches!(err, Error::DeviceGone(_)), "{err}");
-        assert_eq!(journal.pending(&dev.info().serial).unwrap().len(), 1);
-        assert!(!dev.framework_running());
-        dev.come_back();
-        crate::journal::recover(&dev, &journal).unwrap();
-        assert!(dev.framework_running());
+        assert!(warning.unwrap().contains("are in place"));
     }
 
     #[test]
@@ -486,21 +672,12 @@ mod tests {
         let dev = FakeDevice::android(34).with_root(RootMode::Adbd);
         dev.put_file(SSAID_PATH, b"<settings version=\"-1\" />", 1);
         let ids = vec![id("com.not.here", "1")];
-        let st = restore(
-            &dev,
-            &Journal::new(tmp.path()),
-            &ids,
-            Duration::ZERO,
-            Duration::from_secs(1),
-            Duration::ZERO,
-            &mut || {},
-        )
-        .unwrap();
+        let st = restore(&dev, &Journal::new(tmp.path()), &ids).unwrap();
         assert_eq!(
             (st.restored, st.not_installed),
             (0, vec!["com.not.here".to_string()])
         );
-        assert!(!dev.log().iter().any(|c| c == "stop"));
+        assert_eq!(dev.framework_stops(), 0);
     }
 
     /// The package manager writes a fresh grant to disk only some seconds later, and `stop`
@@ -532,14 +709,11 @@ mod tests {
 
         grant();
         let ids = vec![id(E2E, "0123456789abcdef")];
-        restore(
+        restore_after(
             &dev,
             &Journal::new(tmp.path()),
             &ids,
             Duration::from_millis(300),
-            Duration::from_secs(1),
-            Duration::ZERO,
-            &mut || {},
         )
         .unwrap();
         assert_eq!(dev.app(E2E).unwrap().granted, vec![CAMERA.to_string()]);

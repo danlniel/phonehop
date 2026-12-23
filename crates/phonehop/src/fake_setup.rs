@@ -46,6 +46,10 @@ pub fn fake_phone() -> Option<Phone> {
     if let Some(f) = std::env::var_os("PHONEHOP_FAKE_DUMP_COMMANDS") {
         std::fs::write(f, "").expect("fake commands file");
     }
+    // Restarted, and nobody has entered the PIN.
+    if std::env::var_os("PHONEHOP_FAKE_LOCKED").is_some() {
+        d.lock();
+    }
     // The cable is pulled at the first stream, for good.
     if std::env::var_os("PHONEHOP_FAKE_STAYS_GONE").is_some() {
         d.disconnect_next_stream(1);

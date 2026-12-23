@@ -17,7 +17,7 @@ mod undo;
 
 pub use phone_lock::PhoneLock;
 pub use restore_log::{RestoreLog, read_log};
-pub use undo::{recover, recover_unless_busy, undo, undo_now};
+pub use undo::{recover, recover_unless_busy, start_stopped_android, undo, undo_now, undo_pending};
 
 /// The only phone folder phonehop writes temporary files to.
 pub const PHONE_TEMP_ROOT: &str = "/data/local/tmp/phonehop";
@@ -37,7 +37,8 @@ pub enum Change {
     PhoneTemp { path: String },
     /// An app install session that is not committed yet.
     InstallSession { session: u32 },
-    /// The Android framework was stopped (`stop`) and must be started again.
+    /// The Android framework was stopped (`stop`) and must be started again. Recorded before
+    /// the new file with device IDs is written, which is removed too.
     FrameworkStopped,
     /// A restore of `backup` is sending files; `log` (in the journal folder) lists them.
     RestoreFiles { backup: String, log: String },

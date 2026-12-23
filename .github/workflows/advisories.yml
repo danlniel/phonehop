@@ -1,6 +1,7 @@
 name: advisories
-# Known security problems in the crates phonehop uses. Not a part of `ci`: a new advisory
-# should not stop a change that has nothing to do with it.
+# What can change without a change here: known security problems in the crates phonehop uses,
+# and Google's downloads of adb. Not a part of `ci`: that should not stop a change that has
+# nothing to do with it.
 on:
   schedule:
     - cron: '17 5 * * 1'
@@ -24,3 +25,13 @@ jobs:
       - run: cargo install cargo-audit --version 0.23.0 --locked
       # The entries that do not concern phonehop are in .cargo/audit.toml, with reasons.
       - run: cargo audit
+  adb-downloads:
+    # Is each version of adb that phonehop would download still there, with the same checksum?
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - run: cargo test --locked -p phonehop-core --lib the_pinned_downloads -- --ignored

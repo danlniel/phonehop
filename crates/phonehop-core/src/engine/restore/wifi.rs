@@ -13,8 +13,8 @@ pub(crate) fn restore_wifi(run: &mut JobRun, dir: &BackupDir, plan: &RestorePlan
     }
     let dev = run.dev;
     run.started("wifi", 0);
-    let result =
-        wifi::read_backup(dir.series(&plan.wifi)).and_then(|b| wifi::restore(dev, &b.networks));
+    let result = wifi::read_backup(dir.series(&plan.wifi))
+        .and_then(|b| run.retry("wifi", || wifi::restore(dev, &b.networks)));
     match result {
         Ok(s) if s.failed.is_empty() => run.done(
             "wifi",

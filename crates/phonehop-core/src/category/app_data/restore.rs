@@ -20,15 +20,27 @@ use crate::{Error, Result};
 /// phone comes with, start here.
 const FIRST_APP_UID: u32 = 10_000;
 
-/// `stat -c '%u %g' <path>`; None when the path does not exist.
+/// `stat -c '%u %g' <path>`; None when the path does not exist. Every other failure is an
+/// error: a refused root must not look like an app that is not installed.
 fn owner_of(dev: &dyn Device, path: &str) -> Result<Option<(u32, u32)>> {
     let st = dev.run(&root_cmd("stat", &["-c", "%u %g", path]))?;
+    if st.code != 0 && st.stderr.contains("No such file or directory") {
+        return Ok(None);
+    }
     let text = st.text();
+    if st.code == 0 && !text.ends_with('\n') {
+        // Not the whole answer: half a number would be somebody else.
+        return Err(Error::DeviceGone(dev.info().serial.clone()));
+    }
     let mut it = text.split_whitespace().map(str::parse::<u32>);
-    Ok(match (st.code, it.next(), it.next(), it.next()) {
-        (0, Some(Ok(u)), Some(Ok(g)), None) => Some((u, g)),
-        _ => None,
-    })
+    match (st.code, it.next(), it.next(), it.next()) {
+        (0, Some(Ok(u)), Some(Ok(g)), None) => Ok(Some((u, g))),
+        _ => Err(Error::Phone(format!(
+            "the owner of {path} could not be read: {}{}",
+            text.trim(),
+            st.stderr.trim()
+        ))),
+    }
 }
 
 struct OpenFolder<'a> {
@@ -46,10 +58,10 @@ fn start_location<'a>(
     app_uid: u32,
     loc: DataFolder,
 ) -> Result<OpenFolder<'a>> {
-    let folder = loc.folder(pkg, dev.info().sdk);
     if let Some(view) = loc.view(pkg) {
         run_ok(dev, &root_cmd("mkdir", &["-p", &view]))?;
     }
+    let folder = loc.find(dev, pkg)?;
     // A folder that root made through the storage view belongs to root (spike 2026-12-21,
     // change 5b): it gets the app's uid with the folder's group, as Android sets it up.
     let owner = match owner_of(dev, &folder)? {
@@ -269,7 +281,7 @@ fn check_space(dev: &dyn Device, pkg: &str, series: SeriesReader) -> Result<()> 
     let (needed, locations) = wanted_space(series)?;
     let mut freed = 0u64;
     for loc in locations {
-        let du = find_replaceable(loc, &loc.folder(pkg, dev.info().sdk))
+        let du = find_replaceable(loc, &loc.find(dev, pkg)?)
             .args(["-exec", "du", "-s", "-k", "{}", "+"])
             .root();
         for (_, kb) in parse_du_k(&dev.run(&du)?.text()) {
@@ -343,7 +355,24 @@ mod tests {
     use crate::device::cmd::Cmd;
     use crate::fake_phone::{FakeApp, FakeDevice};
     use crate::format::PartInfo;
+    use crate::model::phone::RootMode;
     use std::path::Path;
+
+    /// adb before 35.0.1 ends with 0 when it loses the phone, here at any byte of the answer.
+    #[test]
+    fn half_an_answer_about_the_owner_is_a_lost_phone() {
+        let dev = rooted(34);
+        seed(&dev);
+        let folder = format!("/data/data/{P}");
+        let (user, group) = owner_of(&dev, &folder).unwrap().unwrap();
+        for bytes in 0..format!("{user} {group}\n").len() {
+            dev.cut_next_answer_to("stat -c", bytes, 0);
+            let result = owner_of(&dev, &folder);
+            let lost = matches!(result, Err(Error::DeviceGone(_)));
+            assert!(lost, "{bytes}: {result:?}");
+        }
+        assert_eq!(owner_of(&dev, &folder).unwrap(), Some((user, group)));
+    }
 
     /// Restores the app's data from `parts` in `root`.
     fn restored(
@@ -369,6 +398,15 @@ mod tests {
             w.append(&meta, &mut &data[..]).unwrap();
         }
         w.finish().unwrap()
+    }
+
+    #[test]
+    fn an_app_is_missing_only_when_the_phone_says_so() {
+        let dev = FakeDevice::android(34).with_root(RootMode::Su);
+        assert_eq!(owner_of(&dev, "/data/data/com.a.b").unwrap(), None);
+        dev.root_ends_after(0);
+        let err = owner_of(&dev, "/data/data/com.a.b").unwrap_err();
+        assert!(err.to_string().contains("Permission denied"), "{err}");
     }
 
     #[test]
@@ -446,6 +484,28 @@ mod tests {
         let obb = format!("/data/media/obb/{P}/main.7.obb");
         assert_eq!(target.file(&obb).map(|f| f.0), Some(b"obb".to_vec()));
         assert_eq!(target.owner(&obb), Some((1023, 1023)));
+    }
+
+    /// See `DataFolder::places`.
+    #[test]
+    fn android_10_gets_obb_files_where_it_looks_for_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = backed_up(tmp.path());
+        for (old_kernel, place) in [
+            (false, "/data/media/0/Android/obb"),
+            (true, "/data/media/obb"),
+        ] {
+            let target = rooted(29);
+            if old_kernel {
+                target.has_the_kernel_of_android_9();
+            }
+            target.install_app(FakeApp::new(P, 7));
+            let journal = Journal::new(tmp.path().join(".state"));
+            restored(&target, &journal, tmp.path(), &parts).unwrap();
+            let obb = format!("{place}/{P}/main.7.obb");
+            assert_eq!(target.file(&obb).map(|f| f.0), Some(b"obb".to_vec()));
+            assert_eq!(target.owner(&obb), Some((1023, 1023)));
+        }
     }
 
     #[test]

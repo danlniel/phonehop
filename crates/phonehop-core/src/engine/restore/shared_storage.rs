@@ -121,7 +121,7 @@ impl Folders {
         let mut whole_folders: Vec<SentFiles> = Vec::new();
         for (item, parts) in &self.items {
             let category = parts[0].category;
-            if run.stopped_before_folder(item, category) {
+            if run.stopped_before(item, category) {
                 continue;
             }
             let total = size_of(parts);
@@ -201,7 +201,7 @@ impl Folders {
                     }
                 }
                 Err(e) => {
-                    phone_gone |= matches!(e, Error::DeviceGone(_));
+                    phone_gone |= matches!(e, Error::DeviceGone(_) | Error::PhoneNotReady(_));
                     let cut_short = cut_short_warnings(sent.cut_short()).collect();
                     run.fail_with(item, category, &e, cut_short);
                 }
@@ -236,11 +236,15 @@ fn size_of(parts: &[PartInfo]) -> u64 {
 /// folders are whole: an emulator had an empty file after this step once. Returns those that
 /// are not.
 fn refresh_gallery(run: &mut JobRun, restored: &[String], folders: &[SentFiles]) -> Vec<String> {
+    let dev = run.dev;
     let mut broken: Vec<BrokenFile> = Vec::new();
-    let outcome = match shared_storage::gallery::refresh(run.dev, restored) {
+    let scanned = run.retry("media-scan", || {
+        shared_storage::gallery::refresh(dev, restored)
+    });
+    let outcome = match scanned {
         Ok(()) => {
             let checked = folders.iter().try_for_each(|sent| {
-                broken.extend(sent.check(run.dev)?.broken);
+                broken.extend(run.retry("media-scan", || sent.check(dev))?.broken);
                 Ok::<(), Error>(())
             });
             match checked {
