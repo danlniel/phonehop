@@ -352,7 +352,12 @@ pub fn restore(
     let before = Rc::clone(&sent.before);
     // A file that changed since is no longer the one that an earlier restore left cut short.
     let mut cut_short = rules.cut_short.clone();
-    cut_short.retain(|key| rules.on_phone.files.get(key) == before.files.get(key));
+    cut_short.retain(|key| {
+        let then = rules.on_phone.files.get(key);
+        // Once a file was sent, `before` stays: a later try knows what is new from `sent`.
+        let now = sent.new_on_phone(key);
+        then == before.files.get(key) && now.is_none_or(|now| then == Some(&now))
+    });
     let rules = &RestoreRules {
         on_phone: &before,
         cut_short: &cut_short,
