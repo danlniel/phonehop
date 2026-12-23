@@ -2,11 +2,12 @@
 //!
 //! The phone's `tar` writes one file after the other, each to its final name, and gives it
 //! the backup's date only after its last byte. So in a stream that broke, every file before
-//! the one it was writing arrived whole. That one is the last file of the stream that is on
-//! the phone and not larger than the backup's: files after it did not arrive, and a larger
-//! file is somebody else's. It is cut short only if its date is not the backup's (then it is
-//! whole) and not later than the stream (then somebody changed it since). A file that arrived
-//! whole and was changed afterwards is the user's, like any other file of the phone.
+//! the one it was writing arrived whole. Walking back from the last file sent, that one is
+//! the first file tar got to: one that is on the phone, not larger than the backup's (a
+//! larger one is somebody else's), not what the phone had there before (tar never reached
+//! it), and not dated after the stream (somebody changed it since). It is cut short unless
+//! it is the backup's file, size and date. A file that arrived whole and was changed
+//! afterwards is the user's, like any other file of the phone.
 
 use std::collections::{HashMap, HashSet};
 
@@ -35,20 +36,21 @@ pub fn resume(
     let mut r = Resumed::default();
     for s in streams.iter().rev() {
         let keys: Vec<String> = s.files.iter().map(|f| storage_key(&f.path, sdk)).collect();
+        let after = |mtime: u64| {
+            s.until
+                .is_some_and(|until| mtime > until.saturating_add(CLOCK_SLACK_SECS))
+        };
         let last = s.files.iter().zip(&keys).rposition(|(f, key)| {
-            let there = on_phone.get(key).map(|(size, _)| *size);
-            there.is_some_and(|n| f.size.is_none_or(|of| n <= of))
+            on_phone.get(key).is_some_and(|&there| {
+                f.size.is_none_or(|of| there.0 <= of) && f.was != Some(there) && !after(there.1)
+            })
         });
         let Some(last) = last else {
             continue;
         };
         let (f, key) = (&s.files[last], &keys[last]);
         let (size, mtime) = on_phone[key];
-        let whole = f.size == Some(size) && f.mtime == Some(mtime);
-        let changed_since = s
-            .until
-            .is_some_and(|until| mtime > until.saturating_add(CLOCK_SLACK_SECS));
-        if !whole && !changed_since {
+        if f.size != Some(size) || f.mtime != Some(mtime) {
             r.cut_short.insert(key.clone());
         }
         r.reached.extend(keys[..=last].iter().cloned());
@@ -73,6 +75,7 @@ mod tests {
                     path: format!("DCIM/{n}"),
                     size: Some(3_000),
                     mtime: Some(1),
+                    was: None,
                 })
                 .collect(),
             until: Some(T),
@@ -162,6 +165,26 @@ mod tests {
         // The second one broke before b.jpg arrived: the first one's word stands.
         let on_phone = [("a.jpg", 3_000, 1), ("b.jpg", 1_200, T)];
         assert_eq!(cut(&streams, &on_phone), ["dcim/b.jpg"]);
+    }
+
+    /// The phone had c.jpg already, and this stream was to replace it, but never got there: it
+    /// is not the file tar was writing.
+    #[test]
+    fn a_file_the_phone_had_and_tar_never_reached_does_not_count() {
+        let mut s = stream(&["a.jpg", "b.jpg", "c.jpg"]);
+        s.files[2].was = Some((100, 7));
+        let on_phone = [("a.jpg", 1_200, T), ("c.jpg", 100, 7)];
+        assert_eq!(cut(&[s], &on_phone), ["dcim/a.jpg"]);
+    }
+
+    /// Somebody made a small c.jpg after the stream broke, where c.jpg never arrived.
+    #[test]
+    fn a_file_made_after_the_stream_does_not_hide_the_one_cut_short() {
+        let on_phone = [("a.jpg", 1_200, T), ("c.jpg", 10, T + 3_600)];
+        assert_eq!(
+            cut(&[stream(&["a.jpg", "b.jpg", "c.jpg"])], &on_phone),
+            ["dcim/a.jpg"]
+        );
     }
 
     /// Without the phone's time, only the order tells.

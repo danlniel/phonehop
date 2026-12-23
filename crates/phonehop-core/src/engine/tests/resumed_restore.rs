@@ -227,3 +227,94 @@ fn a_state_folder_that_fails_during_the_restore_still_gives_a_report() {
         "nothing goes out without its log"
     );
 }
+
+/// The first run was cut in b.mp4. The user deleted a.mp4, and the second run sent a.mp4
+/// and b.mp4 again, but adb lost what came after part of a.mp4. b.mp4 is still the first
+/// run's cut file, untouched by the second: a.mp4 is the one the second run cut.
+#[test]
+fn a_file_the_second_run_never_reached_does_not_hide_its_cut() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = camera_phone(&[("a.mp4", 20_000), ("b.mp4", 20_000)]);
+    let backup = backup_of(&src, tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.cut_next_restore_after(after_files(1) + 512 + 8_000);
+    target.stay_gone();
+    assert_eq!(restore(&target, &backup).exit_code(), 1);
+    target.come_back();
+    let rm = crate::device::cmd::Cmd::new("rm").args(["-rf", &camera("a.mp4")]);
+    assert_eq!(target.run(&rm).unwrap().code, 0);
+    target.lose_next_restore_after(2 * 512 + 512 + 8_000);
+    target.stay_gone();
+    assert_eq!(restore(&target, &backup).exit_code(), 1);
+    target.come_back();
+    let report = restore(&target, &backup);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    for (i, name) in ["a.mp4", "b.mp4"].iter().enumerate() {
+        let f = target.file(&camera(name)).unwrap();
+        assert!(
+            f == (vec![i as u8; 20_000], 1_600_000_000 + i as u64),
+            "{name}"
+        );
+    }
+}
+
+/// A damaged report says nothing about what the backup holds: the restore goes on.
+#[test]
+fn a_backup_with_a_damaged_report_is_restored() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&camera_phone(&[("a.mp4", 3_000)]), tmp.path(), Some("pw"));
+    let report_file = backup.join("report.json.age");
+    let mut bytes = std::fs::read(&report_file).unwrap();
+    let n = bytes.len();
+    bytes[n - 20] ^= 1;
+    std::fs::write(&report_file, bytes).unwrap();
+    let target = FakeDevice::android(34);
+    let mut notes = Vec::new();
+    let report = run_restore(
+        restore_job(&target, &backup, Some("pw")),
+        &mut |e: &Event| {
+            if let Event::Notice { message } = e {
+                notes.push(message.clone());
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert!(target.exists(&camera("a.mp4")));
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("report") && n.contains("damaged")),
+        "{notes:?}"
+    );
+}
+
+/// phonehop's own folder cannot be written once the photos are on the phone: the report
+/// says so in a notice.
+#[cfg(unix)]
+#[test]
+fn notes_that_cannot_be_tidied_up_are_a_notice() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = three_videos(tmp.path());
+    let state = backup.parent().unwrap().join(".state");
+    let target = FakeDevice::android(34);
+    let mut notes = Vec::new();
+    let result = run_restore(
+        restore_job(&target, &backup, None),
+        &mut |e: &Event| match e {
+            Event::ItemFinished { report } if report.item == "photos:DCIM" => {
+                std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500)).unwrap();
+            }
+            Event::Notice { message } => notes.push(message.clone()),
+            _ => {}
+        },
+    );
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let report = result.unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert!(
+        notes.iter().any(|n| n.contains("could not tidy up")),
+        "{notes:?}"
+    );
+}

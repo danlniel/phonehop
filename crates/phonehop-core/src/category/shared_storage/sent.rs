@@ -14,6 +14,8 @@ struct SentFile {
     path: String,
     size: u64,
     mtime: u64,
+    /// The phone's file it was to replace.
+    was: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -32,6 +34,8 @@ pub struct SentFiles {
     /// Files this job wrote whole that changed on the phone since, or have a larger file in
     /// their place: the phone's own now, like any other.
     changed: HashSet<String>,
+    /// `on_phone` is a listing of this job, not empty for want of one.
+    listed: bool,
 }
 
 impl SentFiles {
@@ -68,6 +72,7 @@ impl SentFiles {
                     path: f.path.clone(),
                     size: Some(f.size),
                     mtime: Some(f.mtime),
+                    was: f.was,
                 })
                 .collect(),
             until: self.until,
@@ -96,6 +101,7 @@ impl SentFiles {
             self.changed.insert(key);
         }
         self.on_phone = on_phone;
+        self.listed = true;
         self.writing = None;
         self.stream.clear();
         self.cut_short = self
@@ -130,14 +136,33 @@ impl SentFiles {
         self.changed.contains(key)
     }
 
+    /// What the phone has at this place since this job last looked; None when it did not
+    /// look yet (then the listing from before the job counts).
+    pub(super) fn was(&self, key: &str) -> Option<Option<(u64, u64)>> {
+        self.listed.then(|| self.on_phone.get(key).copied())
+    }
+
     /// This file is sent next; the one before it was sent whole.
-    pub(super) fn write(&mut self, key: String, path: &str, size: u64, mtime: u64) {
+    pub(super) fn write(
+        &mut self,
+        key: String,
+        path: &str,
+        size: u64,
+        mtime: u64,
+        was: Option<(u64, u64)>,
+    ) {
         self.written();
         self.cut_short.insert(path.to_string());
         self.writing = Some(path.to_string());
         self.stream.push(key.clone());
         let path = path.to_string();
-        self.files.insert(key, SentFile { path, size, mtime });
+        let file = SentFile {
+            path,
+            size,
+            mtime,
+            was,
+        };
+        self.files.insert(key, file);
     }
 
     pub(super) fn written(&mut self) {

@@ -151,10 +151,16 @@ impl CategoryId {
 
 pub const PHOTO_DIRS: [&str; 3] = ["DCIM", "Pictures", "Movies"];
 
+/// On some phone this name is the `Android` folder: on the newest ones names compare the
+/// most loosely.
+pub fn may_be_android(name: &str) -> bool {
+    storage_key(name, u32::MAX) == "android"
+}
+
+/// The category of a top-level folder a phone lists; None for `Android` and for `.`, `..`.
+/// Shared storage ignores case: no phone lists `Android` and `android` apart.
 pub fn classify(name: &str) -> Option<CategoryId> {
-    // The newest phones compare names the most loosely: on one of them each spelling that
-    // folds to `android` is that folder.
-    if storage_key(name, u32::MAX) == "android" {
+    if name.eq_ignore_ascii_case("android") {
         return None;
     }
     match name {
@@ -177,12 +183,17 @@ mod tests {
         assert_eq!(classify(".."), None);
     }
 
-    /// Shared storage ignores case, and Android's kernels may ignore invisible characters:
-    /// each of these names is the `Android` folder on some phone.
+    /// Shared storage ignores case. A name with an invisible character is the `Android`
+    /// folder only on some phones: where a phone lists it apart, it is a folder of files.
     #[test]
-    fn every_spelling_of_android_is_android() {
-        for name in ["android", "ANDROID", "And\u{ad}roid", "\u{200b}Android"] {
+    fn android_in_any_case_is_android() {
+        for name in ["android", "ANDROID"] {
             assert_eq!(classify(name), None, "{name:?}");
         }
+        assert_eq!(classify("And\u{ad}roid"), Some(CategoryId::Files));
+        for name in ["Android", "android", "And\u{ad}roid", "\u{200b}Android"] {
+            assert!(may_be_android(name), "{name:?}");
+        }
+        assert!(!may_be_android("Androids"));
     }
 }

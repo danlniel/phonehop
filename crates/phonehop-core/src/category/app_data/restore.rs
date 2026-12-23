@@ -171,6 +171,8 @@ fn send_entries<'a>(
     stats: &mut DataStats,
     progress: &mut dyn FnMut(u64),
 ) -> Result<()> {
+    // `read_entries` refused a backup with its locations out of order; this is only a guard.
+    let mut done: Vec<DataFolder> = Vec::new();
     for part in series.parts() {
         let mut ar = series.open(part)?;
         for entry in ar.entries()? {
@@ -187,7 +189,13 @@ fn send_entries<'a>(
             }
             if open.as_ref().map(|t| t.loc) != Some(loc) {
                 if let Some(t) = open.take() {
+                    done.push(t.loc);
                     finish_location(dev, t)?;
+                }
+                if done.contains(&loc) {
+                    return Err(Error::Format(format!(
+                        "{pkg}: app data entries are out of order"
+                    )));
                 }
                 *open = Some(start_location(dev, pkg, app_uid, loc)?);
             }
@@ -581,6 +589,21 @@ mod tests {
                 ("ce/files/b", file.clone(), b"b"),
             ],
         ];
+        // Caches stay on the phone and do not count: these are in order.
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = hand_made(
+            tmp.path(),
+            &[
+                ("ce/files/a", file.clone(), b"a"),
+                ("de/x", file.clone(), b"x"),
+                ("ce/cache/c", file.clone(), b"c"),
+            ],
+        );
+        let target = rooted(34);
+        target.install_app(FakeApp::new(P, 7));
+        let journal = Journal::new(tmp.path().join(".state"));
+        let st = restored(&target, &journal, tmp.path(), &parts).unwrap();
+        assert_eq!(st.files, 2, "{st:?}");
         for entries in bad {
             let tmp = tempfile::tempdir().unwrap();
             let parts = hand_made(tmp.path(), entries);

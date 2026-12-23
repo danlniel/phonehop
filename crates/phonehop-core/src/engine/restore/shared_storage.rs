@@ -264,6 +264,7 @@ impl Folders {
                         path: path.clone(),
                         size: None,
                         mtime: None,
+                        was: None,
                     }],
                     until: self.clock.now(),
                 })
@@ -431,13 +432,13 @@ impl SendLog for ThisRun<'_> {
         Ok(())
     }
 
-    fn file(&mut self, path: &str, size: u64, mtime: u64) -> Result<()> {
+    fn file(&mut self, path: &str, size: u64, mtime: u64, was: Option<(u64, u64)>) -> Result<()> {
         let folder = self.stream.take();
         let log = self.log()?;
         if let Some(folder) = folder {
             log.stream(&folder)?;
         }
-        log.file(path, size, mtime)
+        log.file(path, size, mtime, was)
     }
 
     fn until(&mut self, phone_secs: u64) -> Result<()> {

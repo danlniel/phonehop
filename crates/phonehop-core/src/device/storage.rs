@@ -54,6 +54,8 @@ mod tests {
             ("Download/ﬁle.txt", "Download/FILE.txt"),
             ("Download/a\u{ad}b.txt", "Download/ab.txt"),
             ("Download/a\u{200b}b\u{feff}.txt", "Download/ab.txt"),
+            ("Download/\u{fb13}", "Download/\u{574}\u{576}"),
+            ("Download/\u{1e9a}", "Download/a\u{2be}"),
         ] {
             assert_eq!(storage_key(a, 30), storage_key(b, 30), "{a} {b}");
             assert_ne!(storage_key(a, 29), storage_key(b, 29), "{a} {b}");
