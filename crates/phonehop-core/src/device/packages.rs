@@ -281,9 +281,13 @@ fn list(dev: &dyn Device, flags: &[&str]) -> Result<Vec<ListedApp>> {
     Ok(parse_list_packages(&dev.run(&cmd)?.check(&cmd)?.text()))
 }
 
-/// The APK files of `packages` (of user 0), with sizes. A package the phone has no answer
-/// for is not in the map; one it answered for without paths has none.
-fn apk_files_of(dev: &dyn Device, packages: &[String]) -> Result<BTreeMap<String, Vec<FileStat>>> {
+/// The APK files of `packages` (of user 0), with sizes: package → (paths, files that could be
+/// looked at). A package the phone has no answer for is not in the map; one it answered for
+/// without paths has none.
+fn apk_files_of(
+    dev: &dyn Device,
+    packages: &[String],
+) -> Result<BTreeMap<String, (Vec<String>, Vec<FileStat>)>> {
     let mut paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for chunk in packages.chunks(PKG_BATCH) {
         let cmd = Cmd::new("sh")
@@ -301,8 +305,12 @@ fn apk_files_of(dev: &dyn Device, packages: &[String]) -> Result<BTreeMap<String
             stats.insert(s.path.clone(), s);
         }
     }
-    let files = |ps: Vec<String>| ps.iter().filter_map(|p| stats.get(p).cloned()).collect();
-    Ok(paths.into_iter().map(|(p, ps)| (p, files(ps))).collect())
+    let files = |ps: &[String]| ps.iter().filter_map(|p| stats.get(p).cloned()).collect();
+    let with_files = paths.into_iter().map(|(p, ps)| {
+        let found = files(&ps);
+        (p, (ps, found))
+    });
+    Ok(with_files.collect())
 }
 
 /// Third-party apps of user 0 with their APK files, sorted by package (spec §8.6 listing).
@@ -313,7 +321,7 @@ pub fn list_apps(dev: &dyn Device) -> Result<Vec<PhoneApp>> {
     let mut apps: Vec<PhoneApp> = listed
         .into_iter()
         .map(|l| {
-            let apks = files.remove(&l.package).unwrap_or_default();
+            let apks = files.remove(&l.package).unwrap_or_default().1;
             PhoneApp { listed: l, apks }
         })
         .collect();
@@ -328,8 +336,8 @@ pub fn apk_files(dev: &dyn Device, package: &str) -> Result<Option<Vec<FileStat>
     match files.remove(package) {
         // The script names each package before anything else: without it, the answer is lost.
         None => Err(Error::DeviceGone(dev.info().serial.clone())),
-        Some(apks) if apks.is_empty() => Ok(None),
-        Some(apks) => Ok(Some(apks)),
+        Some((paths, _)) if paths.is_empty() => Ok(None),
+        Some((_, apks)) => Ok(Some(apks)),
     }
 }
 
