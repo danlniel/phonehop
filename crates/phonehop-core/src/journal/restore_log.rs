@@ -1,11 +1,12 @@
 //! The files an interrupted restore was sending, for the next run (spec §8.5).
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::journal::Journal;
 use crate::model::category::item_folder;
 use crate::{Result, private};
 
@@ -75,6 +76,32 @@ pub struct LoggedFile {
 }
 
 impl RestoreLog {
+    /// A new log and its name, which no other log has. Two restores that begin in the same
+    /// second must not share one: the first to end deletes it, and with it what the other one
+    /// left cut short.
+    pub fn start(journal: &Journal, stem: &str) -> Result<(RestoreLog, String)> {
+        let mut name = format!("{stem}.log");
+        let mut more = 1;
+        loop {
+            let path = journal.log_path(&name);
+            if let Some(parent) = path.parent() {
+                private::create_dir_all(parent)?;
+            }
+            let made = private::file_options()
+                .create_new(true)
+                .append(true)
+                .open(&path);
+            match made {
+                Ok(file) => return Ok((RestoreLog { file }, name)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    more += 1;
+                    name = format!("{stem}-{more}.log");
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
     /// A new log, or more lines for one an earlier run left, perhaps with a cut last line.
     pub fn create(path: &Path) -> Result<RestoreLog> {
         if let Some(parent) = path.parent() {
@@ -230,7 +257,6 @@ pub fn read_log(path: &Path) -> Result<Vec<LoggedStream>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::journal::Journal;
 
     fn append(path: &Path, bytes: &[u8]) {
         std::fs::OpenOptions::new()
@@ -239,6 +265,20 @@ mod tests {
             .unwrap()
             .write_all(bytes)
             .unwrap();
+    }
+
+    #[test]
+    fn two_restores_in_one_second_have_logs_of_their_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = Journal::new(tmp.path());
+        let (mut first, a) = RestoreLog::start(&journal, "restore-1-2").unwrap();
+        let (mut second, b) = RestoreLog::start(&journal, "restore-1-2").unwrap();
+        assert_ne!(a, b);
+        first.file("DCIM/a.jpg", 1, 1, None).unwrap();
+        second.file("DCIM/b.jpg", 1, 1, None).unwrap();
+        std::fs::remove_file(journal.log_path(&a)).unwrap();
+        let left = read_log(&journal.log_path(&b)).unwrap();
+        assert_eq!(paths(&left), ["DCIM/b.jpg"]);
     }
 
     fn paths(streams: &[LoggedStream]) -> Vec<&str> {

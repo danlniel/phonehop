@@ -541,8 +541,8 @@ fn start_log(
     backup_id: &str,
     kind: &str,
 ) -> Result<(RestoreLog, u64, String)> {
-    let name = format!("restore-{}-{}{kind}.log", now_secs(), std::process::id());
-    let log = RestoreLog::create(&journal.log_path(&name))?;
+    let stem = format!("restore-{}-{}{kind}", now_secs(), std::process::id());
+    let (log, name) = RestoreLog::start(journal, &stem)?;
     let change = Change::RestoreFiles {
         backup: backup_id.to_string(),
         log: name.clone(),
