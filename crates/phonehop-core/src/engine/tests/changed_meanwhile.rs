@@ -217,21 +217,22 @@ fn a_file_an_app_makes_while_the_checksums_are_checked_is_kept() {
         target.put_file(&format!("{}/other.jpg", folder(file)), b"other", 1);
         let began = AtomicBool::new(false);
         let mut made = false;
-        let dev = Hooked::new(&target, |cmd: &str| {
-            if !made && began.load(Relaxed) && cmd.starts_with("getprop") {
-                target.put_file(&path, OWN.0, OWN.1);
-                made = true;
-            }
-        });
-        let mut j = restore_job(&target, &backup, None);
-        j.device = &dev;
-        let report = run_restore(j, &mut |e: &Event| {
-            if matches!(e, Event::ItemStarted { item: i, .. } if i == item) {
-                began.store(true, Relaxed);
-            }
-        })
-        .unwrap();
-        drop(dev);
+        let report = {
+            let dev = Hooked::new(&target, |cmd: &str| {
+                if !made && began.load(Relaxed) && cmd.starts_with("getprop") {
+                    target.put_file(&path, OWN.0, OWN.1);
+                    made = true;
+                }
+            });
+            let mut j = restore_job(&target, &backup, None);
+            j.device = &dev;
+            run_restore(j, &mut |e: &Event| {
+                if matches!(e, Event::ItemStarted { item: i, .. } if i == item) {
+                    began.store(true, Relaxed);
+                }
+            })
+            .unwrap()
+        };
         assert!(made);
         assert_eq!(
             target.file(&path).unwrap(),
@@ -254,21 +255,22 @@ fn a_file_an_app_makes_while_phonehop_waits_for_the_phone_is_kept() {
         // The list of the subfolders ends a look: the first look is before the job.
         let ends_look = format!("find {} -type d", folder(file));
         let (mut looks, mut waits) = (0, 0);
-        let dev = Hooked::new(&target, |cmd: &str| {
-            if looks == 2 {
-                looks += 1;
-                target.disconnect_next(1);
-            }
-            if cmd.starts_with(&ends_look) {
-                looks += 1;
-            }
-            if cmd == WAITS {
-                waits += 1;
-                target.put_file(&path, OWN.0, OWN.1);
-            }
-        });
-        let report = restore_hooked(&dev, &backup, item);
-        drop(dev);
+        let report = {
+            let dev = Hooked::new(&target, |cmd: &str| {
+                if looks == 2 {
+                    looks += 1;
+                    target.disconnect_next(1);
+                }
+                if cmd.starts_with(&ends_look) {
+                    looks += 1;
+                }
+                if cmd == WAITS {
+                    waits += 1;
+                    target.put_file(&path, OWN.0, OWN.1);
+                }
+            });
+            restore_hooked(&dev, &backup, item)
+        };
         assert_eq!(waits, 1);
         assert_eq!(
             target.file(&path).unwrap(),
@@ -384,14 +386,15 @@ fn what_the_phone_had_outlives_a_try_that_breaks_early() {
     target.put_file(&own, OWN.0, OWN.1);
     target.cut_next_restore_after(12_000);
     let mut waits = 0;
-    let dev = Hooked::new(&target, |cmd: &str| {
-        waits += u32::from(cmd == WAITS);
-        if waits == 1 && cmd.starts_with("date") {
-            target.disconnect_next(1);
-        }
-    });
-    let report = restore_hooked(&dev, &backup, "photos:DCIM");
-    drop(dev);
+    let report = {
+        let dev = Hooked::new(&target, |cmd: &str| {
+            waits += u32::from(cmd == WAITS);
+            if waits == 1 && cmd.starts_with("date") {
+                target.disconnect_next(1);
+            }
+        });
+        restore_hooked(&dev, &backup, "photos:DCIM")
+    };
     assert_eq!(waits, 2);
     assert_eq!(target.file(&own).unwrap().0, OWN.0);
     let whole = target.file(&format!("{R}/DCIM/a.jpg")).unwrap();
