@@ -52,6 +52,9 @@ pub struct RestoreJob<'a> {
     /// How long the phone may take to finish an install before the user is told to look at
     /// it (`apps::INSTALL_NOTICE_AFTER`).
     pub install_notice_after: Duration,
+    /// How long Android may take to save the Wi-Fi networks before a device ID restore stops
+    /// it (`wifi::SAVE_TIMEOUT`).
+    pub wifi_save_timeout: Duration,
 }
 
 impl<'a> RestoreJob<'a> {
@@ -72,6 +75,7 @@ impl<'a> RestoreJob<'a> {
             framework_timeout: crate::device::framework::FRAMEWORK_TIMEOUT,
             framework_settle: crate::device::framework::SETTLE_BEFORE_STOP,
             install_notice_after: crate::category::apps::INSTALL_NOTICE_AFTER,
+            wifi_save_timeout: crate::category::wifi::SAVE_TIMEOUT,
         }
     }
 }
@@ -132,7 +136,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         let backup_id = format!("{}|{}", manifest.created_at, manifest.source.serial);
         folders.restore(&mut run, &dir, &job, plan.installs() > 0, backup_id)?;
     }
-    wifi::restore_wifi(&mut run, &dir, &plan);
+    wifi::restore_wifi(&mut run, &dir, &job, &plan);
     device_id::restore_device_ids(&mut run, &dir, &job, &plan, &failed_installs);
 
     let report = run.into_report();

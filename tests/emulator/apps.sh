@@ -176,7 +176,7 @@ check_app
 grep -q "already has version" "$OUT/again.txt" || { cat "$OUT/again.txt"; fail "a second restore did not skip the installed app"; }
 echo "apps non-root OK"
 
-# Root: app data in all four places, device ID, Wi-Fi (Android 12+). Secrets need a password.
+# Root: app data in all four places, device ID, Wi-Fi (Android 11+). Secrets need a password.
 echo "root round trip: restarting adbd as root"
 "$ADB" -s "$S" root >/dev/null
 for i in $(seq 0 60); do   # not wait-for-device: it has no time limit
@@ -222,10 +222,7 @@ if [ "$SDK" -ge 30 ]; then
   sh_phone "cmd wifi list-networks" | grep -qE "phonehop-e2e +$WORDS *$" ||
     fail "Android lists networks in other words: $(sh_phone "cmd wifi list-networks")"
 fi
-if [ "$SDK" = 30 ]; then
-  forget_wifi
-  known_bug "Wi-Fi is not restored on Android 11. phonehop adds a network and then takes it for refused, because that version lists networks in other words."
-elif [ "$SDK" -gt 30 ]; then
+if [ "$SDK" -ge 30 ]; then
   # Android writes its Wi-Fi store 10–15 s after a change (spike 2026-12-21).
   for i in $(seq 0 60); do
     sh_phone "grep -q phonehop-e2e $WIFI_STORE && echo saved" | grep -q saved && break
@@ -241,7 +238,7 @@ B="$(latest "$OUT/root")"
 sh_phone "pm uninstall $PKG" >/dev/null
 # A new phone has none of the app's folders (uninstall removes them; make sure).
 sh_phone "rm -rf $CE $DE $EXT $OBB"
-if [ "$SDK" -gt 30 ]; then forget_wifi; fi
+if [ "$SDK" -ge 30 ]; then forget_wifi; fi
 "$PH" restore -d "$S" --yes --only "$ONLY" "$B"   # device IDs only when asked for
 unset PHONEHOP_PASSWORD
 check_app
@@ -255,9 +252,9 @@ AFTER=$(probe)
 check_places "$AFTER" ce de ext obb
 [ "$(field android_id "$AFTER")" = "$OLD_ID" ] || fail "the app sees device ID $(field android_id "$AFTER") after the restore, not the backup's"
 echo "  the app reads its restored files and sees its old device ID"
-if [ "$SDK" -gt 30 ]; then
+if [ "$SDK" -ge 30 ]; then
   # Android saves a new network some seconds later. Restoring the device ID stops Android's
-  # framework, and a network that is not saved by then is lost.
+  # framework, and a network that is not saved by then would be lost: phonehop waits for it.
   LIST=$(sh_phone "cmd wifi list-networks")
   if ! grep -q phonehop-e2e <<<"$LIST"; then
     SAVED=$(sh_phone "grep -q phonehop-e2e $WIFI_STORE && echo yes || echo no")
