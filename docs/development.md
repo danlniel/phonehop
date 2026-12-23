@@ -22,6 +22,7 @@ These are the checks CI runs. Run them before every push:
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy --workspace -- -D warnings
 cargo test --workspace --all-features
 ```
 

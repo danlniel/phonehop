@@ -76,6 +76,7 @@ CI runs them on Android 9, 12, 14, 16 and 17 for every pull request.
    ```bash
    cargo fmt --all --check
    cargo clippy --workspace --all-targets --all-features -- -D warnings
+   cargo clippy --workspace -- -D warnings
    cargo test --workspace --all-features
    ```
 
