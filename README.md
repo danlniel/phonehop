@@ -21,9 +21,7 @@ phonehop is one small command-line program for macOS, Linux and Windows. It copi
 - **More on a rooted phone.** App data, Wi-Fi networks and device IDs too.
 
 > [!WARNING]
-> **phonehop is in pre-release. Do not use it as your only backup yet.** An audit of the code found problems that are being fixed before the next release. For example:
->
-> - Files under `Android/media` are not backed up yet. On Android 11 and newer, that is where WhatsApp keeps its photos and voice notes.
+> **phonehop is in pre-release. Do not use it as your only backup yet.** An audit of the code found problems that are being fixed before the next release.
 >
 > Backup and restore without root have been tested on a real Android 16 phone from macOS. Root features, Linux and Windows have had only automated tests, with Android 9 to 17 emulators and simulated phones. Please [report](https://github.com/danlniel/phonehop/issues/new/choose) how it works on your phone.
 
@@ -112,7 +110,7 @@ Backup saved in: backups/phonehop_20261222-105936Z_sdk-gphone64-x86-64
 |---|---|---|
 | Photos and videos | Yes | Yes |
 | Files and downloads | Yes | Yes |
-| App media (`Android/media`, e.g. WhatsApp photos and voice notes) | Not yet | Not yet |
+| App media (`Android/media`, e.g. WhatsApp photos and voice notes) | Yes | Yes |
 | Apps you installed, with their split files and original store | Yes | Yes |
 | App permissions | Yes | Yes |
 | App data (logins, chats, game saves), including `Android/data` and `Android/obb` | No, Android blocks it | Yes, in backups with a password |
@@ -143,8 +141,8 @@ With more than one phone connected, choose one with `-d SERIAL`. phonehop runs o
 
 | Option | Works with | What it does |
 |---|---|---|
-| `--only photos,files` | backup, restore | Only these kinds: `photos`, `files`, `apps`, `permissions`, `appdata`, `wifi`, `deviceid`. A kind named here that cannot be done (no root, not in the backup) counts as failed: exit code 2 |
-| `--apps com.example.chat` | backup, restore | Only these apps, separated by commas. Photos and files are still included unless you leave them out with `--only` |
+| `--only photos,files` | backup, restore | Only these kinds: `photos`, `files`, `appmedia`, `apps`, `permissions`, `appdata`, `wifi`, `deviceid`. A kind named here that cannot be done (no root, not in the backup) counts as failed: exit code 2 |
+| `--apps com.example.chat` | backup, restore | Only these apps, separated by commas: their app media, APK files, permissions and data. Photos and files are still included unless you leave them out with `--only` |
 | `--exclude 'Download/*.iso'` | backup | Skips matching files; can be repeated. phonehop tells you when a pattern left nothing out |
 | `--overwrite` | restore | Replaces files the phone already has. Without a terminal, or with `--json`, it also needs `--yes` |
 
@@ -232,6 +230,8 @@ Choose DataBackup if your phone is rooted and you want backups without a compute
 **A restore seems stuck while it installs apps.** Look at the phone: Play Protect may be waiting for an answer. To avoid that, let phonehop pause it when it asks, or use `--pause-play-protect`.
 
 **Not enough space.** Free up space on the phone and run the same restore again; files that are already there are skipped. For a backup, use another drive with `--to`, or copy less with `--only` or `--exclude`.
+
+**An app does not show its restored photos (Android 16 or newer).** Some of these phones treat the photos and videos in app media like those of another app, because phonehop wrote them. Allow the app to access photos and videos in the phone's settings.
 
 **The cable was pulled.** Plug it back in within 2 minutes and phonehop carries on. If it stops anyway, run the same command again. A restore skips what is already on the phone and finishes the files it was writing. A backup starts again in a new folder, so you can delete the unfinished one.
 

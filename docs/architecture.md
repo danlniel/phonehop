@@ -104,7 +104,7 @@ crates/phonehop-core/src/
 
   category/
     phone_tar/        the phone's tar: copy (reading), send (writing), check (sizes afterwards), names (as stored), pattern (--exclude)
-    shared_storage/   photos and files
+    shared_storage/   photos, files and app media (one folder of Android/media per app)
     apps/             APK files, installing, Play Protect
     app_data/         app data (root); long_links reads what tar on Android 9 and 10 cannot;
                       kept_settings puts back what Android switches off when it stops an app
@@ -149,7 +149,7 @@ Three rules hold for everything it prints and asks:
 
 | Word | Meaning |
 |---|---|
-| category | A kind of data: `photos`, `files`, `apps`, `permissions`, `appdata`, `wifi`, `deviceid` |
+| category | A kind of data: `photos`, `files`, `appmedia`, `apps`, `permissions`, `appdata`, `wifi`, `deviceid` |
 | item | One line of the report: `photos:DCIM`, `apps:com.example.chat`, `wifi` |
 | part | One file of a backup: a tar archive, compressed, and encrypted if there is a password |
 | series | The parts that belong together, such as `media/DCIM` |
@@ -165,7 +165,7 @@ Three rules hold for everything it prints and asks:
 | 3. Decide which categories run, and why others do not | `engine/selection`, `model/capability` |
 | 4. List folders and apps, with sizes | `category`, `device/packages` |
 | 5. Check the free space, create the backup folder, reserve room for step 9 | `engine/backup`, `format/backup_dir` |
-| 6. Photos and files: one series per top-level folder | `engine/backup/shared_storage` |
+| 6. Photos and files: one series per top-level folder. App media: one per app | `engine/backup/shared_storage` |
 | 7. Each app: APK files, permissions, data | `engine/backup/apps` |
 | 8. Wi-Fi networks, then device IDs | `engine/backup/wifi`, `device_id` |
 | 9. Give the reserved room back; write the manifest, the checksums, the report | `format/backup_dir` |
@@ -188,7 +188,7 @@ The report is written last. A backup without one was interrupted.
 | 4. Check the free space | `engine/restore` |
 | 5. Install apps | `engine/restore/apps`, `category/apps/install` |
 | 6. Grant permissions, then restore app data | `engine/restore/permissions`, `app_data` |
-| 7. Photos and files, then refresh the gallery | `engine/restore/shared_storage` |
+| 7. Photos, files and app media, then refresh the gallery. App media needs its app first: Android deletes the folder with the app | `engine/restore/shared_storage` |
 | 8. Wi-Fi networks; before device IDs, wait until Android has saved them | `engine/restore/wifi` |
 | 9. Device IDs, last, because Android restarts for them | `engine/restore/device_id` |
 
