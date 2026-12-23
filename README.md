@@ -24,7 +24,6 @@ phonehop is one small command-line program for macOS, Linux and Windows. It copi
 > **phonehop is in pre-release. Do not use it as your only backup yet.** An audit of the code found problems that are being fixed before the next release. For example:
 >
 > - Files under `Android/media` are not backed up yet. On Android 11 and newer, that is where WhatsApp keeps its photos and voice notes.
-> - If the phone restarts during a backup, folders can be left out without a clear error.
 >
 > Backup and restore without root have been tested on a real Android 16 phone from macOS. Root features, Linux and Windows have had only automated tests, with Android 9 to 17 emulators and simulated phones. Please [report](https://github.com/danlniel/phonehop/issues/new/choose) how it works on your phone.
 

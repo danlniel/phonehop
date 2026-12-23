@@ -105,7 +105,8 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 | `is_unclear_about_its_user(1, 224, "", "…")` | Asked once whether it is unlocked, the phone gives this answer instead |
 | `unlocks_slowly(5)` | After `unlock()`, the files are not there yet for five looks |
 | `restarts_in_the_next_backup(1)` | The phone restarts during the next `tar -c`, and tar notices it before adb does: it reads one file, names the others and ends by itself |
-| `storage_stops_in_the_next_backup(1, 5)` | The same, but only the shared storage stops, and is back after five looks |
+| `restarts_in_the_next_restore(600)` | The same during the next `tar -x`, after 600 bytes |
+| `storage_stops_in_the_next_backup(1, 5)` | Like `restarts_in_the_next_backup`, but only the shared storage stops, and is back after five looks |
 | `has_no_storage_for(5)` | The shared storage cannot be listed for five looks |
 | `su_answers_once_unlocked()` | The root app gives no root before the first unlock |
 | `lose_the_phone_in_the_swap(LostSwap::Halfway)` | The phone is lost while the device IDs are put in place, and Android stays stopped. `DoneAfter(3)`: it finishes by itself, seen at the third look |

@@ -17,6 +17,8 @@ pub(super) enum End {
     Exit(i32),
     /// Only for a restore: nobody notices, everything seems to be taken.
     Unnoticed,
+    /// Only for a restore: the phone restarts, and tar ends before adb does.
+    Restart,
 }
 
 /// See `FakeDevice::restarts_in_the_next_backup`.
@@ -304,7 +306,8 @@ impl FakeDevice {
     }
 
     /// The next `tar -c` stream just ends after `bytes` bytes, with exit `code`, and the phone
-    /// answers the next command. 0: adb before 35.0.1 lost the phone and did not say so.
+    /// answers the next command. 0: adb before 35.0.1 lost the phone and did not say so. What
+    /// tar said before arrives.
     /// 137: tar was killed. 127: there is no tar.
     pub fn end_next_backup_after(&self, bytes: usize, code: i32) {
         self.cut(true, bytes, End::Exit(code));
@@ -320,6 +323,12 @@ impl FakeDevice {
     /// writing stays cut short; the phone stays connected.
     pub fn end_next_restore_after(&self, bytes: usize, code: i32) {
         self.cut(false, bytes, End::Exit(code));
+    }
+
+    /// Like `restarts_in_the_next_backup`, but during the next `tar -x`, after `bytes` bytes.
+    pub fn restarts_in_the_next_restore(&self, bytes: usize) {
+        self.state.lock().unwrap().faults.restarts = true;
+        self.cut(false, bytes, End::Restart);
     }
 
     /// The phone is lost after it got `bytes` bytes of the next `tar -x` stream, and adb (one
