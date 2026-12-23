@@ -369,6 +369,38 @@ fn a_new_phone_that_refuses_app_media_gets_the_rest() {
     assert!(is_done(&report, "photos:DCIM") && is_done(&report, "apps:com.example.chat"));
 }
 
+/// Nothing is sent to a folder that the phone refuses, so it needs no room there either.
+#[test]
+fn app_media_that_the_phone_refuses_needs_no_space() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = chat_phone(34);
+    d.put_file(&media(CHAT, "big.mp4"), &[1; 3_000_000], 1);
+    let backup = backup_of(&d, tmp.path(), None);
+    let total = |refuses: bool, free_kb: u64| {
+        let target = FakeDevice::android(34).with_serial("NEW01");
+        let mut j = restore_job(&target, &backup, None);
+        target.set_free_kb(j.space_reserve / 1024 + free_kb);
+        j.device = &target;
+        if refuses {
+            let folder = format!("{R}/Android/media/{CHAT}");
+            let says = format!("find: {folder}: Permission denied");
+            target.fail_next(&format!("find {folder}"), 1, &says);
+        }
+        let mut total = 0;
+        let report = run_restore(j, &mut |e: &Event| {
+            if let Event::Started { total_bytes, .. } = e {
+                total = *total_bytes;
+            }
+        })?;
+        assert_eq!(is_done(&report, CHAT_ITEM), !refuses, "{report:?}");
+        assert!(is_done(&report, "photos:DCIM"), "{report:?}");
+        Ok::<u64, crate::Error>(total)
+    };
+    assert!(total(false, 1000).is_err());
+    let (all, rest) = (total(false, 100_000).unwrap(), total(true, 1000).unwrap());
+    assert!(all > rest + 3_000_000, "{all} {rest}");
+}
+
 /// The folder in the restore log is the app's: a file of another app stays the user's.
 #[test]
 fn app_media_that_was_cut_short_is_finished_by_the_next_run() {
@@ -515,6 +547,30 @@ fn what_the_phone_could_not_show_makes_the_backup_incomplete() {
     );
     let dir = BackupDir::open(&backup, None).unwrap();
     assert!(!verify(&dir).unwrap().ok());
+}
+
+/// The folder that the phone does not show is of an app that nobody asked for. If it can be of
+/// one that was asked for, the backup is still incomplete.
+#[test]
+fn a_folder_the_phone_cannot_show_is_no_error_for_other_apps() {
+    let path = format!("{R}/Android/media");
+    let says = format!("ls: {path}/com.maker.gallery: Permission denied\n");
+    for (apps, code) in [(vec![CHAT], 0), (vec![CHAT, "com.maker.gallery"], 2)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = chat_phone(34);
+        let mut gallery = FakeApp::new("com.maker.gallery", 1);
+        gallery.system = true;
+        d.install_app(gallery);
+        d.answer_next(&format!("ls -1a {path}"), 1, &format!("{CHAT}\n"), &says);
+        d.find_also_says(&says.replace("ls:", "find:"));
+        let mut j = job(&d, tmp.path());
+        j.apps = Some(apps.into_iter().map(String::from).collect());
+        let (_, report) = backed_up(j);
+        assert_eq!(report.exit_code(), code, "{report:?}");
+        assert!(is_done(&report, CHAT_ITEM), "{report:?}");
+        let failed = report.items.iter().any(|i| i.item == "appmedia");
+        assert_eq!(failed, code == 2, "{report:?}");
+    }
 }
 
 /// Asked for by name: an empty backup with exit code 0 would look as if it was copied.
