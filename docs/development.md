@@ -87,6 +87,7 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 - From Android 13 on, `pm list packages` without `--user` is for every user.
 - A folder below `/data` answers only to root. On a phone rooted with `su`, that is a command built with `.root()`.
 - A locked phone shows an empty storage, and `ls` ends with 0.
+- Android 17 says `RUNNING_UNLOCKED` 1 to 1.5 seconds before it takes new files in shared storage. Until then they fail with "Operation not permitted".
 - `ls -1a` of shared storage shows no `.` and `..` from Android 11 on. So only an answer with nothing in it is a lost one.
 
 `faults.rs` is the way to test bad moments. Some examples:
@@ -108,6 +109,7 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 | `restarts_in_the_next_restore(600)` | The same during the next `tar -x`, after 600 bytes |
 | `storage_stops_in_the_next_backup(1, 5)` | Like `restarts_in_the_next_backup`, but only the shared storage stops, and is back after five looks |
 | `has_no_storage_for(5)` | The shared storage cannot be listed for five looks |
+| `takes_no_new_files_for(3)` | The phone has just started and refuses new files in shared storage, until it was asked three times for its media |
 | `su_answers_once_unlocked()` | The root app gives no root before the first unlock |
 | `lose_the_phone_in_the_swap(LostSwap::Halfway)` | The phone is lost while the device IDs are put in place, and Android stays stopped. `DoneAfter(3)`: it finishes by itself, seen at the third look |
 | `root_ends_after(4)` | Four more commands run as root, then root is refused |

@@ -58,6 +58,8 @@ pub(super) struct Faults {
     pub(super) storage_stop: Option<StorageStop>,
     /// So many looks at the shared storage still fail.
     pub(super) no_storage_for: u32,
+    /// See `FakeDevice::takes_no_new_files_for`.
+    pub(super) no_media_for: u32,
     pub(super) restore_cuts: VecDeque<Cut>,
     pub(super) restore_exit: Option<i32>,
     pub(super) fail_next_run: Option<(i32, String)>,
@@ -180,6 +182,13 @@ impl FakeDevice {
     /// The shared storage is not there for the first `looks` looks.
     pub fn has_no_storage_for(&self, looks: u32) {
         self.state.lock().unwrap().faults.no_storage_for = looks;
+    }
+
+    /// The phone has just started. Its shared storage can be read, but refuses new files until
+    /// it was asked `questions` times for its media (Android 17 emulator, 2026-12-23: 1.2 to
+    /// 1.5 s after RUNNING_UNLOCKED). Seen with the shell user; taken to be the same for root.
+    pub fn takes_no_new_files_for(&self, questions: u32) {
+        self.state.lock().unwrap().faults.no_media_for = questions;
     }
 
     /// The phone was restarted some time ago, and nobody has unlocked it.

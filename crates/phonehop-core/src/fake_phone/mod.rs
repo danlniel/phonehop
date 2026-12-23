@@ -179,6 +179,20 @@ impl Device for FakeDevice {
                 Self::out(0, "uid=0(root) gid=0(root)\n", "")
             }
             ["id"] => Self::out(0, "uid=2000(shell) gid=2000(shell)\n", ""),
+            ["content", "query", ..] => {
+                let left = &mut self.state.lock().unwrap().faults.no_media_for;
+                let is_there = *left == 0;
+                *left = left.saturating_sub(1);
+                if is_there {
+                    Self::out(0, "No result found.\n", "")
+                } else {
+                    Self::out(
+                        0,
+                        "",
+                        "Error while accessing provider:media\njava.lang.IllegalArgumentException: Volume external_primary not found\n",
+                    )
+                }
+            }
             // Spike 2026-12-21: API 28 throws for scan_volume but still exits 0; 29/30 untested.
             // `content` reports the error with System.err + printStackTrace, so it lands on stderr.
             ["content", "call", ..] if self.info.sdk < 31 => Self::out(
