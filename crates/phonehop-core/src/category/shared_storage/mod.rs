@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::category::phone_tar::is_going_away;
 use crate::device::cmd::Cmd;
 use crate::device::parse::{parse_du_k, parse_ls, parse_stat_listing};
 use crate::device::storage::storage_key;
@@ -114,6 +115,10 @@ fn find(dev: &dyn Device, top: &str, what: &[&str]) -> Result<Option<String>> {
         }
         return Err(failed(o.code));
     };
+    // A storage that stops makes every folder look missing: that is no empty phone.
+    if code != 0 && is_going_away(dev, &o)? {
+        return Err(Error::DeviceGone(dev.info().serial.clone()));
+    }
     let gone = |line: &str| line.ends_with("No such file or directory");
     match code {
         0 => Ok(Some(list)),
