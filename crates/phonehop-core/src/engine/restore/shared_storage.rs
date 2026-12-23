@@ -3,13 +3,16 @@
 use std::collections::{BTreeSet, HashSet};
 
 use crate::category::phone_tar::{BrokenFile, name_broken};
-use crate::category::shared_storage::{self, PhoneFiles, RestoreRules, RestoreStats, SentFiles};
+use crate::category::shared_storage::{
+    self, PhoneFiles, RestoreRules, RestoreStats, SendLog, SentFiles,
+};
 use crate::device::Device;
+use crate::device::clock::PhoneClock;
 use crate::device::storage::{free_space, free_space_if_told, storage_key};
 use crate::engine::job_run::{JobRun, megabytes};
 use crate::engine::{RestoreJob, RestorePlan};
 use crate::format::{BackupDir, PartInfo};
-use crate::journal::{self, Change, Journal, RestoreLog};
+use crate::journal::{self, Change, Journal, LoggedFile, LoggedStream, RestoreLog};
 use crate::model::category::CategoryId;
 use crate::model::report::{ItemReport, Outcome};
 use crate::time::now_secs;
@@ -51,11 +54,21 @@ pub(super) struct Folders {
     /// phone's own version.
     on_phone: PhoneFiles,
     free: u64,
+    clock: PhoneClock,
+    /// What earlier restores of this backup that were cut short left.
+    earlier: EarlierLogs,
 }
 
 impl Folders {
-    /// Looks at the phone, and refuses when the backup cannot fit.
-    pub fn check(dev: &dyn Device, plan: &RestorePlan, space_reserve: u64) -> Result<Folders> {
+    /// Looks at the phone and at what earlier restores of `backup_id` left, before anything
+    /// changes; refuses when the backup cannot fit.
+    pub fn check(
+        dev: &dyn Device,
+        plan: &RestorePlan,
+        space_reserve: u64,
+        journal: &Journal,
+        backup_id: &str,
+    ) -> Result<Folders> {
         let names: Vec<String> = plan
             .media
             .iter()
@@ -66,10 +79,13 @@ impl Folders {
             let item = parts[0].category.item(name);
             (item, parts.clone())
         });
+        let earlier = EarlierLogs::read(journal, dev, backup_id, &on_phone)?;
         let folders = Folders {
             items: items.collect(),
             on_phone,
             free: free_space(dev)?,
+            clock: PhoneClock::read(dev)?,
+            earlier,
         };
         // The backup's total is what gets written only when the phone has none of these
         // files; otherwise the guard in the stream decides, file by file.
@@ -99,9 +115,21 @@ impl Folders {
         job: &RestoreJob<'_>,
         after_installs: bool,
         backup_id: String,
-    ) -> Result<()> {
+    ) {
         let dev = run.dev;
-        let mut written = WrittenFiles::open(run, &job.journal, backup_id)?;
+        if !self.earlier.cut_short.is_empty() {
+            run.notice(format!(
+                "An earlier restore of this backup was cut short; {} file(s) it was writing are replaced if they differ.",
+                self.earlier.cut_short.len()
+            ));
+        }
+        let mut written = ThisRun {
+            journal: &job.journal,
+            serial: dev.info().serial.clone(),
+            backup_id,
+            log: None,
+            stream: None,
+        };
         let free = if after_installs {
             free_space_if_told(dev)
                 .ok()
@@ -130,7 +158,7 @@ impl Folders {
                 on_phone: &self.on_phone,
                 conflict: job.conflict,
                 space_left,
-                cut_short: &written.cut_short,
+                cut_short: &self.earlier.cut_short,
             };
             // Over all tries: what was sent, and the most space that one took.
             let mut sent = SentFiles::default();
@@ -145,7 +173,8 @@ impl Folders {
                     &mut sent,
                     &mut stats,
                     progress,
-                    &mut |path| written.log.append(path),
+                    &mut written,
+                    &self.clock,
                 );
                 space_used = space_used.max(stats.space_used);
                 result
@@ -215,10 +244,27 @@ impl Folders {
             broken.extend(refresh_gallery(run, &restored, &whole_folders));
         }
         if finished {
-            broken.extend(written.earlier_outside(&finished_folders, dev.info().sdk));
-            written.forget_all_but(&job.journal, dev, &broken)?;
+            let sdk = dev.info().sdk;
+            let mut left: Vec<LoggedStream> = broken
+                .iter()
+                .map(|path| LoggedStream {
+                    folder: path.split('/').next().map(str::to_string),
+                    files: vec![LoggedFile {
+                        path: path.clone(),
+                        size: None,
+                        mtime: None,
+                    }],
+                    until: self.clock.now(),
+                })
+                .collect();
+            left.extend(self.earlier.outside(&finished_folders, sdk));
+            let entries = self.earlier.entries.iter().cloned();
+            if let Err(e) = written.forget_all_but(entries, &left) {
+                run.notice(format!(
+                    "phonehop could not tidy up its own notes about this restore ({e}); the next restore of this backup may keep files it restored now as the phone's own"
+                ));
+            }
         }
-        Ok(())
     }
 }
 
@@ -272,75 +318,123 @@ fn refresh_gallery(run: &mut JobRun, restored: &[String], folders: &[SentFiles])
     broken.into_iter().map(|f| f.path).collect()
 }
 
-/// The files that restores of this backup were writing: earlier ones that were cut short,
-/// and this one.
-struct WrittenFiles {
-    log: RestoreLog,
-    backup_id: String,
-    /// Journal entry and log file of each of those restores; this one is the last.
+/// The logs that earlier restores of this backup left because they were cut short.
+#[derive(Default)]
+struct EarlierLogs {
+    /// Journal entry and log file of each.
     entries: Vec<(u64, String)>,
-    /// What the earlier ones were writing.
-    earlier: BTreeSet<String>,
-    /// The same by `storage_key`: ours to replace (spec §8.5).
+    streams: Vec<LoggedStream>,
+    /// What they left cut short in the folders of this run, by `storage_key`: ours to
+    /// replace (spec §8.5).
     cut_short: HashSet<String>,
 }
 
-impl WrittenFiles {
-    /// Reads the earlier logs and starts this job's. Only when the restore really starts: a
-    /// refused one leaves nothing to finish.
-    fn open(run: &mut JobRun, journal: &Journal, backup_id: String) -> Result<WrittenFiles> {
-        let info = run.dev.info();
-        let serial = &info.serial;
-        let mut earlier: BTreeSet<String> = BTreeSet::new();
-        let mut entries: Vec<(u64, String)> = Vec::new();
-        for e in journal.pending(serial)? {
+impl EarlierLogs {
+    fn read(
+        journal: &Journal,
+        dev: &dyn Device,
+        backup_id: &str,
+        on_phone: &PhoneFiles,
+    ) -> Result<EarlierLogs> {
+        let info = dev.info();
+        let mut logs = EarlierLogs::default();
+        for e in journal.pending(&info.serial)? {
             if let Change::RestoreFiles { backup, log } = &e.change {
                 if *backup == backup_id {
-                    earlier.extend(journal::read_log(&journal.log_path(log))?);
-                    entries.push((e.id, log.clone()));
+                    logs.streams
+                        .extend(journal::read_log(&journal.log_path(log))?);
+                    logs.entries.push((e.id, log.clone()));
                 }
             }
         }
-        let cut_short: HashSet<String> = earlier.iter().map(|p| storage_key(p, info.sdk)).collect();
-        if !cut_short.is_empty() {
-            run.notice(format!(
-                "An earlier restore of this backup was cut short; {} file(s) it was writing are replaced if they differ.",
-                cut_short.len()
-            ));
-        }
-        let (log, id, name) = start_log(journal, serial, &backup_id, "")?;
-        entries.push((id, name));
-        Ok(WrittenFiles {
-            log,
-            backup_id,
-            entries,
-            earlier,
-            cut_short,
-        })
+        logs.cut_short = shared_storage::resume(&logs.streams, &on_phone.files, info.sdk).cut_short;
+        Ok(logs)
     }
 
-    /// What earlier restores were writing in other folders than these (by `storage_key`).
-    fn earlier_outside(&self, folders: &HashSet<String>, sdk: u32) -> Vec<String> {
+    /// What they say about other folders than these (by `storage_key`), as it was.
+    fn outside(&self, folders: &HashSet<String>, sdk: u32) -> Vec<LoggedStream> {
         let top = |path: &str| storage_key(path.split('/').next().unwrap_or(path), sdk);
-        let others = self.earlier.iter().filter(|p| !folders.contains(&top(p)));
-        others.cloned().collect()
-    }
-
-    /// Nothing is left cut short on the phone but these files. The next restore replaces only
-    /// them: the user may have changed the others until then.
-    fn forget_all_but(self, journal: &Journal, dev: &dyn Device, left: &[String]) -> Result<()> {
-        if !left.is_empty() {
-            let serial = &dev.info().serial;
-            let (mut log, ..) = start_log(journal, serial, &self.backup_id, "-left")?;
-            for path in left {
-                log.append(path)?;
+        let mut out = Vec::new();
+        for s in &self.streams {
+            let mut s = s.clone();
+            match &s.folder {
+                Some(folder) if folders.contains(&storage_key(folder, sdk)) => continue,
+                Some(_) => {}
+                // An older log has no streams: keep its files of the other folders.
+                None => s.files.retain(|f| !folders.contains(&top(&f.path))),
+            }
+            if !s.files.is_empty() {
+                out.push(s);
             }
         }
-        for (id, log) in self.entries {
-            let _ = std::fs::remove_file(journal.log_path(&log));
-            journal.clear(id)?;
+        out
+    }
+}
+
+/// This run's log, made when its first file goes out: a run that sends nothing leaves no
+/// entry behind (spec §8.5).
+struct ThisRun<'a> {
+    journal: &'a Journal,
+    serial: String,
+    backup_id: String,
+    /// The log, its journal entry and its name.
+    log: Option<(RestoreLog, u64, String)>,
+    /// A stream that began and has no file in the log yet.
+    stream: Option<String>,
+}
+
+impl ThisRun<'_> {
+    fn log(&mut self) -> Result<&mut RestoreLog> {
+        if self.log.is_none() {
+            let started = start_log(self.journal, &self.serial, &self.backup_id, "")?;
+            self.log = Some(started);
+        }
+        Ok(&mut self.log.as_mut().expect("made above").0)
+    }
+
+    /// Nothing is left cut short on the phone but what `left` names. The next restore
+    /// replaces only that: the user may have changed the other files until then.
+    fn forget_all_but(
+        self,
+        earlier: impl Iterator<Item = (u64, String)>,
+        left: &[LoggedStream],
+    ) -> Result<()> {
+        if !left.is_empty() {
+            let (mut log, ..) = start_log(self.journal, &self.serial, &self.backup_id, "-left")?;
+            for s in left {
+                log.copy(s)?;
+            }
+        }
+        let this = self.log.map(|(_, id, name)| (id, name));
+        for (id, log) in earlier.chain(this) {
+            let _ = std::fs::remove_file(self.journal.log_path(&log));
+            self.journal.clear(id)?;
         }
         Ok(())
+    }
+}
+
+impl SendLog for ThisRun<'_> {
+    fn stream(&mut self, folder: &str) -> Result<()> {
+        self.stream = Some(folder.to_string());
+        Ok(())
+    }
+
+    fn file(&mut self, path: &str, size: u64, mtime: u64) -> Result<()> {
+        let folder = self.stream.take();
+        let log = self.log()?;
+        if let Some(folder) = folder {
+            log.stream(&folder)?;
+        }
+        log.file(path, size, mtime)
+    }
+
+    fn until(&mut self, phone_secs: u64) -> Result<()> {
+        match &mut self.log {
+            // A stream that sent no file yet has nothing to date.
+            Some((log, ..)) if self.stream.is_none() => log.until(phone_secs),
+            _ => Ok(()),
+        }
     }
 }
 

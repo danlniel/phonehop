@@ -75,6 +75,7 @@ crates/phonehop-core/src/
     cmd.rs, quote.rs  build phone commands safely
     adb.rs            Device through adb
     adb_program.rs    find adb, or download it
+    clock.rs          the phone's own time
     parse.rs          read the output of small commands
     packages.rs       the installed apps
     storage.rs        free space

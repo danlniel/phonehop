@@ -11,3 +11,4 @@ mod private_files;
 mod restore_apps;
 mod restore_files;
 mod restore_plan;
+mod resumed_restore;

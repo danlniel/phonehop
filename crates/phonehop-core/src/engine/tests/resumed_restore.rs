@@ -1,0 +1,229 @@
+//! A restore that was cut short, run again: only what the phone's tar was writing is
+//! phonehop's to finish; every other file is the user's (spec §8.5).
+
+use std::path::Path;
+
+use crate::device::{Device, STORAGE_ROOT as R};
+use crate::engine::run_backup;
+use crate::engine::run_restore;
+use crate::fake_phone::{FakeDevice, PARTIAL_MTIME};
+use crate::format::BackupDir;
+use crate::journal::{Change, Journal};
+use crate::model::category::CategoryId;
+use crate::model::event::Event;
+use crate::model::report::Report;
+use crate::test_support::{app_phone, backup_of, camera_phone, job, restore_job};
+
+/// An hour after the restore stopped.
+const LATER: u64 = PARTIAL_MTIME + 3_600;
+
+/// Folders DCIM and DCIM/Camera, then whole 20,000-byte files.
+fn after_files(n: usize) -> usize {
+    2 * 512 + n * (512 + 20_480)
+}
+
+fn camera(name: &str) -> String {
+    format!("{R}/DCIM/Camera/{name}")
+}
+
+fn three_videos(root: &Path) -> std::path::PathBuf {
+    let src = camera_phone(&[("a.mp4", 20_000), ("b.mp4", 20_000), ("c.mp4", 20_000)]);
+    backup_of(&src, root, None)
+}
+
+fn restore(target: &FakeDevice, backup: &Path) -> Report {
+    run_restore(restore_job(target, backup, None), &mut |_: &Event| {}).unwrap()
+}
+
+fn kept_warning(report: &Report, name: &str) -> bool {
+    let warnings = &report.items[0].warnings;
+    warnings
+        .iter()
+        .any(|w| w.contains(&format!("kept the phone's own DCIM/Camera/{name}")))
+}
+
+/// The restore stopped in c.mp4 or right before it. A week later the user has changed
+/// a.mp4, which had arrived whole: smaller, as long, longer.
+#[test]
+fn a_file_that_arrived_whole_and_was_changed_since_is_kept_by_the_next_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = three_videos(tmp.path());
+    for cut in [after_files(2) + 512 + 8_000, after_files(2)] {
+        for mine in [&b"my notes"[..], &[9; 20_000], &[9; 30_000]] {
+            let target = FakeDevice::android(34).with_serial(&format!("S{cut}{}", mine.len()));
+            target.cut_next_restore_after(cut);
+            target.stay_gone();
+            assert_eq!(restore(&target, &backup).exit_code(), 1);
+            target.come_back();
+            target.put_file(&camera("a.mp4"), mine, LATER);
+            let report = restore(&target, &backup);
+            assert_eq!(report.exit_code(), 0, "{report:?}");
+            assert!(target.file(&camera("a.mp4")) == Some((mine.to_vec(), LATER)));
+            assert!(kept_warning(&report, "a.mp4"), "{report:?}");
+            let c = target.file(&camera("c.mp4")).unwrap();
+            assert!(c == (vec![2; 20_000], 1_600_000_002), "{cut}");
+        }
+    }
+}
+
+/// The phone was lost in b.mp4. While phonehop waited, the user changed a.mp4.
+#[test]
+fn a_file_changed_while_phonehop_waits_is_kept_by_the_next_try() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = three_videos(tmp.path());
+    let target = FakeDevice::android(34);
+    target.cut_next_restore_after(after_files(1) + 512 + 8_000);
+    let mut changed = false;
+    let report = run_restore(restore_job(&target, &backup, None), &mut |e: &Event| {
+        if matches!(e, Event::Waiting { .. }) && !changed {
+            changed = true;
+            target.put_file(&camera("a.mp4"), b"nineteen bytes, mine", LATER);
+        }
+    })
+    .unwrap();
+    assert!(changed);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    let a = target.file(&camera("a.mp4")).unwrap();
+    assert_eq!(a, (b"nineteen bytes, mine".to_vec(), LATER));
+    assert!(kept_warning(&report, "a.mp4"), "{report:?}");
+    for (i, name) in ["b.mp4", "c.mp4"].iter().enumerate() {
+        let f = target.file(&camera(name)).unwrap();
+        assert!(f == (vec![i as u8 + 1; 20_000], 1_600_000_001 + i as u64));
+    }
+}
+
+/// The last file that went out arrived whole; the phone was lost before tar ended. Then the
+/// user changed that file.
+#[test]
+fn the_last_file_sent_whole_and_changed_since_is_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = camera_phone(&[("a.mp4", 20_000), ("b.mp4", 20_000)]);
+    let backup = backup_of(&src, tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.cut_next_restore_after(after_files(2));
+    target.stay_gone();
+    assert_eq!(restore(&target, &backup).exit_code(), 1);
+    assert!(target.file(&camera("b.mp4")) == Some((vec![1; 20_000], 1_600_000_001)));
+    target.come_back();
+    target.put_file(&camera("b.mp4"), b"my edit", LATER);
+    let report = restore(&target, &backup);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert_eq!(
+        target.file(&camera("b.mp4")),
+        Some((b"my edit".to_vec(), LATER))
+    );
+    assert!(kept_warning(&report, "b.mp4"), "{report:?}");
+}
+
+/// The first run was cut in a.mp4. The second one finished a.mp4, lost the phone in
+/// b.mp4, and while it waited the user changed a.mp4: the change stays.
+#[test]
+fn a_file_finished_for_an_earlier_run_and_changed_since_is_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = three_videos(tmp.path());
+    let target = FakeDevice::android(34);
+    target.cut_next_restore_after(2 * 512 + 512 + 8_000);
+    target.stay_gone();
+    assert_eq!(restore(&target, &backup).exit_code(), 1);
+    target.come_back();
+    target.cut_next_restore_after(after_files(1) + 512 + 8_000);
+    let mut changed = false;
+    let report = run_restore(restore_job(&target, &backup, None), &mut |e: &Event| {
+        if matches!(e, Event::Waiting { .. }) && !changed {
+            changed = true;
+            target.put_file(&camera("a.mp4"), b"mine", LATER);
+        }
+    })
+    .unwrap();
+    assert!(changed);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert_eq!(
+        target.file(&camera("a.mp4")),
+        Some((b"mine".to_vec(), LATER))
+    );
+    assert!(kept_warning(&report, "a.mp4"), "{report:?}");
+}
+
+/// phonehop 0.2 logged every file it sent, nothing else. Of those, only the last one the
+/// phone has can be cut short.
+#[test]
+fn a_log_of_phonehop_0_2_finishes_only_its_last_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = three_videos(tmp.path());
+    let target = FakeDevice::android(34);
+    target.put_file(&camera("a.mp4"), b"my notes", 1_700_000_000);
+    target.put_file(&camera("b.mp4"), &[1; 8_000], 1_700_000_000);
+    let manifest = BackupDir::open(&backup, None).unwrap().manifest().unwrap();
+    let journal = Journal::new(backup.parent().unwrap().join(".state"));
+    let id = format!("{}|{}", manifest.created_at, manifest.source.serial);
+    std::fs::create_dir_all(journal.dir()).unwrap();
+    std::fs::write(
+        journal.log_path("restore-1.log"),
+        "\"DCIM/Camera/a.mp4\"\n\"DCIM/Camera/b.mp4\"\n",
+    )
+    .unwrap();
+    let change = Change::RestoreFiles {
+        backup: id,
+        log: "restore-1.log".into(),
+    };
+    journal.record(&target.info().serial, change).unwrap();
+    let report = restore(&target, &backup);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    let a = target.file(&camera("a.mp4")).unwrap();
+    assert_eq!(a, (b"my notes".to_vec(), 1_700_000_000));
+    let b = target.file(&camera("b.mp4")).unwrap();
+    assert!(b == (vec![1; 20_000], 1_600_000_001));
+    assert!(journal.pending(&target.info().serial).unwrap().is_empty());
+}
+
+/// Three runs lost the phone while an app was installed: none of them sent a photo, so
+/// none leaves a file to finish, nor a notice that says so on every later run.
+#[test]
+fn a_restore_that_sent_no_file_leaves_nothing_to_finish() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = app_phone();
+    let mut j = job(&dev, tmp.path());
+    j.only = Some(vec![CategoryId::Apps, CategoryId::Photos]);
+    let backup = run_backup(j, &mut |_: &Event| {}).unwrap().0;
+    let target = FakeDevice::android(35).with_serial("NEW01");
+    for _ in 0..3 {
+        target.disconnect_next_stream(1);
+        target.stay_gone();
+        let report = restore(&target, &backup);
+        assert!(report.stopped.is_some(), "{report:?}");
+        target.come_back();
+    }
+    let journal = Journal::new(backup.parent().unwrap().join(".state"));
+    let files = journal.pending("NEW01").unwrap().into_iter();
+    let left: Vec<_> = files
+        .filter(|e| matches!(e.change, Change::RestoreFiles { .. }))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// phonehop's own folder cannot be written to once the restore has begun (a full disk, a
+/// permission): the restore still ends with a report, and Wi-Fi and the rest still run.
+#[cfg(unix)]
+#[test]
+fn a_state_folder_that_fails_during_the_restore_still_gives_a_report() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = three_videos(tmp.path());
+    let state = backup.parent().unwrap().join(".state");
+    let target = FakeDevice::android(34);
+    let mut locked = false;
+    let result = run_restore(restore_job(&target, &backup, None), &mut |e: &Event| {
+        if matches!(e, Event::ItemStarted { .. }) && !locked {
+            locked = true;
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+    });
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let report = result.unwrap();
+    assert!(locked);
+    assert_eq!(report.exit_code(), 2, "{report:?}");
+    assert!(
+        !target.exists(&camera("a.mp4")),
+        "nothing goes out without its log"
+    );
+}

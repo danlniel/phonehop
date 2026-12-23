@@ -114,7 +114,11 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
             warnings: Vec::new(),
         });
     }
-    let folders = run.retry("", || Folders::check(dev, &plan, job.space_reserve))?;
+    // Who made the backup and when: the restore logs of earlier runs name it.
+    let backup_id = format!("{}|{}", manifest.created_at, manifest.source.serial);
+    let folders = run.retry("", || {
+        Folders::check(dev, &plan, job.space_reserve, &job.journal, &backup_id)
+    })?;
     let app_bytes: u64 = plan.apps.iter().map(|a| a.apk_bytes + a.data_bytes).sum();
     let items = plan.items().into_iter().map(|(item, _)| item).collect();
     run.announce(items, folders.bytes() + app_bytes, left_out);
@@ -129,8 +133,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         app_data::restore_app_data(&mut run, &dir, &job, &plan, &installed);
     }
     if !folders.is_empty() {
-        let backup_id = format!("{}|{}", manifest.created_at, manifest.source.serial);
-        folders.restore(&mut run, &dir, &job, plan.installs() > 0, backup_id)?;
+        folders.restore(&mut run, &dir, &job, plan.installs() > 0, backup_id);
     }
     wifi::restore_wifi(&mut run, &dir, &plan);
     device_id::restore_device_ids(&mut run, &dir, &job, &plan, &failed_installs);

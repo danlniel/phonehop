@@ -1,10 +1,12 @@
 //! Sends photos and files from the backup to the phone.
 
 use std::collections::{BTreeMap, HashSet};
+use std::time::{Duration, Instant};
 
 use crate::category::phone_tar::{BrokenFile, Sender, Target};
 use crate::category::shared_storage::{PhoneFiles, SentFiles};
 use crate::counting_reader::CountingReader;
+use crate::device::clock::PhoneClock;
 use crate::device::{Device, STORAGE_ROOT};
 use crate::format::part_reader::SeriesReader;
 use crate::format::safe_path::safe_rel_path;
@@ -35,6 +37,33 @@ pub struct RestoreRules<'a> {
 }
 
 const BLOCK: u64 = 4096;
+
+/// How often the log notes the phone's time while data flows.
+const NOTE_TIME_EVERY: Duration = Duration::from_secs(10);
+
+/// Where a restore notes what it sends, so that a later run knows which file may be cut
+/// short (see `resume`).
+pub trait SendLog {
+    /// A new stream into this top-level folder begins.
+    fn stream(&mut self, folder: &str) -> Result<()>;
+    /// This file goes into the stream next, with its size and date in the backup.
+    fn file(&mut self, path: &str, size: u64, mtime: u64) -> Result<()>;
+    /// The phone still took data at this time of its clock.
+    fn until(&mut self, phone_secs: u64) -> Result<()>;
+}
+
+/// No log: nobody finishes these streams later.
+impl SendLog for () {
+    fn stream(&mut self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    fn file(&mut self, _: &str, _: u64, _: u64) -> Result<()> {
+        Ok(())
+    }
+    fn until(&mut self, _: u64) -> Result<()> {
+        Ok(())
+    }
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RestoreStats {
@@ -96,6 +125,7 @@ impl BlockedFolders {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_parts(
     sender: &mut Sender,
     series: SeriesReader,
@@ -103,9 +133,11 @@ fn send_parts(
     sent: &mut SentFiles,
     stats: &mut RestoreStats,
     progress: &mut dyn FnMut(u64),
-    log: &mut dyn FnMut(&str) -> Result<()>,
+    log: &mut dyn SendLog,
+    clock: &PhoneClock,
 ) -> Result<()> {
     let mut blocked = BlockedFolders::default();
+    let mut time_noted = Instant::now();
     for part in series.parts() {
         let top = series_top(&part.series)?;
         let mut ar = series.open(part)?;
@@ -151,14 +183,19 @@ fn send_parts(
                     ));
                     continue;
                 }
-                let have = rules.on_phone.files.get(&key).copied();
-                if let Some((have_size, have_mtime)) = have.or_else(|| sent.new_on_phone(&key)) {
+                // What the phone had before the job, unless this job wrote the file and the
+                // phone has another version since.
+                let changed = sent.changed_on_phone(&key);
+                let before = (!changed).then(|| rules.on_phone.files.get(&key).copied());
+                if let Some((have_size, have_mtime)) =
+                    before.flatten().or_else(|| sent.new_on_phone(&key))
+                {
                     if have_size == size && have_mtime == mtime {
                         stats.identical += 1;
                         continue;
                     }
                     // An earlier restore left at most what the backup has.
-                    let ours = rules.cut_short.contains(&key) && have_size <= size;
+                    let ours = !changed && rules.cut_short.contains(&key) && have_size <= size;
                     if rules.conflict == Conflict::KeepPhone && !ours {
                         stats.conflicts += 1;
                         // A file an interrupted restore cut short looks like this, too.
@@ -183,7 +220,7 @@ fn send_parts(
                     progress(size);
                     continue;
                 }
-                log(&rel)?;
+                log.file(&rel, size, mtime)?;
                 sent.write(key, &rel, size, mtime);
             }
             if stats.full {
@@ -197,7 +234,15 @@ fn send_parts(
             };
             let mut counted = CountingReader {
                 inner: &mut e,
-                progress: &mut *progress,
+                progress: &mut |n| {
+                    progress(n);
+                    if time_noted.elapsed() >= NOTE_TIME_EVERY {
+                        time_noted = Instant::now();
+                        // A time that is not noted only makes the next run keep the file
+                        // being written now as the user's, with a warning.
+                        let _ = clock.now().map(|t| log.until(t));
+                    }
+                },
             };
             sender.send(&meta, &mut counted)?;
         }
@@ -208,7 +253,8 @@ fn send_parts(
 
 /// Streams one series into the phone's `tar -x`, then looks whether every file arrived. A
 /// later try passes the same `sent` and sends only what is missing. `stats` is filled as it
-/// goes, so it also says what was sent when the series fails.
+/// goes, so it also says what was sent when the series fails. `log` learns what is sent.
+#[allow(clippy::too_many_arguments)]
 pub fn restore(
     dev: &dyn Device,
     series: SeriesReader,
@@ -216,18 +262,31 @@ pub fn restore(
     sent: &mut SentFiles,
     stats: &mut RestoreStats,
     progress: &mut dyn FnMut(u64),
-    log: &mut dyn FnMut(&str) -> Result<()>,
+    log: &mut dyn SendLog,
+    clock: &PhoneClock,
 ) -> Result<()> {
     series.verify()?;
     sent.look_again(dev)?;
-    let mut sender = Sender::new(dev, STORAGE_ROOT, Target::SharedStorage);
-    send_parts(&mut sender, series, rules, sent, stats, progress, log)?;
-    let ended = sender.finish();
-    // Only a lost phone leaves it open whether the last file arrived.
-    if !matches!(ended, Err(Error::DeviceGone(_))) {
-        sent.written();
+    if let Some(part) = series.parts().first() {
+        log.stream(series_top(&part.series)?)?;
     }
-    ended?;
+    let mut sender = Sender::new(dev, STORAGE_ROOT, Target::SharedStorage);
+    let sending = send_parts(
+        &mut sender,
+        series,
+        rules,
+        sent,
+        stats,
+        progress,
+        log,
+        clock,
+    );
+    let ended = sending.map(|()| sender.finish());
+    sent.ended(clock.now());
+    // Without this time the next run keeps the file being written as the user's, with a
+    // warning: no worse than without a log.
+    let _ = clock.now().map(|t| log.until(t));
+    sending_failed_or(ended, sent)?;
     let sizes = sent.check(dev)?;
     stats.broken = sizes.broken;
     stats.warnings.extend(
@@ -237,6 +296,16 @@ pub fn restore(
             .map(|path| format!("{path} has already changed on the phone since it was restored")),
     );
     Ok(())
+}
+
+/// The end of a stream. When sending failed, the file being sent is not whole; when only the
+/// end failed, only a lost phone leaves it open whether the last file arrived.
+fn sending_failed_or(ended: Result<Result<()>>, sent: &mut SentFiles) -> Result<()> {
+    let ended = ended?;
+    if !matches!(ended, Err(Error::DeviceGone(_))) {
+        sent.written();
+    }
+    ended
 }
 
 #[cfg(test)]
@@ -274,7 +343,8 @@ mod tests {
             &mut SentFiles::default(),
             &mut s,
             &mut |_| {},
-            &mut |_| Ok(()),
+            &mut (),
+            &PhoneClock::default(),
         )
         .map(|()| s)
     }
@@ -304,8 +374,19 @@ mod tests {
         };
         let mut stats = RestoreStats::default();
         let series = SeriesReader::new(root, parts, None);
-        let (progress, log) = (&mut |_| {}, &mut |_: &str| Ok(()));
-        super::restore(dev, series, &rules, sent, &mut stats, progress, log).map(|()| stats)
+        let clock = PhoneClock::read(dev)?;
+        let progress = &mut |_| {};
+        super::restore(
+            dev,
+            series,
+            &rules,
+            sent,
+            &mut stats,
+            progress,
+            &mut (),
+            &clock,
+        )
+        .map(|()| stats)
     }
 
     /// A photo with this name was taken while phonehop waited for the phone.
@@ -429,7 +510,7 @@ mod tests {
             cut_short: &replace,
         };
         let mut s = RestoreStats::default();
-        let mut logged = Vec::new();
+        let mut logged = Lines::default();
         super::restore(
             &target,
             SeriesReader::new(tmp.path(), &parts, None),
@@ -437,18 +518,41 @@ mod tests {
             &mut SentFiles::default(),
             &mut s,
             &mut |_| {},
-            &mut |p| {
-                logged.push(p.to_string());
-                Ok(())
-            },
+            &mut logged,
+            &PhoneClock::read(&target).unwrap(),
         )
         .unwrap();
         assert_eq!(
             target.file(&format!("{R}/DCIM/Camera/a.jpg")).unwrap().0,
             b"jpeg-a"
         );
-        assert_eq!(logged, vec!["DCIM/Camera/a.jpg".to_string()]);
+        let time = format!("until {}", crate::fake_phone::PARTIAL_MTIME);
+        assert_eq!(logged.0[0], "stream DCIM");
+        assert_eq!(logged.0[1], "file DCIM/Camera/a.jpg 6 1600000000");
+        assert!(
+            logged.0.len() == 3 && logged.0[2].starts_with(&time[..14]),
+            "{logged:?}"
+        );
         assert_eq!(s.conflicts, 0);
+    }
+
+    /// What a restore would write into its log.
+    #[derive(Debug, Default)]
+    struct Lines(Vec<String>);
+
+    impl SendLog for Lines {
+        fn stream(&mut self, folder: &str) -> Result<()> {
+            self.0.push(format!("stream {folder}"));
+            Ok(())
+        }
+        fn file(&mut self, path: &str, size: u64, mtime: u64) -> Result<()> {
+            self.0.push(format!("file {path} {size} {mtime}"));
+            Ok(())
+        }
+        fn until(&mut self, phone_secs: u64) -> Result<()> {
+            self.0.push(format!("until {phone_secs}"));
+            Ok(())
+        }
     }
 
     #[test]
