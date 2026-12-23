@@ -136,9 +136,15 @@ pub(crate) fn backup_apps(backup: &mut BackupRun, plan: &AppBackupPlan) -> Vec<A
             Ok(apks.zip(details))
         });
         let (app, details) = match now {
-            Ok(Some((apks, details))) => {
+            Ok(Some((files, details))) => {
                 let listed = app.listed.clone();
-                (&packages::PhoneApp { listed, apks }, details)
+                let packages::AppFiles { apks, unseen } = files;
+                let app = packages::PhoneApp {
+                    listed,
+                    apks,
+                    unseen,
+                };
+                (&app.clone(), details)
             }
             Ok(None) => {
                 for (item, c) in &items {
@@ -228,10 +234,12 @@ pub(crate) fn backup_apps(backup: &mut BackupRun, plan: &AppBackupPlan) -> Vec<A
             ));
         }
     }
-    if stopped > 0 {
-        backup.run.notice(format!(
-            "Android stopped {stopped} apps to copy their data. They get no alarms or messages until you open them once."
-        ));
+    match stopped {
+        0 => {}
+        1 => backup.run.notice("Android stopped 1 app to copy its data. It gets no alarms or messages until you open it once.".into()),
+        n => backup.run.notice(format!(
+            "Android stopped {n} apps to copy their data. They get no alarms or messages until you open them once."
+        )),
     }
     records
 }

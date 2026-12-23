@@ -38,7 +38,13 @@ pub fn put_setting(
         Some(v) => Cmd::new("settings").args(["put", namespace, key, v]),
         None => Cmd::new("settings").args(["delete", namespace, key]),
     };
-    confirmed(dev, cmd).map(|_| ())
+    match confirmed(dev, cmd.clone()) {
+        // A Xiaomi phone without "USB debugging (Security settings)" refuses the shell; root
+        // may still do it.
+        Err(Error::Command { .. }) if dev.info().rooted() => confirmed(dev, cmd.root()),
+        other => other,
+    }
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -70,6 +76,21 @@ mod tests {
                 "{command}: {result:?}"
             );
         }
+    }
+
+    /// A Xiaomi phone without "USB debugging (Security settings)" refuses the shell; root
+    /// may still change the setting.
+    #[test]
+    fn a_setting_the_shell_may_not_change_is_changed_as_root() {
+        let dev = FakeDevice::android(34).with_root(crate::model::phone::RootMode::Su);
+        dev.refuses_usb_security_settings();
+        put_setting(&dev, "global", KEY, Some("0")).unwrap();
+        assert_eq!(dev.setting("global", KEY).as_deref(), Some("0"));
+        put_setting(&dev, "global", KEY, None).unwrap();
+        assert_eq!(dev.setting("global", KEY), None);
+        let unrooted = FakeDevice::android(34);
+        unrooted.refuses_usb_security_settings();
+        assert!(put_setting(&unrooted, "global", KEY, Some("0")).is_err());
     }
 
     #[test]

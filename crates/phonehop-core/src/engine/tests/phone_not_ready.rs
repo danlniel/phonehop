@@ -470,7 +470,7 @@ fn a_file_that_cannot_be_read_is_no_lost_phone() {
 /// Between two streams phonehop sends short commands. The cable does not care.
 #[test]
 fn a_cable_pulled_between_two_streams_of_a_backup_is_waited_for() {
-    let dump = format!("dumpsys package {CHAT}");
+    let dump = format!("dumpsys package {CHAT} && echo @ok");
     for command in [
         "ls -1a /storage/emulated/0",
         "du -s -k /storage/emulated/0/DCIM /storage/emulated/0/Download",
@@ -543,7 +543,7 @@ fn a_cable_pulled_between_the_other_steps_of_a_restore_is_waited_for() {
         .args(["-c", GRANT_SCRIPT, "sh", CHAT, CAMERA])
         .render();
     restore_with_a_cable_pulled_at(&[
-        &format!("dumpsys package {CHAT}"),
+        &format!("dumpsys package {CHAT} && echo @ok"),
         &grant,
         "content call --uri content://media --method scan_volume --arg external_primary",
         "sh", // it reads the Wi-Fi networks from its input

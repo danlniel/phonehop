@@ -98,6 +98,27 @@ fn a_backup_with_app_data_puts_the_keyboard_and_accessibility_back() {
 }
 
 #[test]
+fn one_stopped_app_is_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = phone("A");
+    let mut j = backup_job(&d, tmp.path());
+    j.apps = Some(vec![KEYS.into()]);
+    let mut notices = Vec::new();
+    run_backup(j, &mut |e: &Event| {
+        if let Event::Notice { message } = e {
+            notices.push(message.clone());
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        notices,
+        [
+            "Android stopped 1 app to copy its data. It gets no alarms or messages until you open it once."
+        ]
+    );
+}
+
+#[test]
 fn a_backup_without_app_data_stops_nothing_and_says_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let d = phone("A");

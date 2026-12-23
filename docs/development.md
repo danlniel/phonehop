@@ -187,7 +187,7 @@ tests/emulator/run.sh emulator-5554 ./target/release/phonehop    # files
 tests/emulator/apps.sh emulator-5554 ./target/release/phonehop   # apps; set ANDROID_HOME first
 ```
 
-Where phonehop has a known bug, `apps.sh` leaves that part out and prints `KNOWN BUG, NOT CHECKED`. On GitHub the run shows it as a warning. Remove the skip together with the bug. There is one now: on Android 11, Wi-Fi networks are not restored.
+Where phonehop has a known bug, `apps.sh` leaves that part out and prints `KNOWN BUG, NOT CHECKED`. On GitHub the run shows it as a warning. Remove the skip together with the bug. There is none now.
 
 `run.sh` compares size, date and SHA-256 of each file before the backup and after the restore. If they differ, or the restore fails, it prints what `ls` says and how many bytes can be read, in the shared storage and in `/data/media/0` below it, twice with 5 seconds between.
 

@@ -41,10 +41,10 @@ pub(crate) fn restore_wifi(
         let timeout = job.wifi_save_timeout;
         match run.retry("wifi", || wifi::wait_until_saved(dev, &added, timeout)) {
             Ok(missing) => warnings.extend(missing.into_iter().map(|n| {
-                format!("{n}: Android had not saved it when its screen was restarted for the device IDs, so it may be gone: look on the phone")
+                format!("{n}: Android had not saved it yet when phonehop went on to the device IDs, whose restore restarts its screen, so it may be gone: look on the phone")
             })),
             Err(e) => warnings.push(format!(
-                "could not see whether Android had saved the networks before its screen was restarted for the device IDs: {e}"
+                "could not see whether Android had saved the networks before phonehop went on to the device IDs, whose restore restarts its screen: {e}"
             )),
         }
     }

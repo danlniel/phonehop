@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::category::apps::PLAY_PROTECT_KEY;
+use crate::device::Device;
+use crate::device::cmd::Cmd;
 use crate::engine::{RestoreJob, run_backup, run_restore};
 use crate::fake_phone::{FakeApp, FakeDevice};
 use crate::model::category::CategoryId;
@@ -133,19 +135,49 @@ fn an_app_that_asks_for_none_of_them_any_more_is_skipped() {
     }
 }
 
-/// A phone without an answer granted nothing.
+/// adb before 35.0.1 ends with 0 when it loses the phone: an answer cut short is no refusal.
+/// The phone is back at once, and is asked again.
 #[test]
-fn a_grant_without_an_answer_is_a_failure() {
+fn a_grant_answer_that_old_adb_cut_short_is_asked_again() {
+    for bytes in [0, "@ok android.permission.CAMERA\n".len()] {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = backup(tmp.path());
+        let t = target();
+        t.cut_next_answer_to("sh -c 'p=", bytes, 0);
+        let (report, _) = run(restore(&t, &b));
+        assert_eq!(report.exit_code(), 0, "{bytes}: {report:?}");
+        for app in [CHAT, MAPS] {
+            let item = CategoryId::Permissions.item(app);
+            let o = outcome(&report, &item);
+            assert!(
+                matches!(o, Outcome::Done { detail } if detail == "1 of 1 granted"),
+                "{o:?}"
+            );
+        }
+    }
+}
+
+/// The list of permissions the app asks for, cut short: not "asks for none of them".
+#[test]
+fn a_cut_answer_about_the_installed_app_is_asked_again() {
+    let dump = target();
+    dump.install_app(chat());
+    let out = dump
+        .run(&Cmd::new("dumpsys").args(["package", CHAT]))
+        .unwrap()
+        .text();
+    let at = out.find("requested permissions:\n").unwrap() + "requested permissions:\n".len();
     let tmp = tempfile::tempdir().unwrap();
     let b = backup(tmp.path());
     let t = target();
-    t.cut_next_answer_to("sh -c 'p=", 0, 0);
+    t.cut_next_answer_to(&format!("dumpsys package {CHAT}"), at, 0);
     let (report, _) = run(restore(&t, &b));
-    assert_eq!(report.exit_code(), 2, "{report:?}");
-    let failed = report.items.iter().filter(|i| {
-        i.category == CategoryId::Permissions && matches!(i.outcome, Outcome::Failed { .. })
-    });
-    assert_eq!(failed.count(), 1, "{report:?}");
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    let o = outcome(&report, &CategoryId::Permissions.item(CHAT));
+    assert!(
+        matches!(o, Outcome::Done { detail } if detail == "1 of 1 granted"),
+        "{o:?}"
+    );
 }
 
 /// The phone refused to pause Play Protect, so nothing is to be put back: no entry stays
@@ -167,6 +199,8 @@ fn a_play_protect_pause_the_phone_refuses_leaves_nothing_to_undo() {
         .collect();
     assert_eq!(refused.len(), 1, "{notices:?}");
     assert!(refused[0].contains(SWITCH), "{refused:?}");
+    let hints = notices.iter().filter(|n| n.contains(SWITCH));
+    assert_eq!(hints.count(), 1, "one hint per job: {notices:?}");
     assert!(journal.pending("NEW01").unwrap().is_empty());
     assert_eq!(t.setting("global", PLAY_PROTECT_KEY).as_deref(), Some("1"));
 

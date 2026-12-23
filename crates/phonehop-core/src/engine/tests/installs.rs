@@ -9,6 +9,7 @@ use crate::test_support::{CHAT, apps_restore, job, restore_job};
 
 const FDROID: &str = "org.fdroid.fdroid";
 const NOTES: &str = "com.example.notes";
+const AURORA: &str = "com.aurora.store";
 
 /// F-Droid is in the backup, and so are apps from it. They come first by name; they must
 /// still be linked to their store at the end.
@@ -36,6 +37,36 @@ fn a_store_in_the_backup_is_installed_before_its_apps() {
     assert_eq!(
         target.app(NOTES).unwrap().installer.as_deref(),
         Some(FDROID)
+    );
+}
+
+/// Aurora comes from F-Droid, and an app from Aurora: each store goes before its apps.
+#[test]
+fn a_store_from_another_store_in_the_backup_waits_for_that_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = FakeDevice::android(34);
+    src.install_app(FakeApp::new(FDROID, 1));
+    src.install_app(FakeApp::new(AURORA, 4).from_store(FDROID));
+    src.install_app(FakeApp::new(NOTES, 2).from_store(AURORA));
+    let mut j = job(&src, tmp.path());
+    j.only = Some(vec![CategoryId::Apps]);
+    let backup = run_backup(j, &mut |_: &Event| {}).unwrap().0;
+    let target = FakeDevice::android(35).with_serial("NEW01");
+    let mut j = restore_job(&target, &backup, None);
+    j.only = Some(vec![CategoryId::Apps]);
+    let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert!(
+        report.items.iter().all(|i| i.warnings.is_empty()),
+        "{report:?}"
+    );
+    assert_eq!(
+        target.app(AURORA).unwrap().installer.as_deref(),
+        Some(FDROID)
+    );
+    assert_eq!(
+        target.app(NOTES).unwrap().installer.as_deref(),
+        Some(AURORA)
     );
 }
 

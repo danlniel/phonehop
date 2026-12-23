@@ -10,18 +10,18 @@ use crate::engine::job_run::JobRun;
 use crate::model::category::CategoryId;
 use crate::model::report::{ItemReport, Outcome};
 
+/// `installed`: the apps on the phone, and those whose install failed. `usb_hint`: the
+/// reason a phone refuses every grant was told already.
 pub(crate) fn restore_permissions(
     run: &mut JobRun,
     plan: &RestorePlan,
-    installed: &BTreeMap<String, u64>,
-    failed_installs: &BTreeSet<String>,
+    (installed, failed_installs): (&BTreeMap<String, u64>, &BTreeSet<String>),
+    usb_hint: &mut bool,
 ) {
     if !plan.wants(CategoryId::Permissions) {
         return;
     }
     let dev = run.dev;
-    // The reason for a phone that refuses every grant is told once, not per app.
-    let mut hinted = false;
     for rec in plan.apps.iter().filter(|a| !a.permissions.is_empty()) {
         let item = CategoryId::Permissions.item(&rec.package);
         if run.stopped_before(&item, CategoryId::Permissions) {
@@ -56,8 +56,8 @@ pub(crate) fn restore_permissions(
                 "this version of the app asks for none of these permissions".into(),
             ),
             Ok(s) if s.granted == 0 => {
-                if !hinted && s.warnings.iter().any(|w| permissions::refused_over_usb(w)) {
-                    hinted = true;
+                if !*usb_hint && s.warnings.iter().any(|w| permissions::refused_over_usb(w)) {
+                    *usb_hint = true;
                     run.notice(format!(
                         "The phone refused to grant permissions over USB. {}",
                         permissions::USB_SECURITY_HINT

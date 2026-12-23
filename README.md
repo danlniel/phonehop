@@ -116,7 +116,7 @@ Backup saved in: backups/phonehop_20261222-105936Z_sdk-gphone64-x86-64
 | Apps you installed, with their split files and original store | Yes | Yes |
 | App permissions | Yes | Yes |
 | App data (logins, chats, game saves), including `Android/data` and `Android/obb` | No, Android blocks it | Yes, in backups with a password |
-| Wi-Fi networks | No, reading the passwords needs root | Yes, in backups with a password (restoring them needs Android 11 or newer, not root) |
+| Wi-Fi networks | No, reading the passwords needs root | Yes, in backups with a password (restoring them needs Android 11 or newer, not root; hidden networks need Android 12 or newer) |
 | Device ID (the Android ID each app sees) | No | Yes, in backups with a password, when you ask for it with `--only` |
 | Contacts, messages, call history, calendar | [Planned](#roadmap) | [Planned](#roadmap) |
 

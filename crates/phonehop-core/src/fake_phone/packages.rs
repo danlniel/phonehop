@@ -440,6 +440,7 @@ fn apk_paths(dev: &FakeDevice, pkgs: &[&str]) -> CmdOutput {
                 s.push_str(&format!("package:{}/{name}\n", dev.folder_of(p)));
             }
         }
+        s.push_str(&format!("@end {p}\n"));
     }
     FakeDevice::out(0, s, "")
 }
@@ -681,7 +682,7 @@ fn grant(dev: &FakeDevice, pkg: &str, perms: &[&str]) -> CmdOutput {
         for p in perms {
             out.push_str(&format!("@fail {p} {GRANT_REFUSED}\n"));
         }
-        return FakeDevice::out(0, out, "");
+        return FakeDevice::out(0, out + "@end\n", "");
     }
     let pkgs = &mut st.pkg;
     for p in perms {
@@ -698,7 +699,7 @@ fn grant(dev: &FakeDevice, pkg: &str, perms: &[&str]) -> CmdOutput {
             None => out.push_str(&format!("@fail {p} Failure [package not found]\n")),
         }
     }
-    FakeDevice::out(0, out, "")
+    FakeDevice::out(0, out + "@end\n", "")
 }
 
 pub(super) fn run(dev: &FakeDevice, _cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> {
@@ -715,7 +716,7 @@ pub(super) fn run(dev: &FakeDevice, _cmd: &Cmd, a: &[&str]) -> Option<CmdOutput>
         ["sh", "-c", script, "sh", pkg, perms @ ..] if *script == GRANT_SCRIPT => {
             grant(dev, pkg, perms)
         }
-        ["am", "force-stop", pkg] => force_stop(dev, pkg),
+        ["am", "force-stop", .., pkg] => force_stop(dev, pkg),
         ["stat", "-c", "%u %g", path] => {
             if !dev.exists(path) {
                 FakeDevice::out(1, "", &format!("stat: '{path}': No such file or directory"))
@@ -1062,7 +1063,7 @@ mod tests {
         assert_eq!(
             paths,
             format!(
-                "@pkg com.example.chat\npackage:{dir}/base.apk\npackage:{dir}/split_config.de.apk\n@pkg x.y\n"
+                "@pkg com.example.chat\npackage:{dir}/base.apk\npackage:{dir}/split_config.de.apk\n@end com.example.chat\n@pkg x.y\n@end x.y\n"
             )
         );
         let st = d
@@ -1131,7 +1132,9 @@ mod tests {
         let own = apk_dir("com.own");
         assert_eq!(
             d.run(&cmd).unwrap().text(),
-            format!("@pkg com.work\n@pkg com.own\npackage:{own}/base.apk\n")
+            format!(
+                "@pkg com.work\n@end com.work\n@pkg com.own\npackage:{own}/base.apk\n@end com.own\n"
+            )
         );
         assert!(!d.exists("/data/data/com.work"));
         let dump = d

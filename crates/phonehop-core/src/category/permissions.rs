@@ -3,16 +3,19 @@
 
 use std::collections::BTreeSet;
 
-use crate::Result;
 use crate::device::Device;
 use crate::device::cmd::Cmd;
 use crate::device::packages::PackageDetails;
+use crate::{Error, Result};
 
 /// One adb call per app. Arguments: the package, then the permissions. Prints
 /// `@ok <perm>` or `@fail <perm> <first useful line of pm's answer>`: on an error `pm`
 /// prints an empty line and `Exception occurred while executing 'grant':` before the
-/// exception (API 37), so those lines are dropped.
-pub const GRANT_SCRIPT: &str = "p=\"$1\"; shift; for x in \"$@\"; do if out=$(pm grant \"$p\" \"$x\" 2>&1); then echo \"@ok $x\"; else echo \"@fail $x $(printf '%s\\n' \"$out\" | grep -v -e '^$' -e '^Exception occurred' | head -n 1)\"; fi; done";
+/// exception (API 37), so those lines are dropped. The answer ends with `@end`.
+pub const GRANT_SCRIPT: &str = "p=\"$1\"; shift; for x in \"$@\"; do if out=$(pm grant \"$p\" \"$x\" 2>&1); then echo \"@ok $x\"; else echo \"@fail $x $(printf '%s\\n' \"$out\" | grep -v -e '^$' -e '^Exception occurred' | head -n 1)\"; fi; done; echo @end";
+
+/// The last line of GRANT_SCRIPT's answer.
+const END: &str = "@end";
 
 const BACKGROUND_LOCATION: &str = "android.permission.ACCESS_BACKGROUND_LOCATION";
 
@@ -99,8 +102,12 @@ pub fn grant_all(
         let cmd = Cmd::new("sh")
             .args(["-c", GRANT_SCRIPT, "sh", package])
             .args(ask.iter().cloned());
-        let out = dev.run(&cmd)?;
-        parse_grant_output(&out.text(), &ask)
+        let out = dev.run(&cmd)?.text();
+        // adb before 35.0.1 ends with 0 when it loses the phone: a cut answer is no refusal.
+        if !out.lines().any(|l| l == END) {
+            return Err(Error::DeviceGone(dev.info().serial.clone()));
+        }
+        parse_grant_output(&out, &ask)
     };
     st.sent = ask.len() as u64;
     st.total += skip.len() as u64;
@@ -217,12 +224,12 @@ esac
                 "android.permission.NOT_A_PERMISSION"
             ]),
             format!(
-                "@ok {CAMERA}\n@fail android.permission.NOT_A_PERMISSION java.lang.IllegalArgumentException: Unknown permission android.permission.NOT_A_PERMISSION\n"
+                "@ok {CAMERA}\n@fail android.permission.NOT_A_PERMISSION java.lang.IllegalArgumentException: Unknown permission android.permission.NOT_A_PERMISSION\n@end\n"
             )
         );
         assert_eq!(
             run(&["org.example.gone", CAMERA]),
-            format!("@fail {CAMERA} Failure [package not found]\n")
+            format!("@fail {CAMERA} Failure [package not found]\n@end\n")
         );
     }
 

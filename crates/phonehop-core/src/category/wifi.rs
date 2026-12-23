@@ -309,11 +309,8 @@ pub fn wait_until_saved(
     let every = (timeout / 20).min(Duration::from_secs(2));
     let until = Instant::now() + timeout;
     loop {
-        let saved = match root_shell::read_phone_xml(dev, store_path(dev.info().sdk)) {
-            Ok((text, _)) => parse_store(&text).map(|b| b.networks).unwrap_or_default(),
-            Err(e @ Error::DeviceGone(_)) => return Err(e),
-            Err(_) => Vec::new(), // not there yet
-        };
+        let (text, _) = root_shell::read_phone_xml(dev, store_path(dev.info().sdk))?;
+        let saved = parse_store(&text)?.networks;
         let missing: Vec<String> = networks
             .iter()
             .filter(|n| !saved.contains(n))
@@ -548,6 +545,17 @@ mod tests {
         let dev = FakeDevice::android(31);
         assert_eq!(restore(&dev, &nets).unwrap().added, 5);
         assert!(dev.wifi_networks()[4].3, "hidden from Android 12 on");
+    }
+
+    /// The store cannot be read (here: no root): no point in waiting for it.
+    #[test]
+    fn a_store_that_cannot_be_read_is_not_waited_for() {
+        let dev = FakeDevice::android(34);
+        let nets = [net("Home", Security::Wpa2, Some("homepass1"), false)];
+        let started = std::time::Instant::now();
+        let r = wait_until_saved(&dev, &nets, Duration::from_secs(5));
+        assert!(r.is_err(), "{r:?}");
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     /// Spec §10: a passphrase never reaches a report, event or log, so not Debug either.

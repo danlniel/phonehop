@@ -47,7 +47,7 @@ fn a_network_android_has_not_saved_in_time_is_named() {
     assert_eq!(
         w.warnings,
         [
-            "Home: Android had not saved it when its screen was restarted for the device IDs, so it may be gone: look on the phone"
+            "Home: Android had not saved it yet when phonehop went on to the device IDs, whose restore restarts its screen, so it may be gone: look on the phone"
         ]
     );
 }

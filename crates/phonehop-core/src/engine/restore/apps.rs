@@ -35,6 +35,32 @@ pub(crate) fn installed_apps(
     }
 }
 
+/// A store in the backup goes before the apps it installed, so that they are linked to it;
+/// also a store that came from another store. Otherwise the order stays.
+fn stores_first(apps: Vec<&AppRecord>) -> Vec<&AppRecord> {
+    let by_name: BTreeMap<&str, &AppRecord> =
+        apps.iter().map(|a| (a.package.as_str(), *a)).collect();
+    let mut placed = BTreeSet::new();
+    let mut order = Vec::with_capacity(apps.len());
+    // Each app is placed once, so a ring of stores ends too.
+    let mut stack: Vec<(&AppRecord, bool)> = apps.iter().rev().map(|a| (*a, false)).collect();
+    while let Some((app, store_done)) = stack.pop() {
+        if store_done {
+            order.push(app);
+            continue;
+        }
+        if !placed.insert(app.package.as_str()) {
+            continue;
+        }
+        stack.push((app, true));
+        let store = app.installer.as_deref().and_then(|i| by_name.get(i));
+        if let Some(store) = store.filter(|s| !placed.contains(s.package.as_str())) {
+            stack.push((store, false));
+        }
+    }
+    order
+}
+
 /// Installs the apps, with Play Protect paused around them when asked, and adds them to
 /// `installed`. Returns the packages whose install failed.
 pub(crate) fn restore_apps(
@@ -43,6 +69,7 @@ pub(crate) fn restore_apps(
     job: &RestoreJob<'_>,
     plan: &RestorePlan,
     installed: &mut BTreeMap<String, u64>,
+    usb_hint: &mut bool,
 ) -> BTreeSet<String> {
     let mut failed_installs: BTreeSet<String> = BTreeSet::new();
     if !plan.wants(CategoryId::Apps) {
@@ -50,14 +77,12 @@ pub(crate) fn restore_apps(
     }
     let dev = run.dev;
     let sdk = dev.info().sdk;
-    let mut todo: Vec<&AppRecord> = plan
-        .apps
-        .iter()
-        .filter(|a| plan.app_parts.contains_key(&a.apk_series()))
-        .collect();
-    // A store in the backup goes first, so that its apps are linked to it.
-    let stores: BTreeSet<&str> = todo.iter().filter_map(|a| a.installer.as_deref()).collect();
-    todo.sort_by_key(|a| !stores.contains(a.package.as_str()));
+    let todo = stores_first(
+        plan.apps
+            .iter()
+            .filter(|a| plan.app_parts.contains_key(&a.apk_series()))
+            .collect(),
+    );
     let installs = todo
         .iter()
         .filter(|a| {
@@ -71,7 +96,8 @@ pub(crate) fn restore_apps(
         });
         if let Err(e) = result {
             let mut notice = format!("Play Protect could not be paused: {e}");
-            if permissions::refused_over_usb(&e.to_string()) {
+            if !*usb_hint && permissions::refused_over_usb(&e.to_string()) {
+                *usb_hint = true;
                 notice = format!("{notice}. {}", permissions::USB_SECURITY_HINT);
             }
             run.notice(notice);

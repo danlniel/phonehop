@@ -87,10 +87,13 @@ impl FakeDevice {
 
     /// Counts a look at Android's Wi-Fi store, which may be when Android writes it.
     fn look_at_wifi_store(&self, path: &str) -> &Self {
-        let mut st = self.state.lock().unwrap();
         if path != store_path(self.info.sdk) {
             return self;
         }
+        if !self.exists(path) {
+            self.write_wifi_store(); // a phone has one from its first start
+        }
+        let mut st = self.state.lock().unwrap();
         if let Some(n) = st.sys.wifi_save_in.as_mut() {
             *n = n.saturating_sub(1);
             if *n == 0 {
@@ -162,7 +165,9 @@ pub(super) fn run(dev: &FakeDevice, cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> 
         ["settings", ..] if dev.settings_missing() => {
             FakeDevice::out(20, "", "cmd: Can't find service: settings")
         }
-        ["settings", "put" | "delete", ..] if dev.state.lock().unwrap().faults.usb_security_off => {
+        ["settings", "put" | "delete", ..]
+            if !cmd.is_root() && dev.state.lock().unwrap().faults.usb_security_off =>
+        {
             FakeDevice::out(
                 255,
                 "",

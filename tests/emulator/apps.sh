@@ -239,7 +239,16 @@ sh_phone "pm uninstall $PKG" >/dev/null
 # A new phone has none of the app's folders (uninstall removes them; make sure).
 sh_phone "rm -rf $CE $DE $EXT $OBB"
 if [ "$SDK" -ge 30 ]; then forget_wifi; fi
-"$PH" restore -d "$S" --yes --only "$ONLY" "$B"   # device IDs only when asked for
+# Device IDs only when asked for. The output is kept: a Wi-Fi network that phonehop waited for
+# in vain is named there.
+if ! "$PH" restore -d "$S" --yes --only "$ONLY" "$B" > "$OUT/root-restore.txt" 2>&1; then
+  cat "$OUT/root-restore.txt"
+  fail "the root restore failed"
+fi
+cat "$OUT/root-restore.txt"
+if grep -q "had not saved it" "$OUT/root-restore.txt"; then
+  fail "phonehop waited a minute for Android to save the Wi-Fi network, in vain"
+fi
 unset PHONEHOP_PASSWORD
 check_app
 same_owner_and_label "$CE" "$CE/files/ce.txt"

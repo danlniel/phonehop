@@ -128,8 +128,12 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     // An older app that stays on the phone because its update failed may be someone else's.
     let mut failed_installs: BTreeSet<String> = BTreeSet::new();
     if let Some(mut installed) = apps::installed_apps(&mut run, &plan) {
-        failed_installs = apps::restore_apps(&mut run, &dir, &job, &plan, &mut installed);
-        permissions::restore_permissions(&mut run, &plan, &installed, &failed_installs);
+        // A phone that refuses permissions and settings over USB is told about once.
+        let mut usb_hint = false;
+        failed_installs =
+            apps::restore_apps(&mut run, &dir, &job, &plan, &mut installed, &mut usb_hint);
+        let given = (&installed, &failed_installs);
+        permissions::restore_permissions(&mut run, &plan, given, &mut usb_hint);
         app_data::restore_app_data(&mut run, &dir, &job, &plan, &installed);
     }
     if !folders.is_empty() {
