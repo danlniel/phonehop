@@ -62,6 +62,10 @@ pub(super) struct Faults {
     pub(super) no_media_for: u32,
     /// See `FakeDevice::vanishes_while_listed`.
     pub(super) vanishes: Option<String>,
+    /// See `FakeDevice::find_also_says`.
+    pub(super) find_says: Option<String>,
+    /// See `FakeDevice::clock_jumps_ahead`.
+    pub(super) clock_ahead: u64,
     pub(super) restore_cuts: VecDeque<Cut>,
     pub(super) restore_exit: Option<i32>,
     pub(super) fail_next_run: Option<(i32, String)>,
@@ -197,6 +201,23 @@ impl FakeDevice {
     /// gallery, a camera) deleted it. `stat` says it is missing, and `find` ends with 1.
     pub fn vanishes_while_listed(&self, path: &str) {
         self.state.lock().unwrap().faults.vanishes = Some(path.into());
+    }
+
+    /// The next listing of the files of a folder also says this on stderr, and `find` ends
+    /// with 1: a folder it may not read, a file that went away.
+    pub fn find_also_says(&self, stderr: &str) {
+        self.state.lock().unwrap().faults.find_says = Some(stderr.into());
+    }
+
+    /// The phone's clock jumps ahead by this many seconds, as when a phone just set up gets
+    /// the time from the network. Files `tar` was still writing are dated by it.
+    pub fn clock_jumps_ahead(&self, secs: u64) {
+        self.state.lock().unwrap().faults.clock_ahead += secs;
+    }
+
+    /// The phone's clock now: see `clock_jumps_ahead`.
+    pub(super) fn phone_now(&self) -> u64 {
+        PARTIAL_MTIME + self.state.lock().unwrap().faults.clock_ahead
     }
 
     /// The phone was restarted some time ago, and nobody has unlocked it.

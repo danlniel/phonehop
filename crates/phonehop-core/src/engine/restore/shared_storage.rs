@@ -29,11 +29,23 @@ fn count_files(n: u64) -> String {
 /// One warning per file a broken stream may have left cut short on the phone. Pipe and adb
 /// buffers mean the cut can also be in a file written just before.
 fn cut_short_warnings(files: &BTreeSet<String>) -> impl Iterator<Item = String> + '_ {
-    files.iter().map(|p| {
-        format!(
-            "{p} may be cut short on the phone (so may a file written just before it): delete it there and run the restore again"
-        )
-    })
+    files
+        .iter()
+        .map(|p| format!("{p} may be cut short on the phone: run the restore again to finish it"))
+}
+
+/// The phone's clock now, asked again: it may have jumped since the restore began.
+fn phone_now(dev: &dyn Device, before: &PhoneClock) -> Option<u64> {
+    PhoneClock::read(dev).map_or(before.now(), |c| c.now())
+}
+
+/// Up to five paths, and how many more.
+fn named(paths: &[String]) -> String {
+    let mut text = paths[..paths.len().min(5)].join(", ");
+    if paths.len() > 5 {
+        text.push_str(&format!(" and {} more", paths.len() - 5));
+    }
+    text
 }
 
 /// The error about `broken` files, at least one.
@@ -117,10 +129,10 @@ impl Folders {
         backup_id: String,
     ) {
         let dev = run.dev;
-        if !self.earlier.cut_short.is_empty() {
+        if !self.earlier.cut_paths.is_empty() {
             run.notice(format!(
-                "An earlier restore of this backup was cut short; {} file(s) it was writing are replaced if they differ.",
-                self.earlier.cut_short.len()
+                "An earlier restore of this backup was cut short; it was writing {}: replaced if it differs from the backup.",
+                named(&self.earlier.cut_paths)
             ));
         }
         let mut written = ThisRun {
@@ -179,7 +191,6 @@ impl Folders {
                     &mut stats,
                     progress,
                     &mut written,
-                    &self.clock,
                 );
                 space_used = space_used.max(stats.space_used);
                 result
@@ -272,7 +283,7 @@ impl Folders {
                         mtime: None,
                         was: None,
                     }],
-                    until: self.clock.now(),
+                    until: phone_now(dev, &self.clock),
                     ..LoggedStream::default()
                 })
                 .collect();
@@ -290,7 +301,7 @@ impl Folders {
 /// A file found not whole on the phone goes into this run's log at once, as a stream of its
 /// own: whether this run ends well or not, the next one replaces it (spec §8.5).
 fn remember_broken(run: &mut JobRun, written: &mut ThisRun, path: &str, clock: &PhoneClock) {
-    if let Err(e) = written.broken(path, clock.now()) {
+    if let Err(e) = written.broken(path, phone_now(run.dev, clock)) {
         run.notice(format!(
             "phonehop could not note that {path} is not whole ({e}); delete it on the phone before the next restore of this backup"
         ));
@@ -356,6 +367,8 @@ struct EarlierLogs {
     /// What they left cut short in the folders of this run, by `storage_key`: ours to
     /// replace (spec §8.5).
     cut_short: HashSet<String>,
+    /// The same by path, sorted.
+    cut_paths: Vec<String>,
 }
 
 impl EarlierLogs {
@@ -377,6 +390,11 @@ impl EarlierLogs {
             }
         }
         logs.cut_short = shared_storage::resume(&logs.streams, &on_phone.files, info.sdk).cut_short;
+        let paths = logs.streams.iter().flat_map(|s| &s.files).map(|f| &f.path);
+        let cut: BTreeSet<&String> = paths
+            .filter(|p| logs.cut_short.contains(&storage_key(p, info.sdk)))
+            .collect();
+        logs.cut_paths = cut.into_iter().cloned().collect();
         Ok(logs)
     }
 

@@ -266,6 +266,7 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
                 .faults
                 .vanishes
                 .take_if(|p| p.starts_with(&format!("{real}/")));
+            let also = st.faults.find_says.take();
             let mut s = String::new();
             for (p, n) in st.fs.under(&real) {
                 if let Node::File { data, mtime } = n {
@@ -279,14 +280,13 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
                     s.push_str(&format!("{size} {mtime} {dir}{below}\n"));
                 }
             }
-            match vanishes {
-                Some(gone) => {
-                    st.fs.remove(&gone);
-                    let why = format!("stat: '{gone}': No such file or directory\n");
-                    FakeDevice::out(1, s, &why)
-                }
-                None => FakeDevice::out(0, s, ""),
+            let mut why = String::new();
+            if let Some(gone) = vanishes {
+                st.fs.remove(&gone);
+                why.push_str(&format!("stat: '{gone}': No such file or directory\n"));
             }
+            why.push_str(&also.unwrap_or_default());
+            FakeDevice::out(i32::from(!why.is_empty()), s, &why)
         }
         [
             "find",

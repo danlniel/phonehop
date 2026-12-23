@@ -325,7 +325,6 @@ pub fn restore(
     stats: &mut RestoreStats,
     progress: &mut dyn FnMut(u64),
     log: &mut dyn SendLog,
-    clock: &PhoneClock,
 ) -> Result<()> {
     series.verify()?;
     // That can take minutes, and the phone may have restarted meanwhile.
@@ -333,6 +332,8 @@ pub fn restore(
         return Err(Error::DeviceGone(dev.info().serial.clone()));
     }
     sent.look_again(dev)?;
+    // Each try asks again: a phone just set up may get the right time meanwhile.
+    let clock = &PhoneClock::read(dev)?;
     let from = clock.now();
     sent.started(from);
     if let Some(part) = series.parts().first() {
@@ -422,7 +423,6 @@ mod tests {
             &mut s,
             &mut |_| {},
             &mut (),
-            &PhoneClock::default(),
         )
         .map(|()| s)
     }
@@ -453,19 +453,8 @@ mod tests {
         };
         let mut stats = RestoreStats::default();
         let series = SeriesReader::new(root, parts, None);
-        let clock = PhoneClock::read(dev)?;
         let progress = &mut |_| {};
-        super::restore(
-            dev,
-            series,
-            &rules,
-            sent,
-            &mut stats,
-            progress,
-            &mut (),
-            &clock,
-        )
-        .map(|()| stats)
+        super::restore(dev, series, &rules, sent, &mut stats, progress, &mut ()).map(|()| stats)
     }
 
     /// A photo with this name was taken while phonehop waited for the phone.
@@ -563,7 +552,6 @@ mod tests {
             taken: &Taken::default(),
         };
         let mut logged = Lines::default();
-        let clock = PhoneClock::read(&dev).unwrap();
         let (mut sent, mut stats) = (SentFiles::default(), RestoreStats::default());
         let series = SeriesReader::new(tmp.path(), &parts, None);
         let progress = &mut |_| {};
@@ -575,7 +563,6 @@ mod tests {
             &mut stats,
             progress,
             &mut logged,
-            &clock,
         )
         .unwrap();
         assert!(logged.0[1].starts_with("file DCIM/empty"), "{logged:?}");
@@ -597,7 +584,6 @@ mod tests {
             taken: &Taken::default(),
         };
         let mut logged = Lines::default();
-        let clock = PhoneClock::read(&dev).unwrap();
         let (mut sent, mut stats) = (SentFiles::default(), RestoreStats::default());
         let series = SeriesReader::new(tmp.path(), &parts, None);
         // The last bytes go out, then nothing moves for two seconds.
@@ -610,7 +596,6 @@ mod tests {
             &mut stats,
             progress,
             &mut logged,
-            &clock,
         )
         .unwrap();
         let times: Vec<u64> = logged
@@ -770,7 +755,6 @@ mod tests {
             &mut s,
             &mut |_| {},
             &mut logged,
-            &PhoneClock::read(&target).unwrap(),
         )
         .unwrap();
         assert_eq!(

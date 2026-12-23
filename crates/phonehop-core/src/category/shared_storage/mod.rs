@@ -103,7 +103,10 @@ fn find(dev: &dyn Device, top: &str, what: &[&str]) -> Result<Option<String>> {
     let gone = |line: &str| line.ends_with("No such file or directory");
     match code {
         0 => Ok(Some(list)),
-        _ if list.is_empty() && o.stderr.contains("No such file or directory") => Ok(None),
+        // No such folder; any other complaint is an error, also with an empty list.
+        _ if list.is_empty() && !o.stderr.trim().is_empty() && o.stderr.lines().all(gone) => {
+            Ok(None)
+        }
         // An app deleted a file while `find` listed the folder: `find` went on to its end.
         1 if !o.stderr.trim().is_empty() && o.stderr.lines().all(gone) => Ok(Some(list)),
         // Anything else (permission, a broken file system).
@@ -312,6 +315,9 @@ mod tests {
             d.cut_next_answer_to("find", first_line, code);
             let listed = list_files(&d, &["DCIM".into()]);
             assert!(listed.is_err(), "{code}: {listed:?}");
+            // With exit 0 only a lost phone explains it: that is tried again.
+            let lost = matches!(listed, Err(Error::DeviceGone(_)));
+            assert_eq!(lost, code == 0, "{code}: {listed:?}");
             assert_eq!(list_files(&d, &["DCIM".into()]).unwrap().files.len(), 2);
         }
     }
@@ -338,6 +344,24 @@ mod tests {
         d.cut_next_answer_to("find", first_line, 1);
         let listed = list_files(&d, &["DCIM".into()]);
         assert!(listed.is_err(), "{listed:?}");
+    }
+
+    /// `find` could not read a folder: what it lists is not the whole folder, whatever else
+    /// it says, and an empty answer is not a folder the phone does not have.
+    #[test]
+    fn a_folder_find_may_not_read_is_an_error() {
+        let refused = format!("find: '{R}/DCIM/x': Permission denied\n");
+        let gone = format!("stat: '{R}/DCIM/y': No such file or directory\n");
+        for (files, says) in [(true, refused.clone()), (false, format!("{gone}{refused}"))] {
+            let d = FakeDevice::android(34);
+            d.put_dir(&format!("{R}/DCIM"), 1);
+            if files {
+                d.put_file(&format!("{R}/DCIM/a.jpg"), b"a", 1);
+            }
+            d.find_also_says(&says);
+            let listed = list_files(&d, &["DCIM".into()]);
+            assert!(listed.is_err(), "{files}: {listed:?}");
+        }
     }
 
     #[test]

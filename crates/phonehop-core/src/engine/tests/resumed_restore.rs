@@ -478,3 +478,148 @@ fn a_file_that_vanishes_while_it_is_listed_does_not_fail_the_folder() {
     assert_eq!(report.exit_code(), 0, "{report:?}");
     assert!(!target.exists(&thumb), "the fault did happen");
 }
+
+/// A phone just set up gets the right time while apps are installed: its clock jumps ahead.
+/// The photos are then cut short. The file being written is dated by the new clock, and the
+/// next run still finishes it.
+#[test]
+fn a_phone_clock_that_jumps_ahead_does_not_hide_a_cut() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = three_videos(tmp.path());
+    let target = FakeDevice::android(34);
+    let mut jumped = false;
+    target.cut_next_restore_after(after_files(1) + 512 + 8_000);
+    target.stay_gone();
+    let first = run_restore(restore_job(&target, &backup, None), &mut |e: &Event| {
+        if matches!(e, Event::ItemStarted { .. }) && !jumped {
+            jumped = true;
+            target.clock_jumps_ahead(86_400);
+        }
+    })
+    .unwrap();
+    assert_eq!(first.exit_code(), 1);
+    target.come_back();
+    let report = restore(&target, &backup);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    let b = target.file(&camera("b.mp4")).unwrap();
+    assert!(b == (vec![1; 20_000], 1_600_000_001));
+}
+
+/// The stream broke right after a.mp4. While phonehop waited, the user put an older version
+/// of a.mp4 there: it is theirs.
+#[test]
+fn an_older_version_put_back_during_a_wait_is_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = three_videos(tmp.path());
+    let target = FakeDevice::android(34);
+    target.cut_next_restore_after(after_files(1));
+    let mut put = false;
+    let report = run_restore(restore_job(&target, &backup, None), &mut |e: &Event| {
+        if matches!(e, Event::Waiting { .. }) && !put {
+            put = true;
+            target.put_file(&camera("a.mp4"), b"my older version", 1_500_000_000);
+        }
+    })
+    .unwrap();
+    assert!(put);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert_eq!(
+        target.file(&camera("a.mp4")).unwrap().0,
+        b"my older version".to_vec()
+    );
+}
+
+/// The gallery refresh leaves a.mp4 empty, and another folder failed in the same run: the
+/// next run repairs a.mp4.
+#[test]
+fn a_file_the_gallery_refresh_broke_is_repaired_also_when_another_folder_failed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = camera_phone(&[("a.mp4", 20_000)]);
+    src.put_file(&format!("{R}/Pictures/p.jpg"), &[7; 20_000], 1);
+    let backup = backup_of(&src, tmp.path(), None);
+    let target = FakeDevice::android(34);
+    target.empty_at_gallery_refresh(&camera("a.mp4"));
+    target.cut_next_restore_after(usize::MAX);
+    // tar gives up in the pictures; the phone stays.
+    target.end_next_restore_after(2 * 512 + 8_000, 2);
+    let report = restore(&target, &backup);
+    assert_eq!(report.exit_code(), 2, "{report:?}");
+    assert_eq!(target.file(&camera("a.mp4")).unwrap().0.len(), 0);
+    let report = restore(&target, &backup);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    let a = target.file(&camera("a.mp4")).unwrap();
+    assert!(a == (vec![0; 20_000], 1_600_000_000));
+}
+
+/// a.mp4 has the backup's date but no bytes, and the stream then broke, so its size was
+/// never checked: the next try, and the next run, finish it.
+#[test]
+fn a_file_with_the_backups_date_but_too_few_bytes_is_finished() {
+    for in_the_wait in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = three_videos(tmp.path());
+        let target = FakeDevice::android(34);
+        let empty = || target.put_file(&camera("a.mp4"), b"", 1_600_000_000);
+        target.cut_next_restore_after(after_files(1) + 1_024);
+        let report = if in_the_wait {
+            let mut done = false;
+            run_restore(restore_job(&target, &backup, None), &mut |e: &Event| {
+                if matches!(e, Event::Waiting { .. }) && !done {
+                    done = true;
+                    empty();
+                }
+            })
+            .unwrap()
+        } else {
+            target.stay_gone();
+            restore(&target, &backup);
+            target.come_back();
+            empty();
+            restore(&target, &backup)
+        };
+        assert_eq!(report.exit_code(), 0, "{in_the_wait}: {report:?}");
+        let a = target.file(&camera("a.mp4")).unwrap();
+        assert!(a == (vec![0; 20_000], 1_600_000_000), "{in_the_wait}");
+    }
+}
+
+/// tar gave up in DCIM's b.mp4, the phone stayed. Then the pictures were all on the phone
+/// already, so their stream sent nothing, and the phone's clock had jumped a day ahead. That
+/// empty stream says nothing about DCIM's: b.mp4 is finished by the next run, and a version
+/// the user put there an hour later is theirs.
+#[test]
+fn a_stream_that_sent_nothing_does_not_speak_for_the_one_before() {
+    for users_own in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = camera_phone(&[("a.mp4", 20_000), ("b.mp4", 20_000)]);
+        let p = format!("{R}/Pictures/p.jpg");
+        src.put_file(&p, &[7; 3_000], 1);
+        let backup = backup_of(&src, tmp.path(), None);
+        let target = FakeDevice::android(34);
+        target.put_file(&p, &[7; 3_000], 1);
+        target.end_next_restore_after(after_files(1) + 512 + 8_000, 2);
+        let mut jumped = false;
+        let first = run_restore(restore_job(&target, &backup, None), &mut |e: &Event| {
+            if let Event::ItemStarted { item, .. } = e {
+                if item == "photos:Pictures" && !jumped {
+                    jumped = true;
+                    target.clock_jumps_ahead(86_400);
+                }
+            }
+        })
+        .unwrap();
+        assert!(jumped);
+        assert_eq!(first.exit_code(), 2, "{first:?}");
+        if users_own {
+            target.put_file(&camera("b.mp4"), b"mine", PARTIAL_MTIME + 3_600);
+        }
+        let report = restore(&target, &backup);
+        assert_eq!(report.exit_code(), 0, "{users_own}: {report:?}");
+        let b = target.file(&camera("b.mp4")).unwrap();
+        if users_own {
+            assert_eq!(b, (b"mine".to_vec(), PARTIAL_MTIME + 3_600));
+        } else {
+            assert!(b == (vec![1; 20_000], 1_600_000_001));
+        }
+    }
+}
