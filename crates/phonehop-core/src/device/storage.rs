@@ -86,7 +86,8 @@ mod tests {
             ("Download/\u{1ec7}", "Download/e\u{323}\u{302}"),
             ("Download/\u{1ec7}", "Download/\u{ea}\u{323}"),
             ("Download/\u{1ec7}", "Download/E\u{302}\u{323}"),
-            // An invisible character between them.
+            // An invisible character between them. The kernel puts accents in order only up to
+            // it, so these are two names there. One here, which is the safe side.
             ("Download/\u{1ec7}", "Download/e\u{302}\u{34f}\u{323}"),
             // Korean, Japanese, Cyrillic, Greek.
             ("Download/\u{d55c}", "Download/\u{1112}\u{1161}\u{11ab}"),

@@ -122,6 +122,8 @@ In these cases a restore can replace a file that it should keep. Both are rare.
 
 **To avoid the first one, leave the phone alone while a restore runs,** do not open the apps whose files are being restored, and pause cloud sync.
 
+**A file can also stay in the backup.** `é` can be stored as one character or as `e` and an accent. From Android 11 on, phonehop takes both for one name, as phones made for Android 11 do. If a backup has both names in one folder, it restores only the first one, and a warning names the other. Some phones that were updated from an older Android could hold both.
+
 phonehop is in pre-release. What has been tested on real phones, and what has not, is in the [README](../README.md).
 
 ## For developers
