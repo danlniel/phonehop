@@ -11,6 +11,7 @@ on:
       - .github/workflows/release.yml
       - Cargo.toml
       - Cargo.lock
+      - scripts/third-party-notices.py
       - 'crates/*/Cargo.toml'
 permissions:
   contents: read
@@ -86,6 +87,7 @@ jobs:
             if [ "$RUNNER_OS" = Windows ]; then bin="$bin.exe"; fi
             mkdir -p "dist/$name"
             cp "$bin" README.md LICENSE "dist/$name/"
+            python3 scripts/third-party-notices.py "$target" "dist/$name/THIRD-PARTY-NOTICES.txt"
             if [ "$RUNNER_OS" = Windows ]; then
               (cd dist && 7z a "$name.zip" "$name")
             else

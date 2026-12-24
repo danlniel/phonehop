@@ -249,12 +249,22 @@ PHONEHOP_TEST_SERIAL=emulator-5554 cargo test -p phonehop-core --lib real_device
 | `ci.yml` | Every pull request, and every push to `main` | The three checks and a release build on Linux, Windows and macOS, the tests with Rust 1.85, and `tests/by-hand.sh` |
 | `advisories.yml` | Every Monday, and a pull request that changes `Cargo.lock` | Known security problems in the crates phonehop uses. Whether Google still has the pinned downloads of adb |
 | `emulator.yml` | Every pull request | Both emulator scripts on Android 9 to 17 (all but 12L and 15), with a program built like the Linux download |
-| `release.yml` | A version tag, or a pull request that changes the build | Builds every download; a tag also adds them to its release |
+| `release.yml` | A version tag, or a pull request that changes the build | Runs the tests and builds every download; a tag also adds them to its release |
 
 A push to a branch without a pull request runs nothing. Open a draft pull request to see the checks early. If a macOS job finds no runner, run it again.
 
 When `advisories.yml` finds something, look whether phonehop uses the affected part. If it does, update the crate. If it does not, add the entry to `.cargo/audit.toml` with the reason.
 
-Actions are pinned to a commit, with the version in a comment. Change both together. `release.yml` still names versions only.
+Actions are pinned to a commit, with the version in a comment. Change both together.
+
+A tag uploads its downloads only when the tests pass on the tagged commit and every target builds. If the tag has no release yet, the workflow makes a draft. Publishing it stays a person's step.
+
+Each download has a `THIRD-PARTY-NOTICES.txt` with the licenses of the software inside it: the crates, Rust's standard library and, on Linux, musl. `scripts/third-party-notices.py` writes it during the build. It stops the build when a crate comes without a license text, unless the crate is under MIT: then the script fills in the MIT text and the authors named in `Cargo.toml`. To see the file for one target:
+
+```bash
+python3 scripts/third-party-notices.py x86_64-pc-windows-msvc /tmp/notices.txt
+```
+
+The Linux targets need the file `/usr/share/doc/musl/copyright`, from Debian's and Ubuntu's package `musl`.
 
 What to check before a release is in [release-checklist.md](release-checklist.md).
