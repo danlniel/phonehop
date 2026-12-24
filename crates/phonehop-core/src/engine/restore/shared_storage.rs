@@ -208,7 +208,7 @@ impl Folders {
                 stats = RestoreStats::default();
                 let result = shared_storage::restore(
                     dev,
-                    dir.series(parts),
+                    shared_storage::Entries::Backup(dir.series(parts)),
                     &rules,
                     &mut sent,
                     &mut stats,

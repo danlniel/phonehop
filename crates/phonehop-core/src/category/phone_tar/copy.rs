@@ -102,18 +102,44 @@ fn with_true_code(mut out: CmdOutput) -> CmdOutput {
     out
 }
 
+/// Where an entry went wrong: in reading it from the phone, or where it was written to.
+pub enum EntryError {
+    Read(Error),
+    Write(Error),
+}
+
 /// Runs `cmd`, a `tar -c`, on the phone and writes its entries into the backup. `accept`
 /// says how an entry is stored; None leaves it out.
-///
-/// The archive counts only when it is whole. adb before 35.0.1 ends with 0 when it loses the
-/// phone, so an archive that just stops is a lost phone, too. A tar that found nothing, not
-/// even the folder, has failed.
 pub fn copy(
     dev: &dyn Device,
     cmd: &Cmd,
     writer: &mut PartSeriesWriter,
     progress: &mut dyn FnMut(u64),
     mut accept: impl FnMut(&tar::Entry<'_, &mut dyn Read>) -> Result<Option<EntryMeta>>,
+) -> Copied {
+    read_entries(dev, cmd, |entry| {
+        let Some(meta) = accept(entry).map_err(EntryError::Read)? else {
+            return Ok(());
+        };
+        let mut data = CountingReader {
+            inner: entry,
+            progress: &mut *progress,
+        };
+        writer.append(&meta, &mut data).map_err(EntryError::Write)
+    })
+}
+
+/// Runs `cmd`, a `tar -c`, on the phone and hands each entry to `each`: into a backup, or
+/// in a transfer to the other phone.
+///
+/// The archive counts only when it is whole. adb before 35.0.1 ends with 0 when it loses the
+/// phone, so an archive that just stops is a lost phone, too. A tar that found nothing, not
+/// even the folder, has failed. What went wrong where an entry was written is not the
+/// phone's fault.
+pub fn read_entries(
+    dev: &dyn Device,
+    cmd: &Cmd,
+    mut each: impl FnMut(&mut tar::Entry<'_, &mut dyn Read>) -> std::result::Result<(), EntryError>,
 ) -> Copied {
     let mut stream = match dev.read_stream(cmd) {
         Ok(stream) => stream,
@@ -137,16 +163,14 @@ pub fn copy(
         for entry in tar::Archive::new(&mut incoming as &mut dyn Read).entries()? {
             let mut entry = entry?;
             entries += 1;
-            let Some(meta) = accept(&entry)? else {
-                continue;
-            };
-            let mut data = CountingReader {
-                inner: &mut entry,
-                progress: &mut *progress,
-            };
-            writer
-                .append(&meta, &mut data)
-                .inspect_err(|_| not_written = true)?;
+            match each(&mut entry) {
+                Ok(()) => {}
+                Err(EntryError::Read(e)) => return Err(e),
+                Err(EntryError::Write(e)) => {
+                    not_written = true;
+                    return Err(e);
+                }
+            }
         }
         Ok(incoming.reads_end_mark()?)
     };

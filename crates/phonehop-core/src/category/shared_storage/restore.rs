@@ -1,13 +1,16 @@
 //! Sends photos and files from the backup to the phone.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{self, Read};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::category::phone_tar::{BrokenFile, Sender, Target, same_name_as};
-use crate::category::shared_storage::{PhoneFiles, SentFiles, list_files};
+use crate::category::phone_tar::{self, BrokenFile, EntryError, Sender, Target, same_name_as};
+use crate::category::shared_storage::exclude::{PhoneSkips, is_excluded};
+use crate::category::shared_storage::{PhoneFiles, SentFiles, list_files, list_paths};
 use crate::counting_reader::CountingReader;
 use crate::device::clock::PhoneClock;
+use crate::device::cmd::Cmd;
 use crate::device::framework::{MEDIA_TIMEOUT, takes_files};
 use crate::device::{Device, STORAGE_ROOT};
 use crate::format::SeriesKind;
@@ -137,6 +140,8 @@ pub struct RestoreStats {
     pub broken: Vec<BrokenFile>,
     /// Every entry this try took: key, path, and whether it is a folder (see `Taken`).
     pub accepted: Vec<(String, String, bool)>,
+    /// In a transfer: files of the old phone that the exclude rules left out.
+    pub excluded: u64,
 }
 
 /// The folder a series restores into: one plain name, never one that is `Android` on some
@@ -158,7 +163,7 @@ fn series_folder(series: &str) -> Result<String> {
 
 /// Files of the phone where the backup has a folder, each with the number of files in that
 /// folder that were not restored.
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct BlockedFolders(BTreeMap<String, u64>);
 
 impl BlockedFolders {
@@ -191,163 +196,345 @@ impl BlockedFolders {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn send_parts(
-    sender: &mut Sender,
-    series: SeriesReader,
-    rules: &RestoreRules,
-    sent: &mut SentFiles,
-    stats: &mut RestoreStats,
-    progress: &mut dyn FnMut(u64),
-    log: &mut dyn SendLog,
-    clock: &PhoneClock,
-    moved: &mut SystemTime,
-) -> Result<()> {
-    let mut blocked = BlockedFolders::default();
-    let mut time_noted: Option<Instant> = None;
-    for part in series.parts() {
-        let top = series_folder(&part.series)?;
-        let mut ar = series.open(part)?;
-        for entry in ar.entries()? {
-            let mut e = entry?;
-            let rel = safe_rel_path(&e.path()?.to_string_lossy())?;
-            // Only `on_phone` (the series' own folder) guards against overwriting, and of
-            // Android/ only the series' own media folder is restored: an entry anywhere else
-            // is refused.
-            if rel != top && !rel.starts_with(&format!("{top}/")) {
-                return Err(Error::UnsafePath(rel));
-            }
-            let mtime = e.header().mtime().unwrap_or(0);
-            let mode = e.header().mode().unwrap_or(0o660);
-            // Shared storage holds only folders and files. tar -x would first remove what the
-            // phone has at a link's path, so links and special entries are never sent.
-            let kind = match e.header().entry_type() {
-                tar::EntryType::Directory => EntryKind::Dir,
-                tar::EntryType::Regular | tar::EntryType::Continuous => {
-                    EntryKind::File { size: e.size() }
-                }
-                other => {
-                    stats
-                        .warnings
-                        .push(format!("skipped {rel}: {other:?} entries are not restored"));
-                    continue;
-                }
-            };
-            let is_file = kind != EntryKind::Dir;
-            let key = sender.key(&rel);
-            // First: what another series of this job put there is not the phone's own.
-            let refused = rules.taken.refuses(&key, &rel, !is_file);
-            if refused.is_none() && blocked.block(rules.on_phone, &key, &rel, is_file) {
-                stats.conflicts += u64::from(is_file);
-                continue;
-            }
-            if let Some(why) = refused.or_else(|| sender.accept(&rel, &kind)) {
-                stats.warnings.push(format!("skipped {rel}: {why}"));
-                continue;
-            }
-            stats.accepted.push((key.clone(), rel.clone(), !is_file));
-            if let EntryKind::File { size } = kind {
-                if rules.on_phone.folders.contains(&key) {
-                    stats.conflicts += 1;
-                    stats.warnings.push(format!(
-                        "kept the phone's own folder {rel}: the backup has a file there, which was not restored"
-                    ));
-                    continue;
-                }
-                // What the phone had before the job, unless this job wrote the file and the
-                // phone has another version since.
-                let changed = sent.changed_on_phone(&key);
-                let before = (!changed).then(|| rules.on_phone.files.get(&key).copied());
-                if let Some((have_size, have_mtime)) =
-                    before.flatten().or_else(|| sent.new_on_phone(&key))
-                {
-                    if have_size == size && have_mtime == mtime {
-                        stats.identical += 1;
-                        continue;
-                    }
-                    // An earlier restore left at most what the backup has.
-                    let ours = !changed && rules.cut_short.contains(&key) && have_size <= size;
-                    if rules.conflict == Conflict::KeepPhone && !ours {
-                        stats.conflicts += 1;
-                        // A file an interrupted restore cut short looks like this, too.
-                        stats.warnings.push(format!(
-                            "kept the phone's own {rel} ({have_size} bytes; the backup's is {size} bytes)"
-                        ));
-                        continue;
-                    }
-                }
-                let cost = size.div_ceil(BLOCK) * BLOCK;
-                let whole = sent.is_whole(&key, size, mtime);
-                if !whole && (stats.full || stats.space_used + cost > rules.space_left) {
-                    stats.full = true;
-                    stats.not_restored += 1;
-                    continue;
-                }
-                stats.space_used += cost;
-                stats.files += 1;
-                stats.bytes += size;
-                stats.restored.push(rel.clone());
-                if whole {
-                    progress(size);
-                    continue;
-                }
-                // What the phone has in its place now: a later run must tell it from what
-                // tar left.
-                let was = sent
-                    .was(&key)
-                    .unwrap_or_else(|| rules.on_phone.files.get(&key).copied());
-                log.file(&rel, size, mtime, was)?;
-                note_time(log, clock, &mut time_noted);
-                sent.write(key, &rel, size, mtime, was);
-            }
-            if stats.full {
-                continue; // no folders either once the phone is full
-            }
-            let meta = EntryMeta {
-                path: rel,
-                mtime,
-                mode,
-                kind,
-            };
-            let mut counted = CountingReader {
-                inner: &mut e,
-                progress: &mut |n| {
-                    *moved = SystemTime::now();
-                    progress(n);
-                    note_time(log, clock, &mut time_noted);
-                },
-            };
-            sender.send(&meta, &mut counted)?;
-        }
-    }
-    stats.warnings.extend(blocked.warnings());
-    Ok(())
+/// Where the entries of one folder come from.
+pub enum Entries<'a> {
+    /// The parts of a backup's series.
+    Backup(SeriesReader<'a>),
+    /// In a transfer, the same folder of the old phone, read while it is sent.
+    #[allow(dead_code)] // until the transfer job uses it
+    Phone(PhoneFolder<'a>),
 }
 
-/// Streams one series into the phone's `tar -x`, then looks whether every file arrived. A
+/// A folder of the old phone in a transfer.
+pub struct PhoneFolder<'a> {
+    pub source: &'a dyn Device,
+    /// Its path below the storage: `DCIM`, or `Android/media/<app>`.
+    pub folder: String,
+    /// The user's exclude rules.
+    pub excludes: &'a [String],
+    /// What the old phone's own tar can leave out (`plan_excludes`).
+    pub skips: &'a PhoneSkips,
+}
+
+impl Entries<'_> {
+    /// The folder of the phone that they go to; None for a series without parts.
+    fn folder(&self) -> Result<Option<String>> {
+        match self {
+            Entries::Backup(series) => series
+                .parts()
+                .first()
+                .map(|part| series_folder(&part.series))
+                .transpose(),
+            Entries::Phone(from) => {
+                let kind = SeriesKind::of_folder(&from.folder);
+                series_folder(&kind.series()).map(Some)
+            }
+        }
+    }
+}
+
+/// How much of a file name list goes on one command line: Android takes more, but a phone
+/// with a long environment may not (spec §8.3).
+const MAX_NAMES_BYTES: usize = 24_000;
+
+/// One stream into the phone's `tar -x`: what each entry is checked against, and what it
+/// tells.
+struct Stream<'a, 'd> {
+    sender: &'a mut Sender<'d>,
+    rules: &'a RestoreRules<'a>,
+    sent: &'a mut SentFiles,
+    stats: &'a mut RestoreStats,
+    progress: &'a mut dyn FnMut(u64),
+    log: &'a mut dyn SendLog,
+    clock: &'a PhoneClock,
+    moved: &'a mut SystemTime,
+    blocked: BlockedFolders,
+    time_noted: Option<Instant>,
+}
+
+impl Stream<'_, '_> {
+    /// One entry of a backup's part, for the folder `top`.
+    fn entry<R: Read>(&mut self, e: &mut tar::Entry<'_, R>, top: &str) -> Result<()> {
+        let rel = safe_rel_path(&e.path()?.to_string_lossy())?;
+        // Only `on_phone` (the series' own folder) guards against overwriting, and of
+        // Android/ only the series' own media folder is restored: an entry anywhere else
+        // is refused.
+        if rel != top && !rel.starts_with(&format!("{top}/")) {
+            return Err(Error::UnsafePath(rel));
+        }
+        let mtime = e.header().mtime().unwrap_or(0);
+        let mode = e.header().mode().unwrap_or(0o660);
+        // Shared storage holds only folders and files. tar -x would first remove what the
+        // phone has at a link's path, so links and special entries are never sent.
+        let kind = match e.header().entry_type() {
+            tar::EntryType::Directory => EntryKind::Dir,
+            tar::EntryType::Regular | tar::EntryType::Continuous => {
+                EntryKind::File { size: e.size() }
+            }
+            other => {
+                self.stats
+                    .warnings
+                    .push(format!("skipped {rel}: {other:?} entries are not restored"));
+                return Ok(());
+            }
+        };
+        self.send(rel, mtime, mode, kind, e)
+    }
+
+    /// Sends one folder or file, or leaves it out and says why in `stats`.
+    fn send(
+        &mut self,
+        rel: String,
+        mtime: u64,
+        mode: u32,
+        kind: EntryKind,
+        data: &mut dyn Read,
+    ) -> Result<()> {
+        let (rules, stats) = (self.rules, &mut *self.stats);
+        let is_file = kind != EntryKind::Dir;
+        let key = self.sender.key(&rel);
+        // First: what another series of this job put there is not the phone's own.
+        let refused = rules.taken.refuses(&key, &rel, !is_file);
+        if refused.is_none() && self.blocked.block(rules.on_phone, &key, &rel, is_file) {
+            stats.conflicts += u64::from(is_file);
+            return Ok(());
+        }
+        if let Some(why) = refused.or_else(|| self.sender.accept(&rel, &kind)) {
+            stats.warnings.push(format!("skipped {rel}: {why}"));
+            return Ok(());
+        }
+        stats.accepted.push((key.clone(), rel.clone(), !is_file));
+        if let EntryKind::File { size } = kind {
+            if rules.on_phone.folders.contains(&key) {
+                stats.conflicts += 1;
+                stats.warnings.push(format!(
+                    "kept the phone's own folder {rel}: the backup has a file there, which was not restored"
+                ));
+                return Ok(());
+            }
+            // What the phone had before the job, unless this job wrote the file and the
+            // phone has another version since.
+            let changed = self.sent.changed_on_phone(&key);
+            let before = (!changed).then(|| rules.on_phone.files.get(&key).copied());
+            if let Some((have_size, have_mtime)) =
+                before.flatten().or_else(|| self.sent.new_on_phone(&key))
+            {
+                if have_size == size && have_mtime == mtime {
+                    stats.identical += 1;
+                    return Ok(());
+                }
+                // An earlier restore left at most what the backup has.
+                let ours = !changed && rules.cut_short.contains(&key) && have_size <= size;
+                if rules.conflict == Conflict::KeepPhone && !ours {
+                    stats.conflicts += 1;
+                    // A file an interrupted restore cut short looks like this, too.
+                    stats.warnings.push(format!(
+                        "kept the phone's own {rel} ({have_size} bytes; the backup's is {size} bytes)"
+                    ));
+                    return Ok(());
+                }
+            }
+            let cost = size.div_ceil(BLOCK) * BLOCK;
+            let whole = self.sent.is_whole(&key, size, mtime);
+            if !whole && (stats.full || stats.space_used + cost > rules.space_left) {
+                stats.full = true;
+                stats.not_restored += 1;
+                return Ok(());
+            }
+            stats.space_used += cost;
+            stats.files += 1;
+            stats.bytes += size;
+            stats.restored.push(rel.clone());
+            if whole {
+                (self.progress)(size);
+                return Ok(());
+            }
+            // What the phone has in its place now: a later run must tell it from what
+            // tar left.
+            let was = self
+                .sent
+                .was(&key)
+                .unwrap_or_else(|| rules.on_phone.files.get(&key).copied());
+            self.log.file(&rel, size, mtime, was)?;
+            note_time(self.log, self.clock, &mut self.time_noted);
+            self.sent.write(key, &rel, size, mtime, was);
+        }
+        if stats.full {
+            return Ok(()); // no folders either once the phone is full
+        }
+        let meta = EntryMeta {
+            path: rel,
+            mtime,
+            mode,
+            kind,
+        };
+        let (moved, progress, log) = (&mut *self.moved, &mut *self.progress, &mut *self.log);
+        let (clock, time_noted) = (self.clock, &mut self.time_noted);
+        let mut counted = CountingReader {
+            inner: data,
+            progress: &mut |n| {
+                *moved = SystemTime::now();
+                progress(n);
+                note_time(log, clock, time_noted);
+            },
+        };
+        self.sender.send(&meta, &mut counted)
+    }
+
+    /// The parts of a backup's series, entry by entry.
+    fn backup(&mut self, series: SeriesReader) -> Result<()> {
+        for part in series.parts() {
+            let top = series_folder(&part.series)?;
+            let mut ar = series.open(part)?;
+            for entry in ar.entries()? {
+                self.entry(&mut entry?, &top)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A folder of the old phone. Only the files the new phone lacks, or has in another
+    /// version, are read: in one stream of the whole folder when the new phone has none of
+    /// it and nothing is left out, otherwise named in batches (spec §8.3).
+    fn phone(&mut self, from: &PhoneFolder, top: &str) -> Result<()> {
+        let mut wanted = Vec::new();
+        let mut leaves_out = false;
+        for (rel, size, mtime) in list_paths(from.source, &from.folder)? {
+            let Ok(rel) = safe_rel_path(&rel) else {
+                self.stats
+                    .warnings
+                    .push(format!("skipped unsafe path from the old phone: {rel}"));
+                continue;
+            };
+            if is_excluded(&rel, from.excludes) {
+                self.stats.excluded += 1;
+                leaves_out = true;
+                continue;
+            }
+            let key = self.sender.key(&rel);
+            let changed = self.sent.changed_on_phone(&key);
+            let before = (!changed).then(|| self.rules.on_phone.files.get(&key).copied());
+            let have = before.flatten().or_else(|| self.sent.new_on_phone(&key));
+            if have == Some((size, mtime)) {
+                self.stats.identical += 1;
+                leaves_out = true;
+                continue;
+            }
+            wanted.push(rel);
+        }
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let inside = format!("{}/", self.sender.key(top));
+        let new_has_some = self
+            .rules
+            .on_phone
+            .files
+            .keys()
+            .any(|k| k.starts_with(&inside));
+        let tar = || Cmd::new("tar").args(["-c", "-f", "-", "-C", STORAGE_ROOT]);
+        if !leaves_out && !new_has_some && self.sent.is_empty() {
+            let patterns = from.skips.patterns.iter();
+            let cmd = tar()
+                .args(patterns.flat_map(|p| ["--exclude", p.as_str()]))
+                .arg(format!("./{}", from.folder));
+            return self.read(from, &cmd, top, false);
+        }
+        let mut batch: Vec<String> = Vec::new();
+        let mut bytes = 0;
+        for rel in wanted {
+            let name = format!("./{rel}");
+            if !batch.is_empty() && bytes + name.len() + 1 > MAX_NAMES_BYTES {
+                let cmd = tar().args(std::mem::take(&mut batch));
+                self.read(from, &cmd, top, true)?;
+                bytes = 0;
+            }
+            bytes += name.len() + 1;
+            batch.push(name);
+        }
+        self.read(from, &tar().args(batch), top, true)
+    }
+
+    /// Reads one `tar -c` of the old phone into the stream. `named`: only files were named,
+    /// so their folders are made first.
+    fn read(&mut self, from: &PhoneFolder, cmd: &Cmd, top: &str, named: bool) -> Result<()> {
+        let source = from.source;
+        let copied = phone_tar::read_entries(source, cmd, |e| {
+            let path = e.path_bytes();
+            let Ok(raw) = std::str::from_utf8(&path) else {
+                let shown = String::from_utf8_lossy(&path);
+                let warning = format!("skipped {shown}: its name is not valid text");
+                self.stats.warnings.push(warning);
+                return Ok(());
+            };
+            let rel = match safe_rel_path(raw) {
+                Ok(rel) if rel == top || rel.starts_with(&format!("{top}/")) => rel,
+                _ => {
+                    let warning = format!("skipped unsafe path from the old phone: {raw}");
+                    self.stats.warnings.push(warning);
+                    return Ok(());
+                }
+            };
+            if is_excluded(&rel, from.excludes) {
+                self.stats.excluded += u64::from(!e.header().entry_type().is_dir());
+                return Ok(());
+            }
+            if named {
+                self.make_folders_above(&rel).map_err(EntryError::Write)?;
+            }
+            self.entry(e, top).map_err(EntryError::Write)
+        });
+        copied.end.map(drop)
+    }
+
+    /// Sends the folders above `rel` that the new phone does not have yet.
+    fn make_folders_above(&mut self, rel: &str) -> Result<()> {
+        let now = self.clock.now().unwrap_or(0);
+        for (i, _) in rel.match_indices('/') {
+            let folder = &rel[..i];
+            let key = self.sender.key(folder);
+            let made = self.stats.accepted.iter().any(|(k, _, f)| *f && *k == key);
+            if !made && !self.rules.on_phone.folders.contains(&key) {
+                self.send(
+                    folder.to_string(),
+                    now,
+                    0o771,
+                    EntryKind::Dir,
+                    &mut io::empty(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Streams one folder into the phone's `tar -x`, then looks whether every file arrived. A
 /// later try passes the same `sent` and sends only what is missing. `stats` is filled as it
-/// goes, so it also says what was sent when the series fails. `log` learns what is sent.
+/// goes, so it also says what was sent when the folder fails. `log` learns what is sent.
 #[allow(clippy::too_many_arguments)]
 pub fn restore(
     dev: &dyn Device,
-    series: SeriesReader,
+    entries: Entries,
     rules: &RestoreRules,
     sent: &mut SentFiles,
     stats: &mut RestoreStats,
     progress: &mut dyn FnMut(u64),
     log: &mut dyn SendLog,
 ) -> Result<()> {
-    series.verify()?;
+    if let Entries::Backup(series) = &entries {
+        series.verify()?;
+    }
     // That can take minutes, and the phone may have restarted meanwhile.
     if !takes_files(dev, MEDIA_TIMEOUT)? {
         return Err(Error::DeviceGone(dev.info().serial.clone()));
     }
     sent.look_again(dev)?;
+    let folder = entries.folder()?;
     // `rules` are from before the job. Since then apps were installed, the checksums took
     // their time, or the phone was lost and used: an app may have made files of its own, and
     // those are the user's. So every try looks once more, until a file was sent.
-    if let Some(part) = series.parts().first().filter(|_| sent.is_empty()) {
-        sent.before = Rc::new(list_files(dev, &[series_folder(&part.series)?])?);
+    if let Some(folder) = folder.as_ref().filter(|_| sent.is_empty()) {
+        sent.before = Rc::new(list_files(dev, std::slice::from_ref(folder))?);
     }
     let before = Rc::clone(&sent.before);
     // A file that changed since is no longer the one that an earlier restore left cut short.
@@ -367,24 +554,34 @@ pub fn restore(
     let clock = &PhoneClock::read(dev)?;
     let from = clock.now();
     sent.started(from);
-    if let Some(part) = series.parts().first() {
-        log.stream(&series_folder(&part.series)?, from)?;
+    if let Some(folder) = &folder {
+        log.stream(folder, from)?;
     }
     let mut sender = Sender::new(dev, STORAGE_ROOT, Target::SharedStorage);
     // When data last went out: adb may notice a lost phone only much later, and a change
     // made in between is the user's.
     let mut moved = SystemTime::now();
-    let sending = send_parts(
-        &mut sender,
-        series,
-        rules,
-        sent,
-        stats,
-        progress,
-        log,
-        clock,
-        &mut moved,
-    );
+    let (sending, blocked) = {
+        let mut stream = Stream {
+            sender: &mut sender,
+            rules,
+            sent: &mut *sent,
+            stats: &mut *stats,
+            progress,
+            log: &mut *log,
+            clock,
+            moved: &mut moved,
+            blocked: BlockedFolders::default(),
+            time_noted: None,
+        };
+        let sending = match (&entries, &folder) {
+            (Entries::Backup(series), _) => stream.backup(*series),
+            (Entries::Phone(from), Some(top)) => stream.phone(from, top),
+            (Entries::Phone(_), None) => Ok(()),
+        };
+        (sending, stream.blocked)
+    };
+    stats.warnings.extend(blocked.warnings());
     let ended = sending.map(|()| sender.finish());
     let until = clock.at(moved);
     sent.ended(until);
@@ -447,7 +644,7 @@ mod tests {
         let mut s = RestoreStats::default();
         super::restore(
             dev,
-            SeriesReader::new(root, parts, pw),
+            Entries::Backup(SeriesReader::new(root, parts, pw)),
             &rules,
             &mut SentFiles::default(),
             &mut s,
@@ -482,9 +679,139 @@ mod tests {
             taken: &Taken::default(),
         };
         let mut stats = RestoreStats::default();
-        let series = SeriesReader::new(root, parts, None);
+        let series = Entries::Backup(SeriesReader::new(root, parts, None));
         let progress = &mut |_| {};
         super::restore(dev, series, &rules, sent, &mut stats, progress, &mut ()).map(|()| stats)
+    }
+
+    /// Moves one folder from `old` to `new` the way a transfer does.
+    fn move_folder(
+        old: &FakeDevice,
+        new: &FakeDevice,
+        folder: &str,
+        excludes: &[String],
+    ) -> Result<RestoreStats> {
+        let on_phone = list_files(new, &[folder.to_string()]).unwrap();
+        let rules = RestoreRules {
+            on_phone: &on_phone,
+            conflict: Conflict::KeepPhone,
+            space_left: u64::MAX,
+            cut_short: &HashSet::new(),
+            taken: &Taken::default(),
+        };
+        let skips = PhoneSkips::default();
+        let from = PhoneFolder {
+            source: old,
+            folder: folder.into(),
+            excludes,
+            skips: &skips,
+        };
+        let mut stats = RestoreStats::default();
+        let entries = Entries::Phone(from);
+        let progress = &mut |_| {};
+        let sent = &mut SentFiles::default();
+        super::restore(new, entries, &rules, sent, &mut stats, progress, &mut ()).map(|()| stats)
+    }
+
+    /// The `tar -c` commands the old phone got.
+    fn reads(old: &FakeDevice) -> Vec<String> {
+        let log = old.log().into_iter();
+        log.filter(|c| c.starts_with("tar -c")).collect()
+    }
+
+    fn old_phone() -> FakeDevice {
+        let old = FakeDevice::android(30).with_serial("OLD01");
+        old.put_file(&format!("{R}/DCIM/Camera/a.jpg"), b"jpeg-a", 1_600_000_000);
+        old.put_file(&format!("{R}/DCIM/odd/it's [1].jpg"), b"odd", 1_600_000_001);
+        old
+    }
+
+    /// A folder the new phone does not have goes in one stream, with names and dates, and
+    /// the old phone is only read.
+    #[test]
+    fn a_folder_moves_with_its_names_and_dates() {
+        let old = old_phone();
+        let new = FakeDevice::android(35).with_serial("NEW01");
+        let s = move_folder(&old, &new, "DCIM", &[]).unwrap();
+        assert_eq!((s.files, s.identical), (2, 0));
+        for (path, data, mtime) in [
+            ("DCIM/Camera/a.jpg", &b"jpeg-a"[..], 1_600_000_000),
+            ("DCIM/odd/it's [1].jpg", b"odd", 1_600_000_001),
+        ] {
+            let got = new.file(&format!("{R}/{path}"));
+            assert_eq!(got, Some((data.to_vec(), mtime)), "{path}");
+        }
+        let reads = reads(&old);
+        assert_eq!(reads.len(), 1, "{reads:?}");
+        assert!(reads[0].ends_with(" ./DCIM"), "{reads:?}");
+        let writes = old.log().into_iter().filter(|c| c.starts_with("tar -x"));
+        assert_eq!(writes.count(), 0);
+    }
+
+    /// Files the new phone has already are not read again: only the others are named.
+    #[test]
+    fn only_what_the_new_phone_lacks_is_read() {
+        let old = old_phone();
+        let new = FakeDevice::android(35).with_serial("NEW01");
+        new.put_file(&format!("{R}/DCIM/Camera/a.jpg"), b"jpeg-a", 1_600_000_000);
+        let s = move_folder(&old, &new, "DCIM", &[]).unwrap();
+        assert_eq!((s.files, s.identical), (1, 1));
+        let reads = reads(&old);
+        assert_eq!(reads.len(), 1, "{reads:?}");
+        assert!(reads[0].contains("odd/it"), "{reads:?}");
+        assert!(!reads[0].contains("a.jpg"), "{reads:?}");
+        assert!(new.exists(&format!("{R}/DCIM/odd/it's [1].jpg")));
+    }
+
+    /// A second move of the same folder reads no file at all.
+    #[test]
+    fn a_second_move_reads_nothing() {
+        let old = old_phone();
+        let new = FakeDevice::android(35).with_serial("NEW01");
+        move_folder(&old, &new, "DCIM", &[]).unwrap();
+        let before = reads(&old).len();
+        let s = move_folder(&old, &new, "DCIM", &[]).unwrap();
+        assert_eq!((s.files, s.identical), (0, 2));
+        assert_eq!(reads(&old).len(), before);
+    }
+
+    /// Only files are named, so their folders are made first: tar on Android 9 and 10 does
+    /// not make a missing folder for a file.
+    #[test]
+    fn a_folder_the_new_phone_lacks_is_made_for_its_files() {
+        let old = old_phone();
+        let new = FakeDevice::android(29).with_serial("NEW01");
+        new.put_file(&format!("{R}/DCIM/Camera/a.jpg"), b"jpeg-a", 1_600_000_000);
+        let s = move_folder(&old, &new, "DCIM", &[]).unwrap();
+        assert_eq!(s.files, 1, "{s:?}");
+        let got = new.file(&format!("{R}/DCIM/odd/it's [1].jpg"));
+        assert_eq!(got, Some((b"odd".to_vec(), 1_600_000_001)));
+    }
+
+    /// The old phone went away during the stream: the error names it, not the new one.
+    #[test]
+    fn the_old_phone_going_away_is_named() {
+        let old = old_phone();
+        old.cut_next_backup_after(600);
+        let new = FakeDevice::android(35).with_serial("NEW01");
+        let r = move_folder(&old, &new, "DCIM", &[]);
+        assert!(
+            matches!(&r, Err(Error::DeviceGone(s)) if s == "OLD01"),
+            "{r:?}"
+        );
+    }
+
+    /// What the rules leave out is not read either.
+    #[test]
+    fn excluded_files_are_not_read() {
+        let old = old_phone();
+        old.put_file(&format!("{R}/DCIM/Camera/x.tmp"), b"tmp", 1);
+        let new = FakeDevice::android(35).with_serial("NEW01");
+        let s = move_folder(&old, &new, "DCIM", &["DCIM/*.tmp".into()]).unwrap();
+        assert_eq!((s.files, s.excluded), (2, 1));
+        let reads = reads(&old);
+        assert!(reads.iter().all(|c| !c.contains("x.tmp")), "{reads:?}");
+        assert!(!new.exists(&format!("{R}/DCIM/Camera/x.tmp")));
     }
 
     /// A photo with this name was taken while phonehop waited for the phone.
@@ -583,7 +910,7 @@ mod tests {
         };
         let mut logged = Lines::default();
         let (mut sent, mut stats) = (SentFiles::default(), RestoreStats::default());
-        let series = SeriesReader::new(tmp.path(), &parts, None);
+        let series = Entries::Backup(SeriesReader::new(tmp.path(), &parts, None));
         let progress = &mut |_| {};
         super::restore(
             &dev,
@@ -615,7 +942,7 @@ mod tests {
         };
         let mut logged = Lines::default();
         let (mut sent, mut stats) = (SentFiles::default(), RestoreStats::default());
-        let series = SeriesReader::new(tmp.path(), &parts, None);
+        let series = Entries::Backup(SeriesReader::new(tmp.path(), &parts, None));
         // The last bytes go out, then nothing moves for two seconds.
         let progress = &mut |_| std::thread::sleep(std::time::Duration::from_secs(2));
         super::restore(
@@ -779,7 +1106,7 @@ mod tests {
         let mut logged = Lines::default();
         super::restore(
             &target,
-            SeriesReader::new(tmp.path(), &parts, None),
+            Entries::Backup(SeriesReader::new(tmp.path(), &parts, None)),
             &rules,
             &mut SentFiles::default(),
             &mut s,
