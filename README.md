@@ -30,13 +30,13 @@ phonehop is one small command-line program for macOS, Linux and Windows. It copi
 
 ### 1. Get phonehop
 
-Ready-made downloads come with the next release, on the [Releases](https://github.com/danlniel/phonehop/releases) page. Until then, build phonehop from source with [Rust](https://rustup.rs) 1.85 or newer and a C compiler:
+From version 0.2.1 on, there are ready-made downloads on the [Releases](https://github.com/danlniel/phonehop/releases) page. Or build phonehop from source with [Rust](https://rustup.rs) 1.85 or newer and a C compiler:
 
 ```bash
 cargo install --git https://github.com/danlniel/phonehop --locked phonehop
 ```
 
-#### Ready-made downloads (from the next release)
+#### Ready-made downloads (from version 0.2.1 on)
 
 Download the file for your computer from [Releases](https://github.com/danlniel/phonehop/releases) and unpack it:
 
@@ -244,7 +244,7 @@ Choose DataBackup if your phone is rooted and you want backups without a compute
 | Version | What it adds | Status |
 |---|---|---|
 | 0.1 | Photos, videos and files, encrypted backups | Done |
-| 0.2 | Apps and permissions; with root also app data, Wi-Fi networks and device IDs; ready-made downloads (with the next release) | Pre-release |
+| 0.2 | Apps and permissions; with root also app data, Wi-Fi networks and device IDs; ready-made downloads (from 0.2.1 on) | Pre-release |
 | 0.3 | Moving straight from one phone to another, and a terminal interface with an easy and an advanced mode | Next |
 | 0.4 | Contacts, messages, call history and calendar | Planned |
 | 0.5 | A graphical interface in your browser | Planned |
