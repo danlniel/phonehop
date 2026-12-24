@@ -375,3 +375,41 @@ fn an_accent_written_in_another_way_is_the_same_file() {
         );
     }
 }
+
+/// Names that differ only in how an accent is written look the same on a screen, so the
+/// warning says what differs. In one folder, and in two folders that are one on this phone.
+#[test]
+fn a_warning_about_two_names_that_look_the_same_says_what_differs() {
+    for (one, other, what_differs) in [
+        (
+            "DCIM/Caf\u{e9}.jpg",
+            "DCIM/Cafe\u{301}.jpg",
+            ", with its accents written another way",
+        ),
+        (
+            "Caf\u{e9}/x.txt",
+            "Cafe\u{301}/x.txt",
+            ", with its accents written another way",
+        ),
+        ("DCIM/Straße.jpg", "DCIM/STRASSE.jpg", ""),
+        ("Straße/x.txt", "STRASSE/x.txt", ""),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = FakeDevice::android(29);
+        for (name, n) in [(one, 1), (other, 2)] {
+            src.put_file(&format!("{R}/{name}"), &[n; 10], u64::from(n));
+        }
+        let backup = backup_of(&src, tmp.path(), None);
+        let target = FakeDevice::android(34);
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        let warnings: Vec<&String> = report.items.iter().flat_map(|i| &i.warnings).collect();
+        let expected = [(one, other), (other, one)].map(|(skipped, kept)| {
+            format!(
+                "skipped {skipped}: for this phone its name is the same as {kept}{what_differs}"
+            )
+        });
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(expected.contains(warnings[0]), "{warnings:?}");
+    }
+}
