@@ -119,3 +119,53 @@ fn a_stopped_backup_keeps_no_half_read_part() {
         std::fs::read_dir(dir.join("media")).map_or(Vec::new(), |d| d.flatten().collect());
     assert!(media.is_empty(), "{media:?}");
 }
+
+/// Stopped between two photos of a move: the old phone's stream is given up on at once, not
+/// read to its end (adb would read all of it, spec §14 S20).
+#[test]
+fn a_stopped_move_abandons_the_old_phones_stream() {
+    let tmp = tempfile::tempdir().unwrap();
+    let files = [("a.jpg", 3 * MB / 2), ("b.jpg", 3 * MB / 2), ("c.jpg", 10)];
+    let old = camera_phone(&files).with_serial("OLD01");
+    let new = crate::fake_phone::FakeDevice::android(35).with_serial("NEW01");
+    let mut j = TransferJob::new(&old, &new);
+    j.staging = tmp.path().join("staging");
+    j.free_space = |_| Ok(u64::MAX);
+    j.target.journal = Journal::new(tmp.path().join(".state"));
+    j.target.reconnect_timeout = Duration::from_millis(10);
+    j.target.only = Some(vec![CategoryId::Photos]);
+    let stop = StopFlag::default();
+    j.target.stop = stop.clone();
+    let report = run_transfer(j, &mut |e: &Event| {
+        if matches!(e, Event::Progress { .. }) {
+            stop.stop();
+        }
+    })
+    .unwrap();
+    assert_eq!(report.stopped.as_deref(), Some("stopped by you"));
+    assert!(new.exists(&format!("{R}/DCIM/Camera/a.jpg")));
+    assert!(!new.exists(&format!("{R}/DCIM/Camera/c.jpg")));
+    let abandoned = old.abandoned();
+    assert_eq!(abandoned.len(), 1, "{abandoned:?}");
+    assert!(abandoned[0].ends_with(" ./DCIM"), "{abandoned:?}");
+}
+
+/// Stopped in a folder of a backup: the phone's stream is given up on at once, too.
+#[test]
+fn a_stopped_backup_abandons_its_stream() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = camera_phone(&[("a.jpg", 10), ("b.jpg", 10)]);
+    let mut j = job(&dev, tmp.path());
+    let stop = StopFlag::default();
+    j.stop = stop.clone();
+    let (_, report) = run_backup(j, &mut |e: &Event| {
+        if matches!(e, Event::ItemStarted { item, .. } if item == "photos:DCIM") {
+            stop.stop();
+        }
+    })
+    .unwrap();
+    assert_eq!(report.stopped.as_deref(), Some("stopped by you"));
+    let abandoned = dev.abandoned();
+    assert_eq!(abandoned.len(), 1, "{abandoned:?}");
+    assert!(abandoned[0].contains("DCIM"), "{abandoned:?}");
+}
