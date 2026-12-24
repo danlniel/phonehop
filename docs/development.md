@@ -5,7 +5,7 @@ Where the code is and why is in [architecture.md](architecture.md). How to send 
 
 ## Build
 
-You need [Rust](https://rustup.rs) 1.85 or newer and a C compiler.
+You need [Rust](https://rustup.rs) 1.88 or newer and a C compiler.
 
 ```bash
 cargo build                                    # target/debug/phonehop
@@ -246,7 +246,7 @@ PHONEHOP_TEST_SERIAL=emulator-5554 cargo test -p phonehop-core --lib real_device
 
 | Workflow | When | What |
 |---|---|---|
-| `ci.yml` | Every pull request, and every push to `main` | The three checks and a release build on Linux, Windows and macOS, the tests with Rust 1.85, and `tests/by-hand.sh` |
+| `ci.yml` | Every pull request, and every push to `main` | The three checks and a release build on Linux, Windows and macOS, the tests with Rust 1.88, and `tests/by-hand.sh` |
 | `advisories.yml` | Every Monday, and a pull request that changes `Cargo.lock` | Known security problems in the crates phonehop uses. Whether Google still has the pinned downloads of adb |
 | `emulator.yml` | Every pull request | Both emulator scripts on Android 9 to 17 (all but 12L and 15), with a program built like the Linux download |
 | `release.yml` | A version tag, or a pull request that changes the build | Runs the tests and builds every download; a tag also adds them to its release |

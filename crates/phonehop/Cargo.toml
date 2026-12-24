@@ -13,6 +13,7 @@ fake = ["phonehop-core/fake"]
 phonehop-core.workspace = true
 clap.workspace = true
 rpassword.workspace = true
+ratatui.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
