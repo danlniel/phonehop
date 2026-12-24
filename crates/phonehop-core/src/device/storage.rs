@@ -40,7 +40,7 @@ mod tests {
             assert_eq!(storage_key("DCIM/A.JPG", sdk), "dcim/a.jpg");
         }
         assert_eq!(storage_key("DCIM/Ä.JPG", 29), "dcim/Ä.jpg");
-        assert_eq!(storage_key("DCIM/Ä.JPG", 30), "dcim/ä.jpg");
+        assert_eq!(storage_key("DCIM/Ä.JPG", 30), "dcim/a\u{308}.jpg");
     }
 
     /// From Android 11 the kernel folds case fully, and older kernels also leave out
@@ -72,6 +72,42 @@ mod tests {
         ] {
             assert_eq!(storage_key(a, 30), storage_key(b, 30), "{a} {b}");
             assert_ne!(storage_key(a, 29), storage_key(b, 29), "{a} {b}");
+        }
+    }
+
+    /// An accent can be part of its letter or a character of its own, and several accents can
+    /// come in any order. A Mac writes the separate form, most keyboards the other one.
+    #[test]
+    fn accents_compare_the_same_however_they_are_written_from_android_11() {
+        for (a, b) in [
+            ("Download/Caf\u{e9}.pdf", "Download/Cafe\u{301}.pdf"),
+            ("Download/CAF\u{c9}.pdf", "Download/cafe\u{301}.pdf"),
+            // Two accents: in one character, in two, in three, and the other way round.
+            ("Download/\u{1ec7}", "Download/e\u{323}\u{302}"),
+            ("Download/\u{1ec7}", "Download/\u{ea}\u{323}"),
+            ("Download/\u{1ec7}", "Download/E\u{302}\u{323}"),
+            // An invisible character between them.
+            ("Download/\u{1ec7}", "Download/e\u{302}\u{34f}\u{323}"),
+            // Korean, Japanese, Cyrillic, Greek.
+            ("Download/\u{d55c}", "Download/\u{1112}\u{1161}\u{11ab}"),
+            ("Download/\u{304c}", "Download/\u{304b}\u{3099}"),
+            ("Download/\u{419}", "Download/\u{438}\u{306}"),
+            ("Download/\u{38c}", "Download/\u{3bf}\u{301}"),
+            ("Download/\u{1fb3}", "Download/\u{391}\u{399}"),
+            // Signs that are the same letter to Unicode.
+            ("Download/\u{212b}", "Download/\u{e5}"),
+            ("Download/\u{1e9b}", "Download/s\u{307}"),
+            ("Download/\u{130}", "Download/i\u{307}"),
+        ] {
+            assert_eq!(storage_key(a, 30), storage_key(b, 30), "{a} {b}");
+            assert_ne!(storage_key(a, 29), storage_key(b, 29), "{a} {b}");
+        }
+        for (a, b) in [
+            ("Caf\u{e9}", "Cafe"),
+            ("\u{e9}", "\u{e8}"),
+            ("\u{131}", "i"),
+        ] {
+            assert_ne!(storage_key(a, 30), storage_key(b, 30), "{a} {b}");
         }
     }
 }

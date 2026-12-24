@@ -23,6 +23,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 fs4 = "0.13"
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
+unicode-normalization = "0.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

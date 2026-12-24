@@ -313,3 +313,65 @@ fn photos_of_a_folder_that_failed_still_reach_the_gallery() {
         target.log()
     );
 }
+
+/// `é` as one character and as `e` with an accent: one file from Android 11 on, two before.
+/// The phone's own one is never replaced without a word, whichever of the two has which.
+#[test]
+fn an_accent_written_in_another_way_is_the_same_file() {
+    let spellings = [
+        "Caf\u{e9}/r\u{e9}sum\u{e9}.pdf",
+        "Cafe\u{301}/re\u{301}sume\u{301}.pdf",
+    ];
+    for (on_phone, in_backup) in [(0, 1), (1, 0)].map(|(a, b)| (spellings[a], spellings[b])) {
+        let [on_phone, in_backup] = [on_phone, in_backup].map(|p| format!("{R}/Download/{p}"));
+        let tmp = tempfile::tempdir().unwrap();
+        let src = FakeDevice::android(34);
+        src.put_file(&in_backup, b"from the backup", 5);
+        let backup = backup_of(&src, tmp.path(), None);
+        let restored_to = |sdk: u32, data: &[u8], mtime: u64, conflict: Conflict| {
+            let target = FakeDevice::android(sdk);
+            target.put_file(&on_phone, data, mtime);
+            let mut j = restore_job(&target, &backup, None);
+            j.conflict = conflict;
+            let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+            assert_eq!(report.exit_code(), 0, "{report:?}");
+            let files = report
+                .items
+                .into_iter()
+                .find(|i| i.item == "files:Download");
+            (target, files.unwrap())
+        };
+
+        let (target, files) = restored_to(34, b"mine", 9, Conflict::KeepPhone);
+        assert_eq!(target.file(&on_phone), Some((b"mine".to_vec(), 9)));
+        assert!(!target.exists(&in_backup));
+        assert_eq!(files.warnings.len(), 1, "{files:?}");
+        assert!(files.warnings[0].contains("sum"), "{files:?}");
+
+        // The same size and date: already there, so not sent.
+        let (target, files) = restored_to(34, b"From The Backup", 5, Conflict::KeepPhone);
+        assert!(files.warnings.is_empty(), "{files:?}");
+        assert_eq!(
+            target.file(&on_phone),
+            Some((b"From The Backup".to_vec(), 5))
+        );
+
+        // Replaced, not added: the folder stays, the file gets the backup's spelling.
+        let (target, _) = restored_to(34, b"mine", 9, Conflict::Overwrite);
+        let (folder, name) = (on_phone.rsplit_once('/'), in_backup.rsplit_once('/'));
+        let replaced = format!("{}/{}", folder.unwrap().0, name.unwrap().1);
+        assert_eq!(
+            target.file(&replaced),
+            Some((b"from the backup".to_vec(), 5))
+        );
+        assert!(!target.exists(&on_phone) && !target.exists(&in_backup));
+
+        let (target, files) = restored_to(29, b"mine", 9, Conflict::KeepPhone);
+        assert!(files.warnings.is_empty(), "{files:?}");
+        assert_eq!(target.file(&on_phone), Some((b"mine".to_vec(), 9)));
+        assert_eq!(
+            target.file(&in_backup),
+            Some((b"from the backup".to_vec(), 5))
+        );
+    }
+}

@@ -1,14 +1,14 @@
 //! How shared storage compares names: two names with the same key are one file there.
 //!
 //! Before Android 11 shared storage folds only the letters a to z. From Android 11 the
-//! kernel decomposes a name and folds its case fully (`ß` is `ss`), and the kernels most
-//! phones run also leave out characters nobody sees, such as a soft hyphen. Folding too much
-//! is safe here: a file seen as the phone's own is kept, with a warning. Folding too little is
-//! not: the phone's file would be replaced without a word.
-//!
-//! Not done: decomposing. `é` as one character and as `e` with an accent are one file from
-//! Android 11 on, but have two keys here. That needs the Unicode tables, which the standard
-//! library does not have.
+//! kernel takes the accents off their letters (`é` is `e` and an accent), folds the case
+//! fully (`ß` is `ss`) and puts the accents of a letter in one order. The kernels most phones
+//! run also leave out characters nobody sees, such as a soft hyphen. Folding too much is safe
+//! here: a file seen as the phone's own is kept, with a warning. Folding too little is not:
+//! the phone's file would be replaced without a word.
+
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::decompose_canonical;
 
 /// The key of `name` on a phone with this SDK level.
 pub fn storage_key(name: &str, sdk: u32) -> String {
@@ -16,17 +16,18 @@ pub fn storage_key(name: &str, sdk: u32) -> String {
         return name.to_ascii_lowercase();
     }
     let mut key = String::with_capacity(name.len());
-    for c in name.chars().filter(|c| !is_invisible(*c)) {
-        match full_fold(c) {
+    for c in name.chars() {
+        decompose_canonical(c, |c| match full_fold(c) {
+            _ if is_invisible(c) => {}
             Some(folded) => key.push_str(folded),
             None => key.extend(c.to_lowercase()),
-        }
+        });
     }
-    key
+    key.nfd().collect() // the accents in one order
 }
 
 /// Letters whose full case folding differs from their lower case (Unicode CaseFolding.txt,
-/// status F and the special entries).
+/// status F and the special entries), and that have no accent to take off first.
 fn full_fold(c: char) -> Option<&'static str> {
     Some(match c {
         'ß' | 'ẞ' => "ss",
@@ -39,9 +40,7 @@ fn full_fold(c: char) -> Option<&'static str> {
         'ϰ' => "κ",
         'ϱ' => "ρ",
         'ϵ' => "ε",
-        'ẛ' => "ṡ",
-        '\u{345}' | '\u{1fbe}' => "\u{3b9}",
-        'İ' => "i\u{307}",
+        '\u{345}' => "\u{3b9}",
         'ŉ' => "ʼn",
         'ﬀ' => "ff",
         'ﬁ' => "fi",
