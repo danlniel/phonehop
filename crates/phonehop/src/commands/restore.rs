@@ -87,6 +87,7 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
     job.pause_play_protect = pause;
     job.confirm_app_data = confirm_app_data;
     job.confirm_device_id = confirm_device_id;
+    job.skip_folders = a.skip_folder.clone();
     let (awake, says) = KeepAwake::start();
     let result = if cli.json {
         run_restore(job, &mut JsonEvents::default())

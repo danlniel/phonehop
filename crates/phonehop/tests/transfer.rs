@@ -142,3 +142,83 @@ fn a_kept_copy_is_a_backup_too() {
     let backup = only_entry(copies.path());
     assert!(backup.join("report.json").exists());
 }
+
+/// `check --from A --to B`: what a move would copy, and nothing is moved.
+#[test]
+fn a_preview_moves_nothing() {
+    let (old, new) = (phone_dir(), tempfile::tempdir().unwrap());
+    let dump = tempfile::tempdir().unwrap();
+    let mut c = bin();
+    let o = two(&mut c, old.path(), new.path())
+        .env("PHONEHOP_FAKE_DUMP_2", dump.path())
+        .args(["check", "--from", "FAKE01", "--to", "FAKE02"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let t = text(&o);
+    assert!(
+        t.contains("Move from Google Pixel 7 (FAKE01) to Google Pixel 7 (FAKE02)"),
+        "{t}"
+    );
+    assert!(
+        t.contains("Photos & videos") && t.contains("neither is rooted"),
+        "{t}"
+    );
+    assert!(t.contains("Nothing was moved"), "{t}");
+    assert!(!dump.path().join("DCIM").exists());
+
+    let mut c = bin();
+    let o = two(&mut c, old.path(), new.path())
+        .args(["check", "--from", "FAKE01", "--to", "FAKE02", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let v = json(&o);
+    let cats = v["categories"].as_array().unwrap();
+    let photos = cats.iter().find(|c| c["category"] == "photos").unwrap();
+    assert_eq!(photos["availability"]["state"], "available");
+    assert!(photos["bytes"].as_u64().unwrap() >= 5000, "{photos}");
+    assert_eq!(v["from"]["serial"], "FAKE01");
+    assert_eq!(v["to"]["serial"], "FAKE02");
+}
+
+/// The command to paste is the preview's, not one that starts a move; and an option that the
+/// preview does not have is not left out in silence.
+#[test]
+fn a_preview_with_a_mistake_says_how_to_ask_for_one() {
+    let (old, new) = (phone_dir(), tempfile::tempdir().unwrap());
+    let check = |args: &[&str]| {
+        let mut c = bin();
+        let c = two(&mut c, old.path(), new.path()).arg("check").args(args);
+        let o = c.output().unwrap();
+        assert_eq!(o.status.code(), Some(64), "{args:?}: {}", text(&o));
+        text(&o)
+    };
+    let t = check(&["--to", "FAKE02"]);
+    assert!(
+        t.contains("phonehop check --from FAKE01 --to FAKE02"),
+        "{t}"
+    );
+    assert!(!t.contains("phonehop transfer"), "{t}");
+    let t = check(&["--from", "FAKE01", "--to", "FAKE02", "--apps"]);
+    assert!(t.contains("--apps"), "{t}");
+}
+
+/// `restore --skip-folder`.
+#[test]
+fn a_restore_can_leave_a_folder_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let backup = make_backup(dir.path(), None, false);
+    let target = tempfile::tempdir().unwrap();
+    let mut c = bin();
+    let o = fake(&mut c, target.path())
+        .arg("restore")
+        .arg(&backup)
+        .args(["--skip-folder", "Download", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let done = outcomes(&o);
+    assert_eq!(done["files:Download"], "skipped", "{done:?}");
+    assert_eq!(done["photos:DCIM"], "done", "{done:?}");
+}

@@ -14,7 +14,13 @@ use crate::cli::{Cli, Command};
 pub fn dispatch(cli: &Cli) -> Result<i32> {
     match &cli.command {
         Command::Devices => devices::run(cli),
-        Command::Check { device, apps } => check::run(cli, device.as_deref(), *apps),
+        Command::Check {
+            from: None,
+            to: None,
+            device,
+            apps,
+        } => check::run(cli, device.as_deref(), *apps),
+        Command::Check { from, to, .. } => check::preview(cli, from.as_deref(), to.as_deref()),
         Command::Inspect {
             backup,
             password_file,

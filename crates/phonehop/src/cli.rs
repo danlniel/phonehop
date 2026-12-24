@@ -31,14 +31,20 @@ pub struct Cli {
 pub enum Command {
     /// List connected phones
     Devices,
-    /// Show what can be backed up from a phone, with sizes and reasons
+    /// Show what can be backed up from a phone, or moved from one to another, with sizes and reasons
     Check {
         /// Phone serial (see `phonehop devices`); needed when several phones are connected
-        #[arg(short = 'd', long)]
+        #[arg(short = 'd', long, conflicts_with_all = ["from", "to"])]
         device: Option<String>,
         /// Also list every app, with its version and sizes
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["from", "to"])]
         apps: bool,
+        /// With --to: show what a move from this phone would copy, and move nothing
+        #[arg(long)]
+        from: Option<String>,
+        /// With --from: the new phone of that move
+        #[arg(long)]
+        to: Option<String>,
     },
     /// Back up a phone; everything available unless --only is given
     Backup(BackupArgs),
@@ -121,6 +127,10 @@ pub struct RestoreArgs {
     /// Answer yes to the questions of a restore, also to replace app data and restore device IDs
     #[arg(long, short = 'y')]
     pub yes: bool,
+    /// Leave out this folder (repeatable), e.g. --skip-folder Download or
+    /// --skip-folder Android/media/com.example.chat
+    #[arg(long = "skip-folder", value_name = "FOLDER")]
+    pub skip_folder: Vec<String>,
 }
 
 #[derive(Args, Debug)]

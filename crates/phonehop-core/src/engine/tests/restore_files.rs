@@ -413,3 +413,35 @@ fn a_warning_about_two_names_that_look_the_same_says_what_differs() {
         assert!(expected.contains(warnings[0]), "{warnings:?}");
     }
 }
+
+/// `restore --skip-folder`: a folder of the backup is left out, with the reason; a folder
+/// the backup does not have is a mistake.
+#[test]
+fn a_folder_can_be_left_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup =
+        crate::test_support::backup_of(&crate::test_support::source_phone(), tmp.path(), None);
+    let target = crate::fake_phone::FakeDevice::android(34).with_serial("NEW01");
+    let mut j = crate::test_support::restore_job(&target, &backup, None);
+    j.skip_folders = vec!["Download".into()];
+    let report = crate::engine::run_restore(j, &mut |_: &crate::model::event::Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:#?}");
+    let download = report
+        .items
+        .iter()
+        .find(|i| i.item == "files:Download")
+        .unwrap();
+    assert!(
+        matches!(&download.outcome, crate::model::report::Outcome::Skipped { reason } if reason.contains("chose to leave it out")),
+        "{download:?}"
+    );
+    let root = crate::device::STORAGE_ROOT;
+    assert!(target.exists(&format!("{root}/DCIM/Camera/a.jpg")));
+    assert!(!target.exists(&format!("{root}/Download/doc.pdf")));
+
+    let mut j = crate::test_support::restore_job(&target, &backup, None);
+    j.skip_folders = vec!["Music".into()];
+    let e = crate::engine::run_restore(j, &mut |_: &crate::model::event::Event| {}).unwrap_err();
+    assert!(matches!(e, crate::Error::Usage(_)), "{e:?}");
+    assert!(e.to_string().contains("Music"), "{e}");
+}

@@ -91,6 +91,37 @@ impl RestorePlan {
         items
     }
 
+    /// Leaves these folders of shared storage out (`restore --skip-folder`): `DCIM`, or
+    /// `Android/media/<app>` for one app's media. A folder that the backup does not have is a
+    /// mistake, such as a typo, and nobody would notice it.
+    pub fn leave_out(&mut self, manifest: &Manifest, folders: &[String]) -> Result<()> {
+        for folder in folders {
+            let in_backup = manifest
+                .series()
+                .into_iter()
+                .any(|(s, _)| folder_of(&s) == *folder);
+            if !in_backup {
+                return Err(Error::Usage(format!(
+                    "folder {folder} is not in this backup (see `phonehop inspect`)"
+                )));
+            }
+            let Some(at) = self.media.iter().position(|(s, _)| folder_of(s) == *folder) else {
+                continue; // its category was not chosen
+            };
+            let (_, parts) = self.media.remove(at);
+            let category = parts[0].category;
+            self.skipped.push(ItemReport {
+                item: category.folder_item(folder),
+                category,
+                outcome: Outcome::Skipped {
+                    reason: "you chose to leave it out".into(),
+                },
+                warnings: Vec::new(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.media.is_empty()
             && self.installs() == 0

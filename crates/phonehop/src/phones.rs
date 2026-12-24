@@ -52,8 +52,13 @@ pub fn list_phones(cli: &Cli) -> Result<Vec<ListedDevice>> {
 }
 
 /// The old and the new phone of a move. The direction is never guessed (spec §8.3): when
-/// one is missing, the error lists the phones and a command to paste.
-pub fn open_pair(cli: &Cli, from: Option<&str>, to: Option<&str>) -> Result<(Phone, Phone)> {
+/// one is missing, the error lists the phones and a command to paste: `command` with both.
+pub fn open_pair(
+    cli: &Cli,
+    command: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> Result<(Phone, Phone)> {
     let (Some(from), Some(to)) = (from, to) else {
         let all = list_phones(cli)?;
         let ready: Vec<&ListedDevice> = all.iter().filter(|d| d.state == "device").collect();
@@ -69,7 +74,7 @@ pub fn open_pair(cli: &Cli, from: Option<&str>, to: Option<&str>) -> Result<(Pho
                 } else {
                     &a.serial
                 });
-                format!(" For example: phonehop transfer --from {old} --to {new}")
+                format!(" For example: phonehop {command} --from {old} --to {new}")
             }
             _ => String::new(),
         };

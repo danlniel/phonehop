@@ -77,7 +77,7 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
     }
     let only = a.only.as_deref().map(parse_categories).transpose()?;
     let apps = a.apps.as_deref().map(parse_packages).transpose()?;
-    let (old, new) = open_pair(cli, a.from.as_deref(), a.to.as_deref())?;
+    let (old, new) = open_pair(cli, "transfer", a.from.as_deref(), a.to.as_deref())?;
     let (source, target) = (old.device(), new.device());
     let plan = plan_transfer(source, target, only.as_deref(), apps.as_deref(), &a.exclude)?;
     if !a.yes && interactive {

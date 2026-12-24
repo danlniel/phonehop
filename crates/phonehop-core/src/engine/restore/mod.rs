@@ -62,6 +62,8 @@ pub struct RestoreJob<'a> {
     pub wifi_save_timeout: Duration,
     /// Set by the face to stop: between two files, after the app being installed.
     pub stop: StopFlag,
+    /// Folders of shared storage to leave out: `DCIM`, or `Android/media/<app>`.
+    pub skip_folders: Vec<String>,
 }
 
 impl<'a> RestoreJob<'a> {
@@ -84,6 +86,7 @@ impl<'a> RestoreJob<'a> {
             install_notice_after: crate::category::apps::INSTALL_NOTICE_AFTER,
             wifi_save_timeout: crate::category::wifi::SAVE_TIMEOUT,
             stop: StopFlag::default(),
+            skip_folders: Vec::new(),
         }
     }
 }
@@ -130,13 +133,14 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     run.recover(&job.journal)?;
     let dir = BackupDir::open(&job.backup, job.password.clone())?;
     let manifest = dir.manifest()?;
-    let plan = plan_restore(
+    let mut plan = plan_restore(
         &info,
         &manifest,
         dir.header().encrypted,
         job.only.as_deref(),
         job.apps.as_deref(),
     )?;
+    plan.leave_out(&manifest, &job.skip_folders)?;
     let mut left_out = plan.skipped.clone();
     left_out.extend(plan.rejected.iter().cloned());
     let incomplete = Incomplete::of(&dir)?;
