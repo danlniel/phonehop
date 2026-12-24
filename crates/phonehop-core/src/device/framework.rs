@@ -79,7 +79,8 @@ fn list_storage() -> Cmd {
 }
 
 /// Whether the shared storage shows the user's folders, as only an unlocked phone does.
-/// Android makes `Android` itself, so there is always one more.
+/// Android makes `Android` itself, so one more must be there. A phone without `Android` counts as
+/// locked here: better to stop than to take a locked phone for an unlocked one.
 fn shows_user_folders(dev: &dyn Device) -> Result<bool> {
     let ls = dev.run(&list_storage())?;
     let names = parse_ls(&ls.text()).unwrap_or_default();

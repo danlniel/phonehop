@@ -54,8 +54,23 @@ wait_for_media() {
 # halves of its header, and Android 9 and 10 do not read such a record safely.
 LONG="$(printf 'n%.0s' $(seq 1 120))"
 
+# Android can write a thumbnail into a folder while `rm` removes it: "Directory not empty" on an
+# Android 11 emulator that had just started (2026-12-24).
+wipe() {
+  local i
+  for i in 1 2 3 4 5; do
+    if sh_phone "rm -rf '$R/DCIM/Camera' '$R/Download/ph e2e' '$R/Pictures/.thumbnails'"; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "FAIL: could not remove the test files from the phone in 5 tries. What is there:"
+  sh_phone "ls -laR '$R/DCIM/Camera' '$R/Download/ph e2e' '$R/Pictures/.thumbnails'" || true
+  exit 1
+}
+
 seed() {
-  sh_phone "rm -rf '$R/DCIM/Camera' '$R/Download/ph e2e' '$R/Pictures/.thumbnails'"
+  wipe
   sh_phone "mkdir -p '$R/DCIM/Camera' '$R/Download/ph e2e' '$R/Pictures/.thumbnails'"
   printf '%s' "$PHOTO_B64" | base64 --decode > "$OUT/a.jpg"
   head -c 3000000 /dev/urandom > "$OUT/big.bin"
@@ -95,10 +110,6 @@ restore() { # restore BACKUP
 same_files() { # same_files NAME
   listing > "$OUT/$1.txt"
   diff "$OUT/before.txt" "$OUT/$1.txt" || { echo "FAIL: the files differ"; show_files; exit 1; }
-}
-
-wipe() {
-  sh_phone "rm -rf '$R/DCIM/Camera' '$R/Download/ph e2e' '$R/Pictures/.thumbnails'"
 }
 
 # Restoring again must keep what the phone has: identical files are skipped, and a file

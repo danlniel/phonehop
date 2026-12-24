@@ -243,7 +243,7 @@ mod tests {
         assert_eq!(list_top_folders(&d).unwrap().len(), 1);
     }
 
-    /// Every phone has at least `Android` there, once it is unlocked.
+    /// An unlocked phone has folders there that Android made, if not always `Android`.
     #[test]
     fn a_storage_without_any_folder_is_not_an_empty_phone() {
         let d = FakeDevice::android(34);

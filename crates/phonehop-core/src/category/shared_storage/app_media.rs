@@ -60,9 +60,9 @@ fn whole_answer(dev: &dyn Device, cmd: Cmd) -> Result<(String, CmdOutput)> {
     })
 }
 
-/// The names in a folder of shared storage.
+/// The names in a folder of the phone.
 fn names_in(dev: &dyn Device, folder: &str) -> Result<Names> {
-    let ls = Cmd::new("ls").args(["-1a", &format!("{STORAGE_ROOT}/{folder}")]);
+    let ls = Cmd::new("ls").args(["-1a", folder]);
     let (list, out) = whole_answer(dev, ls.clone())?;
     let names = parse_ls(&list).unwrap_or_default();
     if out.code == 0 {
@@ -89,23 +89,50 @@ fn names_in(dev: &dyn Device, folder: &str) -> Result<Names> {
     }
 }
 
+/// The names in the folder `Android`. A storage can be without it, for example when the user
+/// deleted it. So when it is missing, the other folders say whether the storage is there.
+fn names_in_android(dev: &dyn Device) -> Result<Names> {
+    let android = format!("{STORAGE_ROOT}/Android");
+    let first = names_in(dev, &android)?;
+    if !matches!(first, Names::Absent) {
+        return Ok(first);
+    }
+    match names_in(dev, STORAGE_ROOT)? {
+        Names::Listed(names, _) if names.is_empty() => Err(no_storage_yet()),
+        Names::Listed(names, _) if names.iter().any(|n| n.eq_ignore_ascii_case("android")) => {
+            // The storage had stopped for a moment. Or the phone hides the folder: from Android
+            // 11 on, one that is refused looks as if it was not there.
+            Ok(match names_in(dev, &android)? {
+                Names::Absent => Names::Refused,
+                now => now,
+            })
+        }
+        Names::Listed(_, None) => Ok(Names::Absent),
+        // `Android` may be what it could not show.
+        Names::Listed(_, Some(_)) | Names::Refused => Ok(Names::Refused),
+        Names::Absent => Err(no_storage_yet()),
+    }
+}
+
 /// The names in `Android/media`, most of them of apps, and what the phone could not show.
 /// None when it does not let phonehop look into it.
 fn names_in_media(dev: &dyn Device) -> Result<Option<(Vec<String>, Option<String>)>> {
-    match names_in(dev, "Android")? {
+    match names_in_android(dev)? {
         Names::Listed(names, unseen) => {
             if !names.iter().any(|n| n.eq_ignore_ascii_case("media")) {
                 return Ok(unseen.is_none().then(Default::default));
             }
         }
-        Names::Absent => return Err(no_storage_yet()),
+        Names::Absent => return Ok(Some(Default::default())),
         Names::Refused => return Ok(None),
     }
-    Ok(match names_in(dev, APP_MEDIA_DIR)? {
-        Names::Listed(names, unseen) => Some((names, unseen)),
-        // From Android 11 on, a folder that is refused looks as if it was not there.
-        Names::Absent | Names::Refused => None,
-    })
+    Ok(
+        match names_in(dev, &format!("{STORAGE_ROOT}/{APP_MEDIA_DIR}"))? {
+            Names::Listed(names, unseen) => Some((names, unseen)),
+            // From Android 11 on, a folder that is refused looks as if it was not there.
+            Names::Absent | Names::Refused => None,
+        },
+    )
 }
 
 fn folder(name: &str, bytes: u64) -> TopFolder {
@@ -222,6 +249,7 @@ mod tests {
     use super::*;
     use crate::category::shared_storage::tests::R;
     use crate::fake_phone::FakeDevice;
+    use crate::test_support::without_android;
 
     fn phone(sdk: u32) -> FakeDevice {
         let d = FakeDevice::android(sdk);
@@ -260,7 +288,65 @@ mod tests {
         assert_eq!(found(&d), Some(vec![]), "nothing in it");
     }
 
-    /// Every phone has the folder `Android`, once its storage is there.
+    /// The storage shows other folders, so it is there, and the phone is not locked.
+    #[test]
+    fn a_storage_without_android_has_no_app_media() {
+        for sdk in [28, 34] {
+            let d = FakeDevice::android(sdk);
+            d.put_file(&format!("{R}/DCIM/a.jpg"), b"a", 1);
+            let d = without_android(d);
+            assert_eq!(found(&d), Some(vec![]), "{sdk}");
+            let measured = measure_app_media(&d).unwrap();
+            assert_eq!(measured, Some(AppMedia::default()), "{sdk}");
+        }
+    }
+
+    /// The storage stopped for a moment, and was back when phonehop asked whether the phone can
+    /// be used. A backup without the chat photos would not say that they are missing.
+    #[test]
+    fn android_that_is_missing_for_a_moment_is_looked_at_again() {
+        for sdk in [28, 34] {
+            let d = phone(sdk);
+            let want = found(&d);
+            let says = format!("ls: {R}/Android: No such file or directory");
+            d.fail_next(&format!("ls -1a {R}/Android;"), 1, &says);
+            assert_eq!(found(&d), want, "{sdk}");
+        }
+    }
+
+    /// It shows `Android`, and then says that it is not there, as with `Android/media`.
+    #[test]
+    fn a_phone_that_hides_android_refuses() {
+        for (code, says) in [
+            (0, String::new()),
+            (1, format!("ls: {R}/Android: Permission denied\n")),
+        ] {
+            let d = phone(34);
+            d.put_file(&format!("{R}/DCIM/a.jpg"), b"a", 1);
+            let d = without_android(d);
+            let names = if code == 0 {
+                "Android\nDCIM\n"
+            } else {
+                "DCIM\n"
+            };
+            d.answer_next(&format!("ls -1a {R};"), code, names, &says);
+            assert_eq!(found(&d), None, "{says}");
+        }
+    }
+
+    /// Not even one folder: that is no storage of a phone that is ready.
+    #[test]
+    fn a_storage_without_any_folder_is_not_ready() {
+        let d = without_android(FakeDevice::android(28));
+        let err = list_app_media(&d).unwrap_err();
+        assert!(matches!(err, Error::PhoneNotReady(_)), "{err:?}");
+        // From Android 11 on, `ls` shows nothing at all then, as if its answer was lost.
+        let d = without_android(FakeDevice::android(34));
+        let err = list_app_media(&d).unwrap_err();
+        assert!(matches!(err, Error::DeviceGone(_)), "{err:?}");
+    }
+
+    /// A locked phone does not show the folder `Android` either.
     #[test]
     fn a_storage_that_is_not_there_is_not_a_phone_without_app_media() {
         let d = phone(34);
