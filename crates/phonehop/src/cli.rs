@@ -44,6 +44,8 @@ pub enum Command {
     Backup(BackupArgs),
     /// Restore a backup to a phone
     Restore(RestoreArgs),
+    /// Move photos, files, apps and more from an old phone straight to a new one
+    Transfer(TransferArgs),
     /// Check that a backup is intact and that it finished (encrypted: needs the password)
     Verify {
         /// The backup: the folder that `phonehop backup` made
@@ -119,6 +121,48 @@ pub struct RestoreArgs {
     /// Answer yes to the questions of a restore, also to replace app data and restore device IDs
     #[arg(long, short = 'y')]
     pub yes: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct TransferArgs {
+    /// The old phone: its serial (see `phonehop devices`). It is only read
+    #[arg(long)]
+    pub from: Option<String>,
+    /// The new phone: its serial (see `phonehop devices`)
+    #[arg(long)]
+    pub to: Option<String>,
+    /// Only these categories (comma-separated): photos, files, appmedia, apps,
+    /// permissions, appdata, wifi, deviceid
+    #[arg(long)]
+    pub only: Option<String>,
+    /// Only these apps (comma-separated package names), for apps, permissions, app
+    /// data and app media
+    #[arg(long)]
+    pub apps: Option<String>,
+    /// Skip paths matching this pattern (repeatable), e.g. --exclude 'Download/*.iso'
+    #[arg(long)]
+    pub exclude: Vec<String>,
+    /// Replace files the new phone already has with the old phone's version (in scripts: with --yes)
+    #[arg(long)]
+    pub overwrite: bool,
+    /// Pause Play Protect's "Verify apps over USB" while apps install (switched back on after)
+    #[arg(long)]
+    pub pause_play_protect: bool,
+    /// Answer yes to the questions of a move, also to replace app data and move device IDs
+    #[arg(long, short = 'y')]
+    pub yes: bool,
+    /// Also keep a normal backup of the old phone in this folder: a backup, then a restore of it
+    #[arg(long)]
+    pub keep_copy: Option<PathBuf>,
+    /// With --keep-copy: store the copy without encryption
+    #[arg(long, requires = "keep_copy", conflicts_with = "password_file")]
+    pub no_encrypt: bool,
+    /// With --keep-copy: read its password from the first line of this file (UTF-8)
+    #[arg(long, requires = "keep_copy")]
+    pub password_file: Option<PathBuf>,
+    /// With --keep-copy: zstd compression level, 1 (fast) to 19 (small)
+    #[arg(long, requires = "keep_copy", default_value_t = 3, value_parser = clap::value_parser!(i32).range(1..=19))]
+    pub level: i32,
 }
 
 /// The names in a list like `a,b`. An empty list is a mistake, such as a variable of a script

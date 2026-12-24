@@ -4,6 +4,7 @@
 #![warn(clippy::print_stdout, clippy::print_stderr)]
 
 mod adb_setup;
+mod awake;
 mod cli;
 mod commands;
 mod fake_setup;

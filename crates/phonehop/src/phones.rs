@@ -7,7 +7,7 @@ use phonehop_core::{Error, Result};
 
 use crate::adb_setup;
 use crate::cli::Cli;
-use crate::fake_setup::fake_phone;
+use crate::fake_setup::{fake_phone, second_fake_phone};
 
 pub const SETUP_HELP: &str = "\
 No phone found. On the phone:
@@ -34,14 +34,80 @@ impl Phone {
 
 pub fn list_phones(cli: &Cli) -> Result<Vec<ListedDevice>> {
     if let Some(p) = fake_phone() {
-        let i = p.device().info();
-        return Ok(vec![ListedDevice {
-            serial: i.serial.clone(),
-            state: "device".into(),
-            model: Some(i.model.clone()),
-        }]);
+        let listed = |p: Phone| {
+            let i = p.device().info();
+            ListedDevice {
+                serial: i.serial.clone(),
+                state: "device".into(),
+                model: Some(i.model.clone()),
+            }
+        };
+        return Ok([Some(p), second_fake_phone()]
+            .into_iter()
+            .flatten()
+            .map(listed)
+            .collect());
     }
     adb_setup::adb(cli)?.devices()
+}
+
+/// The old and the new phone of a move. The direction is never guessed (spec §8.3): when
+/// one is missing, the error lists the phones and a command to paste.
+pub fn open_pair(cli: &Cli, from: Option<&str>, to: Option<&str>) -> Result<(Phone, Phone)> {
+    let (Some(from), Some(to)) = (from, to) else {
+        let all = list_phones(cli)?;
+        let ready: Vec<&ListedDevice> = all.iter().filter(|d| d.state == "device").collect();
+        let named: Vec<String> = ready
+            .iter()
+            .map(|d| format!("{} ({})", d.serial, d.model.as_deref().unwrap_or_default()))
+            .collect();
+        let example = match (from, to, ready.as_slice()) {
+            (_, _, [a, b, ..]) => {
+                let old = from.unwrap_or(&a.serial);
+                let new = to.unwrap_or(if old == a.serial {
+                    &b.serial
+                } else {
+                    &a.serial
+                });
+                format!(" For example: phonehop transfer --from {old} --to {new}")
+            }
+            _ => String::new(),
+        };
+        let found = match named.len() {
+            0 => format!("No phone is ready.\n{SETUP_HELP}"),
+            1 => format!(
+                "Only one phone is ready: {}. Connect both phones.",
+                named[0]
+            ),
+            _ => format!("Connected: {}.{example}", named.join(", ")),
+        };
+        return Err(Error::Usage(format!(
+            "Name the old phone with --from and the new one with --to. {found}"
+        )));
+    };
+    if from == to {
+        return Err(Error::Usage(format!(
+            "--from and --to name the same phone, {from}: a move needs two phones"
+        )));
+    }
+    if fake_phone().is_some() {
+        let pick = |serial: &str| {
+            [fake_phone(), second_fake_phone()]
+                .into_iter()
+                .flatten()
+                .find(|p| p.device().info().serial == serial)
+                .ok_or_else(|| Error::Usage(format!("phone {serial} is not connected")))
+        };
+        return Ok((pick(from)?, pick(to)?));
+    }
+    let adb = adb_setup::adb(cli)?;
+    let all = adb.devices()?;
+    let old = pick_phone(&all, Some(from))?;
+    let new = pick_phone(&all, Some(to))?;
+    Ok((
+        Phone::Adb(adb.open(&old.serial)?),
+        Phone::Adb(adb.open(&new.serial)?),
+    ))
 }
 
 pub fn open_phone(cli: &Cli, serial: Option<&str>) -> Result<Phone> {

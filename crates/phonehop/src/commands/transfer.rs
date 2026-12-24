@@ -1,0 +1,198 @@
+//! `phonehop transfer`: from an old phone straight to a new one (spec §8.3).
+
+use phonehop_core::engine::{
+    BackupJob, Conflict, EventSink, RestoreJob, TransferJob, TransferPlan, plan_transfer,
+    run_transfer, run_transfer_with_copy,
+};
+use phonehop_core::model::category::not_copied;
+use phonehop_core::{Error, Result};
+
+use crate::awake::KeepAwake;
+use crate::cli::{Cli, TransferArgs, parse_categories, parse_packages};
+use crate::fake_setup::save_fake_phone;
+use crate::output;
+use crate::password;
+use crate::phones::open_pair;
+use crate::prompt::{self, ask};
+use crate::render::{JsonEvents, TextProgress, human_bytes};
+
+/// The worst of several exit codes: a job that failed or stopped beats one with failed items.
+fn worst(codes: impl IntoIterator<Item = i32>) -> i32 {
+    codes
+        .into_iter()
+        .fold(0, |worst, code| match (worst, code) {
+            (1, _) | (_, 1) => 1,
+            (2, _) | (_, 2) => 2,
+            _ => 0,
+        })
+}
+
+/// What does not move: categories the phones cannot give or take, with the reason, and what
+/// no version of phonehop copies yet.
+fn stays_behind(plan: &TransferPlan) -> Vec<String> {
+    let states = plan.restore.states.iter();
+    let locked = states.filter(|s| s.category.backup_ready() && !s.availability.is_available());
+    let mut lines: Vec<String> = locked
+        .map(|s| {
+            let why = s.availability.reason().map(|r| r.message());
+            format!("{}: {}", s.category.label(), why.unwrap_or_default())
+        })
+        .collect();
+    lines.push(not_copied());
+    lines
+}
+
+/// What the user chose for the new phone: the same for a move and for the restore of a kept
+/// copy.
+struct Choices {
+    only: Option<Vec<phonehop_core::model::category::CategoryId>>,
+    apps: Option<Vec<String>>,
+    conflict: Conflict,
+    pause: bool,
+    confirm_app_data: bool,
+    confirm_device_id: bool,
+}
+
+impl Choices {
+    fn apply<'a>(&self, mut r: RestoreJob<'a>) -> RestoreJob<'a> {
+        r.only = self.only.clone();
+        r.apps = self.apps.clone();
+        r.conflict = self.conflict;
+        r.pause_play_protect = self.pause;
+        r.confirm_app_data = self.confirm_app_data;
+        r.confirm_device_id = self.confirm_device_id;
+        r
+    }
+}
+
+const KEEP_THE_OLD_PHONE: &str = "Keep the old phone until you have checked the new one.";
+
+pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
+    let interactive = prompt::can_ask(cli);
+    if a.overwrite && !a.yes && !interactive {
+        return Err(Error::Usage(
+            "--overwrite replaces files on the new phone; add --yes to do that without a terminal"
+                .into(),
+        ));
+    }
+    let only = a.only.as_deref().map(parse_categories).transpose()?;
+    let apps = a.apps.as_deref().map(parse_packages).transpose()?;
+    let (old, new) = open_pair(cli, a.from.as_deref(), a.to.as_deref())?;
+    let (source, target) = (old.device(), new.device());
+    let plan = plan_transfer(source, target, only.as_deref(), apps.as_deref(), &a.exclude)?;
+    if !a.yes && interactive {
+        let name = |d: &dyn phonehop_core::device::Device| {
+            format!("{} ({})", d.info().display_name(), d.info().serial)
+        };
+        output::say("Not moved:");
+        for line in stays_behind(&plan) {
+            output::say(format!("  {line}"));
+        }
+        output::say(
+            "Apps come without their logins unless their app data moves. Don't open the moved apps until phonehop is done.",
+        );
+        output::say(KEEP_THE_OLD_PHONE);
+        let mut q = format!(
+            "Move from {} to {} (about {})?",
+            name(source),
+            name(target),
+            human_bytes(plan.bytes())
+        );
+        if a.overwrite {
+            q.push_str(" Files the new phone already has will be REPLACED.");
+        }
+        if !ask(&q, !a.overwrite)? {
+            output::say("Cancelled.");
+            return Ok(1);
+        }
+    }
+    let confirm = |q: &str| -> Result<bool> { Ok(a.yes || (interactive && ask(q, false)?)) };
+    let confirm_app_data = plan.restore.data_apps() > 0
+        && confirm(&format!(
+            "Replace the app data of {} app(s) on the new phone with the old phone's?",
+            plan.restore.data_apps()
+        ))?;
+    let confirm_device_id = !plan.restore.deviceid.is_empty()
+        && confirm(
+            "Moving device IDs restarts the new phone's screen (about a minute). Continue?",
+        )?;
+    let pause = a.pause_play_protect
+        || (plan.restore.installs() > 0
+            && interactive
+            && ask(
+                "Play Protect may ask about each app on the new phone. Pause 'Verify apps over USB' while installing? It is switched back on at the end.",
+                true,
+            )?);
+    let conflict = if a.overwrite {
+        Conflict::Overwrite
+    } else {
+        Conflict::KeepPhone
+    };
+    let choices = Choices {
+        only: only.clone(),
+        apps: apps.clone(),
+        conflict,
+        pause,
+        confirm_app_data,
+        confirm_device_id,
+    };
+    let mut sink: Box<dyn EventSink> = if cli.json {
+        Box::new(JsonEvents::default())
+    } else {
+        Box::new(TextProgress::new())
+    };
+    let (awake, says) = KeepAwake::start();
+    if !cli.json {
+        output::say(says);
+    }
+    let result = match &a.keep_copy {
+        None => {
+            let mut job = TransferJob::new(source, target);
+            job.excludes = a.exclude.clone();
+            job.target = choices.apply(job.target);
+            run_transfer(job, &mut *sink).map(|r| r.exit_code())
+        }
+        Some(folder) => {
+            let pw = password::for_backup(cli, a.no_encrypt, a.password_file.as_deref())?;
+            let mut backup = BackupJob::new(source, folder.clone());
+            backup.only = only.clone();
+            backup.apps = apps.clone();
+            backup.excludes = a.exclude.clone();
+            backup.level = a.level;
+            backup.password = pw.clone();
+            #[cfg(feature = "fake")]
+            if let Ok(wf) = std::env::var("PHONEHOP_TEST_WORK_FACTOR") {
+                backup.work_factor = wf.parse().ok();
+            }
+            let restore = |dir| {
+                let mut r = choices.apply(RestoreJob::new(target, dir));
+                r.password = pw;
+                r
+            };
+            run_transfer_with_copy(backup, target, restore, &mut *sink)
+                .map(|(_, reports)| worst(reports.iter().map(|r| r.exit_code())))
+        }
+    };
+    drop(awake);
+    save_fake_phone(&old)?;
+    save_fake_phone(&new)?;
+    let code = result?;
+    if !cli.json {
+        output::say(KEEP_THE_OLD_PHONE);
+    }
+    Ok(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_job_counts_more_than_failed_items() {
+        assert_eq!(worst([0, 0]), 0);
+        assert_eq!(worst([0, 2]), 2);
+        assert_eq!(worst([2, 1]), 1);
+        assert_eq!(worst([1, 0]), 1);
+        assert_eq!(worst([]), 0);
+    }
+}

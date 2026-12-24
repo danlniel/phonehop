@@ -3,6 +3,7 @@ pub mod check;
 pub mod devices;
 pub mod inspect;
 pub mod restore;
+pub mod transfer;
 pub mod verify;
 
 use phonehop_core::Result;
@@ -24,5 +25,6 @@ pub fn dispatch(cli: &Cli) -> Result<i32> {
         } => verify::run(cli, backup, password_file.as_deref()),
         Command::Backup(a) => backup::run(cli, a),
         Command::Restore(a) => restore::run(cli, a),
+        Command::Transfer(a) => transfer::run(cli, a),
     }
 }
