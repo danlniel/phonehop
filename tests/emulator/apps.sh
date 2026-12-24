@@ -12,6 +12,18 @@ OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
 
 sh_phone() { "$ADB" -s "$S" shell "$1" | tr -d '\r'; }
+# Android removes an app's folders when it uninstalls the app, and `rm` fails when a folder goes
+# away under it: "No such file or directory" on an Android 13 emulator (2026-12-24).
+remove() { # remove FOLDER…
+  local i
+  for i in 1 2 3 4 5; do
+    if sh_phone "rm -rf $*"; then return 0; fi
+    sleep 1
+  done
+  echo "What is there:"
+  sh_phone "ls -laR $*" || true
+  fail "could not remove $* from the phone in 5 tries"
+}
 fail() { echo "FAIL: $*" >&2; exit 1; }
 latest() { ls -d "$1"/phonehop_* | tail -1; }
 # Says what is not checked because phonehop does it wrong today. On GitHub also as a warning on
@@ -179,7 +191,7 @@ grep -q photo.jpg <<<"$MEDIA_BEFORE" || fail "the app's media is not in $MEDIA: 
 # As on a new phone: no app, and no folder of it (uninstalling removes it; make sure).
 no_app() {
   sh_phone "pm uninstall $PKG" >/dev/null
-  sh_phone "rm -rf $MEDIA"
+  remove "$MEDIA"
 }
 # The shell wrote these files, and the app must be able to use them as its own.
 media_is_back() { # media_is_back WHEN
@@ -264,7 +276,7 @@ B="$(latest "$OUT/root")"
 "$PH" verify "$B"
 sh_phone "pm uninstall $PKG" >/dev/null
 # A new phone has none of the app's folders (uninstall removes them; make sure).
-sh_phone "rm -rf $CE $DE $EXT $OBB $MEDIA"
+remove "$CE" "$DE" "$EXT" "$OBB" "$MEDIA"
 if [ "$SDK" -ge 30 ]; then forget_wifi; fi
 # Device IDs only when asked for. The output is kept: a Wi-Fi network that phonehop waited for
 # in vain is named there.
