@@ -42,6 +42,10 @@ pub struct Offer {
     pub apps: Vec<Pick>,
     /// Top-level folders, and each app's folder in `Android/media`.
     pub folders: Vec<Pick>,
+    /// Said first on Confirm. For a restore, what `phonehop restore` adds to its question: a
+    /// backup without a password (someone may have replaced one made with a password), and
+    /// what an incomplete backup lacks.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1071,11 +1075,15 @@ impl App {
         v
     }
 
-    /// The text of Confirm, below its consents.
+    /// The text of Confirm, below its consents. It starts with the offer's warnings.
     pub fn confirm_lines(&self) -> Vec<String> {
         let s = &self.spec;
+        let mut v = self.offer.warnings.clone();
+        if !v.is_empty() {
+            v.push(String::new());
+        }
         let labels: Vec<&str> = s.only.iter().map(|c| c.label()).collect();
-        let mut v = vec![format!("What: {}", labels.join(", "))];
+        v.push(format!("What: {}", labels.join(", ")));
         if let Some(a) = &s.apps {
             v.push(format!("Apps: {} of {}", a.len(), self.offer.apps.len()));
         }
@@ -1274,6 +1282,7 @@ pub(super) mod tests {
                 pick("Movies"),
                 pick("Android/media/com.a.one"),
             ],
+            warnings: vec![],
         }
     }
 
@@ -1545,6 +1554,35 @@ pub(super) mod tests {
         );
         assert_eq!(s.skip_folders, ["DCIM"]);
         assert!(s.overwrite && !s.pause_play_protect);
+    }
+
+    #[test]
+    fn a_restore_confirm_starts_with_what_the_backup_warns_about() {
+        let mut a = app(&["A"]);
+        keys(&mut a, "v\n");
+        for c in "/b".chars() {
+            a.key(Key::Char(c));
+        }
+        a.key(Key::Enter);
+        let warnings = [
+            "This backup is NOT encrypted.",
+            "This backup stopped before it finished.",
+        ];
+        let mut o = offer();
+        o.warnings = warnings.map(String::from).to_vec();
+        a.message(Message::Loaded(Ok(o)));
+        keys(&mut a, "\n");
+        assert_eq!(a.screen, Screen::Confirm);
+        let lines = a.confirm_lines();
+        assert_eq!(lines[..3], [warnings[0], warnings[1], ""], "{lines:#?}");
+        assert!(lines[3].starts_with("What: "), "{lines:#?}");
+        // They come with the offer: the next job's offer brings its own.
+        keys(&mut a, "<<\n");
+        a.message(Message::Loaded(Ok(offer())));
+        keys(&mut a, "\npw\npw\n");
+        assert_eq!(a.screen, Screen::Confirm);
+        let lines = a.confirm_lines();
+        assert!(lines[0].starts_with("What: "), "{lines:#?}");
     }
 
     #[test]
