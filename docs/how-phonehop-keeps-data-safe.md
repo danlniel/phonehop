@@ -10,13 +10,13 @@ The short version:
 
 ## Before you wipe a phone
 
-1. Read the summary at the end of the backup. Every folder and app that phonehop can copy is done, skipped with a reason, or failed with an error. Look at the `skipped` lines and the warnings, too.
+1. Read the summary at the end of the backup. Every folder and app that phonehop can copy is done, skipped with a reason, or failed with an error. Look at the `skipped` lines and the warnings, too. The sizes there are the bytes in the files. `phonehop check` shows the space used on the phone, which is usually a little more for the same files.
 2. Run `phonehop verify` on the backup, with its password. "Backup is OK" means that the backup finished and is undamaged. It also says so when app data was skipped because the phone is not rooted.
-3. Save by other means what phonehop never copies. **The summary does not name these:**
-   - contacts, messages, call history and calendar;
+3. Save by other means what phonehop never copies. The summary and "Backup is OK" name these, whether your phone has them or not:
+   - contacts, messages, call history, calendar;
    - an SD card;
    - everything in a work profile or in Samsung's Secure Folder;
-   - apps that came with the phone, and their data. Their app media is copied.
+   - apps that came with the phone (only their app media): not the apps, and not their data.
 
 Two words used on this page: **root** is full access to the phone, which you only have if somebody set it up. **App media** is what apps keep in `Android/media`, such as the photos and voice notes of WhatsApp.
 
@@ -24,8 +24,8 @@ Two words used on this page: **root** is full access to the phone, which you onl
 
 | What happens | What phonehop does | What you do |
 |---|---|---|
-| The cable comes out | Waits up to 2 minutes for the same phone, then tries the same folder or app again, up to 4 times in all | Plug it back in |
-| The phone restarts | The same. It also waits until Android has started, you have unlocked the phone and its files can be read. Each of these gets up to 2 minutes | Unlock the phone |
+| The cable comes out | Waits up to 2 minutes for the same phone, then says that it is back and tries the same folder or app again, up to 4 times in all | Plug it back in |
+| The phone restarts | The same. It also waits until Android has started, you have unlocked the phone and its files can be read. Each of these gets up to 2 minutes | Leave the cable in, and unlock the phone |
 | The phone stays away or locked | Stops, and lists what is done and what is not | Run the same command again |
 | phonehop is killed, also by Ctrl+C or by closing its window, or the computer goes off | The next run from the same computer and [connection](#after-a-restore-that-stopped) puts right what it can | Run the same command again |
 | The computer's disk fills up during a backup | Removes the folder or app it was writing, and stops. What was done before that stays usable | Make room, then make a new backup |

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use phonehop_core::Error;
 use phonehop_core::engine::{Event, EventSink, ItemReport, Outcome, Report};
 use phonehop_core::model::capability::{Availability, CategoryState};
-use phonehop_core::model::category::CategoryId;
+use phonehop_core::model::category::{CategoryId, never_copied};
 
 use crate::output::{self, Text};
 
@@ -23,6 +23,20 @@ pub fn human_bytes(n: u64) -> String {
     } else {
         format!("{v:.1} {}", U[i])
     }
+}
+
+/// For sizes that the phone counts in blocks (`du`). The files themselves are a little smaller,
+/// and their bytes are what a backup counts.
+pub fn space_used(n: u64) -> String {
+    format!("{} used on the phone", human_bytes(n))
+}
+
+/// Said where a backup is called fine: it does not have everything that is on the phone.
+pub fn not_everything() -> String {
+    format!(
+        "{} If you need any of these, save them another way.",
+        never_copied()
+    )
 }
 
 pub fn state_word(a: Availability) -> &'static str {
@@ -207,6 +221,7 @@ impl EventSink for TextProgress {
                 s.add(final_summary(report));
                 s.line("");
                 if let Some(folder) = backup {
+                    s.line(not_everything());
                     let what = match &report.stopped {
                         None => "Backup saved in",
                         Some(_) => "Unfinished backup in",

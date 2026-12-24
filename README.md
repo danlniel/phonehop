@@ -81,8 +81,8 @@ From Android emulators, shortened where you see `…`:
 $ phonehop check
 Google sdk_gphone16k_arm64 · Android 17 · not rooted (emulator-5554)
 
-  Photos & videos                        ready          176.0 KB
-  Files & downloads                      ready          2.0 MB
+  Photos & videos                        ready          176.0 KB used on the phone
+  Files & downloads                      ready          2.0 MB used on the phone
   Apps                                   ready          1 app, 286.1 MB
   App permissions                        ready          for 1 app
   App data (logins, chats, game saves)   locked         Needs a rooted phone
@@ -102,6 +102,7 @@ Starting backup of Google sdk_gphone64_x86_64 (emulator-5554) (3.0 MB)
   files:Download (2.9 MB)
   done     files:Download               1 files, 2.9 MB
   …
+phonehop never copies contacts, messages, call history, calendar, an SD card, …
 Backup saved in: backups/phonehop_20261222-105936Z_sdk-gphone64-x86-64
 ```
 
@@ -121,7 +122,9 @@ Backup saved in: backups/phonehop_20261222-105936Z_sdk-gphone64-x86-64
 
 App data, Wi-Fi passwords and device IDs hold logins and secrets, so phonehop puts them only in backups that have a password.
 
-`phonehop check` shows the exact list for your phone. phonehop never copies an SD card, a work profile, Samsung's Secure Folder, or apps that came with the phone (only their app media), and it does not name them.
+`phonehop check` shows the exact list for your phone. A size "used on the phone" is the space that the files take there; the summary of a backup counts the bytes in the files, which is usually a little less.
+
+phonehop never copies contacts, messages, call history, calendar, an SD card, a work profile, Samsung's Secure Folder, or apps that came with the phone (only their app media). `backup` and `verify` say so at the end.
 
 ## Commands
 
@@ -134,7 +137,7 @@ App data, Wi-Fi passwords and device IDs hold logins and secrets, so phonehop pu
 | `phonehop verify BACKUP` | Checks that a backup is undamaged and that it finished |
 | `phonehop inspect BACKUP` | Shows what is inside a backup |
 
-**Before you wipe a phone,** run `phonehop verify` on the backup. If the backup has a password, phonehop asks for it; without it, only part of the check is possible. If you set a password and `verify` says "not encrypted", somebody has replaced the backup. It says "Backup is OK" only when the backup is undamaged and finished; otherwise it names what is missing. Also read any warnings it lists, and check that the summary of `phonehop backup` shows nothing you need as `skipped`. Some things are never copied and never named: [what to check before you wipe a phone](docs/how-phonehop-keeps-data-safe.md#before-you-wipe-a-phone).
+**Before you wipe a phone,** run `phonehop verify` on the backup. If the backup has a password, phonehop asks for it; without it, only part of the check is possible. If you set a password and `verify` says "not encrypted", somebody has replaced the backup. It says "Backup is OK" only when the backup is undamaged and finished; otherwise it names what is missing. Also read any warnings it lists, and check that the summary of `phonehop backup` shows nothing you need as `skipped`. Some things are never copied, even when the backup is OK: [what to check before you wipe a phone](docs/how-phonehop-keeps-data-safe.md#before-you-wipe-a-phone).
 
 With more than one phone connected, choose one with `-d SERIAL`. phonehop runs one backup or restore per phone at a time; the same phone over USB and over Wi-Fi counts as two phones. `phonehop COMMAND --help` lists every option.
 

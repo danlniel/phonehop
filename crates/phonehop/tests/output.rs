@@ -254,3 +254,35 @@ fn a_stopped_backup_is_not_called_saved() {
     assert!(t.contains("Unfinished backup in: "), "{t}");
     assert!(!t.contains("Backup saved in"), "{t}");
 }
+
+/// "Backup is OK" must not be read as "everything is in it".
+#[test]
+fn a_backup_and_verify_say_what_is_never_copied() {
+    const NEVER: &str = "phonehop never copies contacts, messages, call history, calendar, \
+        an SD card, a work profile, Samsung's Secure Folder, or apps that came with the phone \
+        (only their app media).";
+    let phone = phone_dir();
+    let dest = tempfile::tempdir().unwrap();
+    let run = |cmd: &mut Command| {
+        let out = fake(cmd, phone.path()).output().unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        text(&out)
+    };
+    let t = run(bin()
+        .args(["backup", "--no-encrypt", "--to"])
+        .arg(dest.path()));
+    let (_, summary) = t.split_once("Summary:").unwrap();
+    assert_eq!(summary.matches(NEVER).count(), 1, "{t}");
+    let backup = only_entry(dest.path());
+    let t = run(bin().arg("verify").arg(&backup));
+    let (_, verdict) = t.split_once("Backup is OK.").unwrap();
+    assert_eq!(verdict.matches(NEVER).count(), 1, "{t}");
+    // A restore copies nothing from a phone.
+    let t = run(bin().arg("restore").arg(&backup));
+    assert!(!t.contains("never copies"), "{t}");
+    // Where the verdict is not OK, it says something else first.
+    let stopped = make_backup(&dest.path().join("stopped"), None, true);
+    let out = bin().arg("verify").arg(&stopped).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(!text(&out).contains("never copies"), "{}", text(&out));
+}
