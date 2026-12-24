@@ -20,7 +20,7 @@ mod send;
 pub use check::READ_SIZES_SCRIPT;
 pub use check::{BrokenFile, SizeCheck, check_sizes, name_broken};
 pub use copy::{Copied, copy, is_going_away, unread};
-pub use names::{StoredNames, name_some};
+pub use names::{StoredNames, name_some, same_name_as};
 pub use pattern::{MAX_PATTERN_BYTES, pattern_bytes, tar_pattern};
 #[cfg(any(test, feature = "fake"))]
 pub use send::{MAKE_FOLDER_SCRIPT, MAKE_LINK_SCRIPT, WRITE_ONE_SCRIPT};

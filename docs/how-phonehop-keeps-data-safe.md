@@ -115,13 +115,14 @@ The notes hold serial numbers of phones, names of files and apps, and the settin
 
 ## Known gaps
 
-In these cases a restore can replace a file that it should keep. All of them are rare.
+In these cases a restore can replace a file that it should keep. Both are rare.
 
 - **An app saves a file while its folder is being sent.** phonehop looks at a folder, then sends it, which can take minutes. If an app saves a file there in that time, under a name that is also in the backup, the backup's file can replace it. After an interruption phonehop looks again.
-- **One name, written in two ways.** An accented letter such as `é` can be stored as one character or as `e` and an accent. From Android 11 on, both can be the same file for the phone, but not for phonehop. If the backup has one and the phone the other, the backup's file replaces the phone's.
 - **phonehop takes your file for an unfinished one.** After a restore that stopped, it finds the cut-short file by size and date. It is wrong when you make a restored file smaller and the file keeps its date, as some photo compressors do, or when you change the cut-short file within 30 seconds of the interruption. The same goes for a file that phonehop called not whole, if you put an older copy of your own in its place. The next restore of that backup then sends the backup's file again. A file that is larger than the backup's is always kept.
 
 **To avoid the first one, leave the phone alone while a restore runs,** do not open the apps whose files are being restored, and pause cloud sync.
+
+**A file can also stay in the backup.** `é` can be stored as one character or as `e` and an accent. From Android 11 on, phonehop takes both for one name, as phones made for Android 11 do. If a backup has both names in one folder, it restores only the first one, and a warning names the other. Some phones that were updated from an older Android could hold both.
 
 phonehop is in pre-release. What has been tested on real phones, and what has not, is in the [README](../README.md).
 
@@ -137,6 +138,7 @@ Where each part is, and tests that show it. All paths are below `crates/phonehop
 | Whole files, a full disk | `atomic_file.rs`, `format/backup_dir.rs` | `engine/tests/disk_full.rs` |
 | An archive that ends early is a lost phone | `category/phone_tar/copy.rs` | `engine/tests/interrupted.rs` |
 | What the phone has, right before a folder is sent | `category/shared_storage/restore.rs` | `engine/tests/changed_meanwhile.rs` |
+| Which names are one file for the phone (`A` and `a`, `é` in both spellings) | `model/storage_name.rs` | `device/storage.rs`, `fake_phone/tree.rs`, `engine/tests/restore_files.rs` |
 | Which file was cut short | `journal/restore_log.rs`, `category/shared_storage/resume.rs` | `engine/tests/resumed_restore.rs` |
 | Sizes after a restore | `category/phone_tar/check.rs`, `category/shared_storage/sent.rs` | `engine/tests/interrupted.rs` |
 | App data | `category/app_data/restore.rs` | in the same file |

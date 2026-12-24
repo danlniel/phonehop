@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 
 use crate::category::phone_tar::copy::is_going_away;
+use crate::category::phone_tar::names::same_name_as;
 use crate::device::cmd::Cmd;
 use crate::device::root_shell::root_cmd;
 use crate::device::storage::storage_key;
@@ -262,7 +263,7 @@ impl<'a> Sender<'a> {
                 return Some(if path.starts_with(&format!("{other}/")) {
                     format!("the backup has {other} as a file")
                 } else {
-                    format!("for this phone its name is the same as {other}")
+                    same_name_as(path, other)
                 });
             }
         }
