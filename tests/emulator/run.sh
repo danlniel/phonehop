@@ -206,7 +206,7 @@ heavy() { # heavy FILE SIZE ARGUMENTS…   (FILE: what to try with plain adb, or
     code=0
     "$PH" "$@" > "$OUT/heavy.log" 2>&1 || code=$?
     cat "$OUT/heavy.log"
-    grep -q "disconnected" "$OUT/heavy.log" || return "$code"
+    grep -qE "connection to phone .* was lost|disconnected" "$OUT/heavy.log" || return "$code"
     echo "--- the emulator was lost (try $try, exit $code)"
     why_lost "$file" "$size"
     echo "---"

@@ -3,7 +3,7 @@
 Run on at least one non-rooted and one rooted phone, on macOS and Windows.
 
 - [ ] `phonehop devices` lists the phone; with two phones, `backup` without `-d` stops and lists both serials
-- [ ] `phonehop check` sizes roughly match Settings > Storage
+- [ ] `phonehop check` sizes roughly match Settings > Storage. The summary of a backup shows a little less for the same files
 - [ ] A phone from a maker (e.g. Samsung, Xiaomi), unlocked: `phonehop check` runs without a note about the lock state. Locked after a restart: `phonehop check` says so and shows no sizes, and `phonehop backup` waits and says to unlock it
 - [ ] `phonehop backup` with a password; pull the cable mid-way, plug back within 2 minutes: the backup continues
 - [ ] `phonehop verify` with the password says OK; without it, it says the parts are intact and asks for the password (exit 2)
@@ -25,7 +25,7 @@ Run on at least one non-rooted and one rooted phone, on macOS and Windows.
 - [ ] The same in the other order: `phonehop restore BACKUP --only appmedia` first (it warns that the app is not on this phone), then install WhatsApp, then open it
 - [ ] The same on Android 16 or newer: WhatsApp photos restored on Android 16+ show in WhatsApp. If they do not, allow WhatsApp to access photos and videos, look again, and note which of the two it was. The rule behind this is only for apps made for Android 16 or newer: `adb shell "dumpsys package com.whatsapp | grep targetSdk"` says 36 or more. If it says less, use another app that keeps photos in `Android/media`
 - [ ] A phone with a very large `Android/media` (a chat app used for years): note how long `phonehop check` takes, how long `phonehop backup` takes until it copies the first file, and how many files and GB there are
-- [ ] Restart the phone during a backup, with the cable left in, then unlock it within 2 minutes: the backup goes on. phonehop first says that the phone is disconnected and to plug it back in, although it is plugged in; note whether that is confusing
+- [ ] Restart the phone during a backup, with the cable left in, then unlock it within 2 minutes: the backup goes on. Meanwhile phonehop says to leave the cable in if the phone is restarting, and then that the phone is back
 - [ ] Rooted phone, app data restore: restart the phone while phonehop still checks an app's backup, before it replaces the data (a big game gives you the time), and unlock it. phonehop still has root afterwards and the restore goes on, or phonehop says that root is gone, or that it cannot read the app's folder, and the app keeps its old data
 - [ ] A phone with a work profile or a Samsung Secure Folder: `phonehop check --apps` and the backup name no app that is only in there, and after a restore the apps and files in there are as before
 - [ ] Android 11, a backup with a password from a rooted phone that knows a hidden Wi-Fi network: the restore says that Android 11 cannot add it and to add it by hand, `wifi` counts as failed (exit 2), and the other networks are in saved networks
