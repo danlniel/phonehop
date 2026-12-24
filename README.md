@@ -30,7 +30,7 @@ phonehop is one small command-line program for macOS, Linux and Windows. It copi
 
 ### 1. Get phonehop
 
-From version 0.2.1 on, there are ready-made downloads on the [Releases](https://github.com/danlniel/phonehop/releases) page. Or build phonehop from source with [Rust](https://rustup.rs) 1.85 or newer and a C compiler:
+From version 0.2.1 on, there are ready-made downloads on the [Releases](https://github.com/danlniel/phonehop/releases) page. Or build phonehop from source with [Rust](https://rustup.rs) 1.88 or newer and a C compiler:
 
 ```bash
 cargo install --git https://github.com/danlniel/phonehop --locked phonehop

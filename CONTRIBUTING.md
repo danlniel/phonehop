@@ -22,7 +22,7 @@ Security problems go through [SECURITY.md](SECURITY.md), not a public issue.
 
 ## Building
 
-You need [Rust](https://rustup.rs) 1.85 or newer and a C compiler.
+You need [Rust](https://rustup.rs) 1.88 or newer and a C compiler.
 
 ```bash
 git clone https://github.com/danlniel/phonehop
