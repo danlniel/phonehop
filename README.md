@@ -23,7 +23,7 @@ phonehop is one small command-line program for macOS, Linux and Windows. It copi
 > [!WARNING]
 > **phonehop is in pre-release. Do not use it as your only backup yet.**
 >
-> - **It needs more tests on real phones.** Version 0.2.0 was tested on one: Android 16, not rooted, from macOS. Everything newer than 0.2.0, and all root features, Linux and Windows, have had only automated tests, with Android 9 to 17 emulators and simulated phones. Please [report](https://github.com/danlniel/phonehop/issues/new/choose) how it works on your phone.
+> - **It needs more tests on real phones.** Version 0.2.1 was tested on one, shortly before its last fixes: Android 16, not rooted, from macOS. It backed up real WhatsApp media, and brought a deleted photo and voice note back to the same phone. The last fixes, restoring to another phone, locked phones, all root features, Linux and Windows have had only automated tests, with Android 9 to 17 emulators and simulated phones. Please [report](https://github.com/danlniel/phonehop/issues/new/choose) how it works on your phone.
 > - **In rare cases a restore replaces a file it should keep,** for example one that an app saves while its folder is being sent. So leave the phone alone while a restore runs. [All known gaps](docs/how-phonehop-keeps-data-safe.md#known-gaps)
 
 ## Quick start
