@@ -9,7 +9,7 @@ use crate::cli::Cli;
 use crate::fake_setup::save_fake_phone;
 use crate::output::{self, Text, print_json};
 use crate::phones::open_phone;
-use crate::render::{AppRow, app_table, category_lines, human_bytes};
+use crate::render::{AppRow, app_table, category_lines, human_bytes, space_used};
 
 /// The "needs a rooted phone" hint only helps when some row is locked for that reason.
 fn needs_root_hint(states: &[CategoryState]) -> bool {
@@ -60,7 +60,7 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
                 human_bytes(phone_has.apk_bytes())
             )),
             CategoryId::Permissions => parts.push(format!("for {}", apps_word(apps.len()))),
-            c => parts.extend(phone_has.bytes(c).map(human_bytes)),
+            c => parts.extend(phone_has.bytes(c).map(space_used)),
         }
         if s.category.holds_secrets() {
             parts.push("needs a backup password".into());
@@ -160,7 +160,13 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
                 media_bytes: Some(*bytes),
                 note: String::new(),
             }));
+            let by_the_phone = |r: &AppRow| r.data_bytes.or(r.media_bytes).is_some();
+            let has_such_sizes = rows.iter().any(by_the_phone);
             out.add(app_table(&rows));
+            if has_such_sizes {
+                out.line("");
+                out.line("The sizes of data and media are the space used on the phone.");
+            }
         }
         if needs_root_hint(&phone_has.states) {
             out.line("");

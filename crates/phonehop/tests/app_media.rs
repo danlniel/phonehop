@@ -32,7 +32,7 @@ fn check_shows_app_media_per_app() {
     let t = text(&run(p.path(), &["check"]));
     let line = t.lines().find(|l| l.contains("App media")).unwrap();
     assert!(line.contains("ready"), "{t}");
-    assert!(line.ends_with(" 3.0 KB"), "{t}");
+    assert!(line.ends_with(" 3.0 KB used on the phone"), "{t}");
 
     let t = text(&run(p.path(), &["check", "--apps"]));
     let table: Vec<&str> = t.lines().skip_while(|l| !l.contains("Version")).collect();
@@ -144,4 +144,26 @@ fn a_backup_of_an_older_phonehop_is_said_to_lack_app_media() {
         .filter(|e| e["event"] == "notice")
         .count();
     assert_eq!(notices, 1, "{}", text(&out));
+}
+
+/// `check` asks the phone for the space that files use, and a backup counts their bytes: for
+/// one chat app that was 816.9 MB and 807.5 MB (a real phone, 2026-12-24).
+#[test]
+fn check_says_which_sizes_are_space_used_on_the_phone() {
+    const TABLE: &str = "The sizes of data and media are the space used on the phone.";
+    let p = chat_phone();
+    let t = text(&run(p.path(), &["check", "--apps"]));
+    let row = |label: &str| {
+        let line = t.lines().find(|l| l.trim_start().starts_with(label));
+        line.unwrap_or_else(|| panic!("{label}: {t}"))
+    };
+    for label in ["Photos & videos", "Files & downloads", "App media"] {
+        assert!(row(label).ends_with("B used on the phone"), "{t}");
+    }
+    // The APK files are counted in bytes, here as in a backup.
+    assert!(!row("Apps ").contains("used on the phone"), "{t}");
+    assert_eq!(t.matches(TABLE).count(), 1, "{t}");
+    // No such size in the table, no word about it.
+    let t = text(&run(phone_dir().path(), &["check", "--apps"]));
+    assert!(t.contains("Version") && !t.contains(TABLE), "{t}");
 }

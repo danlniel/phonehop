@@ -8,6 +8,7 @@ use phonehop_core::format::verify::{VerifyReport, verify};
 use crate::cli::Cli;
 use crate::output::{Text, print_json};
 use crate::password::{Missing, open_backup};
+use crate::render::not_everything;
 
 pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32> {
     let read = |dir: &BackupDir| Ok((dir.header().encrypted, verify(dir)?));
@@ -54,6 +55,9 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
             out.line(format!("  note: {note}"));
         }
         out.line(verdict(&r));
+        if r.ok() {
+            out.line(not_everything());
+        }
         out.print()?;
     }
     Ok(r.exit_code())

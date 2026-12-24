@@ -1106,11 +1106,11 @@ fn a_damaged_journal_stops_a_job_before_any_command() {
 }
 
 /// A restore of device IDs that loses the phone at the switch to the new file: the report,
-/// and how often the user was asked to plug the phone in.
+/// and how often the user was told that the phone is lost, and that it is back.
 fn device_ids_with_a_cable_pulled_at_the_switch(
     switched: bool,
     stay_gone: bool,
-) -> (Report, usize, FakeDevice) {
+) -> (Report, (usize, usize), FakeDevice) {
     let tmp = tempfile::tempdir().unwrap();
     let backup = full_backup(tmp.path());
     let target = rooted_target();
@@ -1126,32 +1126,39 @@ fn device_ids_with_a_cable_pulled_at_the_switch(
     }
     let mut j = confirmed(&target, &backup);
     j.only = Some(vec![CategoryId::DeviceId]);
-    let mut waited = 0;
-    let report = run_restore(j, &mut |e: &Event| {
-        let asks = matches!(e, Event::Waiting { reason } if reason.contains("Plug it back in"));
-        waited += usize::from(asks);
+    let mut told = (0, 0);
+    let report = run_restore(j, &mut |e: &Event| match e {
+        // The phone may restart as well: somebody saw the black screen.
+        Event::Waiting { reason }
+            if reason.contains("If the phone is restarting, leave the cable in")
+                && reason.contains("If the cable is out, plug it back in") =>
+        {
+            told.0 += 1;
+        }
+        Event::Notice { message } if message.contains("The phone is back") => told.1 += 1,
+        _ => {}
     })
     .unwrap();
-    (report, waited, target)
+    (report, told, target)
 }
 
 /// The phone finishes the switch without the cable, so the IDs are in.
 #[test]
 fn device_ids_that_are_in_are_not_called_missing() {
-    let (report, waited, target) = device_ids_with_a_cable_pulled_at_the_switch(true, false);
-    assert_eq!((report.exit_code(), waited), (0, 1), "{report:?}");
+    let (report, told, target) = device_ids_with_a_cable_pulled_at_the_switch(true, false);
+    assert_eq!((report.exit_code(), told), (0, (1, 1)), "{report:?}");
     assert!(target.framework_running());
     assert_eq!(target.framework_stops(), 1);
 }
 
 #[test]
 fn device_ids_that_are_missing_say_so() {
-    let (report, waited, target) = device_ids_with_a_cable_pulled_at_the_switch(false, false);
+    let (report, told, target) = device_ids_with_a_cable_pulled_at_the_switch(false, false);
     assert!(
         matches!(&report.items[0].outcome, Outcome::Failed { error } if error.contains("run the restore again")),
         "{report:?}"
     );
-    assert_eq!(waited, 1);
+    assert_eq!(told, (1, 1));
     assert!(target.framework_running());
     assert!(!target.exists(SSAID_NEW));
 }
@@ -1159,8 +1166,8 @@ fn device_ids_that_are_missing_say_so() {
 #[test]
 fn a_black_screen_is_explained_when_nobody_knows() {
     for switched in [false, true] {
-        let (report, waited, target) = device_ids_with_a_cable_pulled_at_the_switch(switched, true);
-        assert_eq!((report.exit_code(), waited), (1, 1), "{report:?}");
+        let (report, told, target) = device_ids_with_a_cable_pulled_at_the_switch(switched, true);
+        assert_eq!((report.exit_code(), told), (1, (1, 0)), "{report:?}");
         let warnings = &report.items[0].warnings;
         assert!(
             warnings.iter().any(|w| w.contains("run phonehop check")),

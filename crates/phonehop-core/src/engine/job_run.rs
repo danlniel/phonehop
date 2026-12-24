@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use crate::device::Device;
-use crate::device::framework::{LOCK_UNCLEAR, wait_until_usable};
+use crate::device::framework::{LOCK_UNCLEAR, LOST_PHONE, wait_until_usable};
 use crate::journal::{self, Journal};
 use crate::model::category::CategoryId;
 use crate::model::event::{Event, EventSink, StepProgress};
@@ -351,11 +351,14 @@ impl<'a, 's> JobRun<'a, 's> {
                 Err(Error::DeviceGone(serial)) if tries < MAX_TRIES_PER_ITEM => {
                     tries += 1;
                     self.waiting(format!(
-                        "Phone {serial} disconnected. Plug it back in; waiting up to {} seconds. Then try {tries} of {MAX_TRIES_PER_ITEM}.",
+                        "The connection to phone {serial} was lost. {LOST_PHONE} Waiting up to {} seconds. Then try {tries} of {MAX_TRIES_PER_ITEM}.",
                         self.reconnect_timeout.as_secs()
                     ));
                     self.dev.wait_until_back(self.reconnect_timeout)?;
                     self.wait_until_usable()?;
+                    self.notice(format!(
+                        "The phone is back; phonehop goes on with try {tries} of {MAX_TRIES_PER_ITEM}."
+                    ));
                 }
                 Err(Error::DeviceGone(serial)) => {
                     self.stop(format!(

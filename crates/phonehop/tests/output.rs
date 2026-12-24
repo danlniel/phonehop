@@ -254,3 +254,62 @@ fn a_stopped_backup_is_not_called_saved() {
     assert!(t.contains("Unfinished backup in: "), "{t}");
     assert!(!t.contains("Backup saved in"), "{t}");
 }
+
+/// "Backup is OK" must not be read as "everything is in it".
+#[test]
+fn a_backup_and_verify_say_what_is_not_copied() {
+    // Not "never": `check` says of contacts that they come in a later version.
+    const NOT_COPIED: &str = "This version of phonehop does not copy contacts, messages, call history, calendar, \
+        an SD card, a work profile, Samsung's Secure Folder, or apps that came with the phone \
+        (only their app media).";
+    let phone = phone_dir();
+    let dest = tempfile::tempdir().unwrap();
+    let run = |cmd: &mut Command| {
+        let out = fake(cmd, phone.path()).output().unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        text(&out)
+    };
+    let t = run(bin()
+        .args(["backup", "--no-encrypt", "--to"])
+        .arg(dest.path()));
+    let (_, summary) = t.split_once("Summary:").unwrap();
+    assert_eq!(summary.matches(NOT_COPIED).count(), 1, "{t}");
+    let backup = only_entry(dest.path());
+    let t = run(bin().arg("verify").arg(&backup));
+    let (_, verdict) = t.split_once("Backup is OK.").unwrap();
+    assert_eq!(verdict.matches(NOT_COPIED).count(), 1, "{t}");
+    // A restore copies nothing from a phone.
+    let t = run(bin().arg("restore").arg(&backup));
+    assert!(!t.contains("does not copy"), "{t}");
+    // Where the verdict is not OK, it says something else first.
+    let stopped = make_backup(&dest.path().join("stopped"), None, true);
+    let out = bin().arg("verify").arg(&stopped).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(!text(&out).contains("does not copy"), "{}", text(&out));
+}
+
+/// Before it copies photos and files, phonehop knows only the space they use on the phone. What
+/// it says when they are done counts their bytes.
+#[test]
+fn sizes_before_the_copy_are_called_about() {
+    let phone = phone_dir();
+    let dest = tempfile::tempdir().unwrap();
+    let out = fake(&mut bin(), phone.path())
+        .args(["backup", "--no-encrypt", "--to"])
+        .arg(dest.path())
+        .output()
+        .unwrap();
+    let t = text(&out);
+    assert!(out.status.success(), "{t}");
+    let line = |start: &str| t.lines().find(|l| l.starts_with(start)).unwrap();
+    assert!(
+        line("Starting backup of ").ends_with(" (about 6.0 KB)"),
+        "{t}"
+    );
+    assert_eq!(
+        line("  photos:DCIM "),
+        "  photos:DCIM (about 5.0 KB)",
+        "{t}"
+    );
+    assert!(!line("  done     photos:DCIM ").contains("about"), "{t}");
+}
