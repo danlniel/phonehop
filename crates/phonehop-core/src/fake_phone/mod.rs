@@ -29,6 +29,8 @@ pub use tree::Node;
 struct State {
     fs: tree::Tree,
     log: Vec<String>,
+    /// The streams that phonehop gave up on, as in `log`.
+    abandoned: Vec<String>,
     free_kb: u64,
     faults: faults::Faults,
     sys: system::SysState,
@@ -70,6 +72,7 @@ impl FakeDevice {
             state: Arc::new(Mutex::new(State {
                 fs: tree::Tree::new(sdk),
                 log: Vec::new(),
+                abandoned: Vec::new(),
                 free_kb: 50_000_000,
                 faults: Default::default(),
                 sys: Default::default(),
@@ -92,6 +95,11 @@ impl FakeDevice {
     }
     pub fn log(&self) -> Vec<String> {
         self.state.lock().unwrap().log.clone()
+    }
+
+    /// The commands whose stream phonehop gave up on (`SourceStream::abandon`), as in `log`.
+    pub fn abandoned(&self) -> Vec<String> {
+        self.state.lock().unwrap().abandoned.clone()
     }
 
     fn out(code: i32, stdout: impl Into<Vec<u8>>, stderr: &str) -> CmdOutput {
@@ -239,7 +247,11 @@ impl Device for FakeDevice {
             return Ok(tar::no_source());
         }
         let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
-        Ok(tar::read_stream(self, &a))
+        Ok(Box::new(Watched {
+            inner: tar::read_stream(self, &a),
+            dev: self.clone(),
+            line: cmd.render_for(self.info.root),
+        }))
     }
 
     fn write_stream(&self, cmd: &Cmd) -> Result<Box<dyn SinkStream>> {
@@ -287,6 +299,29 @@ impl Device for FakeDevice {
             st.faults.adb_root_lost = self.info.root == RootMode::Adbd;
         }
         Ok(())
+    }
+}
+
+/// A `tar -c` stream of the fake phone that notes when phonehop gives up on it.
+struct Watched {
+    inner: Box<dyn SourceStream>,
+    dev: FakeDevice,
+    line: String,
+}
+
+impl std::io::Read for Watched {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl SourceStream for Watched {
+    fn finish(self: Box<Self>) -> Result<CmdOutput> {
+        self.inner.finish()
+    }
+    fn abandon(self: Box<Self>) -> Result<CmdOutput> {
+        self.dev.state.lock().unwrap().abandoned.push(self.line);
+        self.inner.abandon()
     }
 }
 

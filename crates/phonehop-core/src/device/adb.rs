@@ -288,8 +288,11 @@ impl Device for AdbDevice {
 
     fn read_stream(&self, cmd: &Cmd) -> Result<Box<dyn SourceStream>> {
         let mut run = self.spawn(cmd, Stdio::null())?;
-        let stdout = run.child.stdout.take().unwrap();
-        Ok(Box::new(AdbSource { run, stdout }))
+        let stdout = run.child.stdout.take();
+        Ok(Box::new(AdbSource {
+            run: Some(run),
+            stdout,
+        }))
     }
 
     fn write_stream(&self, cmd: &Cmd) -> Result<Box<dyn SinkStream>> {
@@ -315,22 +318,61 @@ impl Device for AdbDevice {
     }
 }
 
+/// How long adb may take to end by itself once its stream is given up on: long enough to
+/// notice a phone that went away at the same moment (spec §14 S20).
+const ABANDON_GRACE: Duration = Duration::from_secs(1);
+
 struct AdbSource {
-    run: Running,
-    stdout: ChildStdout,
+    /// None once the stream has ended.
+    run: Option<Running>,
+    stdout: Option<ChildStdout>,
+}
+
+impl AdbSource {
+    /// The adb process, which `Drop` then leaves alone. adb must not wait for someone to
+    /// read the rest.
+    fn close(&mut self) -> Running {
+        drop(self.stdout.take());
+        self.run.take().expect("a stream ends only once")
+    }
 }
 
 impl Read for AdbSource {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.stdout.read(buf)
+        match &mut self.stdout {
+            Some(stdout) => stdout.read(buf),
+            None => Ok(0),
+        }
     }
 }
 
 impl SourceStream for AdbSource {
-    fn finish(self: Box<Self>) -> Result<CmdOutput> {
-        // adb must not wait for someone to read the rest.
-        drop(self.stdout);
-        self.run.finish(Kind::Stream, Vec::new())
+    fn finish(mut self: Box<Self>) -> Result<CmdOutput> {
+        self.close().finish(Kind::Stream, Vec::new())
+    }
+
+    fn abandon(mut self: Box<Self>) -> Result<CmdOutput> {
+        let mut run = self.close();
+        let deadline = Instant::now() + ABANDON_GRACE;
+        while run.child.try_wait()?.is_none() {
+            if Instant::now() >= deadline {
+                // Killed, it says nothing: what the stream was read into failed anyway.
+                let _ = run.child.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        run.finish(Kind::Stream, Vec::new())
+    }
+}
+
+/// Dropped without an end (an error, a panic): adb would read the phone's stream on.
+impl Drop for AdbSource {
+    fn drop(&mut self) {
+        if let Some(run) = &mut self.run {
+            let _ = run.child.kill();
+            let _ = run.child.wait();
+        }
     }
 }
 
@@ -526,6 +568,76 @@ mod tests {
         let mut source = here.read_stream(&cmd).unwrap();
         std::io::copy(&mut source, &mut std::io::sink()).unwrap();
         assert_eq!(source.finish().unwrap().code, 255);
+    }
+
+    /// A stand-in for adb that writes without end and does not stop when nobody reads on:
+    /// real adb reads a phone's `tar -c` to its end that way. It writes its process id
+    /// into `pid` first.
+    #[cfg(unix)]
+    fn endless(dir: &Path, pid: &Path) -> AdbDevice {
+        let body = format!(
+            "echo $$ > '{}'; trap '' PIPE; while :; do echo data; done 2>/dev/null",
+            pid.display()
+        );
+        scripted(dir, "S1 device\\n", &body)
+    }
+
+    /// Is the process whose id is in this file still there?
+    #[cfg(unix)]
+    fn runs(pid: &Path) -> bool {
+        let pid = std::fs::read_to_string(pid).unwrap();
+        let alive = Command::new("kill").args(["-0", pid.trim()]).status();
+        alive.unwrap().success()
+    }
+
+    /// A stream that phonehop gives up on (its other side failed) does not wait until adb has
+    /// read the phone's whole `tar -c`: adb is stopped within about a second.
+    #[cfg(unix)]
+    #[test]
+    fn an_abandoned_stream_stops_its_adb() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid = tmp.path().join("pid");
+        let dev = endless(tmp.path(), &pid);
+        let mut source = dev.read_stream(&Cmd::new("tar")).unwrap();
+        source.read_exact(&mut [0; 4]).unwrap();
+        let start = Instant::now();
+        let ended = source.abandon();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(!matches!(ended, Err(Error::DeviceGone(_))), "{ended:?}");
+        assert!(!runs(&pid));
+    }
+
+    /// A phone lost just when its stream is given up on is still named: adb ends by itself
+    /// within that second.
+    #[cfg(unix)]
+    #[test]
+    fn a_phone_lost_while_its_stream_is_abandoned_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = scripted(tmp.path(), "", "echo data; sleep 0.3; exit 255");
+        let mut source = dev.read_stream(&Cmd::new("tar")).unwrap();
+        source.read_exact(&mut [0; 4]).unwrap();
+        let ended = source.abandon();
+        assert!(
+            matches!(&ended, Err(Error::DeviceGone(s)) if s == "S1"),
+            "{ended:?}"
+        );
+    }
+
+    /// A stream dropped without an end (a panic, say) does not leave adb running.
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_stream_stops_its_adb() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid = tmp.path().join("pid");
+        let dev = endless(tmp.path(), &pid);
+        let mut source = dev.read_stream(&Cmd::new("tar")).unwrap();
+        source.read_exact(&mut [0; 4]).unwrap();
+        drop(source);
+        assert!(!runs(&pid));
     }
 
     /// adb before 35.0.1 ends with 0 when it loses the phone, whatever had arrived.

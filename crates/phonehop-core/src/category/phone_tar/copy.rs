@@ -180,7 +180,14 @@ pub fn read_entries(
         // To the end of the stream, for what tar says about it.
         let _ = io::copy(&mut incoming, &mut io::sink());
     }
-    let finished = stream.finish().map(with_true_code).and_then(|out| {
+    // Nothing more can be written: adb would read the rest of the phone's stream all the same
+    // (spec §14 S20).
+    let closed = if not_written {
+        stream.abandon()
+    } else {
+        stream.finish()
+    };
+    let finished = closed.map(with_true_code).and_then(|out| {
         // What a phone that goes away could not read is not lost.
         if out.code != 0 && !not_written && is_going_away(dev, &out)? {
             Err(Error::DeviceGone(dev.info().serial.clone()))

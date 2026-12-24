@@ -801,6 +801,32 @@ mod tests {
         );
     }
 
+    /// The new phone went away in the middle of a folder: the old phone's stream is given up
+    /// on at once, not read to its end (adb would read all of it, spec §14 S20).
+    #[test]
+    fn the_new_phone_going_away_abandons_the_old_phones_stream() {
+        let old = old_phone();
+        old.put_file(
+            &format!("{R}/DCIM/Camera/b.mp4"),
+            &[7; 20_000],
+            1_600_000_002,
+        );
+        let new = FakeDevice::android(35).with_serial("NEW01");
+        new.cut_next_restore_after(3000);
+        let r = move_folder(&old, &new, "DCIM", &[]);
+        assert!(
+            matches!(&r, Err(Error::DeviceGone(s)) if s == "NEW01"),
+            "{r:?}"
+        );
+        let abandoned = old.abandoned();
+        assert_eq!(abandoned.len(), 1, "{abandoned:?}");
+        assert_eq!(abandoned, reads(&old), "the one stream");
+        // A move that goes through ends the stream as usual.
+        let other = FakeDevice::android(35).with_serial("NEW02");
+        move_folder(&old, &other, "DCIM", &[]).unwrap();
+        assert_eq!(old.abandoned().len(), 1);
+    }
+
     /// What the rules leave out is not read either.
     #[test]
     fn excluded_files_are_not_read() {

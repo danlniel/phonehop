@@ -131,6 +131,34 @@ fn a_full_disk_is_not_blamed_on_the_phone() {
     assert_eq!(looks.count(), 1, "only at the start: {log:?}");
 }
 
+/// The disk filled up in the middle of a folder: the phone's stream is given up on at once,
+/// not read to its end (adb would read all of it, spec §14 S20).
+#[test]
+fn a_full_disk_abandons_the_phones_stream() {
+    let dev = FakeDevice::android(34);
+    dev.put_file(&format!("{R}/DCIM/big.mp4"), &noise(3_000_000), 1);
+    let tmp = tempfile::tempdir().unwrap();
+    let job = job(&dev, tmp.path());
+    let disk = SmallDisk::new(tmp.path(), job.space_reserve + 500_000);
+    let (_, report) = run_backup(job, &mut |_: &Event| {}).unwrap();
+    drop(disk);
+    assert!(report.stopped.is_some(), "{report:?}");
+    let abandoned = dev.abandoned();
+    assert_eq!(abandoned.len(), 1, "{abandoned:?}");
+    assert!(abandoned[0].starts_with("tar -c"), "{abandoned:?}");
+    assert!(abandoned[0].contains("DCIM"), "{abandoned:?}");
+}
+
+/// A backup that goes through ends every stream as usual.
+#[test]
+fn a_backup_abandons_no_stream() {
+    let dev = phone();
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, report) = run_backup(job(&dev, tmp.path()), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert_eq!(dev.abandoned(), Vec::<String>::new());
+}
+
 #[test]
 fn the_room_for_the_last_files_counts_as_needed() {
     let dev = phone();

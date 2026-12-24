@@ -820,6 +820,14 @@ impl SourceStream for FakeSource {
         };
         Ok(FakeDevice::out(self.code, "", &stderr))
     }
+
+    /// adb is stopped: killed, with no word. A phone that went away is named.
+    fn abandon(self: Box<Self>) -> Result<CmdOutput> {
+        match self.lost {
+            Some(serial) => Err(Error::DeviceGone(serial)),
+            None => Ok(FakeDevice::out(-1, "", "")),
+        }
+    }
 }
 
 enum Job {
