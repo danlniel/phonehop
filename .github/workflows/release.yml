@@ -1,7 +1,8 @@
 name: release
 # A pushed version tag builds every download and adds them to the tag's release.
-# If a build job finds no runner, use "Re-run failed jobs"; uploading again is safe.
-# A pull request that touches the build only proves that every target still builds.
+# Nothing is uploaded unless the tests pass on the tagged commit and every target builds.
+# If a job finds no runner, use "Re-run failed jobs"; uploading again is safe.
+# A pull request that touches the build runs everything but the upload.
 on:
   push:
     tags: ['v*']
@@ -10,16 +11,31 @@ on:
       - .github/workflows/release.yml
       - Cargo.toml
       - Cargo.lock
+      - scripts/third-party-notices.py
       - 'crates/*/Cargo.toml'
 permissions:
   contents: read
 jobs:
+  test:
+    # ci.yml tests pull requests and main. A tag can point to any commit, so test that one too.
+    # The Mac's tests are in its build job.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - run: cargo test --workspace --all-features --locked
   build:
     strategy:
       fail-fast: false
       matrix:
         include:
-          # one job for both Macs: macOS runners are scarce, and a release needs every build
+          # one job for both Macs and their tests: macOS runners are scarce, and a release needs all of it
           - target: aarch64-apple-darwin
             second_target: x86_64-apple-darwin
             os: macos-latest
@@ -41,9 +57,10 @@ jobs:
       SECOND_TARGET: ${{ matrix.second_target }}
       COPYFILE_DISABLE: 1
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           targets: ${{ matrix.target }},${{ matrix.second_target }}
       - name: version
         run: |
@@ -53,6 +70,9 @@ jobs:
             exit 1
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: test
+        if: runner.os == 'macOS'
+        run: cargo test --workspace --all-features --locked
       - name: install the musl C compiler
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -71,6 +91,7 @@ jobs:
             if [ "$RUNNER_OS" = Windows ]; then bin="$bin.exe"; fi
             mkdir -p "dist/$name"
             cp "$bin" README.md LICENSE "dist/$name/"
+            python3 scripts/third-party-notices.py "$target" "dist/$name/THIRD-PARTY-NOTICES.txt"
             if [ "$RUNNER_OS" = Windows ]; then
               (cd dist && 7z a "$name.zip" "$name")
             else
@@ -88,14 +109,14 @@ jobs:
         run: |
           readelf -d "dist/phonehop-$VERSION-$TARGET/phonehop" > dynamic.txt
           if grep NEEDED dynamic.txt; then exit 1; fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: phonehop-${{ env.VERSION }}-${{ matrix.target }}
           path: |
             dist/*-${{ matrix.target }}.tar.gz
             dist/*-${{ matrix.target }}.zip
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: matrix.second_target
         with:
           name: phonehop-${{ env.VERSION }}-${{ matrix.second_target }}
@@ -105,7 +126,7 @@ jobs:
           if-no-files-found: error
   upload:
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [test, build]
     runs-on: ubuntu-latest
     permissions:
       actions: read
