@@ -4,6 +4,10 @@
 use std::char::REPLACEMENT_CHARACTER;
 use std::collections::{HashMap, HashSet};
 
+use unicode_normalization::UnicodeNormalization;
+
+use crate::device::storage::storage_key;
+
 /// Bytes that are no text are shown as `\xe4`.
 pub(super) fn escaped(name: &[u8]) -> String {
     let mut shown = String::new();
@@ -24,6 +28,17 @@ pub fn name_some(names: &[String]) -> String {
         some.push_str(&format!(" and {} more", names.len() - NAMED));
     }
     some
+}
+
+/// Why `path` cannot be restored next to `other`: this phone takes both for one name. Two
+/// names that look the same on a screen would read like a mistake, so it says what differs.
+pub fn same_name_as(path: &str, other: &str) -> String {
+    let what_differs = if path.nfd().eq(other.nfd()) {
+        ", with its accents written another way"
+    } else {
+        ""
+    };
+    format!("for this phone its name is the same as {other}{what_differs}")
 }
 
 /// Gives each file and folder of one archive the path it has in the backup.
@@ -118,7 +133,8 @@ impl StoredNames {
     /// False when something else has this path already.
     fn take(&mut self, path: &str) -> bool {
         self.taken.insert(if self.ignores_case {
-            path.to_lowercase()
+            // The phone it will be restored to may be any.
+            storage_key(path, u32::MAX)
         } else {
             path.to_string()
         })
@@ -279,6 +295,16 @@ mod tests {
         for (ignores_case, second) in [(true, "�A (2)"), (false, "�A")] {
             let (paths, _) = stored(ignores_case, &[b"\xd6a", b"\xcaA"]);
             assert_eq!(paths, ["�a", second]);
+        }
+    }
+
+    /// A phone keeps them apart, because such a name is no text to it. As text they are one
+    /// name on the phone they are restored to.
+    #[test]
+    fn an_accent_written_in_two_ways_is_one_name_only_in_shared_storage() {
+        for (ignores_case, second) in [(true, "e\u{301}� (2)"), (false, "e\u{301}�")] {
+            let (paths, _) = stored(ignores_case, &[b"\xc3\xa9\xd6", b"e\xcc\x81\xd6"]);
+            assert_eq!(paths, ["\u{e9}�", second]);
         }
     }
 }

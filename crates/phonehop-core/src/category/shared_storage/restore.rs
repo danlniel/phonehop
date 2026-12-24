@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::category::phone_tar::{BrokenFile, Sender, Target};
+use crate::category::phone_tar::{BrokenFile, Sender, Target, same_name_as};
 use crate::category::shared_storage::{PhoneFiles, SentFiles, list_files};
 use crate::counting_reader::CountingReader;
 use crate::device::clock::PhoneClock;
@@ -62,14 +62,14 @@ impl Taken {
     }
 
     /// Why this entry cannot go where another series put a name already.
-    fn refuses(&self, key: &str, is_folder: bool) -> Option<String> {
+    fn refuses(&self, key: &str, path: &str, is_folder: bool) -> Option<String> {
         let above = key.match_indices('/').map(|(i, _)| &key[..i]);
         if let Some((other, _)) = above.filter_map(|k| self.0.get(k)).find(|(_, f)| !f) {
             return Some(format!("the backup has {other} as a file"));
         }
         match self.0.get(key) {
             Some((_, true)) if is_folder => None,
-            Some((other, _)) => Some(format!("for this phone its name is the same as {other}")),
+            Some((other, _)) => Some(same_name_as(path, other)),
             None => None,
         }
     }
@@ -236,7 +236,7 @@ fn send_parts(
             let is_file = kind != EntryKind::Dir;
             let key = sender.key(&rel);
             // First: what another series of this job put there is not the phone's own.
-            let refused = rules.taken.refuses(&key, !is_file);
+            let refused = rules.taken.refuses(&key, &rel, !is_file);
             if refused.is_none() && blocked.block(rules.on_phone, &key, &rel, is_file) {
                 stats.conflicts += u64::from(is_file);
                 continue;
@@ -699,10 +699,10 @@ mod tests {
     fn a_name_below_a_file_of_another_folder_is_refused() {
         let mut taken = Taken::default();
         taken.add(&[("ä/x".into(), "Ä/x".into(), false)]);
-        let why = taken.refuses("ä/x/y", false).unwrap();
+        let why = taken.refuses("ä/x/y", "ä/x/y", false).unwrap();
         assert_eq!(why, "the backup has Ä/x as a file");
-        assert_eq!(taken.refuses("ä", true), None);
-        assert!(taken.refuses("ä/x", true).is_some());
+        assert_eq!(taken.refuses("ä", "ä", true), None);
+        assert!(taken.refuses("ä/x", "ä/x", true).is_some());
     }
 
     /// adb took every file, but only the first one arrived.
