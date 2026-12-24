@@ -1078,12 +1078,8 @@ impl App {
     /// The text of Confirm, below its consents. It starts with the offer's warnings.
     pub fn confirm_lines(&self) -> Vec<String> {
         let s = &self.spec;
-        let mut v = self.offer.warnings.clone();
-        if !v.is_empty() {
-            v.push(String::new());
-        }
         let labels: Vec<&str> = s.only.iter().map(|c| c.label()).collect();
-        v.push(format!("What: {}", labels.join(", ")));
+        let mut v = vec![format!("What: {}", labels.join(", "))];
         if let Some(a) = &s.apps {
             v.push(format!("Apps: {} of {}", a.len(), self.offer.apps.len()));
         }
@@ -1123,6 +1119,11 @@ impl App {
                 v.push("Don't open the moved apps until phonehop is done.".into());
             }
             v.push("Leave the computer on and plugged in until phonehop is done.".into());
+        }
+        if !self.offer.warnings.is_empty() {
+            let mut first = self.offer.warnings.clone();
+            first.push(String::new());
+            v.splice(0..0, first);
         }
         v
     }
