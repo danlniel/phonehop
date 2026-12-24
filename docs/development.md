@@ -30,7 +30,7 @@ CI uses the newest stable Rust. Its clippy can be stricter than the one you have
 
 Some lints also depend on the system. Clippy on macOS can pass code that it refuses on Linux or Windows: `drop_non_drop` did so for a lock. CI runs clippy on all three systems, and its answer counts.
 
-Every test keeps its state in a temporary folder of its own, so several checkouts can run their tests at the same time. Older versions, up to 0.2.1, share one state folder below `TMPDIR`. If you test such a version next to another checkout, give each one its own `TMPDIR`.
+Every test keeps its state in a temporary folder of its own, so several checkouts can run their tests at the same time. Older versions, up to 0.2.0, share one state folder below `TMPDIR`. If you test such a version next to another checkout, give each one its own `TMPDIR`.
 
 ## Tests
 
