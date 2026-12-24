@@ -6,10 +6,12 @@ use crate::category::apps::{self, InstallDecision};
 use crate::category::permissions;
 use crate::device::packages;
 use crate::engine::job_run::JobRun;
+use crate::engine::restore::parts::Parts;
 use crate::engine::{RestoreJob, RestorePlan};
-use crate::format::{AppRecord, BackupDir};
+use crate::format::AppRecord;
 use crate::model::capability::{Reason, app_restore_state};
 use crate::model::category::CategoryId;
+use crate::model::event::StepProgress;
 use crate::model::package_name::valid_package;
 
 /// The apps on the phone, by version code. None when no app, permission or app data is to be
@@ -104,7 +106,7 @@ fn stores_first(apps: Vec<&AppRecord>) -> Vec<&AppRecord> {
 /// `installed`. Returns the packages whose install failed.
 pub(crate) fn restore_apps(
     run: &mut JobRun,
-    dir: &BackupDir,
+    src: &dyn Parts,
     job: &RestoreJob<'_>,
     plan: &RestorePlan,
     installed: &mut BTreeMap<String, u64>,
@@ -173,22 +175,26 @@ pub(crate) fn restore_apps(
                 let store = rec.installer.as_deref();
                 let usable = store.filter(|i| valid_package(i));
                 let with_installer = usable.is_some_and(|i| installed.contains_key(i));
-                run.started(&item, rec.apk_bytes);
-                let result = run.with_retry_steps(&item, rec.apk_bytes, |step| {
-                    apps::install(
+                let bytes = rec.apk_bytes * src.passes();
+                run.started(&item, bytes);
+                let result = run.with_retry_steps(&item, bytes, |step| {
+                    let got = src.get(parts, &mut |n| step(StepProgress::Bytes(n)))?;
+                    let installed = apps::install(
                         dev,
                         &job.journal,
-                        dir.series(parts),
+                        src.reader(&got),
                         rec,
                         with_installer,
                         job.install_notice_after,
                         step,
-                    )
+                    );
+                    src.done_with(&got);
+                    installed
                 });
                 match result {
                     Ok(()) => {
                         installed.insert(rec.package.clone(), rec.version_code);
-                        let mut warnings = Vec::new();
+                        let mut warnings = src.warnings();
                         match (store, usable) {
                             (Some(i), None) => warnings.push(format!(
                                 "installed without a store: the backup names \"{}\" as its store, which is no app",

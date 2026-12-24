@@ -4,14 +4,14 @@ use std::collections::BTreeMap;
 
 use crate::category::app_data;
 use crate::engine::job_run::{JobRun, megabytes};
+use crate::engine::restore::parts::Parts;
 use crate::engine::{RestoreJob, RestorePlan};
-use crate::format::BackupDir;
 use crate::journal::Change;
 use crate::model::category::CategoryId;
 
 pub(crate) fn restore_app_data(
     run: &mut JobRun,
-    dir: &BackupDir,
+    src: &dyn Parts,
     job: &RestoreJob<'_>,
     plan: &RestorePlan,
     installed: &BTreeMap<String, u64>,
@@ -76,12 +76,17 @@ pub(crate) fn restore_app_data(
             ));
         }
         let parts = &plan.app_parts[&rec.data_series()];
-        run.started(&item, rec.data_bytes);
-        let result = run.with_retry(&item, rec.data_bytes, |p| {
-            app_data::restore(dev, &job.journal, &rec.package, dir.series(parts), p)
+        let bytes = rec.data_bytes * src.passes();
+        run.started(&item, bytes);
+        let result = run.with_retry(&item, bytes, |p| {
+            let got = src.get(parts, p)?;
+            let restored = app_data::restore(dev, &job.journal, &rec.package, src.reader(&got), p);
+            src.done_with(&got);
+            restored
         });
         match result {
             Ok(s) => {
+                warnings.extend(src.warnings());
                 warnings.extend(s.warnings);
                 let detail = format!("{} files, {}", s.files, megabytes(s.bytes));
                 run.done(&item, CategoryId::AppData, detail, warnings);

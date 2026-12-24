@@ -24,6 +24,7 @@ mod app_data;
 mod apps;
 mod device_id;
 pub(super) mod incomplete;
+pub(super) mod parts;
 mod permissions;
 pub(super) mod plan;
 mod shared_storage;

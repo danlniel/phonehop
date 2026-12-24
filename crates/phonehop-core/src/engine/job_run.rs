@@ -28,10 +28,24 @@ fn device_label(info: &DeviceInfo) -> String {
     format!("{} ({})", info.display_name(), info.serial)
 }
 
+/// Waits until `dev` can be used. Ok(true): it was not ready at once.
+fn usable(
+    dev: &dyn Device,
+    with_root: bool,
+    timeout: Duration,
+    sink: &mut dyn EventSink,
+) -> Result<crate::device::framework::Usable> {
+    wait_until_usable(dev, with_root, timeout, &mut |reason| {
+        sink.emit(&Event::Waiting { reason })
+    })
+}
+
 /// A running job: what its steps share.
 pub(crate) struct JobRun<'a, 's> {
     job: &'static str,
     pub dev: &'a dyn Device,
+    /// The old phone of a transfer: it is only read. `dev` is the new one.
+    pub peer: Option<&'a dyn Device>,
     sink: &'s mut dyn EventSink,
     items: Vec<ItemReport>,
     stopped: Option<String>,
@@ -62,6 +76,7 @@ impl<'a, 's> JobRun<'a, 's> {
         JobRun {
             job,
             dev,
+            peer: None,
             sink,
             items: Vec::new(),
             stopped: None,
@@ -70,6 +85,33 @@ impl<'a, 's> JobRun<'a, 's> {
             waited_at_start: false,
             said_lock_unclear: false,
             started_at: utc_iso(now_secs()),
+        }
+    }
+
+    /// A transfer: `peer` is the old phone, which the job reads from.
+    #[allow(dead_code)] // until the transfer job uses it
+    pub fn with_peer(mut self, peer: &'a dyn Device) -> Self {
+        self.peer = Some(peer);
+        self
+    }
+
+    /// The phone with this serial: the new one, or the old one of a transfer.
+    fn phone(&self, serial: &str) -> &'a dyn Device {
+        match self.peer {
+            Some(peer) if peer.info().serial == serial => peer,
+            _ => self.dev,
+        }
+    }
+
+    /// Who the job is about: one phone, or the old and the new one of a transfer.
+    fn label(&self) -> String {
+        match self.peer {
+            Some(peer) => format!(
+                "{} to {}",
+                device_label(peer.info()),
+                device_label(self.dev.info())
+            ),
+            None => device_label(self.dev.info()),
         }
     }
 
@@ -85,7 +127,7 @@ impl<'a, 's> JobRun<'a, 's> {
     pub fn announce(&mut self, items: Vec<String>, total_bytes: u64, left_out: Vec<ItemReport>) {
         self.sink.emit(&Event::Started {
             job: self.job.into(),
-            device: device_label(self.dev.info()),
+            device: self.label(),
             items,
             total_bytes,
         });
@@ -96,22 +138,37 @@ impl<'a, 's> JobRun<'a, 's> {
 
     /// Undoes what an earlier run left on this phone, and says so (spec §10). A phone that
     /// is still starting or locked cannot put everything back.
+    /// In a transfer both phones, the old one first; each notice then says which phone.
     pub fn recover(&mut self, journal: &Journal) -> Result<()> {
-        let dev = self.dev;
+        let Some(peer) = self.peer else {
+            return self.recover_phone(self.dev, journal, "");
+        };
+        let old = format!("Old phone {}: ", device_label(peer.info()));
+        self.recover_phone(peer, journal, &old)?;
+        let new = format!("New phone {}: ", device_label(self.dev.info()));
+        self.recover_phone(self.dev, journal, &new)
+    }
+
+    fn recover_phone(&mut self, dev: &'a dyn Device, journal: &Journal, which: &str) -> Result<()> {
         if let Some(message) = journal::start_stopped_android(dev, journal)? {
-            self.notice(message);
+            self.notice(format!("{which}{message}"));
         }
         if !journal.pending(&dev.info().serial)?.is_empty() {
-            self.wait_for_ready_phone(false)?;
+            if std::ptr::addr_eq(dev, self.dev) {
+                self.wait_for_ready_phone(false)?;
+            } else {
+                let timeout = self.reconnect_timeout;
+                usable(dev, false, timeout, &mut *self.sink)?;
+            }
         }
         let mut undone = Vec::new();
         let open = self.retry("", || journal::undo_pending(dev, journal, &mut undone));
         // Also when the phone was lost meanwhile: no later run says it.
         for message in undone {
-            self.notice(message);
+            self.notice(format!("{which}{message}"));
         }
         for message in open? {
-            self.notice(message);
+            self.notice(format!("{which}{message}"));
         }
         Ok(())
     }
@@ -194,10 +251,11 @@ impl<'a, 's> JobRun<'a, 's> {
     }
 
     fn needs_root(&self, category: CategoryId) -> bool {
-        if self.job == "restore" {
-            category.restore_needs_root()
-        } else {
-            category.needs_root()
+        match self.job {
+            "restore" => category.restore_needs_root(),
+            // The old phone is read as in a backup, the new one written as in a restore.
+            "transfer" => category.needs_root() || category.restore_needs_root(),
+            _ => category.needs_root(),
         }
     }
 
@@ -223,6 +281,7 @@ impl<'a, 's> JobRun<'a, 's> {
 
     fn wait_and_look_for_root(&mut self, root_helps: bool) -> Result<()> {
         self.waited_at_start |= self.wait_until_usable()?;
+        self.waited_at_start |= self.peer_usable()?;
         if self.waited_at_start && root_helps && self.finds_root()? {
             return Err(Error::PhoneNotReady(
                 "the phone gives root access only now that it is ready: run this again to use it"
@@ -258,6 +317,42 @@ impl<'a, 's> JobRun<'a, 's> {
             );
         }
         Ok(usable.waited)
+    }
+
+    /// The old phone of a transfer, as `wait_until_usable` does it for the new one. Ok(true):
+    /// it was not ready at once.
+    fn peer_usable(&mut self) -> Result<bool> {
+        let Some(peer) = self.peer else {
+            return Ok(false);
+        };
+        let with_root = self.root == Root::Needed;
+        let usable = usable(peer, with_root, self.reconnect_timeout, &mut *self.sink)?;
+        if usable.lacks_root {
+            self.root = Root::Gone;
+            self.notice(
+                "The old phone gives no root access any more. What needs it fails; the rest goes on."
+                    .into(),
+            );
+        }
+        Ok(usable.waited)
+    }
+
+    /// After a lost phone: waits for it, then for the other phone of a transfer, which a hub
+    /// or a restarted adb takes away too (spec §8.3), and for both to be usable.
+    fn wait_until_back(&mut self, serial: &str) -> Result<()> {
+        let lost = self.phone(serial);
+        lost.wait_until_back(self.reconnect_timeout)?;
+        if let Some(peer) = self.peer {
+            let other = if std::ptr::addr_eq(lost, peer) {
+                self.dev
+            } else {
+                peer
+            };
+            other.wait_until_back(self.reconnect_timeout)?;
+        }
+        self.wait_until_usable()?;
+        self.peer_usable()?;
+        Ok(())
     }
 
     /// This item (`appdata:com.example.chat`) cannot work, because root is gone.
@@ -354,8 +449,7 @@ impl<'a, 's> JobRun<'a, 's> {
                         "The connection to phone {serial} was lost. {LOST_PHONE} Waiting up to {} seconds. Then try {tries} of {MAX_TRIES_PER_ITEM}.",
                         self.reconnect_timeout.as_secs()
                     ));
-                    self.dev.wait_until_back(self.reconnect_timeout)?;
-                    self.wait_until_usable()?;
+                    self.wait_until_back(&serial)?;
                     self.notice(format!(
                         "The phone is back; phonehop goes on with try {tries} of {MAX_TRIES_PER_ITEM}."
                     ));
@@ -374,11 +468,126 @@ impl<'a, 's> JobRun<'a, 's> {
     pub fn into_report(self) -> Report {
         Report {
             job: self.job.into(),
-            device: device_label(self.dev.info()),
+            device: self.label(),
             started_at: self.started_at,
             finished_at: utc_iso(now_secs()),
             stopped: self.stopped,
             items: self.items,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake_phone::FakeDevice;
+    use crate::journal::Change;
+
+    /// An old and a new phone of a transfer.
+    fn phones() -> (FakeDevice, FakeDevice) {
+        let old = FakeDevice::android(30).with_serial("OLD01");
+        let new = FakeDevice::android(35).with_serial("NEW01");
+        (old, new)
+    }
+
+    fn waits(events: &[Event]) -> Vec<String> {
+        let waits = events.iter().filter_map(|e| match e {
+            Event::Waiting { reason } => Some(reason.clone()),
+            _ => None,
+        });
+        waits.collect()
+    }
+
+    /// The old phone went away: phonehop names it, says to unlock it (a locked phone with
+    /// USB Protection does not connect again), waits for it and tries the step again.
+    #[test]
+    fn the_phone_that_went_is_named_and_waited_for() {
+        let (old, new) = phones();
+        let mut events = Vec::new();
+        let mut sink = |e: &Event| events.push(e.clone());
+        let timeout = Duration::from_millis(10);
+        let mut run = JobRun::new("transfer", &new, &mut sink, timeout).with_peer(&old);
+        let mut tries = 0;
+        let result = run.retry("photos:DCIM", || {
+            tries += 1;
+            match tries {
+                1 => Err(Error::DeviceGone("OLD01".into())),
+                _ => Ok(()),
+            }
+        });
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(tries, 2);
+        drop(run);
+        let waits = waits(&events);
+        assert_eq!(waits.len(), 1, "{waits:?}");
+        assert!(waits[0].contains("phone OLD01"), "{waits:?}");
+        assert!(waits[0].contains("unlock the phone"), "{waits:?}");
+    }
+
+    /// A phone that stays away ends the step with its own serial, whichever it is.
+    #[test]
+    fn a_phone_that_stays_away_is_the_one_in_the_error() {
+        for gone in ["OLD01", "NEW01"] {
+            let (old, new) = phones();
+            if gone == "OLD01" {
+                old.stay_gone()
+            } else {
+                new.stay_gone()
+            }
+            let mut sink = |_: &Event| {};
+            let timeout = Duration::from_millis(10);
+            let mut run = JobRun::new("transfer", &new, &mut sink, timeout).with_peer(&old);
+            let result = run.retry("x", || Err::<(), _>(Error::DeviceGone(gone.into())));
+            assert!(
+                matches!(&result, Err(Error::DeviceGone(s)) if s == gone),
+                "{result:?}"
+            );
+        }
+    }
+
+    /// What earlier runs left open on either phone is undone before a transfer starts, and
+    /// the notices say which phone it was.
+    #[test]
+    fn both_phones_are_put_right_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = Journal::new(tmp.path());
+        let (old, new) = phones();
+        for dev in [&old, &new] {
+            let change = Change::Setting {
+                namespace: "global".into(),
+                key: "verifier_verify_adb_installs".into(),
+                old: Some("1".into()),
+            };
+            journal.record(&dev.info().serial, change).unwrap();
+        }
+        let mut events = Vec::new();
+        let mut sink = |e: &Event| events.push(e.clone());
+        let timeout = Duration::from_millis(10);
+        let mut run = JobRun::new("transfer", &new, &mut sink, timeout).with_peer(&old);
+        run.recover(&journal).unwrap();
+        let report = run.into_report();
+        for serial in ["OLD01", "NEW01"] {
+            assert!(journal.pending(serial).unwrap().is_empty(), "{serial}");
+        }
+        let notices: Vec<&String> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Notice { message } => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(
+            notices[0].starts_with("Old phone Google Pixel 7 (OLD01): "),
+            "{notices:?}"
+        );
+        assert!(
+            notices[1].starts_with("New phone Google Pixel 7 (NEW01): "),
+            "{notices:?}"
+        );
+        assert_eq!(
+            report.device,
+            "Google Pixel 7 (OLD01) to Google Pixel 7 (NEW01)"
+        );
     }
 }

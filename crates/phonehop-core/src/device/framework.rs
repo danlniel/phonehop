@@ -56,9 +56,9 @@ pub struct Usable {
 pub const LOCK_UNCLEAR: &str = "phonehop could not read the phone's lock state, so it goes by the phone's storage: the user's folders are there, so the phone is unlocked";
 
 /// What to do about a phone that adb has lost. phonehop cannot tell a restart from a pulled
-/// cable, so this fits both.
-pub const LOST_PHONE: &str =
-    "If the phone is restarting, leave the cable in. If the cable is out, plug it back in.";
+/// cable, so this fits both. With Android's USB Protection a locked phone makes no new USB
+/// connection, so it has to be unlocked, too.
+pub const LOST_PHONE: &str = "If the phone is restarting, leave the cable in. If the cable is out, plug it back in. Then unlock the phone: a locked phone may not connect again.";
 
 /// What becomes of the connection during a step that itself waits for a lost phone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

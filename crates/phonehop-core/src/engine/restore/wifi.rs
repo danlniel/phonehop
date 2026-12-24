@@ -2,14 +2,14 @@
 
 use crate::category::wifi;
 use crate::engine::job_run::JobRun;
+use crate::engine::restore::parts::Parts;
 use crate::engine::{RestoreJob, RestorePlan};
-use crate::format::BackupDir;
 use crate::model::category::CategoryId;
 use crate::model::report::{ItemReport, Outcome};
 
 pub(crate) fn restore_wifi(
     run: &mut JobRun,
-    dir: &BackupDir,
+    src: &dyn Parts,
     job: &RestoreJob<'_>,
     plan: &RestorePlan,
 ) {
@@ -18,19 +18,23 @@ pub(crate) fn restore_wifi(
     }
     let dev = run.dev;
     run.started("wifi", 0);
-    let result = wifi::read_backup(dir.series(&plan.wifi)).and_then(|b| {
-        let s = run.retry("wifi", || wifi::restore(dev, &b.networks))?;
-        Ok((b, s))
-    });
+    let result = run
+        .retry("wifi", || {
+            let got = src.get(&plan.wifi, &mut |_| {})?;
+            let read = wifi::read_backup(src.reader(&got));
+            src.done_with(&got);
+            read
+        })
+        .and_then(|b| {
+            let s = run.retry("wifi", || wifi::restore(dev, &b.networks))?;
+            Ok((b, s))
+        });
     let (b, s) = match result {
         Ok(r) => r,
         Err(e) => return run.fail("wifi", CategoryId::Wifi, &e),
     };
-    let mut warnings: Vec<String> = s
-        .failed
-        .iter()
-        .map(|(n, why)| format!("{n}: {why}"))
-        .collect();
+    let mut warnings = src.warnings();
+    warnings.extend(s.failed.iter().map(|(n, why)| format!("{n}: {why}")));
     // The device ID restore stops Android next, and loses what it has not saved by then.
     if !plan.deviceid.is_empty() && job.confirm_device_id {
         let added: Vec<wifi::Network> = b
