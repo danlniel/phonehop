@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use phonehop_core::Error;
 use phonehop_core::engine::{Event, EventSink, ItemReport, Outcome, Report};
 use phonehop_core::model::capability::{Availability, CategoryState};
-use phonehop_core::model::category::{CategoryId, never_copied};
+use phonehop_core::model::category::{CategoryId, not_copied};
 
 use crate::output::{self, Text};
 
@@ -31,11 +31,19 @@ pub fn space_used(n: u64) -> String {
     format!("{} used on the phone", human_bytes(n))
 }
 
+/// For sizes said before the copy: for photos and files, a backup knows only `du`'s then.
+fn about(n: u64) -> String {
+    match n {
+        0 => human_bytes(0),
+        n => format!("about {}", human_bytes(n)),
+    }
+}
+
 /// Said where a backup is called fine: it does not have everything that is on the phone.
 pub fn not_everything() -> String {
     format!(
         "{} If you need any of these, save them another way.",
-        never_copied()
+        not_copied()
     )
 }
 
@@ -183,10 +191,10 @@ impl EventSink for TextProgress {
                 ..
             } => s.line(format!(
                 "Starting {job} of {device} ({})",
-                human_bytes(*total_bytes)
+                about(*total_bytes)
             )),
             Event::ItemStarted { item, bytes_total } => {
-                s.line(format!("  {item} ({})", human_bytes(*bytes_total)));
+                s.line(format!("  {item} ({})", about(*bytes_total)));
             }
             Event::Progress {
                 bytes_done,

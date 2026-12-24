@@ -165,9 +165,9 @@ impl CategoryId {
     }
 }
 
-/// What no backup contains. The README and docs/how-phonehop-keeps-data-safe.md use the same
-/// words.
-pub const NEVER_COPIED: &[&str] = &[
+/// What no backup of this phonehop contains; some of it comes in a later version. The README and
+/// docs/how-phonehop-keeps-data-safe.md use the same words.
+pub const NOT_COPIED: &[&str] = &[
     "contacts",
     "messages",
     "call history",
@@ -178,10 +178,13 @@ pub const NEVER_COPIED: &[&str] = &[
     "apps that came with the phone (only their app media)",
 ];
 
-/// `NEVER_COPIED` for the user, where "Backup is OK" could be read as "everything is in it".
-pub fn never_copied() -> String {
-    let (last, others) = NEVER_COPIED.split_last().unwrap_or((&"", &[]));
-    format!("phonehop never copies {}, or {last}.", others.join(", "))
+/// `NOT_COPIED` for the user, where "Backup is OK" could be read as "everything is in it".
+pub fn not_copied() -> String {
+    let (last, others) = NOT_COPIED.split_last().unwrap_or((&"", &[]));
+    format!(
+        "This version of phonehop does not copy {}, or {last}.",
+        others.join(", ")
+    )
 }
 
 pub const PHOTO_DIRS: [&str; 3] = ["DCIM", "Pictures", "Movies"];
@@ -271,22 +274,22 @@ mod tests {
 
     /// A category that this phonehop learns to back up has to leave the list.
     #[test]
-    fn the_list_of_what_is_never_copied_has_every_category_that_is_not_ready() {
+    fn the_list_of_what_is_not_copied_has_every_category_that_is_not_ready() {
         for c in CategoryId::ALL {
-            let listed = NEVER_COPIED.contains(&c.label().to_lowercase().as_str());
+            let listed = NOT_COPIED.contains(&c.label().to_lowercase().as_str());
             assert_eq!(listed, !c.backup_ready(), "{c:?}");
         }
     }
 
     #[test]
-    fn the_docs_say_the_same_about_what_is_never_copied() {
+    fn the_docs_say_the_same_about_what_is_not_copied() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
-        let sentence = never_copied();
-        assert!(sentence.starts_with("phonehop never copies contacts, "));
+        let sentence = not_copied();
+        assert!(sentence.starts_with("This version of phonehop does not copy contacts, "));
         assert!(read("README.md").contains(&sentence), "{sentence}");
         let page = read("docs/how-phonehop-keeps-data-safe.md");
-        for what in NEVER_COPIED {
+        for what in NOT_COPIED {
             assert!(sentence.contains(what), "{what}");
             assert!(page.contains(what), "{what}");
         }

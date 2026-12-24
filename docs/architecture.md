@@ -279,7 +279,7 @@ Every item ends as **done**, **skipped** (with a reason) or **failed** (with an 
 
 | You want to add | Put it here |
 |---|---|
-| A category | Its id in `model/category.rs`, where it also leaves the list `NEVER_COPIED`; when it is available in `model/capability.rs`; its series name in `format/series.rs`; reading and writing in `category/<name>.rs`; its steps in `engine/backup/<name>.rs` and `engine/restore/<name>.rs`; its size in `survey.rs` |
+| A category | Its id in `model/category.rs`, where it also leaves the list `NOT_COPIED`; when it is available in `model/capability.rs`; its series name in `format/series.rs`; reading and writing in `category/<name>.rs`; its steps in `engine/backup/<name>.rs` and `engine/restore/<name>.rs`; its size in `survey.rs` |
 | A phone command | `device/` if it is about the phone in general, `category/` if one category needs it. Then its answer in `fake_phone/` |
 | A command or option | `cli.rs` and `commands/`. The work itself goes into the library |
 | A question to the user | `prompt.rs`. Also say what happens without a terminal and with `--json` |
