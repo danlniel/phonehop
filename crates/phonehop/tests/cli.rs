@@ -18,6 +18,21 @@ fn usage_errors_exit_64() {
     assert_eq!(out.status.code(), Some(64));
 }
 
+/// Without a terminal, `phonehop` alone shows the help and is a usage error, as before the
+/// terminal UI. (With --json it is one error event: tests/options.rs.)
+#[test]
+fn no_command_without_a_terminal_prints_the_help() {
+    let phone = tempfile::tempdir().unwrap();
+    let out = bin()
+        .env("PHONEHOP_FAKE_DEVICE", phone.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(64));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("Usage") && err.contains("transfer"), "{err}");
+    assert!(out.stdout.is_empty());
+}
+
 #[test]
 fn a_path_that_is_not_a_backup_is_named() {
     let dir = tempfile::tempdir().unwrap();

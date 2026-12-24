@@ -6,13 +6,21 @@ pub mod restore;
 pub mod transfer;
 pub mod verify;
 
+use clap::CommandFactory;
+use clap::error::ErrorKind;
 use phonehop_core::Result;
 
 use crate::cli::{Cli, Command};
+use crate::output::Text;
+use crate::render;
+use crate::tui;
 
 /// Returns the process exit code.
 pub fn dispatch(cli: &Cli) -> Result<i32> {
-    match &cli.command {
+    let Some(command) = &cli.command else {
+        return without_command(cli);
+    };
+    match command {
         Command::Devices => devices::run(cli),
         Command::Check {
             from: None,
@@ -33,4 +41,23 @@ pub fn dispatch(cli: &Cli) -> Result<i32> {
         Command::Restore(a) => restore::run(cli, a),
         Command::Transfer(a) => transfer::run(cli, a),
     }
+}
+
+/// `phonehop` alone: the terminal UI in a terminal. Otherwise a usage error: with --json one
+/// error event, as for any command line that cannot be parsed, else the help.
+fn without_command(cli: &Cli) -> Result<i32> {
+    if cli.json {
+        let e = Cli::command().error(ErrorKind::MissingSubcommand, "name a command");
+        let message = e.to_string();
+        let message = message.strip_prefix("error: ").unwrap_or(&message);
+        render::print_error_event(message.trim_end());
+        return Ok(64);
+    }
+    if tui::usable() {
+        return tui::run(cli);
+    }
+    let mut help = Text::default();
+    help.lines(&Cli::command().render_help().to_string());
+    help.say();
+    Ok(64)
 }

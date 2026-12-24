@@ -219,6 +219,9 @@ pub const ENOUGH_TIME: Duration = Duration::from_secs(10);
 pub const ENOUGH_PERCENT: u64 = 1;
 /// After this long without data, the screen says so.
 pub const QUIET_AFTER: Duration = Duration::from_secs(30);
+/// Enter on Confirm counts only this long after Confirm appeared, and after an Enter that did
+/// not count: a held Enter must not start the job.
+pub const READ_CONFIRM: Duration = Duration::from_millis(500);
 
 /// How far the running job is. The times are those of `App::tick`.
 #[derive(Debug, Default)]
@@ -316,6 +319,8 @@ pub struct App {
     pub now: Instant,
     save_to: PathBuf,
     changed: bool,
+    /// Since then no key on this screen was an Enter that did not count.
+    quiet_since: Instant,
 }
 
 pub const HOME: [(&str, Option<Kind>); 4] = [
@@ -348,6 +353,7 @@ impl App {
             now: Instant::now(),
             save_to,
             changed: false,
+            quiet_since: Instant::now(),
         }
     }
 
@@ -367,6 +373,7 @@ impl App {
         self.cursor = 0;
         self.help = None;
         self.changed = true;
+        self.quiet_since = self.now;
     }
 
     fn ask(&mut self, what: Ask, value: String) {
@@ -848,6 +855,10 @@ impl App {
                 }
                 None
             }
+            Key::Enter if self.now.saturating_duration_since(self.quiet_since) < READ_CONFIRM => {
+                self.quiet_since = self.now;
+                None
+            }
             Key::Enter => {
                 self.progress = Progress {
                     last_data: Some(self.now),
@@ -1082,6 +1093,9 @@ impl App {
         let mut v = vec![format!("What: {}", labels.join(", "))];
         if let Some(a) = &s.apps {
             v.push(format!("Apps: {} of {}", a.len(), self.offer.apps.len()));
+            if self.picked(CategoryId::AppMedia) {
+                v.push("App media only of the picked apps".into());
+            }
         }
         if !s.skip_folders.is_empty() {
             v.push(format!("Not these folders: {}", s.skip_folders.join(", ")));
@@ -1287,10 +1301,14 @@ pub(super) mod tests {
         }
     }
 
-    /// Keys from text: `\n` Enter, `\t` Tab, `^` up, `v` down, `<` Esc, `>` right.
+    /// Keys from text: `\n` Enter, `\t` Tab, `^` up, `v` down, `<` Esc, `>` right. Somebody
+    /// reads Confirm for a second before pressing Enter there.
     pub fn keys(a: &mut App, text: &str) -> Option<Command> {
         let mut last = None;
         for c in text.chars() {
+            if c == '\n' && a.screen == Screen::Confirm {
+                a.tick(a.now + Duration::from_secs(1));
+            }
             last = a.key(match c {
                 '\n' => Key::Enter,
                 '\t' => Key::Tab,
@@ -1436,6 +1454,41 @@ pub(super) mod tests {
         assert_eq!(s.skip_folders, ["Movies"]);
         assert_eq!(s.excludes, ["*.iso", "tmp"]);
         assert_eq!((s.level, s.encrypt, s.password.is_none()), (5, false, true));
+    }
+
+    #[test]
+    fn picked_apps_also_pick_the_app_media() {
+        let mut a = choosing();
+        keys(&mut a, "a\tv \npw\npw\n");
+        assert_eq!(a.screen, Screen::Confirm);
+        let lines = a.confirm_lines();
+        assert!(has(&lines, "Apps: 1 of 2"), "{lines:#?}");
+        assert!(
+            has(&lines, "App media only of the picked apps"),
+            "{lines:#?}"
+        );
+        let mut a = choosing();
+        keys(&mut a, "\npw\npw\n");
+        assert!(!a.confirm_lines().iter().any(|l| l.contains("picked apps")));
+    }
+
+    #[test]
+    fn a_held_enter_does_not_start_the_job() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut a = choosing();
+        a.tick(t0);
+        keys(&mut a, "\npw\npw");
+        a.key(Key::Enter);
+        assert_eq!(a.screen, Screen::Confirm);
+        for at in [100, 400, 800, 1200] {
+            a.tick(t0 + ms(at));
+            assert!(a.key(Key::Enter).is_none(), "the same Enter, held: {at} ms");
+        }
+        a.tick(t0 + ms(1600));
+        assert!(a.key(Key::Enter).is_none(), "only 0.4 s after the last one");
+        a.tick(t0 + ms(2200));
+        assert!(matches!(a.key(Key::Enter), Some(Command::Start(_))));
     }
 
     #[test]

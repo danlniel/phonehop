@@ -13,7 +13,6 @@ mod password;
 mod phones;
 mod prompt;
 mod render;
-#[allow(dead_code)] // until the key loop uses it
 mod tui;
 
 use std::ffi::OsString;

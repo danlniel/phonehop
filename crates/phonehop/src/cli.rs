@@ -23,8 +23,9 @@ pub struct Cli {
     /// Print JSON lines instead of text (for scripts)
     #[arg(long, global = true)]
     pub json: bool,
+    // None: the terminal UI, or the help where there is no terminal.
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 #[derive(Subcommand, Debug)]
