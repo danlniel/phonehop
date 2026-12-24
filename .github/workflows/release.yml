@@ -1,7 +1,8 @@
 name: release
 # A pushed version tag builds every download and adds them to the tag's release.
-# If a build job finds no runner, use "Re-run failed jobs"; uploading again is safe.
-# A pull request that touches the build only proves that every target still builds.
+# Nothing is uploaded unless the tests pass on the tagged commit and every target builds.
+# If a job finds no runner, use "Re-run failed jobs"; uploading again is safe.
+# A pull request that touches the build runs everything but the upload.
 on:
   push:
     tags: ['v*']
@@ -14,6 +15,19 @@ on:
 permissions:
   contents: read
 jobs:
+  test:
+    # ci.yml tests pull requests and main. A tag can point to any commit, so test that one too.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - run: cargo test --workspace --all-features --locked
   build:
     strategy:
       fail-fast: false
@@ -106,7 +120,7 @@ jobs:
           if-no-files-found: error
   upload:
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [test, build]
     runs-on: ubuntu-latest
     permissions:
       actions: read
