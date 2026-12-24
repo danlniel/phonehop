@@ -18,10 +18,11 @@ permissions:
 jobs:
   test:
     # ci.yml tests pull requests and main. A tag can point to any commit, so test that one too.
+    # The Mac's tests are in its build job.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -34,7 +35,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # one job for both Macs: macOS runners are scarce, and a release needs every build
+          # one job for both Macs and their tests: macOS runners are scarce, and a release needs all of it
           - target: aarch64-apple-darwin
             second_target: x86_64-apple-darwin
             os: macos-latest
@@ -69,6 +70,9 @@ jobs:
             exit 1
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: test
+        if: runner.os == 'macOS'
+        run: cargo test --workspace --all-features --locked
       - name: install the musl C compiler
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
