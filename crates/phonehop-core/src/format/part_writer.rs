@@ -9,6 +9,7 @@ use crate::checksum::HashWriter;
 use crate::format::SeriesKind;
 use crate::format::tar_entry::{EntryKind, EntryMeta, append_entry};
 use crate::model::category::CategoryId;
+use crate::stop::StopFlag;
 use crate::{Error, Result, private};
 
 pub const DEFAULT_SPLIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -116,6 +117,8 @@ struct OpenPart {
 /// no use, and on a full disk it takes the room of what is needed.
 pub struct PartSeriesWriter {
     spec: PartSpec,
+    /// Once set, no more entries: the series is thrown away (`StopFlag`).
+    stop: Option<StopFlag>,
     /// File name stem of this series' parts, chosen when the first part opens.
     stem: Option<String>,
     next_index: u32,
@@ -127,6 +130,7 @@ impl PartSeriesWriter {
     pub fn new(spec: PartSpec) -> Self {
         PartSeriesWriter {
             spec,
+            stop: None,
             stem: None,
             next_index: 1,
             open: None,
@@ -203,7 +207,15 @@ impl PartSeriesWriter {
         })
     }
 
+    /// When `flag` is set, the next entry is refused with `Error::Stopped`.
+    pub fn stops_on(&mut self, flag: StopFlag) {
+        self.stop = Some(flag);
+    }
+
     pub fn append(&mut self, entry: &EntryMeta, data: &mut dyn Read) -> Result<()> {
+        if self.stop.as_ref().is_some_and(StopFlag::is_set) {
+            return Err(Error::Stopped);
+        }
         let content = entry.kind.file_size().unwrap_or(0);
         let full = match &self.open {
             None => true,

@@ -14,6 +14,7 @@ pub mod journal;
 pub mod model;
 pub mod private;
 pub mod state_dir;
+pub mod stop;
 pub mod survey;
 #[cfg(test)]
 mod test_support;

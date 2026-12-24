@@ -447,8 +447,9 @@ pub fn run_transfer(job: TransferJob<'_>, sink: &mut dyn EventSink) -> Result<Re
     different_phones(source, target)?;
     let restore = &job.target;
     let journal = &restore.journal;
-    let mut run =
-        JobRun::new("transfer", target, &mut *sink, restore.reconnect_timeout).with_peer(source);
+    let mut run = JobRun::new("transfer", target, &mut *sink, restore.reconnect_timeout)
+        .with_peer(source)
+        .with_stop(restore.stop.clone());
     let _old = journal.lock_phone_for_job(&source.info().serial)?;
     let _new = journal.lock_phone_for_job(&target.info().serial)?;
     run.recover(journal)?;

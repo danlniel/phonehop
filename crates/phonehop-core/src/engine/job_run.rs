@@ -9,6 +9,7 @@ use crate::model::category::CategoryId;
 use crate::model::event::{Event, EventSink, StepProgress};
 use crate::model::phone::{DeviceInfo, RootMode};
 use crate::model::report::{ItemReport, Outcome, Report};
+use crate::stop::StopFlag;
 use crate::time::{now_secs, utc_iso};
 use crate::{Error, Result};
 
@@ -49,6 +50,8 @@ pub(crate) struct JobRun<'a, 's> {
     sink: &'s mut dyn EventSink,
     items: Vec<ItemReport>,
     stopped: Option<String>,
+    /// Set by the user: no later item starts.
+    stop_flag: StopFlag,
     reconnect_timeout: Duration,
     root: Root,
     /// The phone was not ready when phonehop looked for root.
@@ -80,12 +83,19 @@ impl<'a, 's> JobRun<'a, 's> {
             sink,
             items: Vec::new(),
             stopped: None,
+            stop_flag: StopFlag::default(),
             reconnect_timeout,
             root: Root::NotNeeded,
             waited_at_start: false,
             said_lock_unclear: false,
             started_at: utc_iso(now_secs()),
         }
+    }
+
+    /// The user's word to stop: looked at before each item.
+    pub fn with_stop(mut self, flag: StopFlag) -> Self {
+        self.stop_flag = flag;
+        self
     }
 
     /// A transfer: `peer` is the old phone, which the job reads from.
@@ -237,11 +247,15 @@ impl<'a, 's> JobRun<'a, 's> {
     }
 
     pub fn has_stopped(&self) -> bool {
-        self.stopped.is_some()
+        self.stopped.is_some() || self.stop_flag.is_set()
     }
 
-    /// Once the job has stopped, every later item is reported as not reached.
+    /// Once the job has stopped, every later item is reported as not reached. Also when the
+    /// user has stopped it since the last item.
     pub fn stopped_before(&mut self, item: &str, category: CategoryId) -> bool {
+        if self.stop_flag.is_set() {
+            self.stop(Error::Stopped.to_string());
+        }
         if self.stopped.is_none() {
             return false;
         }

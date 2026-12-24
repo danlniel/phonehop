@@ -20,6 +20,7 @@ use crate::journal::Journal;
 use crate::model::category::CategoryId;
 use crate::model::event::{Event, EventSink};
 use crate::model::report::{ItemReport, Outcome, Report};
+use crate::stop::StopFlag;
 
 mod app_data;
 mod apps;
@@ -59,6 +60,8 @@ pub struct RestoreJob<'a> {
     /// How long Android may take to save the Wi-Fi networks before a device ID restore stops
     /// it (`wifi::SAVE_TIMEOUT`).
     pub wifi_save_timeout: Duration,
+    /// Set by the face to stop: between two files, after the app being installed.
+    pub stop: StopFlag,
 }
 
 impl<'a> RestoreJob<'a> {
@@ -80,6 +83,7 @@ impl<'a> RestoreJob<'a> {
             framework_settle: crate::device::framework::SETTLE_BEFORE_STOP,
             install_notice_after: crate::category::apps::INSTALL_NOTICE_AFTER,
             wifi_save_timeout: crate::category::wifi::SAVE_TIMEOUT,
+            stop: StopFlag::default(),
         }
     }
 }
@@ -120,7 +124,8 @@ pub(in crate::engine) fn restore_steps(
 pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Report> {
     let dev = job.device;
     let info = dev.info().clone();
-    let mut run = JobRun::new("restore", dev, &mut *sink, job.reconnect_timeout);
+    let mut run =
+        JobRun::new("restore", dev, &mut *sink, job.reconnect_timeout).with_stop(job.stop.clone());
     let _phone = job.journal.lock_phone_for_job(&info.serial)?;
     run.recover(&job.journal)?;
     let dir = BackupDir::open(&job.backup, job.password.clone())?;

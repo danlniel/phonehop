@@ -18,6 +18,7 @@ use crate::format::part_reader::SeriesReader;
 use crate::format::safe_path::safe_rel_path;
 use crate::format::tar_entry::{EntryKind, EntryMeta};
 use crate::model::category::{classify, may_be_android};
+use crate::stop::StopFlag;
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +43,8 @@ pub struct RestoreRules<'a> {
     pub cut_short: &'a HashSet<String>,
     /// What other folders of the backup put into the same folder of this phone.
     pub taken: &'a Taken,
+    /// The user's word to stop: no file starts after it.
+    pub stop: &'a StopFlag,
 }
 
 /// Names that the other series of a job put into one folder of the phone: an older
@@ -142,6 +145,8 @@ pub struct RestoreStats {
     pub accepted: Vec<(String, String, bool)>,
     /// In a transfer: files of the old phone that the exclude rules left out.
     pub excluded: u64,
+    /// The user stopped it: no file started after that.
+    pub stopped: bool,
 }
 
 /// The folder a series restores into: one plain name, never one that is `Android` on some
@@ -302,6 +307,10 @@ impl Stream<'_, '_> {
             stats.warnings.push(format!("skipped {rel}: {why}"));
             return Ok(());
         }
+        if is_file && (stats.stopped || rules.stop.is_set()) {
+            stats.stopped = true;
+            return Ok(());
+        }
         stats.accepted.push((key.clone(), rel.clone(), !is_file));
         if let EntryKind::File { size } = kind {
             if rules.on_phone.folders.contains(&key) {
@@ -387,6 +396,9 @@ impl Stream<'_, '_> {
             let mut ar = series.open(part)?;
             for entry in ar.entries()? {
                 self.entry(&mut entry?, &top)?;
+                if self.stats.stopped {
+                    return Ok(());
+                }
             }
         }
         Ok(())
@@ -446,6 +458,9 @@ impl Stream<'_, '_> {
             if !batch.is_empty() && bytes + name.len() + 1 > MAX_NAMES_BYTES {
                 let cmd = tar().args(std::mem::take(&mut batch));
                 self.read(from, &cmd, top, true)?;
+                if self.stats.stopped {
+                    return Ok(());
+                }
                 bytes = 0;
             }
             bytes += name.len() + 1;
@@ -481,9 +496,17 @@ impl Stream<'_, '_> {
             if named {
                 self.make_folders_above(&rel).map_err(EntryError::Write)?;
             }
-            self.entry(e, top).map_err(EntryError::Write)
+            self.entry(e, top).map_err(EntryError::Write)?;
+            // The rest of the old phone's stream is not needed: it ends here.
+            match self.stats.stopped {
+                true => Err(EntryError::Write(Error::Stopped)),
+                false => Ok(()),
+            }
         });
-        copied.end.map(drop)
+        match copied.end {
+            Err(Error::Stopped) => Ok(()),
+            end => end.map(drop),
+        }
     }
 
     /// Sends the folders above `rel` that the new phone does not have yet.
@@ -600,6 +623,10 @@ pub fn restore(
             .iter()
             .map(|path| format!("{path} has already changed on the phone since it was restored")),
     );
+    // Every file that went out arrived; the others wait for the next run.
+    if stats.stopped {
+        return Err(Error::Stopped);
+    }
     Ok(())
 }
 
@@ -639,6 +666,7 @@ mod tests {
             space_left: u64::MAX,
             cut_short: &none,
             taken: &Taken::default(),
+            stop: &StopFlag::default(),
         };
         let mut s = RestoreStats::default();
         super::restore(
@@ -676,6 +704,7 @@ mod tests {
             space_left: u64::MAX,
             cut_short: &HashSet::new(),
             taken: &Taken::default(),
+            stop: &StopFlag::default(),
         };
         let mut stats = RestoreStats::default();
         let series = Entries::Backup(SeriesReader::new(root, parts, None));
@@ -697,6 +726,7 @@ mod tests {
             space_left: u64::MAX,
             cut_short: &HashSet::new(),
             taken: &Taken::default(),
+            stop: &StopFlag::default(),
         };
         let skips = PhoneSkips::default();
         let from = PhoneFolder {
@@ -932,6 +962,7 @@ mod tests {
             space_left: u64::MAX,
             cut_short: &HashSet::new(),
             taken: &Taken::default(),
+            stop: &StopFlag::default(),
         };
         let mut logged = Lines::default();
         let (mut sent, mut stats) = (SentFiles::default(), RestoreStats::default());
@@ -964,6 +995,7 @@ mod tests {
             space_left: u64::MAX,
             cut_short: &HashSet::new(),
             taken: &Taken::default(),
+            stop: &StopFlag::default(),
         };
         let mut logged = Lines::default();
         let (mut sent, mut stats) = (SentFiles::default(), RestoreStats::default());
@@ -1126,6 +1158,7 @@ mod tests {
             space_left: u64::MAX,
             cut_short: &replace,
             taken: &Taken::default(),
+            stop: &StopFlag::default(),
         };
         let mut s = RestoreStats::default();
         let mut logged = Lines::default();

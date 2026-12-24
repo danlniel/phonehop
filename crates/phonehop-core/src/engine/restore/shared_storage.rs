@@ -200,6 +200,7 @@ impl Folders {
                 space_left,
                 cut_short: &self.earlier.cut_short,
                 taken: &others,
+                stop: &job.stop,
             };
             // Over all tries: what was sent, and the most space that one took.
             let mut sent = SentFiles::default();

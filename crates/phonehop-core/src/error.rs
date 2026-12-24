@@ -35,6 +35,8 @@ pub enum Error {
         path: PathBuf,
         problem: String,
     },
+    /// The user stopped the job (`StopFlag`).
+    Stopped,
 }
 
 impl Error {
@@ -51,6 +53,7 @@ impl Error {
                 | Error::NoSpace { .. }
                 | Error::DeviceGone(_)
                 | Error::PhoneNotReady(_)
+                | Error::Stopped
         ) || matches!(self, Error::Io(e) if e.kind() == std::io::ErrorKind::StorageFull)
     }
 }
@@ -90,6 +93,7 @@ impl fmt::Display for Error {
             Error::Usage(m) => write!(f, "{m}"),
             Error::Phone(m) | Error::PhoneNotReady(m) => write!(f, "{m}"),
             Error::File { path, problem } => write!(f, "{}: {problem}", path.display()),
+            Error::Stopped => write!(f, "stopped by you"),
             Error::JournalDamaged(p) => write!(
                 f,
                 "phonehop's cleanup journal {} is damaged, so changes an earlier run made to a phone cannot be undone; look at it, then move it away to continue",

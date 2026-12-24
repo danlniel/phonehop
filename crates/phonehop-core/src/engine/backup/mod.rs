@@ -16,6 +16,7 @@ use crate::model::capability::{backup_states, not_readable};
 use crate::model::category::{APP_MEDIA_DIR, CategoryId};
 use crate::model::event::{Event, EventSink};
 use crate::model::report::Report;
+use crate::stop::StopFlag;
 use crate::time::{now_secs, utc_iso};
 use crate::{Error, Result};
 
@@ -51,6 +52,8 @@ pub struct BackupJob<'a> {
     pub free_space: fn(&Path) -> Result<u64>,
     pub space_reserve: u64,
     pub journal: Journal,
+    /// Set by the face to stop: the folder or app being read is thrown away.
+    pub stop: StopFlag,
 }
 
 impl<'a> BackupJob<'a> {
@@ -70,6 +73,7 @@ impl<'a> BackupJob<'a> {
             free_space: disk_free,
             space_reserve: BACKUP_RESERVE_BYTES,
             journal: Journal::in_state_dir(),
+            stop: StopFlag::default(),
         }
     }
 }
@@ -96,6 +100,7 @@ impl BackupRun<'_, '_> {
         let (value, parts) = self.run.with_retry(item, bytes_total, |progress| {
             let spec = dir.part_spec(series, category, job.level, job.split_bytes);
             let mut w = PartSeriesWriter::new(spec);
+            w.stops_on(job.stop.clone());
             let value = body(&mut w, progress)?;
             Ok((value, w.finish()?))
         })?;
@@ -115,7 +120,8 @@ fn system_items(selected: &[CategoryId]) -> Vec<String> {
 pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathBuf, Report)> {
     let dev = job.device;
     let info = dev.info().clone();
-    let mut run = JobRun::new("backup", dev, &mut *sink, job.reconnect_timeout);
+    let mut run =
+        JobRun::new("backup", dev, &mut *sink, job.reconnect_timeout).with_stop(job.stop.clone());
     let _phone = job.journal.lock_phone_for_job(&info.serial)?;
     run.recover(&job.journal)?;
     let (encrypted, only) = (job.password.is_some(), job.only.as_deref());
