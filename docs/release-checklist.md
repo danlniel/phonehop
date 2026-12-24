@@ -28,4 +28,18 @@ Run on at least one non-rooted and one rooted phone, on macOS and Windows.
 - [ ] Restart the phone during a backup, with the cable left in, then unlock it within 2 minutes: the backup goes on. Meanwhile phonehop says to leave the cable in if the phone is restarting, and then that the phone is back
 - [ ] Rooted phone, app data restore: restart the phone while phonehop still checks an app's backup, before it replaces the data (a big game gives you the time), and unlock it. phonehop still has root afterwards and the restore goes on, or phonehop says that root is gone, or that it cannot read the app's folder, and the app keeps its old data
 - [ ] A phone with a work profile or a Samsung Secure Folder: `phonehop check --apps` and the backup name no app that is only in there, and after a restore the apps and files in there are as before
+- [ ] Move: two real phones in two USB ports, `phonehop transfer --from OLD --to NEW`: photos show in the new phone's gallery with their dates, apps open and are "installed from Google Play"; note the size, the time and the kind of USB port (MB/s)
+- [ ] Move: the gallery order on a Samsung and on a Xiaomi phone: moved photos sort by the day they were taken, not the day of the move (note which gallery app and setting)
+- [ ] Move: pull the old phone's cable while photos are sent, plug it back within 2 minutes; then the same with the new phone's cable: it goes on both times and names the right phone
+- [ ] Move: pull the new phone's cable and leave it out: phonehop stops after 2 minutes; run it again with both plugged in: only what is missing is sent, and no photo is cut short
+- [ ] Move to a phone with Advanced Protection (USB protection) on: lock it, pull its cable during photos, plug it back without unlocking: phonehop waits and says to unlock; unlock it: the move goes on
+- [ ] Move with `--keep-copy`: the backup verifies, and the new phone has the same as without it
+- [ ] Move through one USB hub instead of two ports: it works, or the speed and errors are noted
+- [ ] Move an app that Google Play protects (a banking or streaming app): note whether it opens or sends you to Google Play, and whether installing it from Play then keeps its data
+- [ ] Two rooted phones: a chat app's data moves and the app opens logged in, or says why not
+- [ ] A backup, a restore and a move on a laptop on battery with the lid open: the computer does not sleep during a job that takes longer than its sleep time (macOS and Linux), and may sleep again afterwards; on Windows phonehop says to keep it awake
+- [ ] Terminal UI on macOS Terminal, Windows Terminal and one Linux terminal: a backup, a restore and a move; `q` during photos asks, then stops after the current file; the terminal is normal afterwards
+- [ ] Terminal UI in a 40 × 10 window and with `NO_COLOR=1`: everything is readable, and Space on a locked row says why
+- [ ] Terminal UI with VoiceOver (macOS) or NVDA (Windows): the selected row is read as you move; nothing is read over and over while a job runs
+- [ ] Play-certified phone: restore an app that Play Protect asks about, pull the cable while the question waits on the phone, plug it back in and run the restore again: the app is installed once, nothing is half-installed, and `phonehop check` shows no open notes
 - [ ] Android 11, a backup with a password from a rooted phone that knows a hidden Wi-Fi network: the restore says that Android 11 cannot add it and to add it by hand, `wifi` counts as failed (exit 2), and the other networks are in saved networks

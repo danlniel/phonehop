@@ -1,10 +1,10 @@
 # How phonehop keeps your data safe
 
-A backup or a restore can take an hour. In that time a cable can come out, a phone can restart, a disk can fill up. This page says what phonehop does then, what is left on the phone and the computer, and [where the protection ends](#known-gaps).
+A backup, a restore or a move can take an hour. In that time a cable can come out, a phone can restart, a disk can fill up. This page says what phonehop does then, what is left on the phone and the computer, and [where the protection ends](#known-gaps).
 
 The short version:
 
-- **Run the same command again.** That is the answer to nearly every interruption. The next run first puts right what the last one left on the phone. A restore then carries on; a backup starts from the beginning.
+- **Run the same command again.** That is the answer to nearly every interruption. The next run first puts right what the last one left on the phone. A restore or a move then carries on; a backup starts from the beginning.
 - **A restore keeps the files your phone already has,** unless you use `--overwrite`.
 - **"Backup is OK" does not mean that everything on the phone is in the backup.** Read the next part before you wipe a phone.
 
@@ -27,13 +27,15 @@ Two words used on this page: **root** is full access to the phone, which you onl
 | The cable comes out | Waits up to 2 minutes for the same phone, then says that it is back and tries the same folder or app again, up to 4 times in all | Plug it back in |
 | The phone restarts | The same. It also waits until Android has started, you have unlocked the phone and its files can be read. Each of these gets up to 2 minutes | Leave the cable in, and unlock the phone |
 | The phone stays away or locked | Stops, and lists what is done and what is not | Run the same command again |
-| phonehop is killed, also by Ctrl+C or by closing its window, or the computer goes off | The next run from the same computer and [connection](#after-a-restore-that-stopped) puts right what it can | Run the same command again |
+| phonehop is killed, also by Ctrl+C on a command or by closing its window, or the computer goes off | The next run from the same computer and [connection](#after-a-restore-that-stopped) puts right what it can | Run the same command again |
 | The computer's disk fills up during a backup | Removes the folder or app it was writing, and stops. What was done before that stays usable | Make room, then make a new backup |
 | The phone fills up during a restore | Stops before a file that does not fit | Make room, then run the same restore again |
 
 After a restart, a phone looks empty to a computer until you unlock it once. A screen that locks later does no harm. So phonehop asks Android whether the phone is unlocked before it copies anything, and again after every interruption.
 
-Only one backup or restore runs per phone at a time. A second one stops at once and says so. But phonehop cannot see a job on another computer, or one over Wi-Fi while it uses the cable. Do not run two of them.
+On macOS and on Linux with systemd, phonehop keeps the computer awake while a backup, a restore or a move runs. Elsewhere it says that it cannot: set the computer not to sleep yourself.
+
+Only one backup, restore or move runs per phone at a time. A second one stops at once and says so. But phonehop cannot see a job on another computer, or one over Wi-Fi while it uses the cable. Do not run two of them.
 
 ## Backups
 
@@ -101,6 +103,13 @@ If phonehop is stopped after that, for whatever reason, the app may have only a 
 
 Android has to stop, and the screen goes black for about a minute. The new IDs are written to a file of their own first. Stopping Android, swapping the files and starting Android is then one command, which the phone finishes even without the cable. If the screen stays black, connect the phone and run `phonehop check`, or restart the phone.
 
+## Moves
+
+- **The old phone is only read.** The exceptions are those of a backup: with root, an app is stopped while its data is copied, and its keyboard and accessibility settings are put back afterwards.
+- **The new phone is treated as in a restore.** Files it has are kept unless you ask to replace them; a move that stopped is finished by the next move between the same phones.
+- **Nothing readable stays on the computer,** unless you ask for a copy without a password (`--keep-copy` with `--no-encrypt`). Without `--keep-copy`, photos, files and app media go straight from phone to phone. Apps, their data, Wi-Fi networks and device IDs pass through a temporary folder in phonehop's own folder, encrypted with a key that is only in memory, one at a time, and deleted right after. A folder left by a crash cannot be read and is deleted by the next move from that phone.
+- **Both phones are locked for the move** and put right first: what an earlier run left open on either phone is undone before anything else.
+
 ## What phonehop keeps on your computer
 
 | System | Folder |
@@ -109,9 +118,9 @@ Android has to stop, and the screen goes black for about a minute. The new IDs a
 | Linux | `~/.local/state/phonehop`, or `phonehop` in `$XDG_STATE_HOME` |
 | Windows | `%LOCALAPPDATA%\phonehop` |
 
-It holds the **journal**, a list of changes on a phone that must be undone, and the notes about restores that stopped. phonehop writes the entry first (for an app install, right after it began) and removes it when the change is undone. `backup`, `restore` and `check` look there first. adb is there too if phonehop downloaded it.
+It holds the **journal**, a list of changes on a phone that must be undone, and the notes about restores that stopped. phonehop writes the entry first (for an app install, right after it began) and removes it when the change is undone. `backup`, `restore`, `transfer` and `check` look there first. adb is there too if phonehop downloaded it.
 
-The notes hold serial numbers of phones, names of files and apps, and the settings to put back, but no passwords and nothing from inside your files. Do not delete the folder while a restore is unfinished. If the journal is damaged, `backup` and `restore` stop and name the file, because they can no longer tell what needs undoing. `check` still runs. Look at the file, then move it away to go on.
+The notes hold serial numbers of phones, names of files and apps, and the settings to put back, but no passwords and nothing from inside your files. Do not delete the folder while a restore is unfinished. If the journal is damaged, `backup`, `restore` and `transfer` stop and name the file, because they can no longer tell what needs undoing. `check` still runs. Look at the file, then move it away to go on.
 
 ## Known gaps
 
