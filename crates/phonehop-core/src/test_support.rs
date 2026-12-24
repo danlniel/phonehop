@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use crate::category::device_id::SSAID_PATH;
 use crate::category::wifi::STORE_NEW;
-use crate::device::STORAGE_ROOT as R;
+use crate::device::cmd::Cmd;
+use crate::device::{Device, STORAGE_ROOT as R};
 use crate::engine::{BackupJob, RestoreJob, run_backup};
 use crate::fake_phone::{FakeApp, FakeDevice};
 use crate::format::Password;
@@ -20,6 +21,14 @@ pub fn fixture(name: &str) -> String {
         .join("tests/fixtures/api37")
         .join(name);
     std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+/// The storage of a phone that has lost its `Android` folder, or has not made it yet.
+pub fn without_android(dev: FakeDevice) -> FakeDevice {
+    let android = format!("{R}/Android");
+    dev.run(&Cmd::new("rm").args(["-rf", &android])).unwrap();
+    assert!(!dev.exists(&android));
+    dev
 }
 
 /// A phone without root, for tests that only need its data.

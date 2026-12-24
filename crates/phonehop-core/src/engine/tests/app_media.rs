@@ -14,7 +14,7 @@ use crate::model::capability::Reason;
 use crate::model::category::CategoryId;
 use crate::model::event::Event;
 use crate::model::report::{ItemReport, Outcome, Report};
-use crate::test_support::{CHAT, backup_of, chat, job, restore_job, source_phone};
+use crate::test_support::{CHAT, backup_of, chat, job, restore_job, source_phone, without_android};
 
 const CHAT_ITEM: &str = "appmedia:com.example.chat";
 
@@ -717,4 +717,45 @@ fn an_odd_error_in_android_media_fails_app_media_only() {
     let found = crate::survey::survey(&d).unwrap();
     assert!(found.bytes(CategoryId::Photos).is_some_and(|b| b > 0));
     assert_eq!(found.bytes(CategoryId::AppMedia), None);
+}
+
+/// The backup stopped, and said to unlock a phone that was not locked. An Android 9 emulator got
+/// the same text right after its first start (2026-12-24), probably for this reason.
+#[test]
+fn a_phone_without_the_android_folder_backs_up_the_rest() {
+    for sdk in [28, 34] {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = without_android(chat_phone(sdk));
+        let mut waited = Vec::new();
+        let (backup, report) = run_backup(job(&d, tmp.path()), &mut |e: &Event| {
+            if let Event::Waiting { reason } = e {
+                waited.push(reason.clone());
+            }
+        })
+        .unwrap();
+        assert_eq!(report.exit_code(), 0, "{sdk}: {report:?}");
+        assert!(waited.is_empty(), "{sdk}: {waited:?}");
+        assert!(is_done(&report, "photos:DCIM"), "{sdk}");
+        let of_media = |i: &&ItemReport| i.category == CategoryId::AppMedia;
+        assert_eq!(report.items.iter().filter(of_media).count(), 0, "{sdk}");
+        let dir = BackupDir::open(&backup, None).unwrap();
+        assert!(verify(&dir).unwrap().ok(), "{sdk}");
+    }
+}
+
+/// The restore makes the folders that it needs.
+#[test]
+fn app_media_is_restored_to_a_phone_without_the_android_folder() {
+    for sdk in [28, 34] {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = backup_of(&chat_phone(sdk), tmp.path(), None);
+        let target = FakeDevice::android(sdk).with_serial("NEW01");
+        target.put_file(&format!("{R}/Music/a.mp3"), b"a", 1);
+        let target = without_android(target);
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 0, "{sdk}: {report:?}");
+        assert!(is_done(&report, CHAT_ITEM), "{sdk}: {report:?}");
+        let want = Some((b"from a friend".to_vec(), 1_600_000_002));
+        assert_eq!(target.file(&media(CHAT, PHOTO)), want, "{sdk}");
+    }
 }

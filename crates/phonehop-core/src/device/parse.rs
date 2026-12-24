@@ -74,7 +74,7 @@ pub fn parse_devices_l(out: &str) -> Vec<ListedDevice> {
 
 /// The names that `ls -1a` printed. None when it printed nothing at all, which is an answer
 /// that got lost: a folder shows at least `.`, and the shared storage, where Android 11 and
-/// newer leave that out, always holds `Android`.
+/// newer leave that out, holds folders that Android made.
 pub fn parse_ls(out: &str) -> Option<Vec<String>> {
     (!out.is_empty()).then(|| names(out))
 }

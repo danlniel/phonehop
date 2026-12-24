@@ -120,6 +120,7 @@ mod tests {
     use crate::fake_phone::{FakeApp, FakeDevice};
     use crate::model::capability::Reason;
     use crate::model::phone::RootMode;
+    use crate::test_support::without_android;
 
     fn phone() -> FakeDevice {
         let dev = FakeDevice::android(34).with_root(RootMode::Su);
@@ -175,6 +176,18 @@ mod tests {
         let state = state.filter(|s| s.category == CategoryId::AppMedia);
         let reasons: Vec<_> = state.map(|s| s.availability.reason()).collect();
         assert_eq!(reasons, [Some(Reason::NotReadable)]);
+    }
+
+    #[test]
+    fn a_phone_without_the_android_folder_has_no_app_media() {
+        for sdk in [28, 34] {
+            let dev = FakeDevice::android(sdk);
+            dev.put_file(&format!("{STORAGE_ROOT}/DCIM/a.jpg"), &[1; 4096], 1);
+            let found = survey(&without_android(dev)).unwrap();
+            assert_eq!(found.bytes(CategoryId::Photos), Some(4096), "{sdk}");
+            assert_eq!(found.bytes(CategoryId::AppMedia), Some(0), "{sdk}");
+            assert!(found.available(CategoryId::AppMedia), "{sdk}");
+        }
     }
 
     /// Without a word, the size of app media would look like all of it.
