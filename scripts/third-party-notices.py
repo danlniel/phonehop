@@ -5,7 +5,9 @@ Usage: third-party-notices.py TARGET OUTPUT
 
 It lists the crates that `cargo` builds into the program for TARGET, with every license file
 they come with, then Rust's standard library, and for Linux the C library musl.
-It stops with an error when something has no license text, so a new crate cannot slip in.
+It stops with an error when a crate has no license file in its top folder, unless the MIT text
+is enough for that crate. It cannot tell whether a crate brings every text it needs, or whether
+a file only points to another one: look at the files of a new crate yourself.
 """
 
 import html
@@ -65,24 +67,26 @@ def read(path):
 
 def license_texts(package):
     folder = os.path.dirname(package["manifest_path"])
-    texts = []
+    own, bundled = [], []
     for place, folders, files in os.walk(folder):
         folders.sort()
         in_licenses = os.path.basename(place).lower() in ("licenses", "licences")
         for name in sorted(files):
             if (in_licenses or LICENSE_FILE.match(name)) and not name.endswith(CODE):
-                texts.append(read(os.path.join(place, name)))
-    texts = [text for text in texts if text]
-    if texts:
-        return texts
+                text = read(os.path.join(place, name))
+                if text:
+                    (own if place == folder else bundled).append(text)
+    if own:
+        return own + bundled
     # A few crates forgot the file. Their license and authors are in Cargo.toml.
+    # A file in a subfolder is no answer: it can be for bundled code only.
     # The MIT text does for "MIT" and "MIT OR ...", not for "MIT AND ...".
     words = re.split(r"[\s/()]+", package["license"] or "")
     if "MIT" not in words or "AND" in words:
-        sys.exit(f"{package['name']} {package['version']}: no license file, and MIT is not enough")
+        sys.exit(f"{package['name']} {package['version']}: no license file in its top folder, and MIT is not enough")
     authors = [re.sub(r"\s*<.*?>", "", a) for a in package["authors"]]
     who = ", ".join(authors) or f"the authors of {package['name']}"
-    return [f"Copyright (c) {who}\n\n{MIT}"]
+    return [f"Copyright (c) {who}\n\n{MIT}"] + bundled
 
 
 def rust_library():
