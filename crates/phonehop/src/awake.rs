@@ -1,7 +1,7 @@
-//! Keeps the computer awake while phones are moved: a computer that goes to sleep stops both
-//! streams. It uses the system's own tool, so no new dependency: `caffeinate` on macOS,
-//! `systemd-inhibit` on Linux when it is there. Windows has no tool that a program can start,
-//! so there phonehop only says it. Both tools end by themselves when phonehop ends.
+//! Keeps the computer awake during a backup, a restore or a move: a computer that goes to sleep
+//! stops the phones' streams. It uses the system's own tool, so no new dependency: `caffeinate`
+//! on macOS, `systemd-inhibit` on Linux when it is there. Windows has no tool that a program can
+//! start, so there phonehop only says it. Both tools end by themselves when phonehop ends.
 
 use std::process::{Child, Command, Stdio};
 
@@ -21,7 +21,7 @@ fn tool(os: &str, pid: u32) -> Option<(&'static str, Vec<String>)> {
                 args(&[
                     "--what=sleep:idle",
                     "--who=phonehop",
-                    "--why=Moving a phone",
+                    "--why=Backing up, restoring or moving a phone",
                     "--mode=block",
                     "sh",
                     "-c",
@@ -34,12 +34,13 @@ fn tool(os: &str, pid: u32) -> Option<(&'static str, Vec<String>)> {
 }
 
 /// While it lives, the computer does not go to sleep, where the system lets phonehop do that.
+#[must_use = "dropped, it lets the computer sleep again"]
 pub struct KeepAwake(Option<Child>);
 
 impl KeepAwake {
     /// Starts the system's tool. Also says what the user has to know.
     pub fn start() -> (KeepAwake, &'static str) {
-        let leave_on = "Keep this computer plugged in and on until the move is done: it cannot keep itself awake here.";
+        let leave_on = "Keep this computer plugged in and on until phonehop is done: it cannot keep itself awake here.";
         // Tests with a fake phone change nothing on the computer.
         if has_fake_phone() {
             return (KeepAwake(None), leave_on);
@@ -56,7 +57,7 @@ impl KeepAwake {
         match started {
             Ok(child) => (
                 KeepAwake(Some(child)),
-                "This computer stays awake until the move is done. Keep it plugged in, and a laptop open.",
+                "This computer stays awake until phonehop is done. Keep it plugged in, and a laptop open.",
             ),
             Err(_) => (KeepAwake(None), leave_on),
         }
@@ -88,6 +89,8 @@ mod tests {
         assert_eq!(program, "systemd-inhibit");
         assert!(args.contains(&"--what=sleep:idle".to_string()), "{args:?}");
         assert!(args.iter().any(|a| a.contains("kill -0 42")), "{args:?}");
+        let why = "--why=Backing up, restoring or moving a phone";
+        assert!(args.contains(&why.to_string()), "{args:?}");
         assert_eq!(tool("windows", 42), None);
     }
 }

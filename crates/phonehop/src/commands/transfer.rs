@@ -136,15 +136,12 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
         confirm_app_data,
         confirm_device_id,
     };
+    let (awake, says) = KeepAwake::start();
     let mut sink: Box<dyn EventSink> = if cli.json {
         Box::new(JsonEvents::default())
     } else {
-        Box::new(TextProgress::new())
+        Box::new(TextProgress::new(says))
     };
-    let (awake, says) = KeepAwake::start();
-    if !cli.json {
-        output::say(says);
-    }
     let result = match &a.keep_copy {
         None => {
             let mut job = TransferJob::new(source, target);

@@ -313,3 +313,56 @@ fn sizes_before_the_copy_are_called_about() {
     );
     assert!(!line("  done     photos:DCIM ").contains("about"), "{t}");
 }
+
+/// A computer that goes to sleep stops every kind of job. With the fake phone nothing is
+/// started that keeps it awake, so each job says what the user has to do, once: also a move
+/// that keeps a copy, which is two jobs. With --json it says nothing.
+#[test]
+fn every_job_says_that_the_computer_has_to_stay_on() {
+    let old = phone_dir();
+    let made = tempfile::tempdir().unwrap();
+    let backup = make_backup(made.path(), None, false);
+    let said = |json: bool, args: &[&std::ffi::OsStr]| {
+        let new = tempfile::tempdir().unwrap();
+        let restores = args[0] == "restore";
+        let mut cmd = bin();
+        fake(&mut cmd, if restores { new.path() } else { old.path() })
+            .env("PHONEHOP_FAKE_DEVICE_2", new.path())
+            .args(json.then_some("--json"))
+            .args(args);
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", text(&out));
+        let line = "Keep this computer plugged in and on until phonehop is done";
+        text(&out).matches(line).count()
+    };
+    for (json, times) in [(false, 1), (true, 0)] {
+        let dest = tempfile::tempdir().unwrap();
+        let jobs: [&[&std::ffi::OsStr]; 4] = [
+            &[
+                "backup".as_ref(),
+                "--no-encrypt".as_ref(),
+                "--to".as_ref(),
+                dest.path().as_ref(),
+            ],
+            &["restore".as_ref(), "--yes".as_ref(), backup.as_ref()],
+            &[
+                "transfer".as_ref(),
+                "--yes".as_ref(),
+                "--from=FAKE01".as_ref(),
+                "--to=FAKE02".as_ref(),
+            ],
+            &[
+                "transfer".as_ref(),
+                "--yes".as_ref(),
+                "--from=FAKE01".as_ref(),
+                "--to=FAKE02".as_ref(),
+                "--no-encrypt".as_ref(),
+                "--keep-copy".as_ref(),
+                dest.path().as_ref(),
+            ],
+        ];
+        for args in jobs {
+            assert_eq!(said(json, args), times, "{args:?}, json: {json}");
+        }
+    }
+}
