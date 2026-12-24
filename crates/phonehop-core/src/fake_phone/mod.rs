@@ -77,7 +77,7 @@ impl FakeDevice {
             })),
         };
         d.put_dir(STORAGE_ROOT, 0);
-        d.put_dir(&format!("{STORAGE_ROOT}/Android"), 0); // on every phone
+        d.put_dir(&format!("{STORAGE_ROOT}/Android"), 0); // on nearly every phone
         d
     }
 
