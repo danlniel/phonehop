@@ -189,6 +189,66 @@ fn a_backup_goes_on_when_a_restarted_phone_is_unlocked() {
     assert!(verify(&dir).unwrap().ok());
 }
 
+/// What a backup of photos says about a lost phone, in order. `restart`: the phone restarts, and
+/// adb loses it once more while Android starts. Otherwise only the cable is out for a moment.
+fn said_about_a_lost_phone(restart: bool) -> Vec<String> {
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = source_phone();
+    dev.cut_next_backup_after(1_540);
+    if restart {
+        dev.come_back_locked();
+        dev.starts_slowly(3);
+    }
+    let mut j = job(&dev, tmp.path());
+    j.only = Some(vec![CategoryId::Photos]);
+    j.reconnect_timeout = Duration::from_secs(5);
+    let mut said = Vec::new();
+    let (_, report) = run_backup(j, &mut |e: &Event| match e {
+        Event::Waiting { reason } => {
+            said.push(reason.clone());
+            if reason.contains("still starting") {
+                dev.disconnect_next(1);
+            } else if reason.contains("Unlock") {
+                dev.unlock();
+            }
+        }
+        Event::Notice { message } => said.push(message.clone()),
+        Event::ItemFinished { report } if report.item == "photos:DCIM" => {
+            said.push("done".into());
+        }
+        _ => {}
+    })
+    .unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    said
+}
+
+/// phonehop cannot tell a restart from a pulled cable. On a real phone (2026-12-24) it asked for
+/// a cable that was plugged in, twice, and never said that the phone was back.
+#[test]
+fn a_lost_phone_is_told_right_for_a_restart_and_for_a_pulled_cable() {
+    let fits_both = |line: &str| {
+        line.contains("If the phone is restarting, leave the cable in")
+            && line.contains("If the cable is out, plug it back in")
+    };
+    let is_back = |line: &str| line.contains("The phone is back") && line.contains("try 2 of 4");
+    let said = said_about_a_lost_phone(false);
+    assert!(
+        matches!(&said[..], [lost, back, _] if fits_both(lost) && is_back(back)),
+        "{said:?}"
+    );
+    let said = said_about_a_lost_phone(true);
+    assert!(
+        matches!(&said[..], [lost, starting, again, locked, back, _]
+            if fits_both(lost)
+                && starting.contains("still starting")
+                && fits_both(again)
+                && locked.contains("Unlock")
+                && is_back(back)),
+        "{said:?}"
+    );
+}
+
 #[test]
 fn a_backup_stops_when_nobody_unlocks_the_restarted_phone() {
     let tmp = tempfile::tempdir().unwrap();
@@ -200,6 +260,7 @@ fn a_backup_stops_when_nobody_unlocks_the_restarted_phone() {
         run_backup(everything(&dev, tmp.path()), &mut |e: &Event| said.note(e)).unwrap();
     assert_eq!(report.exit_code(), 1);
     assert_eq!(said.asked_to_unlock(), 1, "{:?}", said.waiting);
+    assert!(said.notices.is_empty(), "not back: {:?}", said.notices);
     let stopped = report.stopped.as_deref().unwrap();
     assert!(
         stopped.contains("locked") && stopped.contains("run this again"),
@@ -973,8 +1034,8 @@ fn a_phone_with_an_unknown_lock_state_goes_by_its_storage() {
             item(&report, "photos:DCIM").outcome,
             Outcome::Done { .. }
         ));
-        assert_eq!(said.notices.len(), 1, "{:?}", said.notices);
-        assert!(said.notices[0].contains("lock state"), "{:?}", said.notices);
+        let about_lock = said.notices.iter().filter(|n| n.contains("lock state"));
+        assert_eq!(about_lock.count(), 1, "{:?}", said.notices);
     }
 }
 

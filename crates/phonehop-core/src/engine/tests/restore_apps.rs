@@ -52,7 +52,10 @@ fn an_install_the_phone_does_not_finish_names_the_app_once() {
     let got = waits(j);
     assert_eq!(got.len(), 2, "{got:?}");
     assert_eq!(got[0], message);
-    assert!(got[1].contains("disconnected"), "{got:?}");
+    assert!(
+        got[1].contains("connection to phone NEW01 was lost"),
+        "{got:?}"
+    );
 }
 
 #[test]

@@ -238,7 +238,7 @@ A job does not print. It sends **events** to an `EventSink` and returns a **repo
 | `started` | The plan is ready: items and total size |
 | `item_started`, `progress`, `item_finished` | For one item |
 | `waiting` | The phone is gone, starting or locked, or the user must do something on it |
-| `notice` | Something to know that is not an item |
+| `notice` | Something to know that is not an item, such as a lost phone that is back |
 | `finished` | The report, and the backup's folder |
 
 With `--json`, each event is one line. Scripts read these lines, and `report.json` in a backup has the same report. So names and fields in `model/event.rs` and `model/report.rs` are a promise: add fields, do not rename or remove them.
@@ -279,7 +279,7 @@ Every item ends as **done**, **skipped** (with a reason) or **failed** (with an 
 
 | You want to add | Put it here |
 |---|---|
-| A category | Its id in `model/category.rs`; when it is available in `model/capability.rs`; its series name in `format/series.rs`; reading and writing in `category/<name>.rs`; its steps in `engine/backup/<name>.rs` and `engine/restore/<name>.rs`; its size in `survey.rs` |
+| A category | Its id in `model/category.rs`, where it also leaves the list `NOT_COPIED`; when it is available in `model/capability.rs`; its series name in `format/series.rs`; reading and writing in `category/<name>.rs`; its steps in `engine/backup/<name>.rs` and `engine/restore/<name>.rs`; its size in `survey.rs` |
 | A phone command | `device/` if it is about the phone in general, `category/` if one category needs it. Then its answer in `fake_phone/` |
 | A command or option | `cli.rs` and `commands/`. The work itself goes into the library |
 | A question to the user | `prompt.rs`. Also say what happens without a terminal and with `--json` |

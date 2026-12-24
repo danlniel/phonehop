@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 
 use crate::category::device_id;
+use crate::device::framework::{Connection, LOST_PHONE};
 use crate::engine::job_run::JobRun;
 use crate::engine::{RestoreJob, RestorePlan};
 use crate::format::BackupDir;
@@ -32,7 +33,7 @@ pub(crate) fn restore_device_ids(
     let mut left_out = Vec::new();
     let mut underway = device_id::Underway::default();
     let lost = format!(
-        "Phone {} disconnected while its screen was restarting. Plug it back in; waiting up to {} seconds.",
+        "The connection to phone {} was lost while its screen was restarting. {LOST_PHONE} Waiting up to {} seconds.",
         dev.info().serial,
         job.reconnect_timeout.as_secs()
     );
@@ -63,7 +64,10 @@ pub(crate) fn restore_device_ids(
                 &mut underway,
                 job.framework_timeout,
                 job.reconnect_timeout,
-                &mut || run.waiting(lost.clone()),
+                &mut |connection| match connection {
+                    Connection::Lost => run.waiting(lost.clone()),
+                    Connection::Back => run.notice("The phone is back; phonehop goes on.".into()),
+                },
             )
             .map(|warning| (s, warning)),
             Ok(s) => Ok((s, None)),

@@ -253,6 +253,7 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::storage::storage_key;
 
     fn file(tree: &mut Tree, path: &str) {
         let node = Node::File {
@@ -312,6 +313,49 @@ mod tests {
         let mut t = Tree::new(34);
         file(&mut t, "/data/data/com.x/A");
         assert_eq!(t.look("/data/data/com.x/a"), Err(NOT_FOUND));
+    }
+
+    /// This fake and phonehop fold names each in its own way, so a mistake in one shows. They
+    /// must agree on every letter the fake knows with its accents, and what the fake takes for
+    /// one name, whatever the script, must be one name for phonehop. The other way round
+    /// phonehop may fold more: a file it takes for the phone's own is kept.
+    #[test]
+    fn phonehop_compares_names_as_this_phone_does() {
+        let letters = ('!'..='\u{17f}').filter(|c| *c != '\u{ad}'); // the fake shows it
+        let mut known: Vec<String> = letters.map(String::from).collect();
+        for (accent, from, to) in ACCENTS {
+            for (letter, base) in from.chars().zip(to.chars()) {
+                assert_eq!(
+                    storage_key(&letter.to_string(), 34),
+                    storage_key(&format!("{base}{accent}"), 34),
+                    "{letter}"
+                );
+                known.push(format!("{base}{accent}"));
+            }
+        }
+        for sdk in [29, 34] {
+            let tree = Tree::new(sdk);
+            let fold = |name: &str| tree.fold(&format!("/storage/{name}")).unwrap();
+            let (mut phones, mut ours) = (BTreeMap::new(), BTreeMap::new());
+            for name in &known {
+                let (phone, key) = (fold(name), storage_key(name, sdk));
+                let before = phones.entry(phone.clone()).or_insert_with(|| key.clone());
+                assert_eq!(*before, key, "{sdk} {name}: phonehop tells it apart");
+                let before = ours.entry(key).or_insert_with(|| phone.clone());
+                assert_eq!(*before, phone, "{sdk} {name}: only phonehop does not");
+            }
+            // The other letters the fake folds: those with a lower case.
+            for c in '!'..=char::MAX {
+                let lower: String = c.to_lowercase().collect();
+                if lower.chars().eq([c]) {
+                    continue;
+                }
+                let name = c.to_string();
+                if fold(&name) == fold(&lower) {
+                    assert_eq!(storage_key(&name, sdk), storage_key(&lower, sdk), "{name}");
+                }
+            }
+        }
     }
 
     #[test]

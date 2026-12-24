@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::device::framework::SSAID_PATH;
 use crate::device::framework::{
-    SSAID_NEW, Swap, start_framework, swap_while_stopped, wait_for_framework,
+    Connection, SSAID_NEW, Swap, start_framework, swap_while_stopped, wait_for_framework,
 };
 use crate::device::root_shell::{run_root, write_file};
 use crate::device::{Device, packages, root_shell};
@@ -197,7 +197,7 @@ pub fn write_new_file(
 
 /// Second step: puts the new file in place while Android is stopped, because the settings
 /// provider would write over it. `wait` bounds Android's return, `reconnect` the wait for a
-/// phone that was unplugged meanwhile; `waiting` is called before that wait. Returns a
+/// phone that was lost meanwhile; `tell` is called before and after that wait. Returns a
 /// warning when the IDs are in place and only the phone was lost afterwards.
 pub fn put_in_place(
     dev: &dyn Device,
@@ -205,7 +205,7 @@ pub fn put_in_place(
     underway: &mut Underway,
     wait: Duration,
     reconnect: Duration,
-    waiting: &mut dyn FnMut(),
+    tell: &mut dyn FnMut(Connection),
 ) -> Result<Option<String>> {
     underway.android_may_be_stopped = true;
     let moved = match swap_while_stopped(dev, SSAID_NEW, SSAID_PATH) {
@@ -214,7 +214,7 @@ pub fn put_in_place(
             moved
         }
         Swap::Unknown => {
-            start_after_a_lost_swap(dev, wait, reconnect, waiting)?;
+            start_after_a_lost_swap(dev, wait, reconnect, tell)?;
             underway.android_may_be_stopped = false;
             has_ids(dev, &underway.ids).and_then(|in_place| {
                 in_place.then_some(()).ok_or_else(|| Error::Phone(
@@ -243,15 +243,16 @@ fn start_after_a_lost_swap(
     dev: &dyn Device,
     wait: Duration,
     reconnect: Duration,
-    waiting: &mut dyn FnMut(),
+    tell: &mut dyn FnMut(Connection),
 ) -> Result<()> {
-    waiting();
+    tell(Connection::Lost);
     dev.wait_until_back(reconnect)?;
+    tell(Connection::Back);
     let deadline = Instant::now() + wait / 8;
     while run_root(dev, &["ls", "-d", SSAID_NEW]).is_ok() && Instant::now() < deadline {
         std::thread::sleep((wait / 80).min(Duration::from_secs(1)));
     }
-    let started = start_framework(dev, reconnect, waiting);
+    let started = start_framework(dev, reconnect, tell);
     if let Err(Error::DeviceGone(_)) = started {
         return started;
     }
@@ -340,7 +341,7 @@ mod tests {
                     &mut underway,
                     wait,
                     Duration::ZERO,
-                    &mut || {},
+                    &mut |_| {},
                 )
                 .map(|_| s)
             }
@@ -660,7 +661,7 @@ mod tests {
             &mut underway,
             wait,
             Duration::ZERO,
-            &mut || {},
+            &mut |_| {},
         )
         .unwrap();
         assert!(warning.unwrap().contains("are in place"));

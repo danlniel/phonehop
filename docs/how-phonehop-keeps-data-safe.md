@@ -10,13 +10,13 @@ The short version:
 
 ## Before you wipe a phone
 
-1. Read the summary at the end of the backup. Every folder and app that phonehop can copy is done, skipped with a reason, or failed with an error. Look at the `skipped` lines and the warnings, too.
+1. Read the summary at the end of the backup. Every folder and app that phonehop can copy is done, skipped with a reason, or failed with an error. Look at the `skipped` lines and the warnings, too. The sizes there are the bytes in the files. `phonehop check` shows the space used on the phone, which is usually a little more for the same files.
 2. Run `phonehop verify` on the backup, with its password. "Backup is OK" means that the backup finished and is undamaged. It also says so when app data was skipped because the phone is not rooted.
-3. Save by other means what phonehop never copies. **The summary does not name these:**
-   - contacts, messages, call history and calendar;
+3. Save by other means what this version of phonehop does not copy. The summary and "Backup is OK" name these, whether your phone has them or not:
+   - contacts, messages, call history, calendar;
    - an SD card;
    - everything in a work profile or in Samsung's Secure Folder;
-   - apps that came with the phone, and their data. Their app media is copied.
+   - apps that came with the phone (only their app media): not the apps, and not their data.
 
 Two words used on this page: **root** is full access to the phone, which you only have if somebody set it up. **App media** is what apps keep in `Android/media`, such as the photos and voice notes of WhatsApp.
 
@@ -24,8 +24,8 @@ Two words used on this page: **root** is full access to the phone, which you onl
 
 | What happens | What phonehop does | What you do |
 |---|---|---|
-| The cable comes out | Waits up to 2 minutes for the same phone, then tries the same folder or app again, up to 4 times in all | Plug it back in |
-| The phone restarts | The same. It also waits until Android has started, you have unlocked the phone and its files can be read. Each of these gets up to 2 minutes | Unlock the phone |
+| The cable comes out | Waits up to 2 minutes for the same phone, then says that it is back and tries the same folder or app again, up to 4 times in all | Plug it back in |
+| The phone restarts | The same. It also waits until Android has started, you have unlocked the phone and its files can be read. Each of these gets up to 2 minutes | Leave the cable in, and unlock the phone |
 | The phone stays away or locked | Stops, and lists what is done and what is not | Run the same command again |
 | phonehop is killed, also by Ctrl+C or by closing its window, or the computer goes off | The next run from the same computer and [connection](#after-a-restore-that-stopped) puts right what it can | Run the same command again |
 | The computer's disk fills up during a backup | Removes the folder or app it was writing, and stops. What was done before that stays usable | Make room, then make a new backup |
@@ -115,13 +115,14 @@ The notes hold serial numbers of phones, names of files and apps, and the settin
 
 ## Known gaps
 
-In these cases a restore can replace a file that it should keep. All of them are rare.
+In these cases a restore can replace a file that it should keep. Both are rare.
 
 - **An app saves a file while its folder is being sent.** phonehop looks at a folder, then sends it, which can take minutes. If an app saves a file there in that time, under a name that is also in the backup, the backup's file can replace it. After an interruption phonehop looks again.
-- **One name, written in two ways.** An accented letter such as `é` can be stored as one character or as `e` and an accent. From Android 11 on, both can be the same file for the phone, but not for phonehop. If the backup has one and the phone the other, the backup's file replaces the phone's.
 - **phonehop takes your file for an unfinished one.** After a restore that stopped, it finds the cut-short file by size and date. It is wrong when you make a restored file smaller and the file keeps its date, as some photo compressors do, or when you change the cut-short file within 30 seconds of the interruption. The same goes for a file that phonehop called not whole, if you put an older copy of your own in its place. The next restore of that backup then sends the backup's file again. A file that is larger than the backup's is always kept.
 
 **To avoid the first one, leave the phone alone while a restore runs,** do not open the apps whose files are being restored, and pause cloud sync.
+
+**A file can also stay in the backup.** `é` can be stored as one character or as `e` and an accent. From Android 11 on, phonehop takes both for one name, as phones made for Android 11 do. If a backup has both names in one folder, it restores only the first one, and a warning names the other. Some phones that were updated from an older Android could hold both.
 
 phonehop is in pre-release. What has been tested on real phones, and what has not, is in the [README](../README.md).
 
@@ -137,6 +138,7 @@ Where each part is, and tests that show it. All paths are below `crates/phonehop
 | Whole files, a full disk | `atomic_file.rs`, `format/backup_dir.rs` | `engine/tests/disk_full.rs` |
 | An archive that ends early is a lost phone | `category/phone_tar/copy.rs` | `engine/tests/interrupted.rs` |
 | What the phone has, right before a folder is sent | `category/shared_storage/restore.rs` | `engine/tests/changed_meanwhile.rs` |
+| Which names are one file for the phone (`A` and `a`, `é` in both spellings) | `model/storage_name.rs` | `device/storage.rs`, `fake_phone/tree.rs`, `engine/tests/restore_files.rs` |
 | Which file was cut short | `journal/restore_log.rs`, `category/shared_storage/resume.rs` | `engine/tests/resumed_restore.rs` |
 | Sizes after a restore | `category/phone_tar/check.rs`, `category/shared_storage/sent.rs` | `engine/tests/interrupted.rs` |
 | App data | `category/app_data/restore.rs` | in the same file |

@@ -55,6 +55,18 @@ pub struct Usable {
 /// What to tell the user about such a phone.
 pub const LOCK_UNCLEAR: &str = "phonehop could not read the phone's lock state, so it goes by the phone's storage: the user's folders are there, so the phone is unlocked";
 
+/// What to do about a phone that adb has lost. phonehop cannot tell a restart from a pulled
+/// cable, so this fits both.
+pub const LOST_PHONE: &str =
+    "If the phone is restarting, leave the cable in. If the cable is out, plug it back in.";
+
+/// What becomes of the connection during a step that itself waits for a lost phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Connection {
+    Lost,
+    Back,
+}
+
 /// What Android says about the user of the phone. `ls` cannot tell a locked phone from an
 /// empty one (Android 17 emulator, 2026-12-23: exit 0 and no names until the PIN is entered;
 /// all names are there once this says RUNNING_UNLOCKED).
@@ -128,7 +140,7 @@ impl Blocker {
     /// What to tell the user while phonehop waits.
     fn waiting(self, root: RootMode, timeout: Duration) -> String {
         let what = match self {
-            Blocker::Gone => "The phone is not connected. Plug it in.",
+            Blocker::Gone => &format!("The phone does not answer. {LOST_PHONE}"),
             Blocker::Starting => "The phone is still starting.",
             Blocker::Unclear => {
                 "The phone does not say whether it is unlocked. Look at its screen, and unlock it if it is locked."
@@ -398,18 +410,22 @@ pub fn swap_while_stopped(dev: &dyn Device, from: &str, to: &str) -> Swap {
 }
 
 /// Starts the framework, also when the cable was pulled meanwhile: a phone left without it
-/// shows a black screen. Starting one that runs changes nothing. `waiting` is called before
-/// the wait for a lost phone.
+/// shows a black screen. Starting one that runs changes nothing. `tell` is called before and
+/// after the wait for a lost phone.
 pub fn start_framework(
     dev: &dyn Device,
     reconnect: Duration,
-    waiting: &mut dyn FnMut(),
+    tell: &mut dyn FnMut(Connection),
 ) -> Result<()> {
     run_root(dev, &["start"]).or_else(|e| {
-        if matches!(e, Error::DeviceGone(_)) {
-            waiting();
+        let lost = matches!(e, Error::DeviceGone(_));
+        if lost {
+            tell(Connection::Lost);
         }
         dev.wait_until_back(reconnect)?;
+        if lost {
+            tell(Connection::Back);
+        }
         run_root(dev, &["start"])
     })
 }
