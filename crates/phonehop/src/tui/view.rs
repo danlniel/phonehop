@@ -237,21 +237,22 @@ impl Page {
     }
 
     /// Text the cursor can be on, wrapped.
-    fn entry(&mut self, here: bool, text: &str, width: usize, theme: &Theme) {
+    fn entry(&mut self, here: bool, text: &str, width: usize, style: Style, theme: &Theme) {
         let parts = wrap(&clean(text), width - 2, width - 4);
         let n = parts.len();
+        let style = if here {
+            style.patch(theme.selected())
+        } else {
+            style
+        };
         for (i, part) in parts.into_iter().enumerate() {
             let before = match (i, here) {
                 (0, true) => "> ",
                 (0, false) => "  ",
                 _ => "    ",
             };
-            let line = format!("{before}{part}");
-            self.lines.push(if here {
-                Line::styled(line, theme.selected())
-            } else {
-                Line::raw(line)
-            });
+            self.lines
+                .push(Line::styled(format!("{before}{part}"), style));
         }
         self.select(here, n);
     }
@@ -402,14 +403,17 @@ fn page(app: &App, width: usize, height: usize, theme: &Theme) -> Page {
                     theme,
                 );
             }
+            // The text starts with the offer's warnings; they stand out like errors.
+            let warnings = app.offer.warnings.len();
             for (i, line) in app.confirm_lines().iter().enumerate() {
-                page.entry(here(consents.len() + i), line, width, theme);
+                let style = if i < warnings { theme.error() } else { plain };
+                page.entry(here(consents.len() + i), line, width, style, theme);
             }
         }
         Screen::Running => running(app, &mut page, width, height),
         Screen::Done => {
             for (i, line) in app.summary().iter().enumerate() {
-                page.entry(here(i), line, width, theme);
+                page.entry(here(i), line, width, plain, theme);
             }
         }
     }
@@ -660,6 +664,20 @@ mod tests {
         (a, t0)
     }
 
+    /// Confirm of a restore from a backup without a password that stopped early.
+    fn restoring() -> App {
+        let mut a = app(&["A"]);
+        keys(&mut a, "v\n/b\n");
+        let mut o = super::super::model::tests::offer();
+        o.warnings = vec![
+            "This backup is NOT encrypted.".into(),
+            "This backup is incomplete: it stopped before it finished. Not in it: photos:Movies, apps:com.b.two.".into(),
+        ];
+        a.message(Message::Loaded(Ok(o)));
+        keys(&mut a, "\n");
+        a
+    }
+
     /// A move that ended with a failed app and a note.
     fn finished() -> App {
         let mut a = running();
@@ -749,6 +767,68 @@ mod tests {
                 "Space on/off · Enter start · ? keys",
             ]
         );
+    }
+
+    #[test]
+    fn confirm_of_a_restore_starts_with_the_backups_warnings() {
+        let mut a = restoring();
+        assert_eq!(
+            frame(&a, 60, 14),
+            [
+                "Restore: Google Pixel 7 (Android 14)",
+                "",
+                "> [x] Pause Play Protect while installing",
+                "  This backup is NOT encrypted.",
+                "  This backup is incomplete: it stopped before it finished.",
+                "    Not in it: photos:Movies, apps:com.b.two.",
+                "",
+                "  What: Photos & videos, App media (chat photos, voice",
+                "    notes), Apps",
+                "  Files the phone already has are kept",
+                "",
+                "  Not restored:",
+                "  App data (logins, chats, game saves): Needs a rooted phone",
+                "Space on/off · Enter start · ? keys",
+            ]
+        );
+        assert_eq!(
+            frame(&a, 40, 10),
+            [
+                "Restore: Google Pixel 7 (Android 14)",
+                "",
+                "> [x] Pause Play Protect while installi…",
+                "  This backup is NOT encrypted.",
+                "  This backup is incomplete: it stopped",
+                "    before it finished. Not in it:",
+                "    photos:Movies, apps:com.b.two.",
+                "",
+                "  What: Photos & videos, App media (chat",
+                "Space on/off · Enter start · ? keys",
+            ]
+        );
+        // The cursor goes onto each warning, so a screen reader reads it.
+        keys(&mut a, "v");
+        let (f, cursor) = draw_at(&a, 40, 10);
+        assert_eq!(f[3], "> This backup is NOT encrypted.");
+        assert_eq!(cursor, Some((0, 3)));
+    }
+
+    #[test]
+    fn a_restores_warnings_stand_out_like_errors() {
+        for color in [false, true] {
+            let mut t = Terminal::new(TestBackend::new(60, 14)).unwrap();
+            t.draw(|f| draw(f, &restoring(), &Theme { color })).unwrap();
+            let b = t.backend().buffer();
+            for (x, y) in [(2, 3), (2, 4), (4, 5)] {
+                let cell = &b[(x, y)];
+                assert!(cell.modifier.contains(Modifier::BOLD), "{x},{y}");
+                let red = if color { Color::Red } else { Color::Reset };
+                assert_eq!(cell.fg, red, "{x},{y}");
+            }
+            let what = &b[(2, 7)];
+            assert_eq!(what.symbol(), "W");
+            assert!(!what.modifier.contains(Modifier::BOLD), "the rest is plain");
+        }
     }
 
     #[test]
