@@ -259,7 +259,7 @@ Actions are pinned to a commit, with the version in a comment. Change both toget
 
 A tag uploads its downloads only when the tests pass on the tagged commit and every target builds. If the tag has no release yet, the workflow makes a draft. Publishing it stays a person's step.
 
-Each download has a `THIRD-PARTY-NOTICES.txt` with the licenses of the software inside it: the crates, Rust's standard library and, on Linux, musl. `scripts/third-party-notices.py` writes it during the build. It stops the build when a crate comes without a license text, unless the crate is under MIT: then the script fills in the MIT text and the authors named in `Cargo.toml`. To see the file for one target:
+Each download has a `THIRD-PARTY-NOTICES.txt` with the licenses of the software inside it: the crates, Rust's standard library and, on Linux, musl. `scripts/third-party-notices.py` writes it during the build. It stops the build when a crate comes without a license text, unless MIT is enough for that crate: then the script fills in the MIT text and the authors named in `Cargo.toml`. To see the file for one target:
 
 ```bash
 python3 scripts/third-party-notices.py x86_64-pc-windows-msvc /tmp/notices.txt

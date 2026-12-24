@@ -76,8 +76,10 @@ def license_texts(package):
     if texts:
         return texts
     # A few crates forgot the file. Their license and authors are in Cargo.toml.
-    if "MIT" not in re.split(r"[\s/()]+", package["license"] or ""):
-        sys.exit(f"{package['name']} {package['version']}: no license file, and not MIT")
+    # The MIT text does for "MIT" and "MIT OR ...", not for "MIT AND ...".
+    words = re.split(r"[\s/()]+", package["license"] or "")
+    if "MIT" not in words or "AND" in words:
+        sys.exit(f"{package['name']} {package['version']}: no license file, and MIT is not enough")
     authors = [re.sub(r"\s*<.*?>", "", a) for a in package["authors"]]
     who = ", ".join(authors) or f"the authors of {package['name']}"
     return [f"Copyright (c) {who}\n\n{MIT}"]
