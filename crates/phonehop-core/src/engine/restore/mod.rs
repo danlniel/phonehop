@@ -11,8 +11,9 @@ use crate::device::storage::RESTORE_RESERVE_BYTES;
 use crate::engine::RECONNECT_TIMEOUT;
 use crate::engine::job_run::JobRun;
 use crate::engine::restore::incomplete::Incomplete;
-use crate::engine::restore::plan::plan_restore;
-use crate::engine::restore::shared_storage::Folders;
+use crate::engine::restore::parts::Parts;
+use crate::engine::restore::plan::{RestorePlan, plan_restore};
+pub(in crate::engine) use crate::engine::restore::shared_storage::Folders;
 use crate::engine::selection::nothing_to_do;
 use crate::format::{BackupDir, Password};
 use crate::journal::Journal;
@@ -81,6 +82,39 @@ impl<'a> RestoreJob<'a> {
             wifi_save_timeout: crate::category::wifi::SAVE_TIMEOUT,
         }
     }
+}
+
+/// The steps of a restore, in their order (spec §8.2). `src` gives the parts: a backup, or in
+/// a transfer the old phone. `backup_id` names the restore log of earlier runs.
+pub(in crate::engine) fn restore_steps(
+    run: &mut JobRun,
+    src: &dyn Parts,
+    job: &RestoreJob<'_>,
+    plan: &RestorePlan,
+    folders: &Folders,
+    backup_id: String,
+) {
+    // Apps first: permissions and app data need them, and their size decides how much room
+    // photos and files have. Device IDs last: they restart the Android framework (spec §8.2).
+    // An older app that stays on the phone because its update failed may be someone else's.
+    let mut failed_installs: BTreeSet<String> = BTreeSet::new();
+    if let Some(mut installed) = apps::installed_apps(run, plan) {
+        // A phone that refuses permissions and settings over USB is told about once.
+        let mut usb_hint = false;
+        failed_installs = apps::restore_apps(run, src, job, plan, &mut installed, &mut usb_hint);
+        let given = (&installed, &failed_installs);
+        permissions::restore_permissions(run, plan, given, &mut usb_hint);
+        app_data::restore_app_data(run, src, job, plan, &installed);
+    }
+    // App media after the apps, so that the app is there when its files come.
+    if !folders.is_empty() {
+        // Installs and app data took room since the phone was looked at.
+        let apps_took_room = plan.installs() > 0 || (plan.data_apps() > 0 && job.confirm_app_data);
+        let media_warnings = apps::media_warnings(run, plan, &failed_installs);
+        folders.restore(run, src, job, apps_took_room, &media_warnings, backup_id);
+    }
+    wifi::restore_wifi(run, src, job, plan);
+    device_id::restore_device_ids(run, src, job, plan, &failed_installs);
 }
 
 pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Report> {
@@ -181,36 +215,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         .sum();
     let items = plan.items().into_iter().map(|(item, _)| item).collect();
     run.announce(items, folders.bytes() + app_bytes, left_out);
-
-    // Apps first: permissions and app data need them, and their size decides how much room
-    // photos and files have. Device IDs last: they restart the Android framework (spec §8.2).
-    // An older app that stays on the phone because its update failed may be someone else's.
-    let mut failed_installs: BTreeSet<String> = BTreeSet::new();
-    if let Some(mut installed) = apps::installed_apps(&mut run, &plan) {
-        // A phone that refuses permissions and settings over USB is told about once.
-        let mut usb_hint = false;
-        failed_installs =
-            apps::restore_apps(&mut run, &dir, &job, &plan, &mut installed, &mut usb_hint);
-        let given = (&installed, &failed_installs);
-        permissions::restore_permissions(&mut run, &plan, given, &mut usb_hint);
-        app_data::restore_app_data(&mut run, &dir, &job, &plan, &installed);
-    }
-    // App media after the apps, so that the app is there when its files come.
-    if !folders.is_empty() {
-        // Installs and app data took room since the phone was looked at.
-        let apps_took_room = plan.installs() > 0 || (plan.data_apps() > 0 && job.confirm_app_data);
-        let media_warnings = apps::media_warnings(&mut run, &plan, &failed_installs);
-        folders.restore(
-            &mut run,
-            &dir,
-            &job,
-            apps_took_room,
-            &media_warnings,
-            backup_id,
-        );
-    }
-    wifi::restore_wifi(&mut run, &dir, &job, &plan);
-    device_id::restore_device_ids(&mut run, &dir, &job, &plan, &failed_installs);
+    restore_steps(&mut run, &dir, &job, &plan, &folders, backup_id);
 
     let report = run.into_report();
     sink.emit(&Event::Finished {

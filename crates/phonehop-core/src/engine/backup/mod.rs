@@ -6,7 +6,6 @@ use std::time::Duration;
 use crate::category::shared_storage::{AppMedia, list_app_media};
 use crate::device::Device;
 use crate::engine::RECONNECT_TIMEOUT;
-use crate::engine::backup::shared_storage::FolderPlan;
 use crate::engine::job_run::JobRun;
 use crate::engine::selection::{nothing_to_do, root_helps, select};
 use crate::format::header::FORMAT_VERSION;
@@ -24,6 +23,9 @@ mod apps;
 mod device_id;
 mod shared_storage;
 mod wifi;
+
+pub(in crate::engine) use apps::plan_backup;
+pub(in crate::engine) use shared_storage::{FolderPlan, media_left_out, plan_folders};
 
 /// Room kept on the computer's disk for the manifest, the checksums and the report. An app
 /// takes about 4 KB there, a warning less than 1 KB.

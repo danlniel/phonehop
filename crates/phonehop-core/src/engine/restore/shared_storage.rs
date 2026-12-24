@@ -10,9 +10,10 @@ use crate::device::Device;
 use crate::device::clock::PhoneClock;
 use crate::device::storage::{free_space, free_space_if_told, storage_key};
 use crate::engine::job_run::{JobRun, megabytes};
+use crate::engine::restore::parts::Parts;
 use crate::engine::restore::plan::folder_of;
 use crate::engine::{RestoreJob, RestorePlan};
-use crate::format::{BackupDir, PartInfo};
+use crate::format::PartInfo;
 use crate::journal::{self, Change, Journal, LoggedFile, LoggedStream, RestoreLog};
 use crate::model::category::{CategoryId, item_folder};
 use crate::model::report::{ItemReport, Outcome};
@@ -59,7 +60,7 @@ fn not_whole(broken: &[BrokenFile]) -> String {
 }
 
 /// The folders a restore writes to, and what the phone had before the job.
-pub(super) struct Folders {
+pub(in crate::engine) struct Folders {
     /// Item name and parts of each folder.
     items: Vec<(String, Vec<PartInfo>)>,
     /// App media that the phone does not let phonehop look at, by item name: nothing is sent
@@ -141,7 +142,7 @@ impl Folders {
     pub fn restore(
         &self,
         run: &mut JobRun,
-        dir: &BackupDir,
+        src: &dyn Parts,
         job: &RestoreJob<'_>,
         after_apps: bool,
         media_warnings: &BTreeMap<String, &'static str>,
@@ -208,7 +209,7 @@ impl Folders {
                 stats = RestoreStats::default();
                 let result = shared_storage::restore(
                     dev,
-                    shared_storage::Entries::Backup(dir.series(parts)),
+                    src.entries(parts),
                     &rules,
                     &mut sent,
                     &mut stats,

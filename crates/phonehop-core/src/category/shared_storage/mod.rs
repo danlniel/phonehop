@@ -22,9 +22,9 @@ mod sent;
 pub use app_media::{AppMedia, list_app_media, measure_app_media};
 pub use backup::backup;
 pub use exclude::{PhoneSkips, excludes_all_below, plan_excludes, rule_covers_all_below};
-#[allow(unused_imports)] // until the transfer job uses it
-pub use restore::PhoneFolder;
-pub use restore::{Conflict, Entries, RestoreRules, RestoreStats, SendLog, Taken, restore};
+pub use restore::{
+    Conflict, Entries, PhoneFolder, RestoreRules, RestoreStats, SendLog, Taken, restore,
+};
 pub use resume::resume;
 pub use sent::SentFiles;
 

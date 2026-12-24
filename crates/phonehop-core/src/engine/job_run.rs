@@ -89,7 +89,6 @@ impl<'a, 's> JobRun<'a, 's> {
     }
 
     /// A transfer: `peer` is the old phone, which the job reads from.
-    #[allow(dead_code)] // until the transfer job uses it
     pub fn with_peer(mut self, peer: &'a dyn Device) -> Self {
         self.peer = Some(peer);
         self

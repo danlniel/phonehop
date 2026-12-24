@@ -201,7 +201,6 @@ pub enum Entries<'a> {
     /// The parts of a backup's series.
     Backup(SeriesReader<'a>),
     /// In a transfer, the same folder of the old phone, read while it is sent.
-    #[allow(dead_code)] // until the transfer job uses it
     Phone(PhoneFolder<'a>),
 }
 

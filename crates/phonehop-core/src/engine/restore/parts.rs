@@ -2,6 +2,7 @@
 //! transfer the old phone, read into a temporary folder just before they are needed.
 
 use crate::Result;
+use crate::category::shared_storage::Entries;
 use crate::format::part_reader::SeriesReader;
 use crate::format::{BackupDir, PartInfo};
 
@@ -19,6 +20,9 @@ pub(crate) trait Parts {
     /// How often each byte of an item is counted: once (backup → phone), or twice (old
     /// phone → computer → new phone).
     fn passes(&self) -> u64;
+    /// The entries of a folder of shared storage: from the backup's parts, or straight from
+    /// the old phone. Nothing passes through the computer's disk then.
+    fn entries<'a>(&'a self, planned: &'a [PartInfo]) -> Entries<'a>;
 }
 
 /// A finished backup: its parts stay where they are.
@@ -35,5 +39,8 @@ impl Parts for BackupDir {
     }
     fn passes(&self) -> u64 {
         1
+    }
+    fn entries<'a>(&'a self, planned: &'a [PartInfo]) -> Entries<'a> {
+        Entries::Backup(self.series(planned))
     }
 }
