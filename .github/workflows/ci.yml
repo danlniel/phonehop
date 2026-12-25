@@ -16,7 +16,11 @@ jobs:
           - os: windows-latest
           - os: macos-latest
             extra_target: x86_64-apple-darwin
-    runs-on: ${{ matrix.os }}
+    # The macOS job runs on the project's self-hosted Mac when the repository variable MAC_RUNNER
+    # holds its labels as JSON. Without the variable, every job runs on GitHub. Pull requests from
+    # forks run on GitHub's Macs. A fork can change this file, so no outside contributor's workflow
+    # runs before a maintainer approves it (repository setting).
+    runs-on: ${{ matrix.os == 'macos-latest' && vars.MAC_RUNNER && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.MAC_RUNNER) || matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
