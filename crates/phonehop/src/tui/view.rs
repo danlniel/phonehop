@@ -556,25 +556,44 @@ fn tail(text: &str, width: usize) -> String {
 }
 
 /// `text` broken at spaces: the first line `first` columns wide, the others `rest`. A word
-/// too long for a line is cut.
+/// too long for a line, such as a path, starts a line and is broken inside, so that all of it
+/// shows.
 fn wrap(text: &str, first: usize, rest: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut line = String::new();
-    for word in text.split(' ') {
-        let room = if lines.is_empty() { first } else { rest };
-        if line.is_empty() {
-            line = word.to_string();
-        } else if cols(&line) + 1 + cols(word) <= room {
+    let room = |lines: &Vec<String>| if lines.is_empty() { first } else { rest };
+    for (i, word) in text.split(' ').enumerate() {
+        if i > 0 && cols(&line) + 1 + cols(word) <= room(&lines) {
             line.push(' ');
             line.push_str(word);
-        } else {
-            lines.push(fit(&line, room));
-            line = word.to_string();
+            continue;
         }
+        if i > 0 {
+            lines.push(std::mem::take(&mut line));
+        }
+        let mut word = word;
+        while cols(word) > room(&lines) {
+            let (head, tail) = split_at_cols(word, room(&lines));
+            lines.push(head.to_string());
+            word = tail;
+        }
+        line = word.to_string();
     }
-    let room = if lines.is_empty() { first } else { rest };
-    lines.push(fit(&line, room));
+    lines.push(line);
     lines
+}
+
+/// The start of `word` that fits in `width` columns, at least one character, and the rest.
+fn split_at_cols(word: &str, width: usize) -> (&str, &str) {
+    let mut used = 0;
+    for (at, c) in word.char_indices() {
+        let w = cols(c.encode_utf8(&mut [0; 4]));
+        if at > 0 && used + w > width {
+            return word.split_at(at);
+        }
+        used += w;
+    }
+    (word, "")
 }
 
 /// Parts joined with " · " into lines that fit.
@@ -717,6 +736,41 @@ mod tests {
         ];
         a.message(Message::Ended(Ok(vec![report("transfer", items)])));
         a
+    }
+
+    /// A word too long for a line, such as a path, is broken inside so that all of it shows.
+    #[test]
+    fn a_word_too_long_for_a_line_is_broken_not_cut() {
+        let text = "Backup in: /media/backups/phonehop-2026-12-25-115959";
+        assert_eq!(
+            wrap(text, 20, 16),
+            [
+                "Backup in:",
+                "/media/backups/p",
+                "honehop-2026-12-",
+                "25-115959"
+            ]
+        );
+        assert_eq!(wrap("a  b", 10, 10), ["a  b"]);
+        assert_eq!(wrap("", 10, 10), [""]);
+        // A character two columns wide is never split.
+        assert_eq!(wrap("ééé日本", 4, 4), ["ééé", "日本"]);
+    }
+
+    /// Done shows the whole folder of the backup, also in a narrow window.
+    #[test]
+    fn done_shows_the_whole_folder_of_the_backup() {
+        let mut a = finished();
+        let folder = "/media/backups/phonehop-2026-12-25-115959-with-a-long-name";
+        a.saved_in = Some(folder.into());
+        let f = frame(&a, 40, 40);
+        let at = f.iter().position(|l| l.contains("Backup in:")).unwrap();
+        let shown: String = f[at..]
+            .iter()
+            .take_while(|l| !l.trim().is_empty())
+            .map(|l| l.trim().trim_start_matches("> "))
+            .collect();
+        assert_eq!(shown, format!("Backup in:{folder}"), "{f:#?}");
     }
 
     #[test]
