@@ -230,6 +230,8 @@ pub const QUIET_AFTER: Duration = Duration::from_secs(30);
 /// not count: a held Enter must not start the job. Its repeats look like presses, and the first
 /// one comes after the system's delay: 0.6 s on KDE, 0.66 s on X11, up to 1 s on Windows.
 pub const READ_CONFIRM: Duration = Duration::from_millis(1200);
+/// What an Enter on Confirm that did not count says.
+pub const READ_FIRST: &str = "Read this first, then press Enter again.";
 
 /// How far the running job is. The times are those of `App::tick`.
 #[derive(Debug, Default)]
@@ -876,6 +878,7 @@ impl App {
             }
             Key::Enter if self.now.saturating_duration_since(self.quiet_since) < READ_CONFIRM => {
                 self.quiet_since = self.now;
+                self.error = Some(READ_FIRST.into());
                 None
             }
             Key::Enter => {
@@ -1522,6 +1525,23 @@ pub(super) mod tests {
         assert!(a.key(Key::Enter).is_none(), "only 1.1 s after the last one");
         a.tick(t0 + ms(3700));
         assert!(matches!(a.key(Key::Enter), Some(Command::Start(_))));
+    }
+
+    /// An Enter that does not count says why, in one line; the next key takes it away.
+    #[test]
+    fn a_refused_enter_says_why() {
+        let t0 = Instant::now();
+        let mut a = choosing();
+        a.tick(t0);
+        keys(&mut a, "\npw\npw");
+        a.key(Key::Enter);
+        assert_eq!(a.screen, Screen::Confirm);
+        assert_eq!(a.error, None);
+        a.tick(t0 + Duration::from_millis(300));
+        assert!(a.key(Key::Enter).is_none());
+        assert_eq!(a.error.as_deref(), Some(READ_FIRST));
+        a.key(Key::Down);
+        assert_eq!(a.error, None);
     }
 
     /// A held key repeats only after the system's delay: 0.6 s on KDE, 0.66 s on X11, up to

@@ -777,6 +777,19 @@ mod tests {
         );
     }
 
+    /// An Enter that came too soon says so above the keys, also at 40 × 10.
+    #[test]
+    fn a_refused_enter_is_in_sight() {
+        let mut a = app(&["A", "B"]);
+        keys(&mut a, "vv\n\n");
+        a.message(Message::Loaded(Ok(super::super::model::tests::offer())));
+        keys(&mut a, "\n");
+        assert_eq!(a.screen, super::super::model::Screen::Confirm);
+        a.key(Key::Enter);
+        let f = frame(&a, 40, 10);
+        assert_eq!(f[8], "Read this first, then press Enter again.", "{f:#?}");
+    }
+
     /// What to keep in mind during a move comes first, so that it is in sight at 40 × 10.
     #[test]
     fn confirm_of_a_move_starts_with_what_to_keep_in_mind() {
