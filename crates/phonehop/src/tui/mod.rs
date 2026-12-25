@@ -56,7 +56,9 @@ fn key(k: KeyEvent) -> Option<Key> {
     if k.kind != KeyEventKind::Press {
         return None;
     }
-    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    // Windows reports AltGr as Ctrl+Alt: with Alt it is a character to type.
+    let ctrl =
+        k.modifiers.contains(KeyModifiers::CONTROL) && !k.modifiers.contains(KeyModifiers::ALT);
     Some(match k.code {
         KeyCode::Char('c') if ctrl => Key::Interrupt,
         KeyCode::Char(_) if ctrl => return None,
@@ -186,6 +188,17 @@ mod tests {
         for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
             let held = KeyEvent::new_with_kind(KeyCode::Enter, none, kind);
             assert_eq!(key(held), None, "{kind:?}");
+        }
+    }
+
+    /// Windows reports AltGr as Ctrl+Alt, with the character it types: `@`, `{`, `\` or `€`
+    /// on many keyboards. It is typed, also into a password; and AltGr+C is no Ctrl-C.
+    #[test]
+    fn altgr_types_its_character() {
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let press = |c| key(KeyEvent::new(KeyCode::Char(c), altgr));
+        for c in ['@', '{', '\\', '€', 'c'] {
+            assert_eq!(press(c), Some(Key::Char(c)), "{c}");
         }
     }
 
