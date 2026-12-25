@@ -145,6 +145,37 @@ fn yes_still_says_first_what_stays_behind() {
     assert!(!t.contains("Move from"), "{t}");
 }
 
+/// A kept copy without a password takes nothing that holds passwords or logins: app data,
+/// Wi-Fi and device IDs stay behind, and nobody is asked to replace app data that does not
+/// come.
+#[test]
+fn a_kept_copy_without_a_password_says_what_it_leaves_out() {
+    let (old, new) = (phone_dir(), tempfile::tempdir().unwrap());
+    let (extra, copies) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut c = answering(&["y", "n"]);
+    rooted(&mut c, old.path(), extra.path());
+    let o = c
+        .env("PHONEHOP_FAKE_DEVICE_2", new.path())
+        .env("PHONEHOP_FAKE_ROOT_2", "adbd")
+        .args(["transfer", "--from", "FAKE01", "--to", "FAKE02"])
+        .arg("--keep-copy")
+        .arg(copies.path())
+        .arg("--no-encrypt")
+        .output()
+        .unwrap();
+    let t = text(&o);
+    assert_eq!(o.status.code(), Some(0), "{t}");
+    for category in [
+        "App data (logins, chats, game saves)",
+        "Wi-Fi networks",
+        "Device ID",
+    ] {
+        let says = format!("{category}: Contains passwords and logins");
+        assert!(t.contains(&says), "{says:?}: {t}");
+    }
+    assert!(!t.contains("Replace the app data"), "{t}");
+}
+
 /// `--keep-copy`: a backup of the old phone, then a restore of it.
 #[test]
 fn a_kept_copy_is_a_backup_too() {

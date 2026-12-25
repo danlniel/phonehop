@@ -171,7 +171,7 @@ Without a terminal to ask in, a restore or a move starts right away, even withou
 |---|---|---|
 | `--json` | every command | Prints JSON instead of text, and never asks anything. A restore or a move then starts right away |
 | `--password-file FILE` | backup, restore, verify, inspect, transfer with `--keep-copy` | Reads the password from the first line of a UTF-8 text file; or set `PHONEHOP_PASSWORD` |
-| `--no-encrypt` | backup, transfer with `--keep-copy` | Makes a backup without a password |
+| `--no-encrypt` | backup, transfer with `--keep-copy` | Makes a backup without a password; app data, Wi-Fi networks and device IDs then stay out of it |
 | `--yes` | restore, transfer | Answers yes to the questions, including replacing app data and moving or restoring device IDs. Without it, scripts skip those two |
 | `--pause-play-protect` | restore, transfer | Pauses Play Protect's check while apps install; `--yes` does not include this |
 | `--download-adb` | every command | Downloads adb without asking if it is missing |
