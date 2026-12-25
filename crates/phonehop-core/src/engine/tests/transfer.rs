@@ -200,6 +200,76 @@ fn either_phone_may_drop_off_once() {
     assert_eq!(got, Some((b"jpeg-a".to_vec(), 1_600_000_000)));
 }
 
+fn waits(events: &[Event]) -> Vec<&String> {
+    let waits = events.iter().filter_map(|e| match e {
+        Event::Waiting { reason } => Some(reason),
+        _ => None,
+    });
+    waits.collect()
+}
+
+/// Wi-Fi needs root on the old phone only, and Android 11 on the new one (spec §8.3): a new
+/// phone without root is never asked for it.
+#[test]
+fn wifi_moves_to_a_new_phone_without_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = old_phone();
+    let new = FakeDevice::android(35).with_serial("NEW01");
+    let mut j = transfer(&old, &new, tmp.path());
+    j.target.only = Some(vec![CategoryId::Wifi]);
+    let (report, events) = run(j);
+    assert_eq!(waits(&events), Vec::<&String>::new());
+    assert_eq!(report.exit_code(), 0, "{report:#?}");
+    assert_eq!(new.wifi_networks()[0].0, "Home");
+
+    // Everything it can: what needs root on the new phone is left out from the start, the
+    // rest moves without a wait.
+    let tmp = tempfile::tempdir().unwrap();
+    let new = FakeDevice::android(35).with_serial("NEW01");
+    let mut j = transfer(&old, &new, tmp.path());
+    j.target.only = None;
+    let (report, events) = run(j);
+    assert_eq!(waits(&events), Vec::<&String>::new());
+    assert_eq!(report.exit_code(), 0, "{report:#?}");
+    let outcome = |item: &str| {
+        let found = report.items.iter().find(|i| i.item == item);
+        found.map(|i| i.outcome.clone())
+    };
+    assert!(matches!(outcome("wifi"), Some(Outcome::Done { .. })));
+    assert!(matches!(outcome("photos:DCIM"), Some(Outcome::Done { .. })));
+    match outcome("appdata") {
+        Some(Outcome::Skipped { reason }) => {
+            assert!(reason.contains("new phone isn't rooted"), "{reason}")
+        }
+        o => panic!("{o:?}: {report:#?}"),
+    }
+    assert_eq!(new.wifi_networks()[0].0, "Home");
+}
+
+/// Root that ends on the old phone fails what is read with it; root that ends on the new
+/// phone fails only what is written with it.
+#[test]
+fn root_that_ends_counts_for_its_own_phone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = old_phone();
+    let new = FakeDevice::android(35).with_serial("NEW01");
+    old.root_ends_after(0);
+    old.disconnect_next_stream(1);
+    let mut j = transfer(&old, &new, tmp.path());
+    j.target.only = Some(vec![CategoryId::Photos, CategoryId::Wifi]);
+    let (report, _) = run(j);
+    let wifi = report.items.iter().find(|i| i.item == "wifi").unwrap();
+    match &wifi.outcome {
+        Outcome::Failed { error } => {
+            assert!(
+                error.contains("the old phone gives no root access"),
+                "{error}"
+            )
+        }
+        o => panic!("{o:?}: {report:#?}"),
+    }
+}
+
 /// phonehop waited for the phone with this serial.
 fn lost(events: &[Event], serial: &str) -> bool {
     let says = format!("connection to phone {serial} was lost");
