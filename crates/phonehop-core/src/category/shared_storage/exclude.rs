@@ -264,6 +264,17 @@ mod tests {
         assert!(!excludes_all_inside("Mus", &rule));
     }
 
+    /// A rule that ends in a plain `*` leaves out what ends in one, and nothing below it: the
+    /// phone must not skip such a folder whole.
+    #[test]
+    fn a_plain_star_at_the_end_covers_nothing_below() {
+        let rule = [r"*\*".to_string()];
+        assert!(is_excluded("Mus*", &rule));
+        assert!(!is_excluded("Mus*/x.mp3", &rule));
+        assert!(!excludes_all_below("Mus*", &rule));
+        assert!(!rule_covers_all_below(&rule[0], "Mus*"));
+    }
+
     /// A backslash before anything else is a backslash: Windows' `Download\big` matches
     /// nothing, as before.
     #[test]

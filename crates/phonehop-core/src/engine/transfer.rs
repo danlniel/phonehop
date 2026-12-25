@@ -599,3 +599,24 @@ pub fn run_transfer_with_copy<'a>(
     let second = run_restore(restore(dir.clone()), sink)?;
     Ok((dir, vec![first, second]))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{app_phone, rooted_target};
+
+    /// What passes through the computer was read from the old phone: the restore steps that
+    /// read it as parts (app data, the APKs of an app) name the old phone, not a backup.
+    #[test]
+    fn what_passes_through_is_named_as_the_old_phones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (old, new) = (app_phone().with_serial("OLD01"), rooted_target());
+        let mut job = TransferJob::new(&old, &new);
+        job.staging = tmp.path().join("staging");
+        job.target.journal = Journal::new(tmp.path().join(".state"));
+        let plan = plan_transfer(&old, &new, None, None, &[]).unwrap();
+        let staged = Staged::create(&job, &plan).unwrap();
+        assert_eq!(staged.source(), Source::OldPhone);
+        assert_eq!(staged.reader(&[]).source(), Source::OldPhone);
+    }
+}
