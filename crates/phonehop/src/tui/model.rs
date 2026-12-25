@@ -227,9 +227,8 @@ pub const ENOUGH_PERCENT: u64 = 1;
 /// After this long without data, the screen says so.
 pub const QUIET_AFTER: Duration = Duration::from_secs(30);
 /// Enter on Confirm counts only this long after Confirm appeared, and after an Enter that did
-/// not count: a held Enter must not start the job. Where the terminal cannot tell a repeat from
-/// a press, the first repeat comes after the system's delay: 0.6 s on KDE, 0.66 s on X11, up to
-/// 1 s on Windows.
+/// not count: a held Enter must not start the job. Its repeats look like presses, and the first
+/// one comes after the system's delay: 0.6 s on KDE, 0.66 s on X11, up to 1 s on Windows.
 pub const READ_CONFIRM: Duration = Duration::from_millis(1200);
 
 /// How far the running job is. The times are those of `App::tick`.

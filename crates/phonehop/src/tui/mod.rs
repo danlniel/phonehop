@@ -4,7 +4,7 @@ mod model;
 mod view;
 mod worker;
 
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::mpsc::{TryRecvError, channel};
@@ -13,12 +13,7 @@ use std::time::{Duration, Instant};
 use phonehop_core::device::parse::ListedDevice;
 use phonehop_core::stop::StopFlag;
 use phonehop_core::{Error, Result};
-use ratatui::crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
-};
-use ratatui::crossterm::execute;
-use ratatui::crossterm::terminal::supports_keyboard_enhancement;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::cli::Cli;
 use crate::fake_setup::{fake_phone, has_fake_phone, second_fake_phone};
@@ -56,10 +51,19 @@ impl Phones for CliPhones<'_> {
     }
 }
 
-/// Presses only: a held key repeats, and Windows also reports the release.
+/// Presses, and for the arrows also repeats: a held arrow goes on through a list. Windows also
+/// reports the release. Most terminals send a repeat as one more press, and only `READ_CONFIRM`
+/// keeps a held Enter from starting a job. The kitty keyboard protocol does not help there: it
+/// tells repeats apart, but not for Enter, unless every key comes as an escape code.
 fn key(k: KeyEvent) -> Option<Key> {
-    if k.kind != KeyEventKind::Press {
-        return None;
+    let arrow = matches!(
+        k.code,
+        KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
+    );
+    match k.kind {
+        KeyEventKind::Press => {}
+        KeyEventKind::Repeat if arrow => {}
+        _ => return None,
     }
     // Windows reports AltGr as Ctrl+Alt: with Alt it is a character to type.
     let ctrl =
@@ -78,24 +82,6 @@ fn key(k: KeyEvent) -> Option<Key> {
         KeyCode::Backspace => Key::Backspace,
         _ => return None,
     })
-}
-
-/// Asks a terminal that has the kitty keyboard protocol to report a held key as a repeat:
-/// `key` then drops the repeats. Elsewhere a repeat looks like a new press, and only
-/// `READ_CONFIRM` keeps a held Enter from starting a job. Says whether it asked.
-fn report_repeats(out: &mut impl Write, supported: bool) -> std::io::Result<bool> {
-    if supported {
-        let flags = KeyboardEnhancementFlags::REPORT_EVENT_TYPES;
-        execute!(out, PushKeyboardEnhancementFlags(flags))?;
-    }
-    Ok(supported)
-}
-
-/// Undoes `report_repeats`, before the screen is put back.
-fn stop_reporting_repeats(out: &mut impl Write, asked: bool) {
-    if asked {
-        let _ = execute!(out, PopKeyboardEnhancementFlags);
-    }
 }
 
 /// On every way out of the screen, also an error or a panic: a job that still runs is asked to
@@ -144,21 +130,12 @@ pub fn run(cli: &Cli) -> Result<i32> {
     let mut app = App::new(phones, PathBuf::from("."));
     // Also puts the terminal back after a panic.
     let mut terminal = ratatui::try_init().inspect_err(|_| ratatui::restore())?;
-    let can_tell = supports_keyboard_enhancement().unwrap_or(false);
-    let repeats = report_repeats(&mut std::io::stdout(), can_tell).unwrap_or(false);
-    let put_back = move || {
-        // After a panic its hook has put the screen back: the keyboard is the shell's again.
-        if !std::thread::panicking() {
-            stop_reporting_repeats(&mut std::io::stdout(), repeats);
-        }
-        ratatui::restore();
-    };
     let result = std::thread::scope(|scope| -> std::io::Result<()> {
         let (commands, inbox) = channel();
         let (outbox, messages) = channel();
         scope.spawn(move || worker.run(inbox, outbox));
         // Dropped before `scope` waits for the worker.
-        let mut leaving = Leaving::new(&stop, &put_back);
+        let mut leaving = Leaving::new(&stop, &ratatui::restore);
         let mut busy = false;
         let mut changed = true;
         let mut drawn = Instant::now();
@@ -184,7 +161,7 @@ pub fn run(cli: &Cli) -> Result<i32> {
                                 // Leaving at once runs no `Drop`: the old phone's adb would
                                 // read its folder on.
                                 phonehop_core::device::adb::end_streams();
-                                put_back();
+                                ratatui::restore();
                                 output::say("Stopped. Run phonehop again to finish or clean up.");
                                 std::process::exit(1);
                             }
@@ -251,9 +228,29 @@ mod tests {
         assert_eq!(press(KeyCode::Char('A'), shift), Some(Key::Char('A')));
         assert_eq!(press(KeyCode::Enter, none), Some(Key::Enter));
         assert_eq!(press(KeyCode::F(1), none), None);
-        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
-            let held = KeyEvent::new_with_kind(KeyCode::Enter, none, kind);
-            assert_eq!(key(held), None, "{kind:?}");
+        for code in [KeyCode::Enter, KeyCode::Char(' '), KeyCode::Char('q')] {
+            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                let held = KeyEvent::new_with_kind(code, none, kind);
+                assert_eq!(key(held), None, "{code:?} {kind:?}");
+            }
+        }
+    }
+
+    /// A held arrow goes on through a long list, also where the terminal reports it as a
+    /// repeat. Its release does nothing.
+    #[test]
+    fn a_held_arrow_goes_on() {
+        let none = KeyModifiers::NONE;
+        for (code, moves) in [
+            (KeyCode::Up, Key::Up),
+            (KeyCode::Down, Key::Down),
+            (KeyCode::Left, Key::Left),
+            (KeyCode::Right, Key::Right),
+        ] {
+            let held = |kind| key(KeyEvent::new_with_kind(code, none, kind));
+            assert_eq!(held(KeyEventKind::Press), Some(moves));
+            assert_eq!(held(KeyEventKind::Repeat), Some(moves));
+            assert_eq!(held(KeyEventKind::Release), None);
         }
     }
 
@@ -266,23 +263,6 @@ mod tests {
         for c in ['@', '{', '\\', '€', 'c'] {
             assert_eq!(press(c), Some(Key::Char(c)), "{c}");
         }
-    }
-
-    /// A terminal with the kitty keyboard protocol is asked to report a held key as a repeat,
-    /// which `key` drops, and to stop again at the end. The others are asked nothing.
-    #[cfg(unix)]
-    #[test]
-    fn a_terminal_that_can_tell_repeats_is_asked_to() {
-        let mut out = Vec::new();
-        assert!(report_repeats(&mut out, true).unwrap());
-        assert_eq!(out, b"\x1b[>2u");
-        let mut out = Vec::new();
-        stop_reporting_repeats(&mut out, true);
-        assert_eq!(out, b"\x1b[<1u");
-        let mut out = Vec::new();
-        assert!(!report_repeats(&mut out, false).unwrap());
-        stop_reporting_repeats(&mut out, false);
-        assert!(out.is_empty());
     }
 
     /// However the screen ends, also by an error or a panic, a job still running is asked to
