@@ -743,11 +743,18 @@ mod tests {
         a.message(Message::Loaded(Ok(super::super::model::tests::offer())));
         keys(&mut a, "\n");
         assert_eq!(
-            frame(&a, 60, 20),
+            frame(&a, 60, 22),
             [
                 "Move: Google Pixel 7 (Android 14)",
                 "",
                 "> [x] Pause Play Protect while installing",
+                "  Don't open the moved apps until phonehop is done.",
+                "  Leave the computer on and plugged in until phonehop is",
+                "    done.",
+                "  Keep the old phone until you have checked the new one.",
+                "  Apps come without their logins: sign in again on the new",
+                "    phone.",
+                "",
                 "  What: Photos & videos, App media (chat photos, voice",
                 "    notes), Apps",
                 "  Files the phone already has are kept",
@@ -759,11 +766,30 @@ mod tests {
                 "    Samsung's Secure Folder, or apps that came with the",
                 "    phone (only their app media).",
                 "",
-                "  Apps come without their logins: sign in again on the new",
-                "    phone.",
-                "  Don't open the moved apps until phonehop is done.",
-                "  Leave the computer on and plugged in until phonehop is",
-                "    done.",
+                "Space on/off · Enter start · ? keys",
+            ]
+        );
+    }
+
+    /// What to keep in mind during a move comes first, so that it is in sight at 40 × 10.
+    #[test]
+    fn confirm_of_a_move_starts_with_what_to_keep_in_mind() {
+        let mut a = app(&["A", "B"]);
+        keys(&mut a, "vv\n\n");
+        a.message(Message::Loaded(Ok(super::super::model::tests::offer())));
+        keys(&mut a, "\n");
+        assert_eq!(
+            frame(&a, 40, 10),
+            [
+                "Move: Google Pixel 7 (Android 14)",
+                "",
+                "> [x] Pause Play Protect while installi…",
+                "  Don't open the moved apps until",
+                "    phonehop is done.",
+                "  Leave the computer on and plugged in",
+                "    until phonehop is done.",
+                "  Keep the old phone until you have",
+                "    checked the new one.",
                 "Space on/off · Enter start · ? keys",
             ]
         );

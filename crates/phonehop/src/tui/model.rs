@@ -1092,11 +1092,35 @@ impl App {
         v
     }
 
-    /// The text of Confirm, below its consents. It starts with the offer's warnings.
+    /// What to keep in mind during a move and after it (spec §8.3 "Before").
+    fn move_warnings(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        if self.spec.kind != Kind::Transfer {
+            return v;
+        }
+        let (apps, data) = (self.picked(CategoryId::Apps), self.moves_app_data());
+        if apps || data || self.picked(CategoryId::AppMedia) {
+            v.push("Don't open the moved apps until phonehop is done.".into());
+        }
+        v.push("Leave the computer on and plugged in until phonehop is done.".into());
+        v.push("Keep the old phone until you have checked the new one.".into());
+        if apps && !data {
+            v.push("Apps come without their logins: sign in again on the new phone.".into());
+        }
+        v
+    }
+
+    /// The text of Confirm, below its consents. It starts with the offer's warnings and, for a
+    /// move, with what to keep in mind: they must be in sight in a small window too.
     pub fn confirm_lines(&self) -> Vec<String> {
         let s = &self.spec;
+        let mut v = self.offer.warnings.clone();
+        v.extend(self.move_warnings());
+        if !v.is_empty() {
+            v.push(String::new());
+        }
         let labels: Vec<&str> = s.only.iter().map(|c| c.label()).collect();
-        let mut v = vec![format!("What: {}", labels.join(", "))];
+        v.push(format!("What: {}", labels.join(", ")));
         if let Some(a) = &s.apps {
             v.push(format!("Apps: {} of {}", a.len(), self.offer.apps.len()));
             if self.picked(CategoryId::AppMedia) {
@@ -1126,22 +1150,6 @@ impl App {
         }
         v.push(String::new());
         v.extend(self.staying_behind());
-        if s.kind == Kind::Transfer {
-            let (apps, data) = (self.picked(CategoryId::Apps), self.moves_app_data());
-            v.push(String::new());
-            if apps && !data {
-                v.push("Apps come without their logins: sign in again on the new phone.".into());
-            }
-            if apps || data || self.picked(CategoryId::AppMedia) {
-                v.push("Don't open the moved apps until phonehop is done.".into());
-            }
-            v.push("Leave the computer on and plugged in until phonehop is done.".into());
-        }
-        if !self.offer.warnings.is_empty() {
-            let mut first = self.offer.warnings.clone();
-            first.push(String::new());
-            v.splice(0..0, first);
-        }
         v
     }
 
@@ -1906,6 +1914,7 @@ pub(super) mod tests {
             "Apps come without their logins: sign in again on the new phone.",
             "Don't open the moved apps until phonehop is done.",
             "Leave the computer on and plugged in until phonehop is done.",
+            "Keep the old phone until you have checked the new one.",
         ] {
             assert!(has(&lines, want), "{want}\n{lines:#?}");
         }
