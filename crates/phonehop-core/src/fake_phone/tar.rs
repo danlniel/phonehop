@@ -577,6 +577,7 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream>
         st.sys.framework_running &= !stop.restart;
     } else if st.faults.no_storage_for > 0 && a.get(5) == Some(&STORAGE_ROOT) {
         return Box::new(FakeSource {
+            dev: dev.clone(),
             data: Cursor::new(Vec::new()),
             code: 1,
             errors: vec![format!("tar: chdir '{STORAGE_ROOT}': {storage_stopped}")],
@@ -625,6 +626,7 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream>
         }
     }
     Box::new(FakeSource {
+        dev: dev.clone(),
         data: Cursor::new(bytes),
         code,
         errors,
@@ -745,8 +747,9 @@ fn write_one(dev: &FakeDevice, path: &str, folder: &str, data: &[u8], mtime: u64
 }
 
 /// A `tar -c` that the phone refuses to run.
-pub(super) fn no_source() -> Box<dyn SourceStream> {
+pub(super) fn no_source(dev: &FakeDevice) -> Box<dyn SourceStream> {
     Box::new(FakeSource {
+        dev: dev.clone(),
         data: Cursor::new(Vec::new()),
         code: 1,
         errors: Vec::new(),
@@ -795,6 +798,7 @@ fn take_excludes<'a>(argv: &[&'a str]) -> (Vec<&'a str>, Vec<String>) {
 }
 
 struct FakeSource {
+    dev: FakeDevice,
     data: Cursor<Vec<u8>>,
     code: i32,
     errors: Vec<String>,
@@ -810,6 +814,11 @@ impl Read for FakeSource {
 
 impl SourceStream for FakeSource {
     fn finish(self: Box<Self>) -> Result<CmdOutput> {
+        let killed = {
+            let faults = &mut self.dev.state.lock().unwrap().faults;
+            std::mem::take(&mut faults.killed_at_tar_end)
+        };
+        assert!(!killed, "phonehop was killed");
         if let Some(serial) = self.lost {
             return Err(Error::DeviceGone(serial));
         }
@@ -819,6 +828,21 @@ impl SourceStream for FakeSource {
             (_, errors) => errors.join("\n"),
         };
         Ok(FakeDevice::out(self.code, "", &stderr))
+    }
+
+    /// adb is stopped: killed, but what tar said until then has mostly arrived. A phone that
+    /// went away is named.
+    fn abandon(self: Box<Self>) -> Result<CmdOutput> {
+        if let Some(serial) = self.lost {
+            return Err(Error::DeviceGone(serial));
+        }
+        let silent = self.dev.state.lock().unwrap().faults.killed_adb_is_silent;
+        let said = if silent {
+            String::new()
+        } else {
+            self.errors.join("\n")
+        };
+        Ok(FakeDevice::out(-1, "", &said))
     }
 }
 

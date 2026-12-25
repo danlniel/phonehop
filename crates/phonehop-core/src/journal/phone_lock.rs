@@ -48,17 +48,23 @@ impl Journal {
             .ok_or_else(|| Error::Phone(format!("{PHONE_BUSY}; wait until it is done")))
     }
 
-    /// `phones/<serial>.lock`: a wireless serial has a `:`, which Windows refuses.
+    /// `phones/<serial>.lock` (see `phone_file_name`).
     pub(super) fn phone_lock_path(&self, serial: &str) -> PathBuf {
-        let name: String = serial
-            .chars()
-            .map(|c| match c {
-                'A'..='Z' | 'a'..='z' | '0'..='9' | '.' | '_' | '-' => c,
-                _ => '_',
-            })
-            .collect();
+        let name = phone_file_name(serial);
         self.dir.join("phones").join(format!("{name}.lock"))
     }
+}
+
+/// A phone's serial as a file name: a wireless serial has a `:`, which Windows refuses. What
+/// is named so for a phone belongs to whoever holds its lock, which has the same name.
+pub fn phone_file_name(serial: &str) -> String {
+    serial
+        .chars()
+        .map(|c| match c {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '.' | '_' | '-' => c,
+            _ => '_',
+        })
+        .collect()
 }
 
 #[cfg(test)]

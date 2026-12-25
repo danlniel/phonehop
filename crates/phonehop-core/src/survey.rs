@@ -88,6 +88,13 @@ impl Survey {
             .any(|s| s.category == category && s.availability.is_available())
     }
 
+    /// The folders at the top of the shared storage: name, category and size.
+    pub fn top_folders(&self) -> impl Iterator<Item = (&str, CategoryId, u64)> {
+        self.folders
+            .iter()
+            .map(|f| (f.name.as_str(), f.category, f.bytes))
+    }
+
     pub fn apk_bytes(&self) -> u64 {
         self.apps.iter().map(PhoneApp::apk_bytes).sum()
     }

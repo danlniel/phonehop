@@ -161,22 +161,19 @@ fn percent(done: u64, total: u64) -> u64 {
 }
 
 pub struct TextProgress {
+    /// Said once, when the job starts: a job that never starts needs no awake computer.
+    at_start: Option<&'static str>,
     tty: bool,
     last: Instant,
 }
 
 impl TextProgress {
-    pub fn new() -> Self {
+    pub fn new(at_start: &'static str) -> Self {
         TextProgress {
+            at_start: Some(at_start),
             tty: std::io::stderr().is_terminal(),
             last: Instant::now() - Duration::from_secs(1),
         }
-    }
-}
-
-impl Default for TextProgress {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -189,10 +186,15 @@ impl EventSink for TextProgress {
                 device,
                 total_bytes,
                 ..
-            } => s.line(format!(
-                "Starting {job} of {device} ({})",
-                about(*total_bytes)
-            )),
+            } => {
+                s.line(format!(
+                    "Starting {job} of {device} ({})",
+                    about(*total_bytes)
+                ));
+                if let Some(line) = self.at_start.take() {
+                    s.line(line);
+                }
+            }
             Event::ItemStarted { item, bytes_total } => {
                 s.line(format!("  {item} ({})", about(*bytes_total)));
             }

@@ -40,6 +40,16 @@ impl Incoming<'_> {
     }
 }
 
+/// What to do with the rest of a stream whose archive broke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterBreak {
+    /// Read it to its end, for what tar says about it.
+    ReadOn,
+    /// Give it up at once: a folder's worth of data would pass without any progress, and
+    /// without a look at the user's word to stop.
+    GiveUp,
+}
+
 /// What came of a `tar -c` on the phone.
 pub struct Copied {
     /// Bytes the phone sent.
@@ -49,13 +59,20 @@ pub struct Copied {
     pub unopened: Vec<String>,
     /// It ended at a link to a long name: only on Android 9 and 10.
     pub stopped_at_link: bool,
+    /// What tar said on stderr; empty when the phone gave no answer.
+    pub said: String,
+    /// The archive cannot be read from some place on, while data still came: on Android 9 and
+    /// 10 after a file that tar could not open.
+    pub broke: bool,
+    /// It failed where the entries were written to: nothing more can be written there.
+    pub not_written: bool,
     /// How the command ended. Ok also when tar could not read some files, and names them.
     pub end: Result<CmdOutput>,
 }
 
 /// On Android 9 and 10 tar sends the header of a file, then opens it. When it cannot, no data
 /// follows, and whatever comes next would be taken for the data of this file.
-fn sends_a_header_first(dev: &dyn Device) -> bool {
+pub fn sends_a_header_first(dev: &dyn Device) -> bool {
     dev.info().sdk < 30
 }
 
@@ -102,18 +119,45 @@ fn with_true_code(mut out: CmdOutput) -> CmdOutput {
     out
 }
 
+/// Where an entry went wrong: in reading it from the phone, or where it was written to.
+pub enum EntryError {
+    Read(Error),
+    Write(Error),
+}
+
 /// Runs `cmd`, a `tar -c`, on the phone and writes its entries into the backup. `accept`
 /// says how an entry is stored; None leaves it out.
-///
-/// The archive counts only when it is whole. adb before 35.0.1 ends with 0 when it loses the
-/// phone, so an archive that just stops is a lost phone, too. A tar that found nothing, not
-/// even the folder, has failed.
 pub fn copy(
     dev: &dyn Device,
     cmd: &Cmd,
     writer: &mut PartSeriesWriter,
     progress: &mut dyn FnMut(u64),
     mut accept: impl FnMut(&tar::Entry<'_, &mut dyn Read>) -> Result<Option<EntryMeta>>,
+) -> Copied {
+    read_entries(dev, cmd, AfterBreak::ReadOn, |entry| {
+        let Some(meta) = accept(entry).map_err(EntryError::Read)? else {
+            return Ok(());
+        };
+        let mut data = CountingReader {
+            inner: entry,
+            progress: &mut *progress,
+        };
+        writer.append(&meta, &mut data).map_err(EntryError::Write)
+    })
+}
+
+/// Runs `cmd`, a `tar -c`, on the phone and hands each entry to `each`: into a backup, or
+/// in a transfer to the other phone.
+///
+/// The archive counts only when it is whole. adb before 35.0.1 ends with 0 when it loses the
+/// phone, so an archive that just stops is a lost phone, too. A tar that found nothing, not
+/// even the folder, has failed. What went wrong where an entry was written is not the
+/// phone's fault.
+pub fn read_entries(
+    dev: &dyn Device,
+    cmd: &Cmd,
+    after_break: AfterBreak,
+    mut each: impl FnMut(&mut tar::Entry<'_, &mut dyn Read>) -> std::result::Result<(), EntryError>,
 ) -> Copied {
     let mut stream = match dev.read_stream(cmd) {
         Ok(stream) => stream,
@@ -122,6 +166,9 @@ pub fn copy(
                 received: 0,
                 unopened: Vec::new(),
                 stopped_at_link: false,
+                said: String::new(),
+                broke: false,
+                not_written: false,
                 end: Err(e),
             };
         }
@@ -137,26 +184,38 @@ pub fn copy(
         for entry in tar::Archive::new(&mut incoming as &mut dyn Read).entries()? {
             let mut entry = entry?;
             entries += 1;
-            let Some(meta) = accept(&entry)? else {
-                continue;
-            };
-            let mut data = CountingReader {
-                inner: &mut entry,
-                progress: &mut *progress,
-            };
-            writer
-                .append(&meta, &mut data)
-                .inspect_err(|_| not_written = true)?;
+            match each(&mut entry) {
+                Ok(()) => {}
+                Err(EntryError::Read(e)) => return Err(e),
+                Err(EntryError::Write(e)) => {
+                    not_written = true;
+                    return Err(e);
+                }
+            }
         }
         Ok(incoming.reads_end_mark()?)
     };
     let copied = copy_all();
     let (received, ended) = (incoming.received, incoming.ended);
-    if copied.is_err() && !ended && !not_written && sends_a_header_first(dev) {
+    // A stream that ends within an entry is the phone's fault, whoever noticed it.
+    let not_written = not_written && !ended;
+    let broke = copied.is_err() && !ended && !not_written;
+    let give_up = broke && after_break == AfterBreak::GiveUp;
+    if broke && !give_up && sends_a_header_first(dev) {
         // To the end of the stream, for what tar says about it.
         let _ = io::copy(&mut incoming, &mut io::sink());
     }
-    let finished = stream.finish().map(with_true_code).and_then(|out| {
+    // Nothing more is needed: adb would read the rest of the phone's stream all the same
+    // (spec §14 S20).
+    let closed = if not_written || give_up {
+        stream.abandon()
+    } else {
+        stream.finish()
+    };
+    let said = closed
+        .as_ref()
+        .map_or_else(|_| String::new(), |o| o.stderr.clone());
+    let finished = closed.map(with_true_code).and_then(|out| {
         // What a phone that goes away could not read is not lost.
         if out.code != 0 && !not_written && is_going_away(dev, &out)? {
             Err(Error::DeviceGone(dev.info().serial.clone()))
@@ -207,6 +266,9 @@ pub fn copy(
         received,
         unopened: unopened.unwrap_or_default(),
         stopped_at_link,
+        said,
+        broke,
+        not_written,
         end,
     }
 }

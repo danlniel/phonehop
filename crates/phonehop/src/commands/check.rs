@@ -1,14 +1,16 @@
 use phonehop_core::Result;
 use phonehop_core::device::framework::{LOCK_UNCLEAR, LockState};
+use phonehop_core::engine::{TransferPlan, plan_transfer};
 use phonehop_core::journal::{self, Journal};
 use phonehop_core::model::capability::{Availability, CategoryState, Reason};
 use phonehop_core::model::category::CategoryId;
+use phonehop_core::model::category::not_copied;
 use phonehop_core::survey::{Survey, survey};
 
 use crate::cli::Cli;
 use crate::fake_setup::save_fake_phone;
 use crate::output::{self, Text, print_json};
-use crate::phones::open_phone;
+use crate::phones::{open_pair, open_phone};
 use crate::render::{AppRow, app_table, category_lines, human_bytes, space_used};
 
 /// The "needs a rooted phone" hint only helps when some row is locked for that reason.
@@ -177,6 +179,87 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
         out.print()?;
     }
     save_fake_phone(&phone)?;
+    Ok(0)
+}
+
+/// How much of `category` a move would copy: bytes, or for permissions a count of apps.
+fn move_size(plan: &TransferPlan, category: CategoryId) -> Option<u64> {
+    let r = &plan.restore;
+    let parts = || {
+        r.media
+            .iter()
+            .flat_map(|(_, p)| p)
+            .filter(|p| p.category == category)
+    };
+    match category {
+        CategoryId::Photos | CategoryId::Files | CategoryId::AppMedia => {
+            Some(parts().map(|p| p.uncompressed_bytes).sum())
+        }
+        CategoryId::Apps => Some(r.apps.iter().map(|a| a.apk_bytes).sum()),
+        CategoryId::AppData => Some(r.apps.iter().map(|a| a.data_bytes).sum()),
+        _ => None,
+    }
+}
+
+/// `check --from A --to B`: what a move would copy, with sizes and reasons. It reads both
+/// phones and changes nothing on either.
+pub fn preview(cli: &Cli, from: Option<&str>, to: Option<&str>) -> Result<i32> {
+    let (old, new) = open_pair(cli, "check", from, to)?;
+    let (source, target) = (old.device(), new.device());
+    let plan = plan_transfer(source, target, None, None, &[])?;
+    let wanted = |c: CategoryId| plan.restore.wants(c);
+    if cli.json {
+        let cats: Vec<_> = plan
+            .restore
+            .states
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "category": s.category.id(),
+                    "label": s.category.label(),
+                    "availability": s.availability,
+                    "message": s.availability.reason().map(|r| r.message()),
+                    "bytes": move_size(&plan, s.category).filter(|_| wanted(s.category)),
+                    "default_selected": s.category.default_selected(),
+                })
+            })
+            .collect();
+        print_json(
+            &serde_json::json!({
+                "from": source.info(),
+                "to": target.info(),
+                "categories": cats,
+                "apps": plan.restore.apps.len(),
+            })
+            .to_string(),
+        )?;
+    } else {
+        let name = |d: &dyn phonehop_core::device::Device| {
+            format!("{} ({})", d.info().display_name(), d.info().serial)
+        };
+        let mut out = Text::default();
+        out.line(format!("Move from {} to {}:", name(source), name(target)));
+        out.line("");
+        let note = |s: &CategoryState| -> Option<String> {
+            let size = move_size(&plan, s.category).filter(|_| wanted(s.category));
+            match s.category {
+                CategoryId::Apps => size
+                    .map(|b| format!("{}, {}", apps_word(plan.restore.apps.len()), human_bytes(b))),
+                CategoryId::Permissions => {
+                    Some(format!("for {}", apps_word(plan.restore.permission_apps())))
+                }
+                c if !c.default_selected() => Some(format!("only with --only {}", c.id())),
+                _ => size.map(human_bytes),
+            }
+        };
+        let rows: Vec<_> = plan.restore.states.iter().map(|s| (*s, note(s))).collect();
+        out.add(category_lines(&rows));
+        out.line("");
+        out.line(format!("Nothing was moved. {}", not_copied()));
+        out.print()?;
+    }
+    save_fake_phone(&old)?;
+    save_fake_phone(&new)?;
     Ok(0)
 }
 

@@ -10,7 +10,7 @@ use crate::format::SeriesKind;
 use crate::model::category::CategoryId;
 use crate::model::report::{ItemReport, Outcome};
 
-pub(super) struct FolderPlan {
+pub(in crate::engine) struct FolderPlan {
     /// The folders to back up, with the size the exclude rules leave of them.
     pub folders: Vec<(TopFolder, PhoneSkips)>,
     /// The exclude rules that leave nothing out.
@@ -20,7 +20,7 @@ pub(super) struct FolderPlan {
 }
 
 /// What to back up of photos and files, and of `app_media`.
-pub(super) fn plan_folders(
+pub(in crate::engine) fn plan_folders(
     dev: &dyn Device,
     selected: &[CategoryId],
     app_media: &[TopFolder],
@@ -66,7 +66,7 @@ pub(super) fn plan_folders(
 
 /// What the user asked for of app media and does not get: without an item of its own, nobody
 /// would see that it was not copied.
-pub(super) fn media_left_out(
+pub(in crate::engine) fn media_left_out(
     only: Option<&[CategoryId]>,
     named: Option<&[String]>,
     media: &AppMedia,

@@ -2,6 +2,7 @@ use phonehop_core::engine::{Conflict, Incomplete, RestoreJob, plan_restore, run_
 use phonehop_core::format::BackupDir;
 use phonehop_core::{Error, Result};
 
+use crate::awake::KeepAwake;
 use crate::cli::{Cli, RestoreArgs, parse_categories, parse_packages};
 use crate::fake_setup::save_fake_phone;
 use crate::output;
@@ -86,11 +87,14 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
     job.pause_play_protect = pause;
     job.confirm_app_data = confirm_app_data;
     job.confirm_device_id = confirm_device_id;
+    job.skip_folders = a.skip_folder.clone();
+    let (awake, says) = KeepAwake::start();
     let result = if cli.json {
         run_restore(job, &mut JsonEvents::default())
     } else {
-        run_restore(job, &mut TextProgress::new())
+        run_restore(job, &mut TextProgress::new(says))
     };
+    drop(awake);
     save_fake_phone(&phone)?;
     Ok(result?.exit_code())
 }

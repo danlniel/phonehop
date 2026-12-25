@@ -10,9 +10,10 @@ use crate::device::Device;
 use crate::device::clock::PhoneClock;
 use crate::device::storage::{free_space, free_space_if_told, storage_key};
 use crate::engine::job_run::{JobRun, megabytes};
+use crate::engine::restore::parts::Parts;
 use crate::engine::restore::plan::folder_of;
 use crate::engine::{RestoreJob, RestorePlan};
-use crate::format::{BackupDir, PartInfo};
+use crate::format::PartInfo;
 use crate::journal::{self, Change, Journal, LoggedFile, LoggedStream, RestoreLog};
 use crate::model::category::{CategoryId, item_folder};
 use crate::model::report::{ItemReport, Outcome};
@@ -59,7 +60,7 @@ fn not_whole(broken: &[BrokenFile]) -> String {
 }
 
 /// The folders a restore writes to, and what the phone had before the job.
-pub(super) struct Folders {
+pub(in crate::engine) struct Folders {
     /// Item name and parts of each folder.
     items: Vec<(String, Vec<PartInfo>)>,
     /// App media that the phone does not let phonehop look at, by item name: nothing is sent
@@ -141,7 +142,7 @@ impl Folders {
     pub fn restore(
         &self,
         run: &mut JobRun,
-        dir: &BackupDir,
+        src: &dyn Parts,
         job: &RestoreJob<'_>,
         after_apps: bool,
         media_warnings: &BTreeMap<String, &'static str>,
@@ -150,7 +151,7 @@ impl Folders {
         let dev = run.dev;
         if !self.earlier.cut_paths.is_empty() {
             run.notice(format!(
-                "An earlier restore of this backup was cut short; it was writing {}: replaced if it differs from the backup.",
+                "An earlier run was cut short; it was writing {}: replaced if it differs from the original.",
                 named(&self.earlier.cut_paths)
             ));
         }
@@ -160,6 +161,7 @@ impl Folders {
             backup_id,
             log: None,
             stream: None,
+            current: None,
         };
         let free = if after_apps {
             free_space_if_told(dev)
@@ -199,6 +201,7 @@ impl Folders {
                 space_left,
                 cut_short: &self.earlier.cut_short,
                 taken: &others,
+                stop: &job.stop,
             };
             // Over all tries: what was sent, and the most space that one took.
             let mut sent = SentFiles::default();
@@ -208,7 +211,7 @@ impl Folders {
                 stats = RestoreStats::default();
                 let result = shared_storage::restore(
                     dev,
-                    dir.series(parts),
+                    src.entries(parts),
                     &rules,
                     &mut sent,
                     &mut stats,
@@ -446,6 +449,8 @@ struct ThisRun<'a> {
     log: Option<(RestoreLog, u64, String)>,
     /// A stream that began and has no file in the log yet, with its start.
     stream: Option<(String, Option<u64>)>,
+    /// The stream that began last, with its start.
+    current: Option<(String, Option<u64>)>,
 }
 
 impl ThisRun<'_> {
@@ -500,6 +505,15 @@ impl ThisRun<'_> {
 impl SendLog for ThisRun<'_> {
     fn stream(&mut self, folder: &str, from: Option<u64>) -> Result<()> {
         self.stream = Some((folder.to_string(), from));
+        self.current = self.stream.clone();
+        Ok(())
+    }
+
+    fn not_theirs(&mut self, path: &str, phone_secs: Option<u64>) -> Result<()> {
+        // Logged as a file that is not whole, which the next run replaces (`resume`).
+        self.broken(path, phone_secs)?;
+        // The stream's next file goes into a new part of it.
+        self.stream = self.current.clone();
         Ok(())
     }
 

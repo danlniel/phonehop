@@ -4,6 +4,7 @@
 
 use std::fmt;
 
+use super::copy::is_going_away;
 use super::names::name_some;
 use crate::device::Device;
 use crate::device::cmd::Cmd;
@@ -13,6 +14,10 @@ use crate::{Error, Result};
 /// the size that the listing showed.
 pub const READ_SIZES_SCRIPT: &str =
     "for f; do if [ -f \"$f\" ]; then cat \"$f\" | wc -c; else echo missing; fi; done";
+
+/// Says for each file below the folder $1 whether it can be opened. In a shell of its own: a
+/// `<` that fails may end the shell it is in.
+pub const CAN_OPEN_SCRIPT: &str = "cd \"$1\" && shift && for f; do if (: < \"$f\") 2>/dev/null; then echo yes; else echo no; fi; done";
 
 /// Paths per `READ_SIZES_SCRIPT`.
 const FILES_PER_COMMAND: usize = 20;
@@ -94,6 +99,35 @@ pub fn check_sizes(
     Ok(found)
 }
 
+/// Which of these files below `folder` the phone cannot open now. No more of them than fit on
+/// one command line.
+pub fn cannot_open(dev: &dyn Device, folder: &str, files: &[String]) -> Result<Vec<String>> {
+    let cmd = Cmd::new("sh")
+        .args(["-c", CAN_OPEN_SCRIPT, "sh", folder])
+        .args(files);
+    let out = dev.run(&cmd)?;
+    let gone = || Error::DeviceGone(dev.info().serial.clone());
+    let text = out.text();
+    let mut answers = text.split_inclusive('\n');
+    let mut found = Vec::new();
+    if out.code == 0 {
+        for file in files {
+            // One whole line for each file, unless the phone was lost.
+            match answers.next() {
+                Some("yes\n") => {}
+                Some("no\n") => found.push(file.clone()),
+                _ => return Err(gone()),
+            }
+        }
+    }
+    // A phone that goes away can open nothing any more.
+    if (out.code != 0 || !found.is_empty()) && is_going_away(dev, &out)? {
+        return Err(gone());
+    }
+    out.check(&cmd)?;
+    Ok(found)
+}
+
 /// Names the first of the `broken` files.
 pub fn name_broken(broken: &[BrokenFile]) -> String {
     name_some(&broken.iter().map(BrokenFile::to_string).collect::<Vec<_>>())
@@ -117,6 +151,44 @@ mod tests {
             assert!(matches!(r, Err(Error::DeviceGone(_))), "{bytes}: {r:?}");
         }
         assert!(check().unwrap().broken.is_empty());
+    }
+
+    #[test]
+    fn a_file_the_phone_cannot_open_is_found() {
+        let dev = FakeDevice::android(29);
+        for name in ["a", "it's b", "c"] {
+            dev.put_file(&format!("{R}/DCIM/{name}"), b"1", 1);
+        }
+        dev.tar_cannot_open(&format!("{R}/DCIM/it's b"));
+        let files = ["./DCIM/a", "./DCIM/it's b", "./DCIM/c", "./DCIM/gone"].map(String::from);
+        let found = || cannot_open(&dev, R, &files);
+        assert_eq!(found().unwrap(), ["./DCIM/it's b", "./DCIM/gone"]);
+        // Half an answer, and one from a phone that restarts, say nothing.
+        for bytes in 0.."yes\nno\nyes\nno\n".len() {
+            dev.cut_next_answer_to("sh -c", bytes, 0);
+            let r = found();
+            assert!(matches!(r, Err(Error::DeviceGone(_))), "{bytes}: {r:?}");
+        }
+        dev.lock();
+        let r = found();
+        assert!(matches!(r, Err(Error::DeviceGone(_))), "{r:?}");
+    }
+
+    /// The script in a real shell, also for names that need quotes.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_says_which_files_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("it's $a \"b\""), b"1").unwrap();
+        std::fs::write(tmp.path().join("empty"), b"").unwrap();
+        let out = std::process::Command::new("sh")
+            .args(["-c", CAN_OPEN_SCRIPT, "sh"])
+            .arg(tmp.path())
+            .args(["./it's $a \"b\"", "./gone", "./empty", "./gone/x"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "yes\nno\nyes\nno\n");
+        assert!(out.stderr.is_empty() && out.status.success(), "{out:?}");
     }
 
     /// Windows takes 32,767 characters for a whole command line.

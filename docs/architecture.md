@@ -56,6 +56,7 @@ crates/phonehop-core/src/
   error.rs            the one error type
   time.rs             UTC timestamps
   state_dir.rs        phonehop's own folder on the computer
+  stop.rs             stopping a job on the user's word
   atomic_file.rs      write to .partial, sync, rename; remove what is not finished
   checksum.rs         SHA-256
   counting_reader.rs  a reader that reports progress
@@ -117,8 +118,9 @@ crates/phonehop-core/src/
     job_run.rs        a running job: items, events, retries, waiting for the phone
     selection.rs      which categories run
     backup/           run_backup, one file per category
-    restore/          plan_restore and run_restore, one file per category
-
+    restore/          plan_restore and run_restore, one file per category;
+                      parts.rs: where the steps get their parts, a backup or the old phone
+    transfer.rs       plan_transfer and run_transfer: phone to phone, through the restore steps
   survey.rs           what a phone holds, with sizes
   fake_phone/         a phone in memory, for tests
   test_support.rs     test data and builders, only in tests
@@ -137,8 +139,14 @@ crates/phonehop/src/
   output.rs       everything phonehop writes; only clap (help, wrong options) and rpassword write by themselves
   password.rs     where the password comes from
   render.rs       what the output looks like, as text and as JSON
+  awake.rs        keeps the computer awake during a backup, a restore or a move, with the
+                  system's own tool
   commands/       one file per command
+  tui/            `phonehop` alone in a terminal: model (state: keys in, commands out),
+                  view (drawing), worker (the phones and the jobs, in a thread)
 ```
+
+The terminal UI holds no engine logic: it builds the same jobs as the commands and shows the same events. What it can do, a command can do.
 
 Three rules hold for everything it prints and asks:
 
@@ -199,11 +207,30 @@ part file → format/part_reader (checksum, decrypt, unpack) → category/phone_
 
 `plan_restore` changes nothing. The command line calls it to know what to ask, and `run_restore` calls it again to do the work.
 
+## How a move runs
+
+A move is a restore whose parts come from the old phone (`engine/transfer.rs`).
+
+| Step | Module |
+|---|---|
+| 1. Pick both phones; the direction is never guessed | command line |
+| 2. Lock both phones; undo what an earlier run left on either | `journal`, `engine/job_run` |
+| 3. Plan: what the old phone gives and the new one takes, and why not (`transfer_states`) | `engine/transfer`, `model/capability` |
+| 4. Check the space on the new phone and, for the largest app, on the computer | `engine/restore/shared_storage`, `engine/transfer` |
+| 5. The restore steps, in their order: apps, permissions, app data, photos, files and app media, Wi-Fi, device IDs | `engine/restore` |
+
+```
+photos, files, app media:  tar -c on the old phone → category/shared_storage → tar -x on the new phone
+apps, app data, Wi-Fi, IDs: old phone → an encrypted temporary part (key only in memory) → the restore code → deleted
+```
+
+Only what the new phone lacks is read: the old phone's tar gets those files by name, in batches, and their folders are made first. A file the old phone cannot open is left out and named. On Android 9 and 10 its tar has sent the file's header by then, so the bytes that follow arrive as its data, and the archive nearly always breaks right after them. The move then gives the stream up without waiting for what tar says. What the new phone got for that file is noted in the restore log as not whole (`SendLog::not_theirs`) and deleted once the new phone's tar is done, and the rest of the batch is read again without it. The same goes for any file this job sent that tar says it cannot open. With `--overwrite`, a file of the new phone would be lost that way, so the old phone is first asked whether it can open what would replace it (`cannot_open`). A lost phone is named in the error; the job waits for it, and for the other phone too, then tries again (`JobRun::with_peer`).
+
 ## Changes that must be undone
 
 Some steps change the phone for a short time. Examples: an open install session, a paused Play Protect check, a stopped Android, a keyboard or accessibility service that Android switched off when phonehop stopped its app.
 
-The rule: **write the journal entry first, then change the phone, then undo, then remove the entry.** If phonehop is killed in between, the entry is still there, and the next backup or restore of that phone undoes it before anything else. It starts an Android that was left stopped, waits until the phone can be used, then undoes the rest: a phone that is still starting cannot change a setting.
+The rule: **write the journal entry first, then change the phone, then undo, then remove the entry.** If phonehop is killed in between, the entry is still there, and the next backup, restore or move of that phone undoes it before anything else. It starts an Android that was left stopped, waits until the phone can be used, then undoes the rest: a phone that is still starting cannot change a setting.
 
 A new kind of change needs three things: an entry in `journal/mod.rs`, its undo in `journal/undo.rs`, and a test that stops the job in the middle.
 

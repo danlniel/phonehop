@@ -6,6 +6,7 @@ mod backup;
 mod job_run;
 mod restore;
 mod selection;
+mod transfer;
 
 pub use crate::category::shared_storage::Conflict;
 pub use crate::model::event::{Event, EventSink};
@@ -15,6 +16,10 @@ pub use restore::incomplete::Incomplete;
 pub use restore::plan::{RestorePlan, plan_restore};
 pub use restore::{RestoreJob, run_restore};
 pub use selection::select;
+pub use transfer::{
+    STAGING_RESERVE_BYTES, TransferJob, TransferPlan, plan_transfer, run_transfer,
+    run_transfer_with_copy,
+};
 
 pub const RECONNECT_TIMEOUT: Duration = Duration::from_secs(120);
 

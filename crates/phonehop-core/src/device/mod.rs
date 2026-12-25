@@ -64,7 +64,13 @@ impl CmdOutput {
 }
 
 pub trait SourceStream: Read + Send {
+    /// Waits for the command's end and gives its true exit code, also of a slow but whole
+    /// stream.
     fn finish(self: Box<Self>) -> Result<CmdOutput>;
+    /// Ends the stream early, because what it was read into failed. adb reads a phone's
+    /// stream to its end even when nobody reads on, so it is stopped after a short wait; a
+    /// phone that went away just then is still named.
+    fn abandon(self: Box<Self>) -> Result<CmdOutput>;
 }
 
 pub trait SinkStream: Write + Send {

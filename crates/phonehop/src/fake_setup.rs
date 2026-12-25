@@ -7,18 +7,39 @@ use crate::phones::Phone;
 
 #[cfg(feature = "fake")]
 pub fn fake_phone() -> Option<Phone> {
+    fake_phone_number("")
+}
+
+/// The second fake phone, FAKE02: its variables end in `_2` (`PHONEHOP_FAKE_DEVICE_2`,
+/// `PHONEHOP_FAKE_SDK_2`, `PHONEHOP_FAKE_ROOT_2`, `PHONEHOP_FAKE_APPS_2`).
+#[cfg(feature = "fake")]
+pub fn second_fake_phone() -> Option<Phone> {
+    fake_phone_number("_2")
+}
+
+/// A fake phone is set up: tests change nothing on the computer then.
+pub fn has_fake_phone() -> bool {
+    cfg!(feature = "fake") && std::env::var_os("PHONEHOP_FAKE_DEVICE").is_some()
+}
+
+#[cfg(feature = "fake")]
+fn fake_phone_number(n: &str) -> Option<Phone> {
     use phonehop_core::fake_phone::{FakeApp, FakeDevice};
     use phonehop_core::model::phone::RootMode;
-    let dir = std::env::var_os("PHONEHOP_FAKE_DEVICE")?;
-    let sdk = std::env::var("PHONEHOP_FAKE_SDK")
+    let var = |name: &str| format!("PHONEHOP_FAKE_{name}{n}");
+    let dir = std::env::var_os(var("DEVICE"))?;
+    let sdk = std::env::var(var("SDK"))
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(34);
     let mut d = FakeDevice::from_dir(dir.as_ref(), sdk).expect("fake device dir");
-    if std::env::var("PHONEHOP_FAKE_ROOT").as_deref() == Ok("adbd") {
+    if !n.is_empty() {
+        d = d.with_serial("FAKE02");
+    }
+    if std::env::var(var("ROOT")).as_deref() == Ok("adbd") {
         d = d.with_root(RootMode::Adbd);
     }
-    if let Some(f) = std::env::var_os("PHONEHOP_FAKE_APPS") {
+    if let Some(f) = std::env::var_os(var("APPS")) {
         let apps: Vec<FakeApp> = serde_json::from_slice(&std::fs::read(f).expect("fake apps file"))
             .expect("fake apps json");
         for app in apps {
@@ -63,6 +84,11 @@ pub fn fake_phone() -> Option<Phone> {
     None
 }
 
+#[cfg(not(feature = "fake"))]
+pub fn second_fake_phone() -> Option<Phone> {
+    None
+}
+
 /// The next line of the file `PHONEHOP_FAKE_ANSWERS`: what somebody types in a terminal.
 /// `None` without that file, `Some(None)` when its lines are used up (Ctrl-D).
 #[cfg(feature = "fake")]
@@ -87,19 +113,27 @@ pub fn has_fake_answers() -> bool {
 }
 
 /// Ends a command's use of the phone. With the fake phone and
-/// `PHONEHOP_FAKE_DUMP=<dir>`, writes the phone's storage there.
+/// `PHONEHOP_FAKE_DUMP=<dir>`, writes the phone's storage there; the second fake phone uses
+/// the same variables with `_2`.
 pub fn save_fake_phone(phone: &Phone) -> Result<()> {
     #[cfg(feature = "fake")]
-    if let (Phone::Fake(d), Some(dir)) = (phone, std::env::var_os("PHONEHOP_FAKE_DUMP")) {
-        d.dump_to_dir(dir.as_ref())?;
-    }
-    #[cfg(feature = "fake")]
-    if let (Phone::Fake(d), Some(f)) = (phone, std::env::var_os("PHONEHOP_FAKE_DUMP_APPS")) {
-        std::fs::write(f, serde_json::to_vec_pretty(&d.apps())?)?;
-    }
-    #[cfg(feature = "fake")]
-    if let (Phone::Fake(d), Some(f)) = (phone, std::env::var_os("PHONEHOP_FAKE_DUMP_COMMANDS")) {
-        std::fs::write(f, d.log().join("\n"))?;
+    if let Phone::Fake(d) = phone {
+        use phonehop_core::device::Device;
+        let n = if d.info().serial == "FAKE02" {
+            "_2"
+        } else {
+            ""
+        };
+        let var = |name: &str| std::env::var_os(format!("PHONEHOP_FAKE_{name}{n}"));
+        if let Some(dir) = var("DUMP") {
+            d.dump_to_dir(dir.as_ref())?;
+        }
+        if let Some(f) = var("DUMP_APPS") {
+            std::fs::write(f, serde_json::to_vec_pretty(&d.apps())?)?;
+        }
+        if let Some(f) = var("DUMP_COMMANDS") {
+            std::fs::write(f, d.log().join("\n"))?;
+        }
     }
     let _ = phone;
     Ok(())

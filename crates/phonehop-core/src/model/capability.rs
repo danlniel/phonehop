@@ -21,6 +21,14 @@ pub enum Reason {
     NotReadable,
     /// The backup has no record of this category. Never written.
     UnknownToItsMaker,
+    /// A transfer: the old phone has no root. Never written.
+    OldPhoneNotRooted,
+    /// A transfer: the new phone has no root. Never written.
+    NewPhoneNotRooted,
+    /// A transfer: neither phone has root. Never written.
+    NeitherPhoneRooted,
+    /// A transfer: the new phone's Android is too old for this. Never written.
+    NewPhoneTooOld,
     /// Any other value: a newer phonehop wrote it. Never written.
     #[serde(other)]
     Other,
@@ -44,6 +52,10 @@ impl Reason {
                 "Not in this backup (made by an older phonehop that could not copy it)"
             }
             Reason::Other => "Not in this backup (a newer version of phonehop can say why)",
+            Reason::OldPhoneNotRooted => "The old phone isn't rooted, so this can't be moved",
+            Reason::NewPhoneNotRooted => "The new phone isn't rooted, so this can't be moved to it",
+            Reason::NeitherPhoneRooted => "Needs root on both phones; neither is rooted",
+            Reason::NewPhoneTooOld => "Needs Android 11 or newer on the new phone",
         }
     }
 
@@ -112,6 +124,36 @@ pub fn backup_states_with(
                 Availability::Locked(Reason::NeedsRootHere)
             } else if c.holds_secrets() && !encrypted {
                 Availability::Locked(Reason::NeedsPassword)
+            } else {
+                Availability::Available
+            };
+            CategoryState {
+                category: c,
+                availability,
+            }
+        })
+        .collect()
+}
+
+/// What can move from `source` to `target`: what the old phone can give and the new one can
+/// take (spec §8.3). The lock names the phone that is in the way. Without a kept copy nothing
+/// stays on the computer, so no category needs a password.
+pub fn transfer_states(source: &DeviceInfo, target: &DeviceInfo) -> Vec<CategoryState> {
+    CategoryId::ALL
+        .into_iter()
+        .map(|c| {
+            let old = !c.needs_root() || source.rooted();
+            let new = !c.restore_needs_root() || target.rooted();
+            let availability = if !c.backup_ready() || !c.restore_ready() {
+                Availability::Locked(Reason::NotYetSupported)
+            } else if !old && !new {
+                Availability::Locked(Reason::NeitherPhoneRooted)
+            } else if !old {
+                Availability::Locked(Reason::OldPhoneNotRooted)
+            } else if !new {
+                Availability::Locked(Reason::NewPhoneNotRooted)
+            } else if target.sdk < c.restore_min_sdk() {
+                Availability::Locked(Reason::NewPhoneTooOld)
             } else {
                 Availability::Available
             };
@@ -269,6 +311,55 @@ mod tests {
     }
 
     const ALL_READY: fn(CategoryId) -> bool = |_| true;
+
+    /// What can move is what the old phone gives and the new one takes; the lock names the
+    /// phone in the way (spec §8.3).
+    #[test]
+    fn transfer_states_name_the_phone_in_the_way() {
+        let rooted = p14(RootMode::Su);
+        let plain = p14(RootMode::None);
+        let android10 = phone(RootMode::Su, 29, "10");
+        let s = transfer_states(&plain, &plain);
+        for c in [
+            CategoryId::Photos,
+            CategoryId::Files,
+            CategoryId::AppMedia,
+            CategoryId::Apps,
+            CategoryId::Permissions,
+        ] {
+            assert_eq!(state(&s, c), Availability::Available, "{c:?}");
+        }
+        assert_eq!(
+            state(&s, CategoryId::AppData),
+            Availability::Locked(Reason::NeitherPhoneRooted)
+        );
+        assert_eq!(
+            state(&s, CategoryId::Contacts),
+            Availability::Locked(Reason::NotYetSupported)
+        );
+        let s = transfer_states(&plain, &rooted);
+        assert_eq!(
+            state(&s, CategoryId::AppData),
+            Availability::Locked(Reason::OldPhoneNotRooted)
+        );
+        assert_eq!(
+            state(&s, CategoryId::Wifi),
+            Availability::Locked(Reason::OldPhoneNotRooted)
+        );
+        let s = transfer_states(&rooted, &plain);
+        assert_eq!(
+            state(&s, CategoryId::DeviceId),
+            Availability::Locked(Reason::NewPhoneNotRooted)
+        );
+        assert_eq!(state(&s, CategoryId::Wifi), Availability::Available);
+        let s = transfer_states(&rooted, &android10);
+        assert_eq!(
+            state(&s, CategoryId::Wifi),
+            Availability::Locked(Reason::NewPhoneTooOld)
+        );
+        assert_eq!(state(&s, CategoryId::AppData), Availability::Available);
+        assert!(Reason::NewPhoneTooOld.message().contains("Android 11"));
+    }
 
     #[test]
     fn non_root_backup_locks_root_categories_but_shows_them() {

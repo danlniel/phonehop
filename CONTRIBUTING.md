@@ -22,7 +22,7 @@ Security problems go through [SECURITY.md](SECURITY.md), not a public issue.
 
 ## Building
 
-You need [Rust](https://rustup.rs) 1.85 or newer and a C compiler.
+You need [Rust](https://rustup.rs) 1.88 or newer and a C compiler.
 
 ```bash
 git clone https://github.com/danlniel/phonehop
@@ -60,12 +60,13 @@ The end-to-end tests need an Android emulator, an Android SDK with build-tools a
 cargo build --release
 tests/emulator/run.sh emulator-5554 ./target/release/phonehop    # files
 tests/emulator/apps.sh emulator-5554 ./target/release/phonehop   # apps; set ANDROID_HOME first
+tests/emulator/transfer.sh emulator-5556 emulator-5554 ./target/release/phonehop   # old phone, new phone
 ```
 
 > [!WARNING]
-> Run these two scripts only on an emulator you can throw away. They delete photos and files on the device they are given.
+> Run these scripts only on emulators you can throw away. They delete photos and files on the device they are given.
 
-CI runs them on Android 9, 12, 14, 16 and 17 for every pull request.
+For every pull request, CI runs the first two on Android 9 to 17 (without 12L and 15), and the third from Android 9 to 14 and from 14 to 16.
 
 ## Pull requests
 

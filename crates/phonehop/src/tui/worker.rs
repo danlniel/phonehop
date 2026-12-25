@@ -1,0 +1,691 @@
+//! The terminal UI's worker: a thread that talks to the phones and runs the same jobs as the
+//! commands. The screen sends it a `Command` and gets `Message`s back. It decides nothing that
+//! a command does not decide too.
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, Sender};
+
+use phonehop_core::device::Device;
+use phonehop_core::device::parse::ListedDevice;
+use phonehop_core::engine::{
+    BackupJob, Conflict, Event, Incomplete, Report, RestoreJob, RestorePlan, TransferJob,
+    plan_restore, plan_transfer, run_backup, run_restore, run_transfer, run_transfer_with_copy,
+};
+use phonehop_core::format::{BackupDir, Password, SeriesKind};
+use phonehop_core::journal::Journal;
+use phonehop_core::model::category::{APP_MEDIA_DIR, CategoryId};
+use phonehop_core::model::phone::DeviceInfo;
+use phonehop_core::stop::StopFlag;
+use phonehop_core::survey::{Survey, survey};
+use phonehop_core::{Error, Result};
+
+use super::model::{Command, Kind, LoadError, Message, Offer, Pick, Row, Spec};
+use crate::awake::KeepAwake;
+use crate::fake_setup::save_fake_phone;
+use crate::phones::Phone;
+use crate::render::human_bytes;
+
+/// Where phones come from: adb, or the tests' fake ones.
+pub trait Phones: Sync {
+    fn list(&self) -> Result<Vec<ListedDevice>>;
+    fn open(&self, serial: &str) -> Result<Phone>;
+}
+
+pub struct Worker<'a> {
+    pub phones: &'a dyn Phones,
+    pub journal: Journal,
+    /// Where apps pass through the computer in a move.
+    pub staging: PathBuf,
+    /// Shared with the key loop, which sets it. Each job gets a new one.
+    pub stop: &'a Mutex<StopFlag>,
+    /// How hard a backup's password is to try out (scrypt); None: as for `phonehop backup`.
+    pub work_factor: Option<u8>,
+    /// Keeps the computer awake during a job, and says what the user has to know about it.
+    pub keep_awake: fn() -> (Option<KeepAwake>, &'static str),
+}
+
+impl<'a> Worker<'a> {
+    pub fn new(phones: &'a dyn Phones, stop: &'a Mutex<StopFlag>) -> Self {
+        Worker {
+            phones,
+            journal: Journal::in_state_dir(),
+            staging: phonehop_core::state_dir::state_dir().join("transfer"),
+            stop,
+            work_factor: test_work_factor(),
+            keep_awake: || {
+                let (awake, says) = KeepAwake::start();
+                (Some(awake), says)
+            },
+        }
+    }
+
+    /// Answers commands until the screen is gone.
+    pub fn run(&self, commands: Receiver<Command>, out: Sender<Message>) {
+        for c in commands {
+            let answer = match c {
+                Command::ListPhones => Message::Phones(self.phones.list().map_err(text)),
+                Command::Load(s) => Message::Loaded(self.load(&s)),
+                Command::Start(s) => {
+                    let mut sink = |e: &Event| {
+                        let _ = out.send(Message::Job(e.clone()));
+                    };
+                    Message::Ended(self.start(&s, &mut sink).map_err(text))
+                }
+                // The key loop handles these.
+                Command::Stop | Command::Quit => continue,
+            };
+            if out.send(answer).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// What there is to pick from, with sizes. Changes nothing on a phone.
+    pub fn load(&self, s: &Spec) -> std::result::Result<Offer, LoadError> {
+        match s.kind {
+            Kind::Backup => self.offer_backup(s).map_err(other),
+            Kind::Restore => self.offer_restore(s),
+            Kind::Transfer => self.offer_move(s).map_err(other),
+        }
+    }
+
+    fn offer_backup(&self, s: &Spec) -> Result<Offer> {
+        let phone = self.phones.open(&s.phone)?;
+        let dev = phone.device();
+        let found = survey(dev)?;
+        let apps = found.apps.iter().map(|a| {
+            let data = found.app_data.get(a.package()).copied().unwrap_or(0);
+            pick(a.package(), a.apk_bytes() + data)
+        });
+        let tops = found
+            .top_folders()
+            .map(|(name, _, bytes)| pick(name, bytes));
+        let media = found.app_media.iter();
+        let media = media.map(|(name, bytes)| pick(&format!("{APP_MEDIA_DIR}/{name}"), *bytes));
+        let row = |state| Row {
+            state,
+            note: phone_note(&found, state.category),
+            on: false,
+        };
+        Ok(Offer {
+            title: format!(
+                "{} (Android {})",
+                dev.info().display_name(),
+                dev.info().android_release
+            ),
+            rows: found.states.iter().copied().map(row).collect(),
+            apps: apps.collect(),
+            folders: tops.chain(media).collect(),
+            warnings: Vec::new(),
+            password: None,
+        })
+    }
+
+    fn offer_restore(&self, s: &Spec) -> std::result::Result<Offer, LoadError> {
+        let plain = BackupDir::open(&s.backup, None).map_err(other)?;
+        let encrypted = plain.header().encrypted;
+        let (dir, manifest, password) = if encrypted {
+            // As `password::open_backup`: each reading of the typed password in turn.
+            let read = |p: &Password| -> Result<_> {
+                let dir = BackupDir::open(&s.backup, Some(p.clone()))?;
+                let manifest = dir.manifest()?;
+                Ok((dir, manifest))
+            };
+            let mut tried = s.open_with.iter().map(|p| (p, read(p)));
+            let Some((p, opened)) = tried.find(|(_, r)| !matches!(r, Err(Error::WrongPassword)))
+            else {
+                let wrong = !s.open_with.is_empty();
+                return Err(LoadError::NeedsPassword { wrong });
+            };
+            let (dir, manifest) = opened.map_err(other)?;
+            (dir, manifest, Some(p.clone()))
+        } else {
+            let manifest = plain.manifest().map_err(other)?;
+            (plain, manifest, None)
+        };
+        let lacks = Incomplete::of(&dir).map_err(other)?.sentence();
+        let phone = self.phones.open(&s.phone).map_err(other)?;
+        let target = phone.device().info();
+        let plan = plan_restore(target, &manifest, encrypted, None, None).map_err(other)?;
+        let mut offer = plan_offer(&plan, pair(&manifest.source, target));
+        offer.password = password;
+        // The words that `phonehop restore` adds to its question.
+        if !encrypted {
+            offer.warnings.push("This backup is NOT encrypted.".into());
+        }
+        offer.warnings.extend(lacks);
+        Ok(offer)
+    }
+
+    fn offer_move(&self, s: &Spec) -> Result<Offer> {
+        let old = self.phones.open(&s.phone)?;
+        let new = self.phones.open(&s.new_phone)?;
+        let (source, target) = (old.device(), new.device());
+        let plan = plan_transfer(source, target, None, None, &[])?;
+        Ok(plan_offer(
+            &plan.restore,
+            pair(source.info(), target.info()),
+        ))
+    }
+
+    /// Runs the job of `s`, as its command would.
+    pub fn start(&self, s: &Spec, sink: &mut dyn FnMut(&Event)) -> Result<Vec<Report>> {
+        let stop = StopFlag::default();
+        *self.stop.lock().unwrap_or_else(|e| e.into_inner()) = stop.clone();
+        let mut sink = |e: &Event| sink(e);
+        // Until the job has ended, whatever its kind.
+        let (_awake, says) = (self.keep_awake)();
+        sink(&Event::Notice {
+            message: says.into(),
+        });
+        match s.kind {
+            Kind::Backup => {
+                let phone = self.phones.open(&s.phone)?;
+                let result = run_backup(self.backup_job(phone.device(), s, &stop), &mut sink);
+                save_fake_phone(&phone)?;
+                result.map(|(_, report)| vec![report])
+            }
+            Kind::Restore => {
+                let phone = self.phones.open(&s.phone)?;
+                let job = self.restore_job(phone.device(), s.backup.clone(), s, &stop);
+                let result = run_restore(job, &mut sink);
+                save_fake_phone(&phone)?;
+                result.map(|report| vec![report])
+            }
+            Kind::Transfer => {
+                let old = self.phones.open(&s.phone)?;
+                let new = self.phones.open(&s.new_phone)?;
+                let (source, target) = (old.device(), new.device());
+                let result = if s.keep_copy {
+                    let backup = self.backup_job(source, s, &stop);
+                    let restore = |dir| self.restore_job(target, dir, s, &stop);
+                    run_transfer_with_copy(backup, target, restore, &mut sink).map(|(_, r)| r)
+                } else {
+                    let mut job = TransferJob::new(source, target);
+                    job.target = self.restore_job(target, self.staging.clone(), s, &stop);
+                    job.staging = self.staging.clone();
+                    job.excludes = excludes(s);
+                    run_transfer(job, &mut sink).map(|report| vec![report])
+                };
+                save_fake_phone(&old)?;
+                save_fake_phone(&new)?;
+                result
+            }
+        }
+    }
+
+    fn backup_job<'d>(&self, dev: &'d dyn Device, s: &Spec, stop: &StopFlag) -> BackupJob<'d> {
+        let mut j = BackupJob::new(dev, s.save_to.clone());
+        j.only = Some(s.only.clone());
+        j.apps = s.apps.clone();
+        j.excludes = excludes(s);
+        j.level = s.level;
+        j.password = s.password.clone();
+        j.work_factor = self.work_factor;
+        j.journal = self.journal.clone();
+        j.stop = stop.clone();
+        j
+    }
+
+    fn restore_job<'d>(
+        &self,
+        dev: &'d dyn Device,
+        backup: PathBuf,
+        s: &Spec,
+        stop: &StopFlag,
+    ) -> RestoreJob<'d> {
+        let mut j = RestoreJob::new(dev, backup);
+        j.password = s.password.clone();
+        j.only = Some(s.only.clone());
+        j.apps = s.apps.clone();
+        if s.kind == Kind::Restore {
+            // A move, and the copy it keeps, leave them out with `excludes`.
+            j.skip_folders = s.skip_folders.clone();
+        }
+        j.conflict = if s.overwrite {
+            Conflict::Overwrite
+        } else {
+            Conflict::KeepPhone
+        };
+        j.pause_play_protect = s.pause_play_protect;
+        j.confirm_app_data = s.replace_app_data;
+        j.confirm_device_id = s.restart_for_device_id;
+        j.journal = self.journal.clone();
+        j.stop = stop.clone();
+        j
+    }
+}
+
+/// As `phonehop backup` does for the tests: `PHONEHOP_TEST_WORK_FACTOR` with the fake phone.
+fn test_work_factor() -> Option<u8> {
+    #[cfg(feature = "fake")]
+    if let Ok(wf) = std::env::var("PHONEHOP_TEST_WORK_FACTOR") {
+        return wf.parse().ok();
+    }
+    None
+}
+
+/// Folders switched off are left out like `--exclude FOLDER`: `DCIM`, `Android/media/<app>`.
+fn excludes(s: &Spec) -> Vec<String> {
+    s.excludes.iter().chain(&s.skip_folders).cloned().collect()
+}
+
+fn text(e: Error) -> String {
+    e.to_string()
+}
+
+fn other(e: Error) -> LoadError {
+    LoadError::Other(text(e))
+}
+
+fn pick(name: &str, bytes: u64) -> Pick {
+    Pick {
+        name: name.to_string(),
+        note: human_bytes(bytes),
+        on: true,
+    }
+}
+
+fn apps_word(n: usize) -> String {
+    if n == 1 {
+        "1 app".into()
+    } else {
+        format!("{n} apps")
+    }
+}
+
+/// "Pixel 5 to Galaxy S26"; with the serials when both are called the same.
+fn pair(old: &DeviceInfo, new: &DeviceInfo) -> String {
+    let (a, b) = (old.display_name(), new.display_name());
+    if a == b {
+        format!("{a} ({}) to {b} ({})", old.serial, new.serial)
+    } else {
+        format!("{a} to {b}")
+    }
+}
+
+/// The size of a category on the phone, for a backup.
+fn phone_note(found: &Survey, c: CategoryId) -> String {
+    let size = found.bytes(c).map(human_bytes);
+    match c {
+        CategoryId::Apps => format!(
+            "{}, {}",
+            apps_word(found.apps.len()),
+            size.unwrap_or_default()
+        ),
+        CategoryId::Permissions => format!("for {}", apps_word(found.apps.len())),
+        _ => size.unwrap_or_default(),
+    }
+}
+
+/// What a restore or a move can do, with the sizes of the backup or of the old phone.
+fn plan_offer(plan: &RestorePlan, title: String) -> Offer {
+    let parts = |(_, parts): &(String, Vec<phonehop_core::format::PartInfo>)| {
+        parts.iter().map(|p| p.uncompressed_bytes).sum::<u64>()
+    };
+    let media = |c: CategoryId| -> u64 {
+        let of_c = plan
+            .media
+            .iter()
+            .filter(|(_, p)| p.first().is_some_and(|p| p.category == c));
+        of_c.map(parts).sum()
+    };
+    let apk: u64 = plan.apps.iter().map(|a| a.apk_bytes).sum();
+    let data: u64 = plan.apps.iter().map(|a| a.data_bytes).sum();
+    let note = |c: CategoryId| match c {
+        CategoryId::Photos | CategoryId::Files | CategoryId::AppMedia => human_bytes(media(c)),
+        CategoryId::Apps => format!("{}, {}", apps_word(plan.installs()), human_bytes(apk)),
+        CategoryId::Permissions => format!("for {}", apps_word(plan.permission_apps())),
+        CategoryId::AppData => human_bytes(data),
+        _ => String::new(),
+    };
+    let folders = plan.media.iter().filter_map(|m| {
+        let folder = SeriesKind::parse(&m.0).folder()?;
+        Some(pick(&folder, parts(m)))
+    });
+    Offer {
+        title,
+        rows: plan
+            .states
+            .iter()
+            .map(|st| Row {
+                state: *st,
+                note: note(st.category),
+                on: false,
+            })
+            .collect(),
+        apps: plan
+            .apps
+            .iter()
+            .map(|a| pick(&a.package, a.apk_bytes + a.data_bytes))
+            .collect(),
+        folders: folders.collect(),
+        warnings: Vec::new(),
+        password: None,
+    }
+}
+
+#[cfg(all(test, feature = "fake"))]
+mod tests {
+    use std::path::Path;
+    use std::sync::Mutex;
+    use std::sync::mpsc::channel;
+
+    use phonehop_core::device::{Device, STORAGE_ROOT as R};
+    use phonehop_core::engine::Outcome;
+    use phonehop_core::fake_phone::{FakeApp, FakeDevice};
+
+    use super::super::model::tests::keys;
+    use super::super::model::{App, Ask, Key, Screen, Tab};
+    use super::*;
+
+    struct Fakes(Vec<FakeDevice>);
+
+    impl Phones for Fakes {
+        fn list(&self) -> Result<Vec<ListedDevice>> {
+            let listed = |d: &FakeDevice| ListedDevice {
+                serial: d.info().serial.clone(),
+                state: "device".into(),
+                model: Some(d.info().model.clone()),
+            };
+            Ok(self.0.iter().map(listed).collect())
+        }
+
+        fn open(&self, serial: &str) -> Result<Phone> {
+            let d = self.0.iter().find(|d| d.info().serial == serial);
+            Ok(Phone::Fake(d.expect("a phone of the test").clone()))
+        }
+    }
+
+    /// OLD has a photo, a song, a chat app and its media; NEW is empty.
+    fn old_and_new() -> Fakes {
+        let old = FakeDevice::android(34).with_serial("OLD");
+        old.put_file(&format!("{R}/DCIM/a.jpg"), b"jpeg", 100);
+        old.put_file(&format!("{R}/Music/m.mp3"), b"mp3", 100);
+        old.put_file(&format!("{R}/{CHAT}/v.opus"), b"voice", 100);
+        old.install_app(FakeApp::new("com.example.chat", 1));
+        Fakes(vec![old, FakeDevice::android(34).with_serial("NEW")])
+    }
+
+    const CHAT: &str = "Android/media/com.example.chat";
+
+    fn worker<'a>(phones: &'a Fakes, dir: &Path, stop: &'a Mutex<StopFlag>) -> Worker<'a> {
+        let mut w = Worker::new(phones, stop);
+        w.journal = Journal::new(dir.join("state"));
+        w.staging = dir.join("staging");
+        w.work_factor = Some(1);
+        w.keep_awake = || (None, "Keep this computer on.");
+        w
+    }
+
+    /// Runs the UI without a terminal: each group of keys, then the worker's answers.
+    fn drive(app: &mut App, w: &Worker, groups: &[&str]) {
+        for g in groups {
+            let Some(command) = keys(app, g) else {
+                continue;
+            };
+            let (to_worker, commands) = channel();
+            let (out, answers) = channel();
+            to_worker.send(command).unwrap();
+            drop(to_worker);
+            w.run(commands, out);
+            answers.into_iter().for_each(|m| app.message(m));
+        }
+    }
+
+    fn type_in(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.key(Key::Char(c));
+        }
+    }
+
+    /// Keys from the What tab that switch these folders off on the Folders tab.
+    fn folders_off(app: &App, names: &[&str]) -> String {
+        let mut keys = String::from("a\t\t");
+        let mut at = 0;
+        for name in names {
+            let folders = &app.offer.folders;
+            let to = folders.iter().position(|f| f.name == *name);
+            let to = to.unwrap_or_else(|| panic!("{name} in {folders:?}"));
+            keys += &if to >= at {
+                "v".repeat(to - at)
+            } else {
+                "^".repeat(at - to)
+            };
+            keys.push(' ');
+            at = to;
+        }
+        keys
+    }
+
+    fn folder_names(app: &App) -> Vec<&str> {
+        let mut names: Vec<&str> = app.offer.folders.iter().map(|f| f.name.as_str()).collect();
+        names.sort();
+        names
+    }
+
+    fn done(app: &App, item: &str) -> bool {
+        let items = app.reports.iter().flat_map(|r| &r.items);
+        items
+            .filter(|i| i.item == item)
+            .any(|i| matches!(i.outcome, Outcome::Done { .. }))
+    }
+
+    fn all_fine(app: &App) {
+        assert_eq!(app.screen, Screen::Done, "{:?}", app.error);
+        let codes: Vec<i32> = app.reports.iter().map(|r| r.exit_code()).collect();
+        assert!(
+            !codes.is_empty() && codes.iter().all(|c| *c == 0),
+            "{:?} {:#?}",
+            app.error,
+            app.reports
+        );
+        // Every kind of job keeps the computer awake, and says so once.
+        let log = &app.progress.log;
+        let said = log.iter().filter(|l| *l == "Keep this computer on.");
+        assert_eq!(said.count(), 1, "{log:?}");
+    }
+
+    /// A backup of OLD without Music, with the password `pw`; its folder.
+    fn back_up(phones: &Fakes, w: &Worker, dir: &Path) -> std::path::PathBuf {
+        let mut app = App::new(phones.list().unwrap(), dir.join("backups"));
+        drive(&mut app, w, &["\n\n"]);
+        assert_eq!(app.screen, Screen::Choose(Tab::What), "{:?}", app.error);
+        assert_eq!(folder_names(&app), [CHAT, "DCIM", "Music"]);
+        let off = folders_off(&app, &["Music"]);
+        drive(&mut app, w, &[&format!("{off}\npw\npw\n\n")]);
+        all_fine(&app);
+        assert!(done(&app, "photos:DCIM") && done(&app, "appmedia:com.example.chat"));
+        assert!(!done(&app, "files:Music"), "{:#?}", app.reports);
+        let made = std::fs::read_dir(dir.join("backups")).unwrap().next();
+        made.unwrap().unwrap().path()
+    }
+
+    #[test]
+    fn backs_up_without_the_folder_switched_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        let stop = Mutex::default();
+        let w = worker(&phones, tmp.path(), &stop);
+        assert!(back_up(&phones, &w, tmp.path()).is_dir());
+    }
+
+    #[test]
+    fn restores_a_backup_that_needs_its_password() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        let stop = Mutex::default();
+        let w = worker(&phones, tmp.path(), &stop);
+        let made = back_up(&phones, &w, tmp.path());
+        let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+        keys(&mut app, "v\nv\n");
+        assert_eq!(app.screen, Screen::Text(Ask::BackupPath));
+        type_in(&mut app, &made.display().to_string());
+        drive(&mut app, &w, &["\n"]);
+        assert_eq!(
+            app.screen,
+            Screen::Text(Ask::OpenPassword),
+            "{:?}",
+            app.error
+        );
+        drive(&mut app, &w, &["nope\n"]);
+        assert!(app.error.as_deref().unwrap().contains("Wrong password"));
+        drive(&mut app, &w, &["pw\n"]);
+        assert_eq!(app.screen, Screen::Choose(Tab::What), "{:?}", app.error);
+        assert_eq!(
+            folder_names(&app),
+            [CHAT, "DCIM"],
+            "Music is not in the backup"
+        );
+        assert!(app.offer.warnings.is_empty(), "{:?}", app.offer.warnings);
+        let off = folders_off(&app, &[CHAT]);
+        drive(&mut app, &w, &[&format!("{off}\n\n")]);
+        all_fine(&app);
+        let new = &phones.0[1];
+        assert!(new.exists(&format!("{R}/DCIM/a.jpg")));
+        assert!(!new.exists(&format!("{R}/{CHAT}")));
+        assert_eq!(new.apps().len(), 1);
+    }
+
+    /// Up to 0.2.1 a backup took the first line of a password file as it was, with the byte
+    /// order mark that Notepad puts in front. The typed password opens it, as with
+    /// `phonehop restore`, and the restore then uses the reading that opened it.
+    #[test]
+    fn restores_a_backup_whose_password_has_a_byte_order_mark() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        let stop = Mutex::default();
+        let w = worker(&phones, tmp.path(), &stop);
+        let mut job = BackupJob::new(&phones.0[0], tmp.path().join("backups"));
+        job.only = Some(vec![CategoryId::Photos]);
+        job.password = Some(Password::new("\u{feff}pw"));
+        job.work_factor = Some(1);
+        job.journal = w.journal.clone();
+        let (made, _) = run_backup(job, &mut |_: &Event| {}).unwrap();
+
+        let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+        keys(&mut app, "v\nv\n");
+        type_in(&mut app, &made.display().to_string());
+        drive(&mut app, &w, &["\n"]);
+        assert_eq!(app.screen, Screen::Text(Ask::OpenPassword));
+        drive(&mut app, &w, &["pw\n"]);
+        assert_eq!(app.screen, Screen::Choose(Tab::What), "{:?}", app.error);
+        drive(&mut app, &w, &["\n\n"]);
+        all_fine(&app);
+        assert!(phones.0[1].exists(&format!("{R}/DCIM/a.jpg")));
+    }
+
+    /// As the question of `phonehop restore`: somebody may have replaced a backup made with a
+    /// password, and nobody should wipe the old phone after restoring half a backup.
+    #[test]
+    fn a_restore_warns_of_a_backup_without_a_password_that_lacks_something() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        let stop = Mutex::default();
+        let w = worker(&phones, tmp.path(), &stop);
+        let lost = &phones.0[0];
+        lost.disconnect_next_stream(9);
+        lost.stay_gone();
+        let mut job = BackupJob::new(lost, tmp.path().join("backups"));
+        job.only = Some(vec![CategoryId::Photos, CategoryId::Files]);
+        job.reconnect_timeout = std::time::Duration::from_millis(10);
+        job.journal = w.journal.clone();
+        let (made, report) = run_backup(job, &mut |_: &Event| {}).unwrap();
+        assert!(report.stopped.is_some(), "{report:#?}");
+
+        let new = FakeDevice::android(34).with_serial("NEW");
+        let phones = Fakes(vec![new]);
+        let w = worker(&phones, tmp.path(), &stop);
+        let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+        keys(&mut app, "v\n\n");
+        type_in(&mut app, &made.display().to_string());
+        drive(&mut app, &w, &["\n"]);
+        assert_eq!(app.screen, Screen::Choose(Tab::What), "{:?}", app.error);
+        assert_eq!(
+            app.offer.warnings,
+            [
+                "This backup is NOT encrypted.",
+                "This backup is incomplete: it stopped before it finished. \
+                 Not in it: photos:DCIM, files:Music.",
+            ]
+        );
+    }
+
+    #[test]
+    fn moves_to_the_new_phone_without_the_folders_switched_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        let stop = Mutex::default();
+        let w = worker(&phones, tmp.path(), &stop);
+        let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+        drive(&mut app, &w, &["vv\n\n"]);
+        assert_eq!(app.screen, Screen::Choose(Tab::What), "{:?}", app.error);
+        assert_eq!(
+            (app.spec.phone.as_str(), app.spec.new_phone.as_str()),
+            ("OLD", "NEW")
+        );
+        let off = folders_off(&app, &["Music", CHAT]);
+        drive(&mut app, &w, &[&format!("{off}\n\n")]);
+        all_fine(&app);
+        let new = &phones.0[1];
+        assert!(new.exists(&format!("{R}/DCIM/a.jpg")));
+        assert!(!new.exists(&format!("{R}/Music")));
+        assert!(!new.exists(&format!("{R}/{CHAT}")));
+        assert_eq!(new.apps().len(), 1);
+    }
+
+    #[test]
+    fn a_move_that_keeps_a_copy_backs_up_then_restores() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        let stop = Mutex::default();
+        let w = worker(&phones, tmp.path(), &stop);
+        let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+        drive(&mut app, &w, &["vv\n\n"]);
+        let off = folders_off(&app, &["Music"]);
+        // Options: keep a copy, which asks for its password.
+        drive(&mut app, &w, &[&format!("{off}\t \npw\npw\n\n")]);
+        all_fine(&app);
+        assert_eq!(app.reports.len(), 2, "{:#?}", app.reports);
+        assert!(app.saved_in.is_some());
+        let new = &phones.0[1];
+        assert!(new.exists(&format!("{R}/DCIM/a.jpg")));
+        assert!(!new.exists(&format!("{R}/Music")));
+    }
+
+    #[test]
+    fn a_folder_that_is_no_backup_is_said_on_the_home_screen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        let stop = Mutex::default();
+        let w = worker(&phones, tmp.path(), &stop);
+        let mut app = App::new(phones.list().unwrap(), tmp.path().into());
+        keys(&mut app, "v\n\n");
+        type_in(&mut app, "/nowhere/at/all");
+        drive(&mut app, &w, &["\n"]);
+        assert_eq!(app.screen, Screen::Home);
+        assert!(app.error.as_deref().unwrap().contains("/nowhere/at/all"));
+    }
+
+    #[test]
+    fn stop_reaches_the_running_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        let stop = Mutex::default();
+        let w = worker(&phones, tmp.path(), &stop);
+        let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+        drive(&mut app, &w, &["vv\n\n"]);
+        keys(&mut app, "\n");
+        assert_eq!(app.screen, Screen::Confirm);
+        let reports = w
+            .start(&app.spec, &mut |e: &Event| {
+                if matches!(e, Event::ItemStarted { item, .. } if item.starts_with("apps:")) {
+                    w.stop.lock().unwrap().stop();
+                }
+            })
+            .unwrap();
+        assert_eq!(reports[0].stopped.as_deref(), Some("stopped by you"));
+        assert!(!phones.0[1].exists(&format!("{R}/DCIM/a.jpg")));
+    }
+}

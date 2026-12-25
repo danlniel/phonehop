@@ -3,9 +3,9 @@ resolver = "3"
 members = ["crates/phonehop-core", "crates/phonehop"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "GPL-3.0-or-later"
 publish = false
 
@@ -22,6 +22,7 @@ ureq = "3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 fs4 = "0.13"
 clap = { version = "4", features = ["derive"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 tempfile = "3"
 unicode-normalization = "0.1"
 
@@ -30,3 +31,6 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+# The code stays as it was written for Rust 1.85: no let chains, no `is_multiple_of`.
+collapsible_if = "allow"
+manual_is_multiple_of = "allow"

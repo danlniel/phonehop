@@ -199,6 +199,15 @@ pub(super) fn run(dev: &FakeDevice, cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> 
             dev.remove_tree(path);
             FakeDevice::out(0, "", "")
         }
+        ["rm", "-f", paths @ ..] if !paths.is_empty() => {
+            let mut why = String::new();
+            for path in paths {
+                if !dev.remove_file(path) {
+                    why.push_str(&format!("rm: {path}: Is a directory\n"));
+                }
+            }
+            FakeDevice::out(i32::from(!why.is_empty()), "", &why)
+        }
         ["stop"] if cmd.is_root() => {
             let mut st = dev.state.lock().unwrap();
             st.sys.framework_running = false;

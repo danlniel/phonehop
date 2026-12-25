@@ -6,13 +6,13 @@ use std::collections::BTreeSet;
 use crate::category::device_id;
 use crate::device::framework::{Connection, LOST_PHONE};
 use crate::engine::job_run::JobRun;
+use crate::engine::restore::parts::Parts;
 use crate::engine::{RestoreJob, RestorePlan};
-use crate::format::BackupDir;
 use crate::model::category::CategoryId;
 
 pub(crate) fn restore_device_ids(
     run: &mut JobRun,
-    dir: &BackupDir,
+    src: &dyn Parts,
     job: &RestoreJob<'_>,
     plan: &RestorePlan,
     failed_installs: &BTreeSet<String>,
@@ -37,7 +37,13 @@ pub(crate) fn restore_device_ids(
         dev.info().serial,
         job.reconnect_timeout.as_secs()
     );
-    let result = device_id::read_backup(dir.series(&plan.deviceid)).and_then(|mut ids| {
+    let read = run.retry("deviceid", || {
+        let got = src.get(&plan.deviceid, &mut |_| {})?;
+        let read = device_id::read_backup(src.reader(&got));
+        src.done_with(&got);
+        read
+    });
+    let result = read.and_then(|mut ids| {
         // --apps: only the picked apps get their ID, as in a backup.
         if let Some(picked) = &job.apps {
             ids.retain(|i| picked.contains(&i.package));

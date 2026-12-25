@@ -23,27 +23,36 @@ pub struct Cli {
     /// Print JSON lines instead of text (for scripts)
     #[arg(long, global = true)]
     pub json: bool,
+    // None: the terminal UI, or the help where there is no terminal.
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// List connected phones
     Devices,
-    /// Show what can be backed up from a phone, with sizes and reasons
+    /// Show what can be backed up from a phone, or moved from one to another, with sizes and reasons
     Check {
         /// Phone serial (see `phonehop devices`); needed when several phones are connected
-        #[arg(short = 'd', long)]
+        #[arg(short = 'd', long, conflicts_with_all = ["from", "to"])]
         device: Option<String>,
         /// Also list every app, with its version and sizes
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["from", "to"])]
         apps: bool,
+        /// With --to: show what a move from this phone would copy, and move nothing
+        #[arg(long)]
+        from: Option<String>,
+        /// With --from: the new phone of that move
+        #[arg(long)]
+        to: Option<String>,
     },
     /// Back up a phone; everything available unless --only is given
     Backup(BackupArgs),
     /// Restore a backup to a phone
     Restore(RestoreArgs),
+    /// Move photos, files, apps and more from an old phone straight to a new one
+    Transfer(TransferArgs),
     /// Check that a backup is intact and that it finished (encrypted: needs the password)
     Verify {
         /// The backup: the folder that `phonehop backup` made
@@ -119,6 +128,52 @@ pub struct RestoreArgs {
     /// Answer yes to the questions of a restore, also to replace app data and restore device IDs
     #[arg(long, short = 'y')]
     pub yes: bool,
+    /// Leave out this folder (repeatable), e.g. --skip-folder Download or
+    /// --skip-folder Android/media/com.example.chat
+    #[arg(long = "skip-folder", value_name = "FOLDER")]
+    pub skip_folder: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct TransferArgs {
+    /// The old phone: its serial (see `phonehop devices`). It is only read
+    #[arg(long)]
+    pub from: Option<String>,
+    /// The new phone: its serial (see `phonehop devices`)
+    #[arg(long)]
+    pub to: Option<String>,
+    /// Only these categories (comma-separated): photos, files, appmedia, apps,
+    /// permissions, appdata, wifi, deviceid
+    #[arg(long)]
+    pub only: Option<String>,
+    /// Only these apps (comma-separated package names), for apps, permissions, app
+    /// data and app media
+    #[arg(long)]
+    pub apps: Option<String>,
+    /// Skip paths matching this pattern (repeatable), e.g. --exclude 'Download/*.iso'
+    #[arg(long)]
+    pub exclude: Vec<String>,
+    /// Replace files the new phone already has with the old phone's version (in scripts: with --yes)
+    #[arg(long)]
+    pub overwrite: bool,
+    /// Pause Play Protect's "Verify apps over USB" while apps install (switched back on after)
+    #[arg(long)]
+    pub pause_play_protect: bool,
+    /// Answer yes to the questions of a move, also to replace app data and move device IDs
+    #[arg(long, short = 'y')]
+    pub yes: bool,
+    /// Also keep a normal backup of the old phone in this folder: a backup, then a restore of it
+    #[arg(long)]
+    pub keep_copy: Option<PathBuf>,
+    /// With --keep-copy: store the copy without encryption
+    #[arg(long, requires = "keep_copy", conflicts_with = "password_file")]
+    pub no_encrypt: bool,
+    /// With --keep-copy: read its password from the first line of this file (UTF-8)
+    #[arg(long, requires = "keep_copy")]
+    pub password_file: Option<PathBuf>,
+    /// With --keep-copy: zstd compression level, 1 (fast) to 19 (small)
+    #[arg(long, requires = "keep_copy", default_value_t = 3, value_parser = clap::value_parser!(i32).range(1..=19))]
+    pub level: i32,
 }
 
 /// The names in a list like `a,b`. An empty list is a mistake, such as a variable of a script

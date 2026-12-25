@@ -10,7 +10,8 @@ use std::io::{ErrorKind, Write};
 use phonehop_core::Result;
 
 /// One line for a terminal: control characters, line breaks too, appear as `\u{1b}` or `\n`.
-fn clean(line: &str) -> String {
+/// The terminal UI draws its text through it too.
+pub fn clean(line: &str) -> String {
     let mut s = String::with_capacity(line.len());
     for c in line.chars() {
         if c.is_control() {
