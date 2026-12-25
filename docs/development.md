@@ -114,6 +114,7 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 | `has_no_storage_for(5)` | The shared storage cannot be listed for five looks |
 | `takes_no_new_files_for(3)` | The phone has just started and refuses new files in shared storage, until it was asked three times for its media |
 | `vanishes_while_listed("/storage/…/a.jpg")` | The next listing of its folder finds this file gone half-way: `stat` says it is missing, and `find` ends with 1 |
+| `vanishes_after_listing("/storage/…/a.jpg")` | The next listing of its folder still has this file; an app deletes it right after |
 | `find_also_says("find: '…': Permission denied")` | The next listing of a folder's files also says this, and `find` ends with 1 |
 | `clock_jumps_ahead(86_400)` | The phone's clock jumps a day ahead; files `tar` was still writing are dated by it |
 | `su_answers_once_unlocked()` | The root app gives no root before the first unlock |
@@ -137,7 +138,7 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 | `tar_cannot_open("/storage/…/a.jpg")` | `tar -c` may not read this file or folder, and answers as its Android version does |
 | `link_vanishes_while_read("/data/…/link")` | On Android 9 and 10, a link to a long name is deleted between two commands that read it |
 | `long_names_arrive_in_pieces()` | From now on `tar -x` on Android 9 and 10 gets a name of more than 100 bytes without its last byte at first, and does not wait for the rest |
-| `name_is_no_text("/storage/…/a.jpg", b"\xe4.jpg")` | The last name of this path is no valid UTF-8: `tar -c` sends these bytes for it |
+| `name_is_no_text("/storage/…/a.jpg", b"\xe4.jpg")` | The last name of this path is no valid UTF-8: `tar -c` sends these bytes for it, and a listing shows them as adb hands them over, changed |
 | `empty_after_restore("/storage/…/a.jpg")` | The next restore of this file leaves it empty, with the right date, and nobody says so |
 | `empty_at_gallery_refresh("/storage/…/a.jpg")` | The same, but only when the gallery is refreshed |
 | `grow_after_restore("/storage/…/a.jpg")` | An app adds to this file right after the next restore wrote it |

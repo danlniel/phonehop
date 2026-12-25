@@ -194,6 +194,7 @@ If the program that reads phonehop's output stops early, as in `phonehop backup 
 Plug both phones into the computer and run `phonehop`, or `phonehop transfer --from OLD --to NEW`. A move needs no backup and no password. Photos, files and app media go straight from one phone to the other and never touch the computer's disk; apps and their data pass through an encrypted temporary folder, one at a time, and are deleted right after. With `--keep-copy`, everything goes through a normal backup on the computer instead.
 
 - **Only what the new phone lacks is sent.** If a move stops, run it again: it sends the rest and finishes the file it was writing.
+- **A file the old phone cannot read is not moved, and the report names it.** Copy it another way before you wipe the old phone.
 - **What can move:** photos, files, app media, apps and their permissions always. App data and device IDs need root on both phones, and device IDs move only when you choose them; Wi-Fi networks need root on the old one and Android 11 or newer on the new one. `phonehop check --from OLD --to NEW` shows it before anything moves.
 - **Don't open the moved apps until phonehop is done.** Chat apps look for their backup in their media when they first start.
 - **Afterwards:** sign in to your apps; move two-step login codes with the app's own export; open your chat apps and check the chats. If an app asks you to get it from Google Play, install it from there. With app data moved, don't use the same app on both phones. **Keep the old phone until all of this works.**

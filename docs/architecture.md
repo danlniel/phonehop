@@ -224,7 +224,7 @@ photos, files, app media:  tar -c on the old phone → category/shared_storage �
 apps, app data, Wi-Fi, IDs: old phone → an encrypted temporary part (key only in memory) → the restore code → deleted
 ```
 
-Only what the new phone lacks is read: the old phone's tar gets those files by name, in batches, and their folders are made first. A lost phone is named in the error; the job waits for it, and for the other phone too, then tries again (`JobRun::with_peer`).
+Only what the new phone lacks is read: the old phone's tar gets those files by name, in batches, and their folders are made first. A file the old phone cannot open is left out and named. On Android 9 and 10 its tar has sent the file's header by then: what the new phone got for it is noted in the restore log as not whole (`SendLog::not_theirs`), deleted once the new phone's tar is done, and the rest of the batch is read again without it. A lost phone is named in the error; the job waits for it, and for the other phone too, then tries again (`JobRun::with_peer`).
 
 ## Changes that must be undone
 

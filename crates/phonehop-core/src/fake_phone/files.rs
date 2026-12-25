@@ -1,5 +1,7 @@
 //! Fake phone: its files, and the commands that list and measure them. `tar` is in tar.rs.
 
+use std::collections::BTreeMap;
+
 use super::tree::{Last, NOT_FOUND, Node};
 use super::{FakeDevice, packages};
 use crate::category::app_data::READ_LINKS_SCRIPT;
@@ -140,6 +142,19 @@ impl FakeDevice {
     }
 
     /// Removes `path` and everything under it.
+    /// `rm -f`: false for a folder, which stays.
+    pub(super) fn remove_file(&self, path: &str) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let Some(place) = st.fs.walk(path, Last::Keep).ok().filter(|p| p.missing == 0) else {
+            return true;
+        };
+        if matches!(st.fs.get(&place.path), Some(Node::Dir { .. })) {
+            return false;
+        }
+        st.fs.remove(&place.path);
+        true
+    }
+
     pub(super) fn remove_tree(&self, path: &str) {
         let mut st = self.state.lock().unwrap();
         if let Ok(place) = st.fs.walk(path, Last::Keep) {
@@ -266,6 +281,10 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
                 .faults
                 .vanishes
                 .take_if(|p| p.starts_with(&format!("{real}/")));
+            let gone_after = st
+                .faults
+                .gone_after_listing
+                .take_if(|p| p.starts_with(&format!("{real}/")));
             let also = st.faults.find_says.take();
             let mut s = String::new();
             for (p, n) in st.fs.under(&real) {
@@ -273,12 +292,16 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
                     if vanishes.as_ref() == Some(p) {
                         continue;
                     }
-                    // `find` prints the folder as it was asked for.
-                    let below = &p[real.len()..];
+                    // `find` prints the folder as it was asked for, and adb hands over a
+                    // name that is no valid text changed.
+                    let below = shown_name(&p[real.len()..], p, &st.faults.raw_names);
                     let size = st.faults.old_sizes.get(p).copied();
                     let size = size.unwrap_or(data.len() as u64);
                     s.push_str(&format!("{size} {mtime} {dir}{below}\n"));
                 }
+            }
+            if let Some(gone) = gone_after {
+                st.fs.remove(&gone);
             }
             let mut why = String::new();
             if let Some(gone) = vanishes {
@@ -376,6 +399,26 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
         _ => return None,
     };
     Some(out)
+}
+
+/// `below`, the end of `path`, as adb hands it over: each name that is no valid text (see
+/// `FakeDevice::name_is_no_text`) with its bytes read as text.
+fn shown_name(below: &str, path: &str, raw_names: &BTreeMap<String, Vec<u8>>) -> String {
+    let start = path.len() - below.len();
+    let mut shown = String::new();
+    let mut at = start;
+    for (i, name) in below.split('/').enumerate() {
+        if i > 0 {
+            shown.push('/');
+            at += 1;
+        }
+        at += name.len();
+        match raw_names.get(&path[..at]) {
+            Some(raw) => shown.push_str(&String::from_utf8_lossy(raw)),
+            None => shown.push_str(name),
+        }
+    }
+    shown
 }
 
 #[cfg(test)]

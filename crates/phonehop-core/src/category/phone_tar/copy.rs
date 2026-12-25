@@ -49,6 +49,8 @@ pub struct Copied {
     pub unopened: Vec<String>,
     /// It ended at a link to a long name: only on Android 9 and 10.
     pub stopped_at_link: bool,
+    /// What tar said on stderr; empty when the phone gave no answer.
+    pub said: String,
     /// How the command ended. Ok also when tar could not read some files, and names them.
     pub end: Result<CmdOutput>,
 }
@@ -148,6 +150,7 @@ pub fn read_entries(
                 received: 0,
                 unopened: Vec::new(),
                 stopped_at_link: false,
+                said: String::new(),
                 end: Err(e),
             };
         }
@@ -187,6 +190,9 @@ pub fn read_entries(
     } else {
         stream.finish()
     };
+    let said = closed
+        .as_ref()
+        .map_or_else(|_| String::new(), |o| o.stderr.clone());
     let finished = closed.map(with_true_code).and_then(|out| {
         // What a phone that goes away could not read is not lost.
         if out.code != 0 && !not_written && is_going_away(dev, &out)? {
@@ -238,6 +244,7 @@ pub fn read_entries(
         received,
         unopened: unopened.unwrap_or_default(),
         stopped_at_link,
+        said,
         end,
     }
 }
