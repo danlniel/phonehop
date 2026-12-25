@@ -234,8 +234,17 @@ fn a_move_cut_for_good_is_finished_by_the_next() {
     new.come_back();
     let mut j = transfer(&old, &new, tmp.path());
     j.target.only = Some(vec![CategoryId::Photos]);
-    let (again, _) = run(j);
+    let (again, events) = run(j);
     assert_eq!(again.exit_code(), 0, "{again:#?}");
+    // There is no backup here that the user could look for.
+    let told = events.iter().filter_map(|e| match e {
+        Event::Notice { message } if message.contains("cut short") => Some(message),
+        _ => None,
+    });
+    let told: Vec<&String> = told.collect();
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told.iter().all(|n| !n.contains("backup")), "{told:?}");
+    assert!(told[1].contains("DCIM/Camera/big.jpg"), "{told:?}");
     let got = new.file(&format!("{R}/DCIM/Camera/big.jpg"));
     assert_eq!(got, Some((vec![9u8; 20_000], 1_600_000_009)));
 }

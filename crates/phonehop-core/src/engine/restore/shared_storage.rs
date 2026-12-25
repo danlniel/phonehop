@@ -151,7 +151,7 @@ impl Folders {
         let dev = run.dev;
         if !self.earlier.cut_paths.is_empty() {
             run.notice(format!(
-                "An earlier restore of this backup was cut short; it was writing {}: replaced if it differs from the backup.",
+                "An earlier run was cut short; it was writing {}: replaced if it differs from the original.",
                 named(&self.earlier.cut_paths)
             ));
         }

@@ -79,7 +79,7 @@ pub fn undo(dev: &dyn Device, change: &Change) -> Result<Option<String>> {
 fn still_open(change: &Change) -> String {
     match change {
         Change::RestoreFiles { .. } => {
-            "an earlier restore to this phone was cut short; restoring the same backup again finishes it"
+            "an earlier restore or move to this phone was cut short; running the same one again finishes it"
                 .into()
         }
         Change::AppDataRestore { package } => format!(
