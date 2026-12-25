@@ -118,6 +118,7 @@ fn title(app: &App) -> String {
         }
         Screen::Running => format!("{verb}: {}% done", p.percent()),
         Screen::Done if app.reports.is_empty() => "It did not start".into(),
+        Screen::Done if app.failed => "It did not finish".into(),
         Screen::Done => match app.reports.iter().map(|r| r.exit_code()).max() {
             Some(0) => "Done".into(),
             _ if app.reports.iter().any(|r| r.stopped.is_some()) => "Stopped early".into(),
@@ -462,12 +463,17 @@ fn running(app: &App, page: &mut Page, width: usize, height: usize) {
     if app.stopping {
         page.plain("Stopping after this file…", width, plain);
     }
-    // The newest notices, as many as fit.
+    // The newest notices, as many as fit; the newest one always, cut if it is too long.
     let room = height.saturating_sub(page.lines.len() + 1);
     let mut notes: Vec<String> = Vec::new();
     for l in p.log.iter().rev() {
-        let parts = wrap(&clean(l), width, width);
+        let mut parts = wrap(&clean(l), width, width);
         if notes.len() + parts.len() > room {
+            if notes.is_empty() && room > 0 {
+                parts.truncate(room);
+                parts[room - 1] = fit(&format!("{}…", parts[room - 1]), width);
+                notes = parts;
+            }
             break;
         }
         notes.splice(0..0, parts);
@@ -743,11 +749,18 @@ mod tests {
         a.message(Message::Loaded(Ok(super::super::model::tests::offer())));
         keys(&mut a, "\n");
         assert_eq!(
-            frame(&a, 60, 20),
+            frame(&a, 60, 22),
             [
                 "Move: Google Pixel 7 (Android 14)",
                 "",
                 "> [x] Pause Play Protect while installing",
+                "  Don't open the moved apps until phonehop is done.",
+                "  Leave the computer on and plugged in until phonehop is",
+                "    done.",
+                "  Keep the old phone until you have checked the new one.",
+                "  Apps come without their logins: sign in again on the new",
+                "    phone.",
+                "",
                 "  What: Photos & videos, App media (chat photos, voice",
                 "    notes), Apps",
                 "  Files the phone already has are kept",
@@ -759,11 +772,30 @@ mod tests {
                 "    Samsung's Secure Folder, or apps that came with the",
                 "    phone (only their app media).",
                 "",
-                "  Apps come without their logins: sign in again on the new",
-                "    phone.",
-                "  Don't open the moved apps until phonehop is done.",
-                "  Leave the computer on and plugged in until phonehop is",
-                "    done.",
+                "Space on/off · Enter start · ? keys",
+            ]
+        );
+    }
+
+    /// What to keep in mind during a move comes first, so that it is in sight at 40 × 10.
+    #[test]
+    fn confirm_of_a_move_starts_with_what_to_keep_in_mind() {
+        let mut a = app(&["A", "B"]);
+        keys(&mut a, "vv\n\n");
+        a.message(Message::Loaded(Ok(super::super::model::tests::offer())));
+        keys(&mut a, "\n");
+        assert_eq!(
+            frame(&a, 40, 10),
+            [
+                "Move: Google Pixel 7 (Android 14)",
+                "",
+                "> [x] Pause Play Protect while installi…",
+                "  Don't open the moved apps until",
+                "    phonehop is done.",
+                "  Leave the computer on and plugged in",
+                "    until phonehop is done.",
+                "  Keep the old phone until you have",
+                "    checked the new one.",
                 "Space on/off · Enter start · ? keys",
             ]
         );
@@ -855,6 +887,32 @@ mod tests {
         assert_eq!(cursor, Some((0, 3)), "on the line that changes");
     }
 
+    /// The newest notice is shown even when it is longer than the room left: its start, cut.
+    #[test]
+    fn running_cuts_a_long_newest_notice_to_the_room_left() {
+        let (mut a, _) = moving();
+        let lost = format!(
+            "The connection to phone NEW was lost. {} Waiting up to 120 seconds. Then try 2 of 4.",
+            phonehop_core::device::framework::LOST_PHONE
+        );
+        job(&mut a, Event::Waiting { reason: lost });
+        assert_eq!(
+            frame(&a, 40, 10),
+            [
+                "Move: 25% done",
+                "",
+                "[#########-----------------------------]",
+                "250.0 MB of 1000.0 MB · 10.0 MB/s",
+                "about 2 min left",
+                "Item 2 of 2: photos:DCIM",
+                "",
+                "The connection to phone NEW was lost. If",
+                "the phone is restarting, leave the cabl…",
+                "q stop · ? keys",
+            ]
+        );
+    }
+
     #[test]
     fn running_while_stopping_and_without_data() {
         let (mut a, t0) = moving();
@@ -907,6 +965,30 @@ mod tests {
                 "↑↓ scroll · Enter home · q quit · ? keys",
             ]
         );
+    }
+
+    /// A job that failed after a part of it had finished did start: its title says so.
+    #[test]
+    fn done_after_a_kept_copy_whose_restore_failed() {
+        let mut a = running();
+        a.spec.keep_copy = true;
+        let copy = report(
+            "backup",
+            vec![item("photos:DCIM", CategoryId::Photos, done())],
+        );
+        let backup = Some("backups/phonehop-1".to_string());
+        job(
+            &mut a,
+            Event::Finished {
+                report: copy,
+                backup,
+            },
+        );
+        a.message(Message::Ended(Err("phone B is not connected".into())));
+        let f = frame(&a, 60, 12);
+        assert_eq!(f[0], "It did not finish");
+        assert_eq!(f[2], "> backup:");
+        assert_eq!(f[10], "phone B is not connected", "{f:#?}");
     }
 
     #[test]

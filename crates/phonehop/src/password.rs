@@ -74,8 +74,8 @@ fn from_env() -> Option<String> {
 
 /// What a given password can mean for an existing backup, the most likely reading first.
 /// Up to version 0.2.1, a new backup took the first line of a password file with every
-/// invisible character in it.
-fn readings(given: &str) -> Vec<String> {
+/// invisible character in it. The terminal UI tries the same readings.
+pub(crate) fn readings(given: &str) -> Vec<String> {
     let text = without_mark(given);
     let mut all: Vec<String> = Vec::new();
     for reading in [

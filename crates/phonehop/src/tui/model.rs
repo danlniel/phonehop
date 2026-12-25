@@ -46,6 +46,8 @@ pub struct Offer {
     /// backup without a password (someone may have replaced one made with a password), and
     /// what an incomplete backup lacks.
     pub warnings: Vec<String>,
+    /// The reading of the typed password that opened the backup (`Spec::open_with`).
+    pub password: Option<Password>,
 }
 
 #[derive(Debug, Clone)]
@@ -79,7 +81,11 @@ pub struct Spec {
     pub save_to: PathBuf,
     pub keep_copy: bool,
     pub encrypt: bool,
+    /// The password of a new backup; for a restore, the one that opened the backup.
     pub password: Option<Password>,
+    /// The readings of the password typed for an existing backup, the most likely first: those
+    /// that `phonehop restore` tries.
+    pub open_with: Vec<Password>,
     pub only: Vec<CategoryId>,
     /// None: every app.
     pub apps: Option<Vec<String>>,
@@ -104,6 +110,7 @@ impl Spec {
             keep_copy: false,
             encrypt: true,
             password: None,
+            open_with: Vec::new(),
             only: Vec::new(),
             apps: None,
             skip_folders: Vec::new(),
@@ -220,8 +227,10 @@ pub const ENOUGH_PERCENT: u64 = 1;
 /// After this long without data, the screen says so.
 pub const QUIET_AFTER: Duration = Duration::from_secs(30);
 /// Enter on Confirm counts only this long after Confirm appeared, and after an Enter that did
-/// not count: a held Enter must not start the job.
-pub const READ_CONFIRM: Duration = Duration::from_millis(500);
+/// not count: a held Enter must not start the job. Where the terminal cannot tell a repeat from
+/// a press, the first repeat comes after the system's delay: 0.6 s on KDE, 0.66 s on X11, up to
+/// 1 s on Windows.
+pub const READ_CONFIRM: Duration = Duration::from_millis(1200);
 
 /// How far the running job is. The times are those of `App::tick`.
 #[derive(Debug, Default)]
@@ -312,7 +321,10 @@ pub struct App {
     pub stopping: bool,
     /// The list of keys is on the screen, scrolled to this line.
     pub help: Option<usize>,
+    /// One per job, as each job finishes: a move that keeps a copy runs two.
     pub reports: Vec<Report>,
+    /// The job ended with an error, which `error` says until the next key.
+    pub failed: bool,
     /// The backup folder the job wrote, as its `Finished` says.
     pub saved_in: Option<String>,
     /// The time of the last `tick`.
@@ -349,6 +361,7 @@ impl App {
             stopping: false,
             help: None,
             reports: Vec::new(),
+            failed: false,
             saved_in: None,
             now: Instant::now(),
             save_to,
@@ -440,6 +453,12 @@ impl App {
             .rows
             .iter()
             .any(|r| r.on && r.state.category == c)
+    }
+
+    /// App data goes to the phone: picked and agreed to. Without the consent the job leaves it
+    /// out (as the CLI does when nobody answers its question).
+    fn moves_app_data(&self) -> bool {
+        self.picked(CategoryId::AppData) && self.spec.replace_app_data
     }
 
     /// What has to be agreed to before this job starts.
@@ -687,7 +706,8 @@ impl App {
                 self.load()
             }
             Ask::OpenPassword => {
-                self.spec.password = Some(Password::new(text));
+                let readings = crate::password::readings(&text).into_iter();
+                self.spec.open_with = readings.map(Password::new).collect();
                 self.load()
             }
             Ask::SaveTo => {
@@ -865,6 +885,7 @@ impl App {
                     ..Progress::default()
                 };
                 self.reports.clear();
+                self.failed = false;
                 self.saved_in = None;
                 self.stopping = false;
                 self.go(Screen::Running);
@@ -883,6 +904,9 @@ impl App {
             Message::Phones(Err(e)) => self.error = Some(e),
             Message::Loaded(Ok(offer)) => {
                 self.offer = offer;
+                if let Some(p) = self.offer.password.take() {
+                    self.spec.password = Some(p);
+                }
                 for r in &mut self.offer.rows {
                     let c = r.state.category;
                     r.on = r.state.availability.is_available() && c.default_selected();
@@ -905,7 +929,11 @@ impl App {
             Message::Ended(r) => {
                 match r {
                     Ok(reports) => self.reports = reports,
-                    Err(e) => self.error = Some(e),
+                    // A move that keeps a copy can fail after its backup: that one stays.
+                    Err(e) => {
+                        self.error = Some(e);
+                        self.failed = true;
+                    }
                 }
                 self.asking_stop = false;
                 self.stopping = false;
@@ -964,8 +992,9 @@ impl App {
                 }
                 p.last_data = Some(now);
             }
-            Event::Finished { backup, .. } => {
+            Event::Finished { report, backup } => {
                 p.ended = true;
+                self.reports.push(report);
                 if backup.is_some() {
                     self.saved_in = backup;
                 }
@@ -1086,11 +1115,35 @@ impl App {
         v
     }
 
-    /// The text of Confirm, below its consents. It starts with the offer's warnings.
+    /// What to keep in mind during a move and after it (spec §8.3 "Before").
+    fn move_warnings(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        if self.spec.kind != Kind::Transfer {
+            return v;
+        }
+        let (apps, data) = (self.picked(CategoryId::Apps), self.moves_app_data());
+        if apps || data || self.picked(CategoryId::AppMedia) {
+            v.push("Don't open the moved apps until phonehop is done.".into());
+        }
+        v.push("Leave the computer on and plugged in until phonehop is done.".into());
+        v.push("Keep the old phone until you have checked the new one.".into());
+        if apps && !data {
+            v.push("Apps come without their logins: sign in again on the new phone.".into());
+        }
+        v
+    }
+
+    /// The text of Confirm, below its consents. It starts with the offer's warnings and, for a
+    /// move, with what to keep in mind: they must be in sight in a small window too.
     pub fn confirm_lines(&self) -> Vec<String> {
         let s = &self.spec;
+        let mut v = self.offer.warnings.clone();
+        v.extend(self.move_warnings());
+        if !v.is_empty() {
+            v.push(String::new());
+        }
         let labels: Vec<&str> = s.only.iter().map(|c| c.label()).collect();
-        let mut v = vec![format!("What: {}", labels.join(", "))];
+        v.push(format!("What: {}", labels.join(", ")));
         if let Some(a) = &s.apps {
             v.push(format!("Apps: {} of {}", a.len(), self.offer.apps.len()));
             if self.picked(CategoryId::AppMedia) {
@@ -1120,25 +1173,6 @@ impl App {
         }
         v.push(String::new());
         v.extend(self.staying_behind());
-        if s.kind == Kind::Transfer {
-            let (apps, data) = (
-                self.picked(CategoryId::Apps),
-                self.picked(CategoryId::AppData),
-            );
-            v.push(String::new());
-            if apps && !data {
-                v.push("Apps come without their logins: sign in again on the new phone.".into());
-            }
-            if apps || data || self.picked(CategoryId::AppMedia) {
-                v.push("Don't open the moved apps until phonehop is done.".into());
-            }
-            v.push("Leave the computer on and plugged in until phonehop is done.".into());
-        }
-        if !self.offer.warnings.is_empty() {
-            let mut first = self.offer.warnings.clone();
-            first.push(String::new());
-            v.splice(0..0, first);
-        }
         v
     }
 
@@ -1150,7 +1184,7 @@ impl App {
             return v;
         }
         for r in &self.reports {
-            if self.reports.len() > 1 {
+            if self.reports.len() > 1 || self.spec.keep_copy {
                 v.push(format!("{}:", r.job));
             }
             for c in CategoryId::ALL {
@@ -1192,11 +1226,10 @@ impl App {
         }
         v.push(String::new());
         v.extend(self.staying_behind());
-        if self.spec.kind == Kind::Transfer {
-            let (apps, data) = (
-                self.picked(CategoryId::Apps),
-                self.picked(CategoryId::AppData),
-            );
+        // Not when only the backup of a kept copy ran: nothing came to the new phone.
+        let wrote = self.reports.iter().any(|r| r.job != "backup");
+        if self.spec.kind == Kind::Transfer && wrote {
+            let (apps, data) = (self.picked(CategoryId::Apps), self.moves_app_data());
             v.push(String::new());
             v.push("What to do now:".into());
             if apps {
@@ -1298,16 +1331,17 @@ pub(super) mod tests {
                 pick("Android/media/com.a.one"),
             ],
             warnings: vec![],
+            password: None,
         }
     }
 
     /// Keys from text: `\n` Enter, `\t` Tab, `^` up, `v` down, `<` Esc, `>` right. Somebody
-    /// reads Confirm for a second before pressing Enter there.
+    /// reads Confirm for two seconds before pressing Enter there.
     pub fn keys(a: &mut App, text: &str) -> Option<Command> {
         let mut last = None;
         for c in text.chars() {
             if c == '\n' && a.screen == Screen::Confirm {
-                a.tick(a.now + Duration::from_secs(1));
+                a.tick(a.now + Duration::from_secs(2));
             }
             last = a.key(match c {
                 '\n' => Key::Enter,
@@ -1485,9 +1519,28 @@ pub(super) mod tests {
             a.tick(t0 + ms(at));
             assert!(a.key(Key::Enter).is_none(), "the same Enter, held: {at} ms");
         }
-        a.tick(t0 + ms(1600));
-        assert!(a.key(Key::Enter).is_none(), "only 0.4 s after the last one");
-        a.tick(t0 + ms(2200));
+        a.tick(t0 + ms(2300));
+        assert!(a.key(Key::Enter).is_none(), "only 1.1 s after the last one");
+        a.tick(t0 + ms(3700));
+        assert!(matches!(a.key(Key::Enter), Some(Command::Start(_))));
+    }
+
+    /// A held key repeats only after the system's delay: 0.6 s on KDE, 0.66 s on X11, up to
+    /// 1 s on Windows. That first repeat must not count as a new Enter either.
+    #[test]
+    fn a_held_enter_with_a_slow_repeat_does_not_start_the_job() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut a = choosing();
+        a.tick(t0);
+        keys(&mut a, "\npw\npw");
+        a.key(Key::Enter);
+        assert_eq!(a.screen, Screen::Confirm);
+        for at in (1000..1600).step_by(33) {
+            a.tick(t0 + ms(at));
+            assert!(a.key(Key::Enter).is_none(), "the same Enter, held: {at} ms");
+        }
+        a.tick(t0 + ms(1600 + 1300));
         assert!(matches!(a.key(Key::Enter), Some(Command::Start(_))));
     }
 
@@ -1578,7 +1631,12 @@ pub(super) mod tests {
             wrong: false,
         })));
         assert_eq!(a.screen, Screen::Text(Ask::OpenPassword));
-        assert!(matches!(keys(&mut a, "x\n"), Some(Command::Load(s)) if s.password.is_some()));
+        // "x", then with a byte order mark: the readings that `phonehop restore` tries.
+        let c = keys(&mut a, "x\n");
+        assert!(
+            matches!(&c, Some(Command::Load(s)) if s.open_with.len() == 2),
+            "{c:?}"
+        );
         a.message(Message::Loaded(Err(LoadError::NeedsPassword {
             wrong: true,
         })));
@@ -1906,6 +1964,7 @@ pub(super) mod tests {
             "Apps come without their logins: sign in again on the new phone.",
             "Don't open the moved apps until phonehop is done.",
             "Leave the computer on and plugged in until phonehop is done.",
+            "Keep the old phone until you have checked the new one.",
         ] {
             assert!(has(&lines, want), "{want}\n{lines:#?}");
         }
@@ -1919,6 +1978,62 @@ pub(super) mod tests {
             !lines.iter().any(|l| l.contains("plugged in")),
             "{lines:#?}"
         );
+    }
+
+    /// Two rooted phones: App data is ticked, and its consent is off until Space turns it on.
+    /// Without the consent the move leaves the data out, as the engine says.
+    #[test]
+    fn app_data_without_its_consent_does_not_move() {
+        let mut a = app(&["A", "B"]);
+        keys(&mut a, "vv\n\n");
+        let mut o = offer();
+        o.rows[3].state.availability = Availability::Available;
+        a.message(Message::Loaded(Ok(o)));
+        keys(&mut a, "\n");
+        assert_eq!(a.consents(), [Consent::PlayProtect, Consent::AppData]);
+        assert!(!a.spec.replace_app_data);
+        let without = "Apps come without their logins: sign in again on the new phone.";
+        assert!(has(&a.confirm_lines(), without), "{:#?}", a.confirm_lines());
+        keys(&mut a, "v ");
+        assert!(!has(&a.confirm_lines(), without), "agreed: the data moves");
+        keys(&mut a, " \n");
+        a.message(Message::Ended(Ok(vec![report("transfer", vec![])])));
+        let lines = a.summary();
+        assert!(has(&lines, "Sign in to your apps."), "{lines:#?}");
+        assert!(!has(&lines, "Don't use the moved apps on both phones."));
+    }
+
+    /// A move that keeps a copy: the backup ran to its end, then the restore could not start.
+    /// Done shows the backup and where it is, and no steps for after a move: nothing moved.
+    #[test]
+    fn done_shows_a_kept_copy_whose_restore_did_not_start() {
+        let mut a = running();
+        a.spec.keep_copy = true;
+        let copy = report(
+            "backup",
+            vec![item("photos:DCIM", CategoryId::Photos, done())],
+        );
+        let folder = Some("backups/phonehop-1".to_string());
+        job(
+            &mut a,
+            Event::Finished {
+                report: copy,
+                backup: folder,
+            },
+        );
+        a.message(Message::Ended(Err("phone B is not connected".into())));
+        assert_eq!(a.screen, Screen::Done);
+        assert_eq!(a.error.as_deref(), Some("phone B is not connected"));
+        let lines = a.summary();
+        for want in [
+            "backup:",
+            "Photos & videos: 1 done, 0 skipped, 0 failed",
+            "Backup in: backups/phonehop-1",
+            "Not moved:",
+        ] {
+            assert!(has(&lines, want), "{want}\n{lines:#?}");
+        }
+        assert!(!has(&lines, "What to do now:"), "{lines:#?}");
     }
 
     #[test]
