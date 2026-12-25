@@ -195,6 +195,8 @@ pub fn run(cli: &Cli) -> Result<i32> {
                             continue;
                         };
                         app.tick(Instant::now());
+                        let size = terminal.size()?;
+                        app.small = view::too_small(size.width, size.height);
                         match app.key(k) {
                             Some(Command::Quit) => match work.leave() {
                                 Leave::Now => return Ok(()),

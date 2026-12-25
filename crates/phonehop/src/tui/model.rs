@@ -334,6 +334,8 @@ pub struct App {
     changed: bool,
     /// Since then no key on this screen was an Enter that did not count.
     quiet_since: Instant,
+    /// The window is smaller than the screen needs, which then only asks for a bigger one.
+    pub small: bool,
 }
 
 pub const HOME: [(&str, Option<Kind>); 4] = [
@@ -368,6 +370,7 @@ impl App {
             save_to,
             changed: false,
             quiet_since: Instant::now(),
+            small: false,
         }
     }
 
@@ -498,6 +501,9 @@ impl App {
         if key == Key::Interrupt {
             return self.interrupt();
         }
+        if self.small {
+            return self.key_in_small_window(key);
+        }
         if let Some(top) = self.help {
             match key {
                 Key::Up => self.help = Some(top.saturating_sub(1)),
@@ -547,6 +553,13 @@ impl App {
             }
         }
         None
+    }
+
+    /// The screen only asks for a bigger window: only `q` acts, where it leaves. In a field
+    /// it is a letter, and in a job it asks what nobody can read; Ctrl-C works everywhere.
+    fn key_in_small_window(&mut self, key: Key) -> Option<Command> {
+        let leaves = !matches!(self.screen, Screen::Text(_) | Screen::Running);
+        (key == Key::Char('q') && leaves).then_some(Command::Quit)
     }
 
     /// Ctrl-C: outside a job it leaves; in a job it stops after the current file, and only
@@ -1530,6 +1543,41 @@ pub(super) mod tests {
         assert!(a.key(Key::Enter).is_none(), "only 1.1 s after the last one");
         a.tick(t0 + ms(3700));
         assert!(matches!(a.key(Key::Enter), Some(Command::Start(_))));
+    }
+
+    /// Below the smallest window the screen only asks for a bigger one: no key but those that
+    /// leave may act on what nobody can see.
+    #[test]
+    fn a_window_too_small_takes_only_the_keys_that_leave() {
+        let mut a = app(&["A"]);
+        a.small = true;
+        for k in [Key::Down, Key::Enter, Key::Char('r'), Key::Char('?')] {
+            assert!(a.key(k).is_none(), "{k:?}");
+            assert_eq!(
+                (a.screen.clone(), a.cursor, a.help),
+                (Screen::Home, 0, None)
+            );
+        }
+        assert!(matches!(a.key(Key::Char('q')), Some(Command::Quit)));
+        assert!(matches!(a.key(Key::Interrupt), Some(Command::Quit)));
+
+        // A `q` is no letter typed into a field nobody sees.
+        a.small = false;
+        keys(&mut a, "v\n");
+        a.small = true;
+        assert!(matches!(a.screen, Screen::Text(_)), "{:?}", a.screen);
+        assert!(a.key(Key::Char('q')).is_none());
+        assert_eq!(a.input, "");
+
+        // While a job runs, Ctrl-C stops it as always; `q` would ask what nobody can read.
+        let mut a = running();
+        a.small = true;
+        assert!(a.key(Key::Char('q')).is_none());
+        assert!(!a.asking_stop);
+        assert!(matches!(a.key(Key::Interrupt), Some(Command::Stop)));
+        a.small = false;
+        assert!(a.key(Key::Char('q')).is_none());
+        assert!(!a.asking_stop, "stopping already");
     }
 
     /// An Enter that does not count says why, in one line; the next key takes it away.

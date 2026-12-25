@@ -39,9 +39,14 @@ impl Theme {
     }
 }
 
+/// The screen then only asks for a bigger window.
+pub fn too_small(width: u16, height: u16) -> bool {
+    width < MIN_WIDTH || height < MIN_HEIGHT
+}
+
 pub fn draw(f: &mut Frame, app: &App, theme: &Theme) {
     let area = f.area();
-    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+    if too_small(area.width, area.height) {
         let text = format!("Make this window at least {MIN_WIDTH} x {MIN_HEIGHT}.");
         let width = usize::from(area.width);
         let lines: Vec<Line> = wrap(&text, width, width)
