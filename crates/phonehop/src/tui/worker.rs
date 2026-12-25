@@ -12,7 +12,7 @@ use phonehop_core::engine::{
     BackupJob, Conflict, Event, Incomplete, Report, RestoreJob, RestorePlan, TransferJob,
     plan_restore, plan_transfer, run_backup, run_restore, run_transfer, run_transfer_with_copy,
 };
-use phonehop_core::format::{BackupDir, SeriesKind};
+use phonehop_core::format::{BackupDir, Password, SeriesKind};
 use phonehop_core::journal::Journal;
 use phonehop_core::model::category::{APP_MEDIA_DIR, CategoryId};
 use phonehop_core::model::phone::DeviceInfo;
@@ -118,27 +118,38 @@ impl<'a> Worker<'a> {
             apps: apps.collect(),
             folders: tops.chain(media).collect(),
             warnings: Vec::new(),
+            password: None,
         })
     }
 
     fn offer_restore(&self, s: &Spec) -> std::result::Result<Offer, LoadError> {
-        let read = |e: Error| match e {
-            Error::WrongPassword => LoadError::NeedsPassword { wrong: true },
-            e => other(e),
-        };
         let plain = BackupDir::open(&s.backup, None).map_err(other)?;
         let encrypted = plain.header().encrypted;
-        let dir = match (encrypted, &s.password) {
-            (false, _) => plain,
-            (true, None) => return Err(LoadError::NeedsPassword { wrong: false }),
-            (true, Some(p)) => BackupDir::open(&s.backup, Some(p.clone())).map_err(read)?,
+        let (dir, manifest, password) = if encrypted {
+            // As `password::open_backup`: each reading of the typed password in turn.
+            let read = |p: &Password| -> Result<_> {
+                let dir = BackupDir::open(&s.backup, Some(p.clone()))?;
+                let manifest = dir.manifest()?;
+                Ok((dir, manifest))
+            };
+            let mut tried = s.open_with.iter().map(|p| (p, read(p)));
+            let Some((p, opened)) = tried.find(|(_, r)| !matches!(r, Err(Error::WrongPassword)))
+            else {
+                let wrong = !s.open_with.is_empty();
+                return Err(LoadError::NeedsPassword { wrong });
+            };
+            let (dir, manifest) = opened.map_err(other)?;
+            (dir, manifest, Some(p.clone()))
+        } else {
+            let manifest = plain.manifest().map_err(other)?;
+            (plain, manifest, None)
         };
-        let manifest = dir.manifest().map_err(read)?;
         let lacks = Incomplete::of(&dir).map_err(other)?.sentence();
         let phone = self.phones.open(&s.phone).map_err(other)?;
         let target = phone.device().info();
         let plan = plan_restore(target, &manifest, encrypted, None, None).map_err(other)?;
         let mut offer = plan_offer(&plan, pair(&manifest.source, target));
+        offer.password = password;
         // The words that `phonehop restore` adds to its question.
         if !encrypted {
             offer.warnings.push("This backup is NOT encrypted.".into());
@@ -351,6 +362,7 @@ fn plan_offer(plan: &RestorePlan, title: String) -> Offer {
             .collect(),
         folders: folders.collect(),
         warnings: Vec::new(),
+        password: None,
     }
 }
 
@@ -534,6 +546,34 @@ mod tests {
         assert!(new.exists(&format!("{R}/DCIM/a.jpg")));
         assert!(!new.exists(&format!("{R}/{CHAT}")));
         assert_eq!(new.apps().len(), 1);
+    }
+
+    /// Up to 0.2.1 a backup took the first line of a password file as it was, with the byte
+    /// order mark that Notepad puts in front. The typed password opens it, as with
+    /// `phonehop restore`, and the restore then uses the reading that opened it.
+    #[test]
+    fn restores_a_backup_whose_password_has_a_byte_order_mark() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        let stop = Mutex::default();
+        let w = worker(&phones, tmp.path(), &stop);
+        let mut job = BackupJob::new(&phones.0[0], tmp.path().join("backups"));
+        job.only = Some(vec![CategoryId::Photos]);
+        job.password = Some(Password::new("\u{feff}pw"));
+        job.work_factor = Some(1);
+        job.journal = w.journal.clone();
+        let (made, _) = run_backup(job, &mut |_: &Event| {}).unwrap();
+
+        let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+        keys(&mut app, "v\nv\n");
+        type_in(&mut app, &made.display().to_string());
+        drive(&mut app, &w, &["\n"]);
+        assert_eq!(app.screen, Screen::Text(Ask::OpenPassword));
+        drive(&mut app, &w, &["pw\n"]);
+        assert_eq!(app.screen, Screen::Choose(Tab::What), "{:?}", app.error);
+        drive(&mut app, &w, &["\n\n"]);
+        all_fine(&app);
+        assert!(phones.0[1].exists(&format!("{R}/DCIM/a.jpg")));
     }
 
     /// As the question of `phonehop restore`: somebody may have replaced a backup made with a

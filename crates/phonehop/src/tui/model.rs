@@ -46,6 +46,8 @@ pub struct Offer {
     /// backup without a password (someone may have replaced one made with a password), and
     /// what an incomplete backup lacks.
     pub warnings: Vec<String>,
+    /// The reading of the typed password that opened the backup (`Spec::open_with`).
+    pub password: Option<Password>,
 }
 
 #[derive(Debug, Clone)]
@@ -79,7 +81,11 @@ pub struct Spec {
     pub save_to: PathBuf,
     pub keep_copy: bool,
     pub encrypt: bool,
+    /// The password of a new backup; for a restore, the one that opened the backup.
     pub password: Option<Password>,
+    /// The readings of the password typed for an existing backup, the most likely first: those
+    /// that `phonehop restore` tries.
+    pub open_with: Vec<Password>,
     pub only: Vec<CategoryId>,
     /// None: every app.
     pub apps: Option<Vec<String>>,
@@ -104,6 +110,7 @@ impl Spec {
             keep_copy: false,
             encrypt: true,
             password: None,
+            open_with: Vec::new(),
             only: Vec::new(),
             apps: None,
             skip_folders: Vec::new(),
@@ -695,7 +702,8 @@ impl App {
                 self.load()
             }
             Ask::OpenPassword => {
-                self.spec.password = Some(Password::new(text));
+                let readings = crate::password::readings(&text).into_iter();
+                self.spec.open_with = readings.map(Password::new).collect();
                 self.load()
             }
             Ask::SaveTo => {
@@ -891,6 +899,9 @@ impl App {
             Message::Phones(Err(e)) => self.error = Some(e),
             Message::Loaded(Ok(offer)) => {
                 self.offer = offer;
+                if let Some(p) = self.offer.password.take() {
+                    self.spec.password = Some(p);
+                }
                 for r in &mut self.offer.rows {
                     let c = r.state.category;
                     r.on = r.state.availability.is_available() && c.default_selected();
@@ -1308,6 +1319,7 @@ pub(super) mod tests {
                 pick("Android/media/com.a.one"),
             ],
             warnings: vec![],
+            password: None,
         }
     }
 
@@ -1607,7 +1619,12 @@ pub(super) mod tests {
             wrong: false,
         })));
         assert_eq!(a.screen, Screen::Text(Ask::OpenPassword));
-        assert!(matches!(keys(&mut a, "x\n"), Some(Command::Load(s)) if s.password.is_some()));
+        // "x", then with a byte order mark: the readings that `phonehop restore` tries.
+        let c = keys(&mut a, "x\n");
+        assert!(
+            matches!(&c, Some(Command::Load(s)) if s.open_with.len() == 2),
+            "{c:?}"
+        );
         a.message(Message::Loaded(Err(LoadError::NeedsPassword {
             wrong: true,
         })));
