@@ -1145,3 +1145,38 @@ fn a_plan_before_the_move_waits_for_a_locked_phone() {
     assert!(matches!(err, Error::PhoneNotReady(_)), "{err:?}");
     assert!(err.to_string().contains("locked"), "{err}");
 }
+
+/// A phone that never says whether it is locked is given the full wait once, and then goes by
+/// its storage: the move that follows the question does not wait for it again, nor say so
+/// twice.
+#[test]
+fn a_phone_that_does_not_say_its_lock_state_is_waited_for_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (old, new) = (old_phone(), rooted_target());
+    new.put_file(&format!("{R}/Download/x"), b"x", 1);
+    new.put_file(&format!("{R}/Android/y"), b"y", 1);
+    new.is_unclear_about_its_user(u32::MAX, 0, "ODD_STATE", "");
+    let wait = Duration::from_millis(300);
+    let mut said = Vec::new();
+    let mut note = |e: &Event| {
+        if let Event::Notice { message } = e {
+            said.push(message.clone());
+        }
+    };
+    let unclear = wait_for_phones(&old, &new, None, wait, &mut note).unwrap();
+    assert_eq!(unclear, ["NEW01"]);
+    let looks = || {
+        let log = new.log().into_iter();
+        log.filter(|c| c.contains("get-started-user-state")).count()
+    };
+    let before = looks();
+    let mut j = transfer(&old, &new, tmp.path());
+    j.target.reconnect_timeout = wait;
+    j.target.lock_unclear = unclear;
+    let report = run_transfer(j, &mut note).unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:#?}");
+    // A move asks about 13 times anyway; a second full wait, about 80 times.
+    assert!(looks() - before < 30, "{} looks", looks() - before);
+    let told = said.iter().filter(|n| n.contains("lock state")).count();
+    assert_eq!(told, 1, "{said:#?}");
+}

@@ -135,12 +135,12 @@ pub fn wait_for_phones(
     only: Option<&[CategoryId]>,
     timeout: std::time::Duration,
     sink: &mut dyn EventSink,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     different_phones(source, target)?;
     let mut run = JobRun::new("transfer", target, sink, timeout).with_peer(source);
     run.wait_for_ready_phone(false)?;
     if !run.waited() {
-        return Ok(());
+        return Ok(run.lock_unclear());
     }
     // The phones were looked at for root before the wait, and a root app answers only after
     // the unlock. What root on them now would add to `only` is not planned: the next run
@@ -161,7 +161,7 @@ pub fn wait_for_phones(
             "{ROOT_ONLY_NOW}. Nothing was copied."
         )));
     }
-    Ok(())
+    Ok(run.lock_unclear())
 }
 
 /// Reads what the old phone has and what the new one takes; changes nothing on either.
@@ -488,7 +488,8 @@ pub fn run_transfer(job: TransferJob<'_>, sink: &mut dyn EventSink) -> Result<Re
     let journal = &restore.journal;
     let mut run = JobRun::new("transfer", target, &mut *sink, restore.reconnect_timeout)
         .with_peer(source)
-        .with_stop(restore.stop.clone());
+        .with_stop(restore.stop.clone())
+        .going_by_storage(&restore.lock_unclear);
     let _old = journal.lock_phone_for_job(&source.info().serial)?;
     let _new = journal.lock_phone_for_job(&target.info().serial)?;
     run.recover(journal)?;

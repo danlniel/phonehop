@@ -64,6 +64,9 @@ pub struct RestoreJob<'a> {
     pub stop: StopFlag,
     /// Folders of shared storage to leave out: `DCIM`, or `Android/media/<app>`.
     pub skip_folders: Vec<String>,
+    /// Phones (serials) that do not say whether they are locked, as a wait before the job found
+    /// out (`wait_for_phones`): they go by their storage at once.
+    pub lock_unclear: Vec<String>,
 }
 
 impl<'a> RestoreJob<'a> {
@@ -87,6 +90,7 @@ impl<'a> RestoreJob<'a> {
             wifi_save_timeout: crate::category::wifi::SAVE_TIMEOUT,
             stop: StopFlag::default(),
             skip_folders: Vec::new(),
+            lock_unclear: Vec::new(),
         }
     }
 }
@@ -127,8 +131,9 @@ pub(in crate::engine) fn restore_steps(
 pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Report> {
     let dev = job.device;
     let info = dev.info().clone();
-    let mut run =
-        JobRun::new("restore", dev, &mut *sink, job.reconnect_timeout).with_stop(job.stop.clone());
+    let mut run = JobRun::new("restore", dev, &mut *sink, job.reconnect_timeout)
+        .with_stop(job.stop.clone())
+        .going_by_storage(&job.lock_unclear);
     let _phone = job.journal.lock_phone_for_job(&info.serial)?;
     run.recover(&job.journal)?;
     let dir = BackupDir::open(&job.backup, job.password.clone())?;

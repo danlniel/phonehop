@@ -45,10 +45,11 @@ pub(crate) fn root_only_now(dev: &dyn Device) -> Result<bool> {
 fn usable(
     dev: &dyn Device,
     with_root: bool,
+    by_storage: bool,
     timeout: Duration,
     sink: &mut dyn EventSink,
 ) -> Result<crate::device::framework::Usable> {
-    wait_until_usable(dev, with_root, timeout, &mut |reason| {
+    wait_until_usable(dev, with_root, by_storage, timeout, &mut |reason| {
         sink.emit(&Event::Waiting { reason })
     })
 }
@@ -71,7 +72,9 @@ pub(crate) struct JobRun<'a, 's> {
     peer_root: Root,
     /// The phone was not ready when phonehop looked for root.
     waited_at_start: bool,
-    said_lock_unclear: bool,
+    /// Phones (serials) that do not say whether they are locked: each was given the full wait
+    /// once, and said so; from then on their storage says it at once.
+    lock_unclear: Vec<String>,
     started_at: String,
 }
 
@@ -103,9 +106,36 @@ impl<'a, 's> JobRun<'a, 's> {
             root: Root::NotNeeded,
             peer_root: Root::NotNeeded,
             waited_at_start: false,
-            said_lock_unclear: false,
+            lock_unclear: Vec::new(),
             started_at: utc_iso(now_secs()),
         }
+    }
+
+    /// Phones that an earlier wait found do not say whether they are locked
+    /// (`wait_for_phones`): they are not waited for again, nor is it said again.
+    pub fn going_by_storage(mut self, serials: &[String]) -> Self {
+        self.lock_unclear = serials.to_vec();
+        self
+    }
+
+    /// The phones found so far that do not say whether they are locked.
+    pub(crate) fn lock_unclear(&self) -> Vec<String> {
+        self.lock_unclear.clone()
+    }
+
+    /// Whether this phone is known not to say its lock state; notes it when `now` says so.
+    /// True when it is new.
+    fn note_lock_unclear(&mut self, dev: &dyn Device, now: bool) -> bool {
+        let serial = &dev.info().serial;
+        let new = now && !self.lock_unclear.contains(serial);
+        if new {
+            self.lock_unclear.push(serial.clone());
+        }
+        new
+    }
+
+    fn goes_by_storage(&self, dev: &dyn Device) -> bool {
+        self.lock_unclear.contains(&dev.info().serial)
     }
 
     /// The user's word to stop: looked at before each item.
@@ -182,8 +212,9 @@ impl<'a, 's> JobRun<'a, 's> {
             if std::ptr::addr_eq(dev, self.dev) {
                 self.wait_for_ready_phone(false)?;
             } else {
-                let timeout = self.reconnect_timeout;
-                usable(dev, false, timeout, &mut *self.sink)?;
+                let (timeout, by_storage) = (self.reconnect_timeout, self.goes_by_storage(dev));
+                let usable = usable(dev, false, by_storage, timeout, &mut *self.sink)?;
+                self.note_lock_unclear(dev, usable.lock_unclear);
             }
         }
         let mut undone = Vec::new();
@@ -335,14 +366,16 @@ impl<'a, 's> JobRun<'a, 's> {
 
     /// Ok(true): the phone was not ready at once.
     fn wait_until_usable(&mut self) -> Result<bool> {
+        let by_storage = self.goes_by_storage(self.dev);
         let sink = &mut *self.sink;
         let usable = wait_until_usable(
             self.dev,
             self.root == Root::Needed,
+            by_storage,
             self.reconnect_timeout,
             &mut |reason| sink.emit(&Event::Waiting { reason }),
         )?;
-        if usable.lock_unclear && !std::mem::replace(&mut self.said_lock_unclear, true) {
+        if self.note_lock_unclear(self.dev, usable.lock_unclear) {
             self.notice(format!("{LOCK_UNCLEAR}."));
         }
         if usable.lacks_root {
@@ -366,7 +399,15 @@ impl<'a, 's> JobRun<'a, 's> {
             return Ok(false);
         };
         let with_root = self.peer_root == Root::Needed;
-        let usable = usable(peer, with_root, self.reconnect_timeout, &mut *self.sink)?;
+        let by_storage = self.goes_by_storage(peer);
+        let usable = usable(
+            peer,
+            with_root,
+            by_storage,
+            self.reconnect_timeout,
+            &mut *self.sink,
+        )?;
+        self.note_lock_unclear(peer, usable.lock_unclear);
         if usable.lacks_root {
             self.peer_root = Root::Gone;
             self.notice(

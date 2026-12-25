@@ -92,7 +92,9 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
     } else {
         Box::new(TextProgress::new(""))
     };
-    wait_for_phones(
+    // A phone that does not say whether it is locked got its full wait here: the jobs go by
+    // its storage at once.
+    let unclear = wait_for_phones(
         source,
         target,
         only.as_deref(),
@@ -174,6 +176,7 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
             let mut job = TransferJob::new(source, target);
             job.excludes = a.exclude.clone();
             job.target = choices.apply(job.target);
+            job.target.lock_unclear = unclear;
             run_transfer(job, &mut *sink).map(|r| r.exit_code())
         }
         Some(folder) => {
@@ -184,6 +187,7 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
             backup.excludes = a.exclude.clone();
             backup.level = a.level;
             backup.password = pw.clone();
+            backup.lock_unclear = unclear.clone();
             #[cfg(feature = "fake")]
             if let Ok(wf) = std::env::var("PHONEHOP_TEST_WORK_FACTOR") {
                 backup.work_factor = wf.parse().ok();
@@ -191,6 +195,7 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
             let restore = |dir| {
                 let mut r = choices.apply(RestoreJob::new(target, dir));
                 r.password = pw;
+                r.lock_unclear = unclear;
                 r
             };
             run_transfer_with_copy(backup, target, restore, &mut *sink)

@@ -38,6 +38,9 @@ pub struct Worker<'a> {
     /// How long a phone that is locked or still starting is waited for before a move is
     /// planned, as the move waits.
     pub reconnect_timeout: std::time::Duration,
+    /// Phones that the wait before the last move's offer found do not say whether they are
+    /// locked: the move goes by their storage at once.
+    lock_unclear: std::cell::RefCell<Vec<String>>,
     pub journal: Journal,
     /// Where apps pass through the computer in a move.
     pub staging: PathBuf,
@@ -54,6 +57,7 @@ impl<'a> Worker<'a> {
         Worker {
             phones,
             reconnect_timeout: phonehop_core::engine::RECONNECT_TIMEOUT,
+            lock_unclear: Default::default(),
             journal: Journal::in_state_dir(),
             staging: phonehop_core::state_dir::state_dir().join("transfer"),
             stop,
@@ -169,13 +173,14 @@ impl<'a> Worker<'a> {
         let (source, target) = (old.device(), new.device());
         // A phone that is locked or still starting shows too little. The screen says to
         // unlock it; when the time is up, the error says why.
-        wait_for_phones(
+        let unclear = wait_for_phones(
             source,
             target,
             None,
             self.reconnect_timeout,
             &mut |_: &Event| {},
         )?;
+        *self.lock_unclear.borrow_mut() = unclear;
         let plan = plan_transfer(source, target, None, None, &[])?;
         Ok(plan_offer(
             &plan.restore,
@@ -211,13 +216,20 @@ impl<'a> Worker<'a> {
                 let old = self.phones.open(&s.phone)?;
                 let new = self.phones.open(&s.new_phone)?;
                 let (source, target) = (old.device(), new.device());
+                let unclear = self.lock_unclear.borrow().clone();
                 let result = if s.keep_copy {
-                    let backup = self.backup_job(source, s, &stop);
-                    let restore = |dir| self.restore_job(target, dir, s, &stop);
+                    let mut backup = self.backup_job(source, s, &stop);
+                    backup.lock_unclear = unclear.clone();
+                    let restore = |dir| {
+                        let mut r = self.restore_job(target, dir, s, &stop);
+                        r.lock_unclear = unclear.clone();
+                        r
+                    };
                     run_transfer_with_copy(backup, target, restore, &mut sink).map(|(_, r)| r)
                 } else {
                     let mut job = TransferJob::new(source, target);
                     job.target = self.restore_job(target, self.staging.clone(), s, &stop);
+                    job.target.lock_unclear = unclear;
                     job.staging = self.staging.clone();
                     job.excludes = excludes(s);
                     run_transfer(job, &mut sink).map(|report| vec![report])
