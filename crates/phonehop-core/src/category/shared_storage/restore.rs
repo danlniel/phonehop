@@ -343,6 +343,8 @@ struct Stream<'a, 'd> {
     moved: &'a mut SystemTime,
     blocked: BlockedFolders,
     time_noted: Option<Instant>,
+    /// The folders this stream took, by `storage_key`.
+    folders: HashSet<String>,
 }
 
 impl Stream<'_, '_> {
@@ -399,6 +401,9 @@ impl Stream<'_, '_> {
         if is_file && (stats.stopped || rules.stop.is_set()) {
             stats.stopped = true;
             return Ok(());
+        }
+        if !is_file {
+            self.folders.insert(key.clone());
         }
         stats.accepted.push((key.clone(), rel.clone(), !is_file));
         if let EntryKind::File { size } = kind {
@@ -734,8 +739,7 @@ impl Stream<'_, '_> {
         for (i, _) in rel.match_indices('/') {
             let folder = &rel[..i];
             let key = self.sender.key(folder);
-            let made = self.stats.accepted.iter().any(|(k, _, f)| *f && *k == key);
-            if !made && !self.rules.on_phone.folders.contains(&key) {
+            if !self.folders.contains(&key) && !self.rules.on_phone.folders.contains(&key) {
                 self.send(
                     folder.to_string(),
                     now,
@@ -816,6 +820,7 @@ pub fn restore(
             moved: &mut moved,
             blocked: BlockedFolders::default(),
             time_noted: None,
+            folders: HashSet::new(),
         };
         let sending = match (&entries, &folder) {
             (Entries::Backup(series), _) => stream.backup(*series),
