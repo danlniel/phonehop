@@ -141,7 +141,6 @@ impl FakeDevice {
         st.fs.under(path).map(|(p, _)| p.clone()).collect()
     }
 
-    /// Removes `path` and everything under it.
     /// `rm -f`: false for a folder, which stays.
     pub(super) fn remove_file(&self, path: &str) -> bool {
         let mut st = self.state.lock().unwrap();
@@ -155,6 +154,7 @@ impl FakeDevice {
         true
     }
 
+    /// Removes `path` and everything under it.
     pub(super) fn remove_tree(&self, path: &str) {
         let mut st = self.state.lock().unwrap();
         if let Ok(place) = st.fs.walk(path, Last::Keep) {
