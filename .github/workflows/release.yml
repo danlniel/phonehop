@@ -48,7 +48,10 @@ jobs:
             os: windows-latest
             # no Visual C++ runtime to install
             rustflags: -C target-feature=+crt-static
-    runs-on: ${{ matrix.os }}
+    # The macOS job runs on the project's self-hosted Mac when the repository variable MAC_RUNNER
+    # holds its labels as JSON. Pull requests from forks always run on GitHub's Macs: a stranger's
+    # code never runs on that machine. Without the variable, every job runs on GitHub.
+    runs-on: ${{ matrix.os == 'macos-latest' && vars.MAC_RUNNER && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.MAC_RUNNER) || matrix.os }}
     defaults:
       run:
         shell: bash

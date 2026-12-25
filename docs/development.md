@@ -257,6 +257,8 @@ PHONEHOP_TEST_SERIAL=emulator-5554 cargo test -p phonehop-core --lib real_device
 
 A push to a branch without a pull request runs nothing. Open a draft pull request to see the checks early. If a macOS job finds no runner, run it again.
 
+The macOS jobs of `ci.yml` and `release.yml` can run on a self-hosted Mac. The repository variable `MAC_RUNNER` holds that runner's labels as JSON, for example `["self-hosted","phonehop-mac"]`. Pull requests from forks still run on GitHub's Macs, and no workflow runs for an outside contributor before a maintainer approves it. While that Mac is offline, its jobs wait for it. Deleting the variable sends every macOS job back to GitHub.
+
 When `advisories.yml` finds something, look whether phonehop uses the affected part. If it does, update the crate. If it does not, add the entry to `.cargo/audit.toml` with the reason.
 
 Actions are pinned to a commit, with the version in a comment. Change both together.
