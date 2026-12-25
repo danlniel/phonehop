@@ -233,6 +233,15 @@ pub const READ_CONFIRM: Duration = Duration::from_millis(1200);
 /// What an Enter on Confirm that did not count says.
 pub const READ_FIRST: &str = "Read this first, then press Enter again.";
 
+/// Items that move no data of their own: permissions, Wi-Fi networks, device IDs.
+fn without_data(item: &str) -> bool {
+    let category = item.split(':').next().and_then(CategoryId::from_id);
+    matches!(
+        category,
+        Some(CategoryId::Permissions | CategoryId::Wifi | CategoryId::DeviceId)
+    )
+}
+
 /// How far the running job is. The times are those of `App::tick`.
 #[derive(Debug, Default)]
 pub struct Progress {
@@ -266,8 +275,19 @@ impl Progress {
         if self.ended {
             return 100;
         }
+        if self.data_done() {
+            return 99;
+        }
         let share = (self.done_bytes() * 100).checked_div(self.total_bytes);
         share.unwrap_or(0).min(99)
+    }
+
+    /// The job had data to move, and none is left: the items still to come move none. An
+    /// item that was skipped never brings the data it was counted with.
+    fn data_done(&self) -> bool {
+        self.total_bytes > 0
+            && (self.done_bytes() >= self.total_bytes
+                || self.unfinished.iter().all(|i| without_data(i)))
     }
 
     /// The number of the item that runs now, from 1.
@@ -297,10 +317,9 @@ impl Progress {
         Some(Duration::from_secs(left.div_ceil(rate)))
     }
 
-    /// How long no data has come, from `QUIET_AFTER` on.
     /// What the job does while the bar waits at 99 %: None before that.
     pub fn last_steps(&self) -> Option<String> {
-        if self.ended || self.job.is_empty() || self.done_bytes() < self.total_bytes {
+        if self.ended || self.job.is_empty() || !self.data_done() {
             return None;
         }
         Some(if !self.unfinished.is_empty() {
@@ -312,6 +331,7 @@ impl Progress {
         })
     }
 
+    /// How long no data has come, from `QUIET_AFTER` on.
     pub fn quiet(&self, now: Instant) -> Option<Duration> {
         let quiet = now.checked_duration_since(self.last_data?)?;
         (quiet >= QUIET_AFTER).then_some(quiet)
@@ -2042,6 +2062,42 @@ pub(super) mod tests {
             said.as_deref(),
             Some("Last step: saving the list of what the backup holds")
         );
+    }
+
+    /// A job that moves no data says no last steps at 0 %. When an app was skipped (the new
+    /// phone has it), its data never comes: once only items without data are left, the bar
+    /// waits at 99 % and says them.
+    #[test]
+    fn the_last_steps_come_when_only_items_without_data_are_left() {
+        let started = |items: &[&str], total_bytes| Event::Started {
+            job: "transfer".into(),
+            device: "d".into(),
+            items: items.iter().map(|i| i.to_string()).collect(),
+            total_bytes,
+        };
+        let mut a = running();
+        job(&mut a, started(&["permissions:com.a.one", "wifi"], 0));
+        assert_eq!((a.progress.percent(), a.progress.last_steps()), (0, None));
+
+        let mut a = running();
+        let items = ["apps:com.a.one", "photos:DCIM", "wifi", "deviceid"];
+        job(&mut a, started(&items, 1000));
+        let skipped = Outcome::Skipped {
+            reason: "the phone already has version 1".into(),
+        };
+        let r = item("apps:com.a.one", CategoryId::Apps, skipped);
+        job(&mut a, Event::ItemFinished { report: r });
+        let photos = Event::ItemStarted {
+            item: "photos:DCIM".into(),
+            bytes_total: 700,
+        };
+        job(&mut a, photos);
+        assert_eq!(a.progress.last_steps(), None);
+        let r = item("photos:DCIM", CategoryId::Photos, done());
+        job(&mut a, Event::ItemFinished { report: r });
+        assert_eq!(a.progress.percent(), 99);
+        let said = a.progress.last_steps();
+        assert_eq!(said.as_deref(), Some("Last steps: wifi, deviceid"));
     }
 
     #[test]
