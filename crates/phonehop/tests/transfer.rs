@@ -119,6 +119,32 @@ fn the_question_says_what_stays_behind() {
     assert!(!dump.path().join("DCIM").exists());
 }
 
+/// With `--yes` nobody is asked, but what stays behind is said all the same, before the
+/// move starts (spec §8.3).
+#[test]
+fn yes_still_says_first_what_stays_behind() {
+    let (old, new) = (phone_dir(), tempfile::tempdir().unwrap());
+    let o = transfer(old.path(), new.path())
+        .args(["--from", "FAKE01", "--to", "FAKE02", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let t = text(&o);
+    let at = |s: &str| t.find(s).unwrap_or_else(|| panic!("no {s:?} in {t}"));
+    let start = at("Starting transfer");
+    for said in [
+        "Not moved:",
+        "neither is rooted",
+        "does not copy contacts",
+        "Apps come without their logins",
+        "Don't open the moved apps until phonehop is done",
+        "Keep the old phone",
+    ] {
+        assert!(at(said) < start, "{said:?} after the start: {t}");
+    }
+    assert!(!t.contains("Move from"), "{t}");
+}
+
 /// `--keep-copy`: a backup of the old phone, then a restore of it.
 #[test]
 fn a_kept_copy_is_a_backup_too() {

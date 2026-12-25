@@ -80,10 +80,8 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
     let (old, new) = open_pair(cli, "transfer", a.from.as_deref(), a.to.as_deref())?;
     let (source, target) = (old.device(), new.device());
     let plan = plan_transfer(source, target, only.as_deref(), apps.as_deref(), &a.exclude)?;
-    if !a.yes && interactive {
-        let name = |d: &dyn phonehop_core::device::Device| {
-            format!("{} ({})", d.info().display_name(), d.info().serial)
-        };
+    // Before the start, also when nobody is asked (spec §8.3).
+    if !cli.json {
         output::say("Not moved:");
         for line in stays_behind(&plan) {
             output::say(format!("  {line}"));
@@ -92,6 +90,11 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
             "Apps come without their logins unless their app data moves. Don't open the moved apps until phonehop is done.",
         );
         output::say(KEEP_THE_OLD_PHONE);
+    }
+    if !a.yes && interactive {
+        let name = |d: &dyn phonehop_core::device::Device| {
+            format!("{} ({})", d.info().display_name(), d.info().serial)
+        };
         let mut q = format!(
             "Move from {} to {} (about {})?",
             name(source),
