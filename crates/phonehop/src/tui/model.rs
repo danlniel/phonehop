@@ -442,6 +442,12 @@ impl App {
             .any(|r| r.on && r.state.category == c)
     }
 
+    /// App data goes to the phone: picked and agreed to. Without the consent the job leaves it
+    /// out (as the CLI does when nobody answers its question).
+    fn moves_app_data(&self) -> bool {
+        self.picked(CategoryId::AppData) && self.spec.replace_app_data
+    }
+
     /// What has to be agreed to before this job starts.
     pub fn consents(&self) -> Vec<Consent> {
         let mut v = Vec::new();
@@ -1121,10 +1127,7 @@ impl App {
         v.push(String::new());
         v.extend(self.staying_behind());
         if s.kind == Kind::Transfer {
-            let (apps, data) = (
-                self.picked(CategoryId::Apps),
-                self.picked(CategoryId::AppData),
-            );
+            let (apps, data) = (self.picked(CategoryId::Apps), self.moves_app_data());
             v.push(String::new());
             if apps && !data {
                 v.push("Apps come without their logins: sign in again on the new phone.".into());
@@ -1193,10 +1196,7 @@ impl App {
         v.push(String::new());
         v.extend(self.staying_behind());
         if self.spec.kind == Kind::Transfer {
-            let (apps, data) = (
-                self.picked(CategoryId::Apps),
-                self.picked(CategoryId::AppData),
-            );
+            let (apps, data) = (self.picked(CategoryId::Apps), self.moves_app_data());
             v.push(String::new());
             v.push("What to do now:".into());
             if apps {
@@ -1919,6 +1919,29 @@ pub(super) mod tests {
             !lines.iter().any(|l| l.contains("plugged in")),
             "{lines:#?}"
         );
+    }
+
+    /// Two rooted phones: App data is ticked, and its consent is off until Space turns it on.
+    /// Without the consent the move leaves the data out, as the engine says.
+    #[test]
+    fn app_data_without_its_consent_does_not_move() {
+        let mut a = app(&["A", "B"]);
+        keys(&mut a, "vv\n\n");
+        let mut o = offer();
+        o.rows[3].state.availability = Availability::Available;
+        a.message(Message::Loaded(Ok(o)));
+        keys(&mut a, "\n");
+        assert_eq!(a.consents(), [Consent::PlayProtect, Consent::AppData]);
+        assert!(!a.spec.replace_app_data);
+        let without = "Apps come without their logins: sign in again on the new phone.";
+        assert!(has(&a.confirm_lines(), without), "{:#?}", a.confirm_lines());
+        keys(&mut a, "v ");
+        assert!(!has(&a.confirm_lines(), without), "agreed: the data moves");
+        keys(&mut a, " \n");
+        a.message(Message::Ended(Ok(vec![report("transfer", vec![])])));
+        let lines = a.summary();
+        assert!(has(&lines, "Sign in to your apps."), "{lines:#?}");
+        assert!(!has(&lines, "Don't use the moved apps on both phones."));
     }
 
     #[test]
