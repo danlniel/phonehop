@@ -129,6 +129,11 @@ on "$NEW" "rm '$R/DCIM/Camera/e2e photo.jpg' '$R/Download/ph e2e/it'\\''s [1].bi
 move --only photos,files,appmedia
 same_files "sending the missing files"
 
+echo "== --overwrite: another version on the new phone is replaced"
+on "$NEW" "echo changed > '$R/Download/ph e2e/it'\\''s [1].bin'"
+move --only files --overwrite
+same_files "replacing a file"
+
 echo "== cut in the middle, then finished by the next run"
 remove "$NEW" "$R/DCIM/Camera"
 "$PH" transfer --from "$OLD" --to "$NEW" --yes --only photos > "$OUT/cut.log" 2>&1 &

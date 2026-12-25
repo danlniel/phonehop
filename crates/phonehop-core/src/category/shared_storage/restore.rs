@@ -271,6 +271,9 @@ enum ReadEnd {
     },
 }
 
+/// The end of a warning about a file that did not move.
+const KEEPS_ITS_OWN: &str = ", and the new phone keeps its own version";
+
 /// Why tar did not send a file.
 enum NotRead {
     Unopened,
@@ -507,6 +510,11 @@ impl Stream<'_, '_> {
         let mut wanted = Vec::new();
         // The listing has these names changed: tar cannot be given them.
         let mut not_text = Vec::new();
+        // Those that take the place of a file of the new phone's own. On Android 9 and 10 that
+        // file is gone before tar says that it cannot open the other, so it is asked first.
+        let mut replaces = HashSet::new();
+        let asks_first = self.rules.conflict == Conflict::Overwrite
+            && phone_tar::sends_a_header_first(from.source);
         let mut leaves_out = false;
         for (rel, size, mtime) in list_paths(from.source, &from.folder)? {
             let Ok(rel) = safe_rel_path(&rel) else {
@@ -529,6 +537,13 @@ impl Stream<'_, '_> {
                 self.stats.identical += 1;
                 leaves_out = true;
                 continue;
+            }
+            // What an earlier run left there is not the phone's own (see `send`).
+            let is_own = |(have_size, _)| {
+                changed || !self.rules.cut_short.contains(&key) || have_size > size
+            };
+            if asks_first && have.is_some_and(is_own) {
+                replaces.insert(rel.clone());
             }
             match rel.contains(char::REPLACEMENT_CHARACTER) {
                 true => not_text.push(rel),
@@ -569,7 +584,7 @@ impl Stream<'_, '_> {
             // As it goes on the command line: quoted, and a space.
             let cost = sh_quote(&format!("./{rel}")).len() + 1;
             if !batch.is_empty() && bytes + cost > MAX_NAMES_BYTES {
-                self.read_named(from, std::mem::take(&mut batch), top)?;
+                self.read_named(from, std::mem::take(&mut batch), &replaces, top)?;
                 if self.stats.stopped {
                     return Ok(());
                 }
@@ -578,12 +593,27 @@ impl Stream<'_, '_> {
             bytes += cost;
             batch.push(rel);
         }
-        self.read_named(from, batch, top)
+        self.read_named(from, batch, &replaces, top)
     }
 
     /// Reads these files of the old phone; again without those that it could not open, as
-    /// long as that leaves fewer to read.
-    fn read_named(&mut self, from: &PhoneFolder, mut rels: Vec<String>, top: &str) -> Result<()> {
+    /// long as that leaves fewer to read. Of those in `replaces` only what it can open.
+    fn read_named(
+        &mut self,
+        from: &PhoneFolder,
+        mut rels: Vec<String>,
+        replaces: &HashSet<String>,
+        top: &str,
+    ) -> Result<()> {
+        let ask = rels.iter().filter(|rel| replaces.contains(*rel));
+        let ask: Vec<String> = ask.map(|rel| format!("./{rel}")).collect();
+        if !ask.is_empty() {
+            for name in phone_tar::cannot_open(from.source, STORAGE_ROOT, &ask)? {
+                let rel = name.trim_start_matches("./");
+                rels.retain(|r| r != rel);
+                self.kept_out(rel, &format!("could not open {rel}"));
+            }
+        }
         while !rels.is_empty() {
             let cmd = tar_c().args(rels.iter().map(|rel| format!("./{rel}")));
             let ReadEnd::Again {
@@ -714,6 +744,7 @@ impl Stream<'_, '_> {
             broke_after.as_deref() == Some(path)
                 || named(path) && (!goes_away || seen.contains(path))
         });
+        let replaced: HashSet<String> = wrong.iter().map(|(path, _)| path.clone()).collect();
         let now = self.clock.now();
         for (path, size) in wrong {
             self.log.not_theirs(&path, now)?;
@@ -737,10 +768,31 @@ impl Stream<'_, '_> {
                 true => format!("did not send {rel} whole"),
                 false => format!("could not open {rel}"),
             };
-            let warning = format!("the old phone {why}, so it was not moved");
+            let then = match self.has_its_own(rel) {
+                true if replaced.contains(rel) => ", and the new phone's own version of it is lost",
+                true => KEEPS_ITS_OWN,
+                false => "",
+            };
+            let warning = format!("the old phone {why}, so it was not moved{then}");
             self.stats.warnings.push(warning);
         }
         Ok(unopened)
+    }
+
+    /// Did the new phone have a version of this file before the job that is no leftover of an
+    /// earlier run?
+    fn has_its_own(&self, rel: &str) -> bool {
+        let key = self.sender.key(rel);
+        self.rules.on_phone.files.contains_key(&key) && !self.rules.cut_short.contains(&key)
+    }
+
+    /// The old phone sent nothing for this file; `why`.
+    fn kept_out(&mut self, rel: &str, why: &str) {
+        let own = self.has_its_own(rel);
+        self.stats.conflicts += u64::from(own);
+        let then = if own { KEEPS_ITS_OWN } else { "" };
+        let warning = format!("the old phone {why}, so it was not moved{then}");
+        self.stats.warnings.push(warning);
     }
 
     /// What the old phone's tar said about files it could not read: each by name, or all it
@@ -757,15 +809,14 @@ impl Stream<'_, '_> {
             if told.contains(&rel) {
                 continue;
             }
-            self.stats.warnings.push(match why {
-                NotRead::Unopened => {
-                    format!("the old phone could not open {rel}, so it was not moved")
+            match why {
+                NotRead::Unopened => self.kept_out(&rel, &format!("could not open {rel}")),
+                NotRead::Unread => self.kept_out(&rel, &format!("could not read {rel}")),
+                NotRead::Gone => {
+                    let warning = format!("{rel} was not moved: it is no longer on the old phone");
+                    self.stats.warnings.push(warning);
                 }
-                NotRead::Gone => format!("{rel} was not moved: it is no longer on the old phone"),
-                NotRead::Unread => {
-                    format!("the old phone could not read {rel}, so it was not moved")
-                }
-            });
+            }
         }
     }
 

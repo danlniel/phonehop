@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use super::tree::{Last, NOT_FOUND, Node};
 use super::{FakeDevice, packages};
 use crate::category::app_data::READ_LINKS_SCRIPT;
-use crate::category::phone_tar::READ_SIZES_SCRIPT;
+use crate::category::phone_tar::{CAN_OPEN_SCRIPT, READ_SIZES_SCRIPT};
 use crate::device::{CmdOutput, STORAGE_ROOT};
 
 impl FakeDevice {
@@ -376,6 +376,19 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
                 _ => "missing\n".into(),
             });
             FakeDevice::out(0, sizes.collect::<String>(), "")
+        }
+        ["sh", "-c", script, "sh", folder, files @ ..] if *script == CAN_OPEN_SCRIPT => {
+            let st = dev.state.lock().unwrap();
+            let opens = files.iter().map(|path| {
+                let path = format!("{folder}/{}", path.trim_start_matches("./"));
+                match st.fs.look(&path) {
+                    Ok((real, Node::File { .. })) if !st.faults.unopenable.contains(&real) => {
+                        "yes\n"
+                    }
+                    _ => "no\n",
+                }
+            });
+            FakeDevice::out(0, opens.collect::<String>(), "")
         }
         ["mkdir", "-p", dir] if dev.takes_no_new_files() && dir.starts_with(STORAGE_ROOT) => {
             missing("mkdir", dir, "Operation not permitted")

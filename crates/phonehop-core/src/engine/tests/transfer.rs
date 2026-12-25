@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::Error;
 use crate::category::device_id::SSAID_PATH;
+use crate::category::shared_storage::Conflict;
 use crate::device::{Device, STORAGE_ROOT as R};
 use crate::engine::{RestoreJob, TransferJob, run_transfer, run_transfer_with_copy};
 use crate::fake_phone::FakeDevice;
@@ -808,6 +809,113 @@ fn a_file_that_android_11_sent_before_stays() {
     assert_eq!(report.unwrap().exit_code(), 0);
     let b = new.file(&format!("{R}/{B}"));
     assert_eq!(b, Some((vec![1u8; 100], 1_600_000_001)));
+}
+
+/// Moves the photos and replaces what the new phone has.
+fn photos_over(old: &FakeDevice, new: &FakeDevice, dir: &Path) -> Report {
+    let mut j = transfer(old, new, dir);
+    j.target.only = Some(vec![CategoryId::Photos]);
+    j.target.conflict = Conflict::Overwrite;
+    run(j).0
+}
+
+/// `--overwrite` replaces the new phone's own files, but not one whose replacement cannot
+/// come: on Android 9 and 10 it would be gone before the old phone says so.
+#[test]
+fn overwrite_keeps_a_file_whose_replacement_cannot_come() {
+    for sdk in [28, 29, 30] {
+        for after in [After::Break, After::End, After::InSync] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (old, new) = (cannot_open_b(sdk, after), new_phone(false));
+            new.put_file(&format!("{R}/{A}"), b"another a", 5);
+            new.put_file(&format!("{R}/{B}"), b"its own", 7);
+            for _ in 0..2 {
+                let report = photos_over(&old, &new, tmp.path());
+                let dcim = item(&report, "photos:DCIM");
+                let says = format!(
+                    "the old phone could not open {B}, so it was not moved, and the new phone keeps its own version"
+                );
+                assert_eq!(dcim.warnings, [says], "{sdk} {after:?}");
+                match &dcim.outcome {
+                    Outcome::Done { detail } => {
+                        assert!(detail.contains("1 kept the phone's own"), "{detail}")
+                    }
+                    o => panic!("{o:?}"),
+                }
+                for (path, data, mtime) in [
+                    (A, b"jpeg-a".to_vec(), 1_600_000_000),
+                    (B, b"its own".to_vec(), 7),
+                    (C, vec![7u8; 4000], 1_600_000_002),
+                ] {
+                    let got = new.file(&format!("{R}/{path}"));
+                    assert_eq!(got, Some((data, mtime)), "{sdk} {after:?}: {path}");
+                }
+            }
+        }
+    }
+}
+
+/// The old phone could still open b.jpg when it was asked, and then not: what the new phone
+/// had is replaced by then, and the report does not hide it.
+#[test]
+fn overwrite_says_when_the_new_phones_own_file_is_lost() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (old, new) = (cannot_open_b(29, After::Break), new_phone(false));
+    new.put_file(&format!("{R}/{B}"), b"its own", 7);
+    old.answer_next("sh -c 'cd ", 0, "yes\n", "");
+    let report = photos_over(&old, &new, tmp.path());
+    let dcim = item(&report, "photos:DCIM");
+    let says = format!(
+        "the old phone could not open {B}, so it was not moved, and the new phone's own version of it is lost"
+    );
+    assert_eq!(dcim.warnings, [says], "{report:#?}");
+    assert_eq!(new.file(&format!("{R}/{B}")), None);
+}
+
+/// What an earlier move left in place of b.jpg is not the new phone's own: `--overwrite` does
+/// not keep it.
+#[test]
+fn overwrite_does_not_keep_what_an_earlier_move_left() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (old, new) = (cannot_open_b(29, After::Break), new_phone(false));
+    new.disconnect_on(&format!("rm -f {R}/{B}; echo @end $?"), 1);
+    new.stay_gone();
+    let mut j = transfer(&old, &new, tmp.path());
+    j.target.only = Some(vec![CategoryId::Photos]);
+    let first = run_transfer(j, &mut |_: &Event| {});
+    assert!(first.is_ok_and(|r| r.exit_code() != 0));
+    assert!(new.exists(&format!("{R}/{B}")));
+    new.come_back();
+    let report = photos_over(&old, &new, tmp.path());
+    only_b_stayed_behind(&old, &new, &report, "the old phone could not open");
+}
+
+/// Only files that would replace one of the new phone are asked for first, and only on a
+/// phone whose tar sends a file's header before it opens the file.
+#[test]
+fn only_what_would_be_replaced_is_opened_first() {
+    let asked = |sdk: u32, own: &[&str], conflict: Conflict| {
+        let tmp = tempfile::tempdir().unwrap();
+        let (old, new) = (photo_phone(sdk), new_phone(false));
+        for path in own {
+            new.put_file(&format!("{R}/{path}"), b"its own", 7);
+        }
+        let mut j = transfer(&old, &new, tmp.path());
+        j.target.only = Some(vec![CategoryId::Photos]);
+        j.target.conflict = conflict;
+        assert_eq!(run(j).0.exit_code(), 0);
+        let log = old
+            .log()
+            .into_iter()
+            .filter(|c| c.starts_with("sh -c 'cd "));
+        log.collect::<Vec<_>>()
+    };
+    assert!(asked(30, &[B], Conflict::Overwrite).is_empty());
+    assert!(asked(29, &[], Conflict::Overwrite).is_empty());
+    assert!(asked(29, &[B], Conflict::KeepPhone).is_empty());
+    let asked = asked(29, &[B], Conflict::Overwrite);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains(B) && !asked[0].contains(A), "{asked:?}");
 }
 
 /// Files that went away on the old phone since it was listed are not moved: the report
