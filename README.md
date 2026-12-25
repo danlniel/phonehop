@@ -158,7 +158,7 @@ With more than one phone connected, choose one with `-d SERIAL`. phonehop runs o
 |---|---|---|
 | `--only photos,files` | backup, restore, transfer | Only these kinds: `photos`, `files`, `appmedia`, `apps`, `permissions`, `appdata`, `wifi`, `deviceid`. A kind named here that this phone cannot do (no root, too old an Android) counts as failed: exit code 2 |
 | `--apps com.example.chat` | backup, restore, transfer | Only these apps, separated by commas: their app media, APK files, permissions and data. Photos and files are still included unless you leave them out with `--only` |
-| `--exclude 'Download/*.iso'` | backup, transfer | Skips matching files; can be repeated. phonehop tells you when a pattern left nothing out |
+| `--exclude 'Download/*.iso'` | backup, transfer | Skips matching files; can be repeated. `*` stands for any characters and `?` for one; `\*` and `\?` stand for the character itself. phonehop tells you when a pattern left nothing out |
 | `--skip-folder Movies` | restore | Leaves out one folder: a top-level one, or `Android/media/APP` for one app's media; can be repeated |
 | `--overwrite` | restore, transfer | Replaces files the phone already has. Without a terminal, or with `--json`, it also needs `--yes` |
 | `--keep-copy FOLDER` | transfer | Also keeps a normal backup on this computer. It is made first, then restored, so the move takes longer |

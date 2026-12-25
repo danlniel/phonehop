@@ -8,7 +8,7 @@ mod restore;
 mod selection;
 mod transfer;
 
-pub use crate::category::shared_storage::Conflict;
+pub use crate::category::shared_storage::{Conflict, exact_rule};
 pub use crate::model::event::{Event, EventSink};
 pub use crate::model::report::{ItemReport, Outcome, Report};
 pub use backup::{BackupJob, disk_free, run_backup};

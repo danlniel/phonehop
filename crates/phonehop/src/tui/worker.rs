@@ -10,8 +10,8 @@ use phonehop_core::device::Device;
 use phonehop_core::device::parse::ListedDevice;
 use phonehop_core::engine::{
     BackupJob, Conflict, Event, Incomplete, Report, RestoreJob, RestorePlan, TransferJob,
-    plan_restore, plan_transfer, run_backup, run_restore, run_transfer, run_transfer_with_copy,
-    wait_for_phones,
+    exact_rule, plan_restore, plan_transfer, run_backup, run_restore, run_transfer,
+    run_transfer_with_copy, wait_for_phones,
 };
 use phonehop_core::format::{BackupDir, Password, SeriesKind};
 use phonehop_core::journal::Journal;
@@ -275,8 +275,10 @@ fn test_work_factor() -> Option<u8> {
 }
 
 /// Folders switched off are left out like `--exclude FOLDER`: `DCIM`, `Android/media/<app>`.
+/// A `*` or `?` in a folder's name is no wildcard.
 fn excludes(s: &Spec) -> Vec<String> {
-    s.excludes.iter().chain(&s.skip_folders).cloned().collect()
+    let off = s.skip_folders.iter().map(|f| exact_rule(f));
+    s.excludes.iter().cloned().chain(off).collect()
 }
 
 fn text(e: Error) -> String {
@@ -641,6 +643,34 @@ mod tests {
         assert!(!new.exists(&format!("{R}/Music")));
         assert!(!new.exists(&format!("{R}/{CHAT}")));
         assert_eq!(new.apps().len(), 1);
+    }
+
+    /// A folder switched off is left out by name: a `*` or `?` in it is no wildcard.
+    #[test]
+    fn a_folder_switched_off_leaves_out_itself_alone() {
+        for off in ["Mus*", "Musi?"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let phones = old_and_new();
+            let names = ["Mus*", "Musi?"];
+            for name in names {
+                phones.0[0].put_file(&format!("{R}/{name}/x.mp3"), b"mp3", 100);
+            }
+            let stop = Mutex::default();
+            let w = worker(&phones, tmp.path(), &stop);
+            let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+            drive(&mut app, &w, &["vv\n\n"]);
+            let keys = folders_off(&app, &[off]);
+            drive(&mut app, &w, &[&format!("{keys}\n\n")]);
+            all_fine(&app);
+            let new = &phones.0[1];
+            for name in names.iter().chain(&["Music"]) {
+                let there = new.exists(&format!(
+                    "{R}/{name}/{}",
+                    if *name == "Music" { "m.mp3" } else { "x.mp3" }
+                ));
+                assert_eq!(there, *name != off, "{off} off: {name}");
+            }
+        }
     }
 
     /// A restarted old phone that is still locked shows none of its files: the offer of a move
