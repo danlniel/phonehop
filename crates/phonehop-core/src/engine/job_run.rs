@@ -30,6 +30,18 @@ fn device_label(info: &DeviceInfo) -> String {
 }
 
 /// Waits until `dev` can be used. Ok(true): it was not ready at once.
+/// Why a job stops when root answers only once the phone is ready: what it planned without
+/// root would leave out what root can do.
+pub(crate) const ROOT_ONLY_NOW: &str =
+    "the phone gives root access only now that it is ready: run this again to use it";
+
+/// Root that was not there when phonehop looked for it, as when the phone was opened: a root
+/// app cannot answer before the first unlock.
+pub(crate) fn root_only_now(dev: &dyn Device) -> Result<bool> {
+    Ok(!dev.info().rooted()
+        && (dev.root_answers(RootMode::Adbd)? || dev.root_answers(RootMode::Su)?))
+}
+
 fn usable(
     dev: &dyn Device,
     with_root: bool,
@@ -310,19 +322,15 @@ impl<'a, 's> JobRun<'a, 's> {
     fn wait_and_look_for_root(&mut self, root_helps: bool) -> Result<()> {
         self.waited_at_start |= self.wait_until_usable()?;
         self.waited_at_start |= self.peer_usable()?;
-        if self.waited_at_start && root_helps && self.finds_root()? {
-            return Err(Error::PhoneNotReady(
-                "the phone gives root access only now that it is ready: run this again to use it"
-                    .into(),
-            ));
+        if self.waited_at_start && root_helps && root_only_now(self.dev)? {
+            return Err(Error::PhoneNotReady(ROOT_ONLY_NOW.into()));
         }
         Ok(())
     }
 
-    /// Root that was not there when phonehop looked for it.
-    fn finds_root(&self) -> Result<bool> {
-        Ok(!self.dev.info().rooted()
-            && (self.dev.root_answers(RootMode::Adbd)? || self.dev.root_answers(RootMode::Su)?))
+    /// A phone was not ready at once when the job looked at it.
+    pub(crate) fn waited(&self) -> bool {
+        self.waited_at_start
     }
 
     /// Ok(true): the phone was not ready at once.

@@ -169,7 +169,13 @@ impl<'a> Worker<'a> {
         let (source, target) = (old.device(), new.device());
         // A phone that is locked or still starting shows too little. The screen says to
         // unlock it; when the time is up, the error says why.
-        wait_for_phones(source, target, self.reconnect_timeout, &mut |_: &Event| {})?;
+        wait_for_phones(
+            source,
+            target,
+            None,
+            self.reconnect_timeout,
+            &mut |_: &Event| {},
+        )?;
         let plan = plan_transfer(source, target, None, None, &[])?;
         Ok(plan_offer(
             &plan.restore,

@@ -9,7 +9,7 @@ use crate::category::permissions::GRANT_SCRIPT;
 use crate::device::cmd::Cmd;
 use crate::device::framework::SSAID_NEW;
 use crate::device::{Device, STORAGE_ROOT as R};
-use crate::engine::{BackupJob, run_backup, run_restore};
+use crate::engine::{BackupJob, run_backup, run_restore, wait_for_phones};
 use crate::fake_phone::{FakeApp, FakeDevice};
 use crate::format::{BackupDir, Password, verify::verify};
 use crate::journal::Change;
@@ -18,8 +18,8 @@ use crate::model::event::Event;
 use crate::model::phone::RootMode;
 use crate::model::report::{ItemReport, Outcome, Report};
 use crate::test_support::{
-    CAMERA, CHAT, EVERYTHING, app_phone, backup_of, confirmed, full_backup, job, restore_job,
-    rooted_target, source_phone,
+    CAMERA, CHAT, EVERYTHING, app_phone, backup_of, chat, confirmed, full_backup, job, restore_job,
+    rooted_target, source_phone, store,
 };
 
 /// Something that happens to the phone.
@@ -868,6 +868,56 @@ fn root_that_answers_only_after_the_unlock_is_not_overlooked() {
     j.reconnect_timeout = Duration::from_secs(5);
     let report = run_restore(j, &mut |e: &Event| unlock(&target, e)).unwrap();
     assert_eq!(report.exit_code(), 0, "{report:?}");
+
+    // Before a move is planned (its preview, its question, the screen's offer), on either
+    // phone; with a kept copy, the backup and the restore do not wait after that.
+    let late_old = || {
+        let old = source_phone().with_serial("OLD01");
+        old.install_app(store());
+        old.install_app(chat());
+        (old, rooted_target())
+    };
+    let late_new = || {
+        (
+            app_phone().with_serial("OLD01"),
+            FakeDevice::android(35).with_serial("NEW01"),
+        )
+    };
+    for (which, (old, new), only, stops) in [
+        ("old", late_old(), None, true),
+        ("new", late_new(), None, true),
+        ("new", late_new(), Some(vec![CategoryId::AppData]), true),
+        // Root adds nothing to photos: nothing stops for it.
+        ("old", late_old(), Some(vec![CategoryId::Photos]), false),
+        (
+            "new",
+            late_new(),
+            Some(vec![CategoryId::Photos, CategoryId::Files]),
+            false,
+        ),
+    ] {
+        let late = if which == "old" { &old } else { &new };
+        late.lock();
+        late.su_answers_once_unlocked();
+        let waited = wait_for_phones(
+            &old,
+            &new,
+            only.as_deref(),
+            Duration::from_secs(5),
+            &mut |e: &Event| unlock(late, e),
+        );
+        if stops {
+            let err = waited.unwrap_err();
+            assert!(matches!(err, Error::PhoneNotReady(_)), "{which}: {err:?}");
+            let err = err.to_string();
+            assert!(
+                err.contains("root access only now") && err.contains("run this again"),
+                "{which}: {err}"
+            );
+        } else {
+            assert!(waited.is_ok(), "{which} {only:?}: {waited:?}");
+        }
+    }
 }
 
 /// Settings cannot be put back while Android starts.

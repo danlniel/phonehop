@@ -92,7 +92,13 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
     } else {
         Box::new(TextProgress::new(""))
     };
-    wait_for_phones(source, target, RECONNECT_TIMEOUT, &mut *early)?;
+    wait_for_phones(
+        source,
+        target,
+        only.as_deref(),
+        RECONNECT_TIMEOUT,
+        &mut *early,
+    )?;
     let plan = plan_transfer(source, target, only.as_deref(), apps.as_deref(), &a.exclude)?;
     let unencrypted_copy = a.keep_copy.is_some() && a.no_encrypt;
     // Before the start, also when nobody is asked (spec §8.3).

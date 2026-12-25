@@ -214,6 +214,7 @@ pub fn preview(cli: &Cli, from: Option<&str>, to: Option<&str>) -> Result<i32> {
     wait_for_phones(
         source,
         target,
+        None,
         RECONNECT_TIMEOUT,
         &mut |e: &Event| match e {
             Event::Waiting { reason } => output::say(reason),

@@ -13,10 +13,10 @@ use crate::category::{apps, device_id, wifi};
 use crate::device::Device;
 use crate::device::packages::{self, PhoneApp};
 use crate::engine::backup::{FolderPlan, media_left_out, plan_backup, plan_folders};
-use crate::engine::job_run::{JobRun, megabytes};
+use crate::engine::job_run::{JobRun, ROOT_ONLY_NOW, megabytes, root_only_now};
 use crate::engine::restore::parts::Parts;
 use crate::engine::restore::{Folders, restore_steps};
-use crate::engine::selection::{nothing_to_do, select};
+use crate::engine::selection::{nothing_to_do, root_helps, select};
 use crate::engine::{BackupJob, RestoreJob, RestorePlan, disk_free, run_backup, run_restore};
 use crate::format::part_reader::SeriesReader;
 use crate::format::part_writer::{DEFAULT_SPLIT_BYTES, PartSeriesWriter};
@@ -25,6 +25,7 @@ use crate::journal::{Journal, phone_file_name};
 use crate::model::capability::{not_readable, transfer_states};
 use crate::model::category::{APP_MEDIA_DIR, CategoryId, not_copied};
 use crate::model::event::{Event, EventSink};
+use crate::model::phone::DeviceInfo;
 use crate::model::report::{ItemReport, Report};
 use crate::model::source::Source;
 use crate::time::now_secs;
@@ -131,12 +132,36 @@ fn different_phones(source: &dyn Device, target: &dyn Device) -> Result<()> {
 pub fn wait_for_phones(
     source: &dyn Device,
     target: &dyn Device,
+    only: Option<&[CategoryId]>,
     timeout: std::time::Duration,
     sink: &mut dyn EventSink,
 ) -> Result<()> {
     different_phones(source, target)?;
     let mut run = JobRun::new("transfer", target, sink, timeout).with_peer(source);
-    run.wait_for_ready_phone(false)
+    run.wait_for_ready_phone(false)?;
+    if !run.waited() {
+        return Ok(());
+    }
+    // The phones were looked at for root before the wait, and a root app answers only after
+    // the unlock. What root on them now would add to `only` is not planned: the next run
+    // sees it.
+    let (old, new) = (source.info(), target.info());
+    let now = |dev: &dyn Device| -> Result<DeviceInfo> {
+        let info = dev.info();
+        Ok(if root_only_now(dev)? {
+            info.with_root()
+        } else {
+            info.clone()
+        })
+    };
+    let (selected, _) = select(&transfer_states(old, new), only);
+    let with_root = transfer_states(&now(source)?, &now(target)?);
+    if root_helps(&with_root, only, &selected) {
+        return Err(Error::PhoneNotReady(format!(
+            "{ROOT_ONLY_NOW}. Nothing was copied."
+        )));
+    }
+    Ok(())
 }
 
 /// Reads what the old phone has and what the new one takes; changes nothing on either.

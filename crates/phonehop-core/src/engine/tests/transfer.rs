@@ -1111,12 +1111,18 @@ fn a_plan_before_the_move_waits_for_a_locked_phone() {
     let (old, new) = (old_phone(), rooted_target());
     old.lock();
     let mut waiting = Vec::new();
-    let ready = wait_for_phones(&old, &new, Duration::from_secs(5), &mut |e: &Event| {
-        if let Event::Waiting { reason } = e {
-            waiting.push(reason.clone());
-            old.unlock();
-        }
-    });
+    let ready = wait_for_phones(
+        &old,
+        &new,
+        None,
+        Duration::from_secs(5),
+        &mut |e: &Event| {
+            if let Event::Waiting { reason } = e {
+                waiting.push(reason.clone());
+                old.unlock();
+            }
+        },
+    );
     assert!(ready.is_ok(), "{ready:?}");
     assert_eq!(waiting.len(), 1, "{waiting:?}");
     assert!(waiting[0].contains("Unlock it"), "{waiting:?}");
@@ -1128,7 +1134,13 @@ fn a_plan_before_the_move_waits_for_a_locked_phone() {
 
     // Nobody unlocks it: the same error as the move's.
     old.lock();
-    let err = wait_for_phones(&old, &new, Duration::from_millis(50), &mut |_: &Event| {});
+    let err = wait_for_phones(
+        &old,
+        &new,
+        None,
+        Duration::from_millis(50),
+        &mut |_: &Event| {},
+    );
     let err = err.unwrap_err();
     assert!(matches!(err, Error::PhoneNotReady(_)), "{err:?}");
     assert!(err.to_string().contains("locked"), "{err}");
