@@ -633,3 +633,31 @@ fn a_batch_of_names_counts_them_as_they_are_sent() {
     let moved = new.file(&format!("{R}/DCIM/{quotes}249.jpg"));
     assert_eq!(moved, Some((b"q".to_vec(), 1_600_000_000)));
 }
+
+/// What a crash left in the temporary folder of the old phone goes as soon as both phones
+/// are locked, also when the move then has nothing to do.
+#[test]
+fn a_crash_leftover_goes_before_the_move_plans() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = FakeDevice::android(34).with_serial("OLD01");
+    let new = new_phone(true);
+    let left = tmp.path().join("staging/OLD01");
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::write(left.join("part"), b"encrypted").unwrap();
+    let mut j = transfer(&old, &new, tmp.path());
+    j.target.only = Some(vec![CategoryId::Photos]);
+    let nothing = run_transfer(j, &mut |_: &Event| {});
+    assert!(nothing.is_err(), "{nothing:#?}");
+    assert!(!left.exists());
+}
+
+/// Each phone has its own temporary folder, named as its lock is: two moves at once never
+/// share one.
+#[test]
+fn the_temporary_folder_is_named_as_the_phone_lock() {
+    let dir = Path::new("staging");
+    let folder = |serial: &str| crate::engine::transfer::staging_folder(dir, serial);
+    assert_ne!(folder("a.b"), folder("a-b"));
+    assert_eq!(folder("192.168.1.5:5555"), dir.join("192.168.1.5_5555"));
+    assert_eq!(folder("R5CT-1_x"), dir.join("R5CT-1_x"));
+}

@@ -21,7 +21,7 @@ use crate::engine::{BackupJob, RestoreJob, RestorePlan, disk_free, run_backup, r
 use crate::format::part_reader::SeriesReader;
 use crate::format::part_writer::{DEFAULT_SPLIT_BYTES, PartSeriesWriter};
 use crate::format::{AppRecord, BackupDir, PartInfo, Password, SeriesKind, app_key};
-use crate::journal::Journal;
+use crate::journal::{Journal, phone_file_name};
 use crate::model::capability::{not_readable, transfer_states};
 use crate::model::category::{APP_MEDIA_DIR, CategoryId, not_copied};
 use crate::model::event::{Event, EventSink};
@@ -243,6 +243,12 @@ pub fn plan_transfer(
     })
 }
 
+/// The temporary folder of the old phone with this serial, in `staging`: named as its lock,
+/// so it is used by one move at a time.
+pub(crate) fn staging_folder(staging: &Path, serial: &str) -> PathBuf {
+    staging.join(phone_file_name(serial))
+}
+
 /// The old phone as the source of a restore's parts. Each series is read into a temporary
 /// folder when the restore needs it, and deleted right after.
 struct Staged<'a> {
@@ -264,17 +270,7 @@ struct Staged<'a> {
 impl<'a> Staged<'a> {
     fn create(job: &'a TransferJob<'_>, plan: &'a TransferPlan) -> Result<Self> {
         let source = job.source;
-        let safe: String = source
-            .info()
-            .serial
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect();
-        let folder = job.staging.join(safe);
-        // Left by a run that was killed. This phone's lock is held, so nobody uses it.
-        if folder.exists() {
-            std::fs::remove_dir_all(&folder)?;
-        }
+        let folder = staging_folder(&job.staging, &source.info().serial);
         std::fs::create_dir_all(&job.staging)?;
         private::create_dir(&folder)?;
         // A random key, in memory only: what a crash leaves behind cannot be read. It is
@@ -453,6 +449,12 @@ pub fn run_transfer(job: TransferJob<'_>, sink: &mut dyn EventSink) -> Result<Re
     let _old = journal.lock_phone_for_job(&source.info().serial)?;
     let _new = journal.lock_phone_for_job(&target.info().serial)?;
     run.recover(journal)?;
+    // Left by a run that was killed: it cannot be read, but it goes at once. This phone's
+    // lock is held, so nobody uses it.
+    let left = staging_folder(&job.staging, &source.info().serial);
+    if left.exists() {
+        std::fs::remove_dir_all(&left)?;
+    }
     let (only, named) = (restore.only.as_deref(), restore.apps.as_deref());
     let plan = run.retry("", || {
         plan_transfer(source, target, only, named, &job.excludes)

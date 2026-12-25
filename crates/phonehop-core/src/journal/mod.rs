@@ -15,7 +15,7 @@ mod phone_lock;
 mod restore_log;
 mod undo;
 
-pub use phone_lock::PhoneLock;
+pub use phone_lock::{PhoneLock, phone_file_name};
 pub use restore_log::{LoggedFile, LoggedStream, RestoreLog, read_log};
 pub use undo::{recover, recover_unless_busy, start_stopped_android, undo, undo_now, undo_pending};
 
