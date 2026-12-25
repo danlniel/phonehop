@@ -150,7 +150,7 @@ This version of phonehop does not copy contacts, messages, call history, calenda
 
 With more than one phone connected, choose one with `-d SERIAL`. phonehop runs one job per phone at a time; the same phone over USB and over Wi-Fi counts as two phones. `phonehop COMMAND --help` lists every option.
 
-**The computer stays awake** while a backup, a restore or a move runs, on macOS and on Linux with systemd. On Windows, phonehop cannot do that and says so: set the computer not to sleep yourself. Keep a laptop plugged in and open.
+**The computer stays awake** while a backup, a restore or a move runs, on macOS and on Linux with systemd. On Windows, and where systemd does not let it (in most containers and in WSL), phonehop cannot do that and says so: set the computer not to sleep yourself. Keep a laptop plugged in and open.
 
 ### Choosing what to copy
 

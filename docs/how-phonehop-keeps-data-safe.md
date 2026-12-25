@@ -33,7 +33,7 @@ Two words used on this page: **root** is full access to the phone, which you onl
 
 After a restart, a phone looks empty to a computer until you unlock it once. A screen that locks later does no harm. So phonehop asks Android whether the phone is unlocked before it copies anything, and again after every interruption.
 
-On macOS and on Linux with systemd, phonehop keeps the computer awake while a backup, a restore or a move runs. Elsewhere it says that it cannot: set the computer not to sleep yourself.
+On macOS and on Linux with systemd, phonehop keeps the computer awake while a backup, a restore or a move runs. Elsewhere, and where the system's tool ends at once (systemd in most containers and in WSL), it says that it cannot: set the computer not to sleep yourself.
 
 Only one backup, restore or move runs per phone at a time. A second one stops at once and says so. But phonehop cannot see a job on another computer, or one over Wi-Fi while it uses the cable. Do not run two of them.
 

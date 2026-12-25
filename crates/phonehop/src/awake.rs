@@ -4,6 +4,7 @@
 //! start, so there phonehop only says it. Both tools end by themselves when phonehop ends.
 
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::fake_setup::has_fake_phone;
 
@@ -48,20 +49,40 @@ impl KeepAwake {
         let Some((program, args)) = tool(std::env::consts::OS, std::process::id()) else {
             return (KeepAwake(None), leave_on);
         };
-        let started = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        match started {
-            Ok(child) => (
+        match keeps_running(program, &args) {
+            Some(child) => (
                 KeepAwake(Some(child)),
                 "This computer stays awake until phonehop is done. Keep it plugged in, and a laptop open.",
             ),
-            Err(_) => (KeepAwake(None), leave_on),
+            None => (KeepAwake(None), leave_on),
         }
     }
+}
+
+/// How long a tool that cannot do its work takes to end: `systemd-inhibit` without logind
+/// (a container, WSL) starts, and ends at once.
+const ENDS_AT_ONCE: Duration = Duration::from_millis(300);
+
+/// The tool, started and still running a moment later; None when it cannot be started or has
+/// ended already.
+fn keeps_running(program: &str, args: &[String]) -> Option<Child> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = Instant::now();
+    while started.elapsed() < ENDS_AT_ONCE {
+        if !matches!(child.try_wait(), Ok(None)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Some(child)
 }
 
 impl Drop for KeepAwake {
@@ -92,5 +113,16 @@ mod tests {
         let why = "--why=Backing up, restoring or moving a phone";
         assert!(args.contains(&why.to_string()), "{args:?}");
         assert_eq!(tool("windows", 42), None);
+    }
+
+    /// A tool that ends at once keeps nothing awake: `systemd-inhibit` without logind, as in
+    /// a container or WSL.
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_that_ends_at_once_does_not_count() {
+        assert!(keeps_running("false", &[]).is_none());
+        let mut runs = keeps_running("sleep", &["5".to_string()]).unwrap();
+        let _ = runs.kill();
+        let _ = runs.wait();
     }
 }
