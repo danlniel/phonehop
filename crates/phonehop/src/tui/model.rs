@@ -247,6 +247,8 @@ pub struct Progress {
     pub item_total: u64,
     /// The job has sent `Finished`.
     pub ended: bool,
+    /// The items of the job that have not finished yet.
+    pub unfinished: Vec<String>,
     /// The last lines worth reading: notices, waits, failures.
     pub log: Vec<String>,
     since: Option<Instant>,
@@ -296,6 +298,20 @@ impl Progress {
     }
 
     /// How long no data has come, from `QUIET_AFTER` on.
+    /// What the job does while the bar waits at 99 %: None before that.
+    pub fn last_steps(&self) -> Option<String> {
+        if self.ended || self.job.is_empty() || self.done_bytes() < self.total_bytes {
+            return None;
+        }
+        Some(if !self.unfinished.is_empty() {
+            format!("Last steps: {}", self.unfinished.join(", "))
+        } else if self.job == "backup" {
+            "Last step: saving the list of what the backup holds".into()
+        } else {
+            "Last step: tidying up".into()
+        })
+    }
+
     pub fn quiet(&self, now: Instant) -> Option<Duration> {
         let quiet = now.checked_duration_since(self.last_data?)?;
         (quiet >= QUIET_AFTER).then_some(quiet)
@@ -975,6 +991,7 @@ impl App {
                 let log = std::mem::take(&mut p.log);
                 *p = Progress {
                     items: items.len(),
+                    unfinished: items,
                     total_bytes,
                     job,
                     log,
@@ -1002,6 +1019,7 @@ impl App {
             Event::Notice { message } => p.log.push(message),
             Event::ItemFinished { report } => {
                 p.finished = (p.finished + 1).min(p.items);
+                p.unfinished.retain(|i| *i != report.item);
                 if report.item == p.item {
                     p.past_bytes += p.item_total;
                     p.item_done = 0;
@@ -1942,6 +1960,88 @@ pub(super) mod tests {
             },
         );
         assert_eq!(a.progress.percent(), 100);
+    }
+
+    /// Once all data has moved the bar waits at 99 %, and the screen says what is left: the
+    /// items that have not finished, then the job's own last step.
+    #[test]
+    fn at_99_the_screen_says_what_the_last_steps_are() {
+        let mut a = running();
+        let items = ["photos:DCIM", "wifi", "deviceid"];
+        job(
+            &mut a,
+            Event::Started {
+                job: "transfer".into(),
+                device: "d".into(),
+                items: items.iter().map(|i| i.to_string()).collect(),
+                total_bytes: 100,
+            },
+        );
+        job(
+            &mut a,
+            Event::ItemStarted {
+                item: "photos:DCIM".into(),
+                bytes_total: 100,
+            },
+        );
+        let p = |done| Event::Progress {
+            item: "photos:DCIM".into(),
+            bytes_done: done,
+            bytes_total: 100,
+        };
+        job(&mut a, p(50));
+        assert_eq!(a.progress.last_steps(), None);
+        job(&mut a, p(100));
+        let said = a.progress.last_steps();
+        assert_eq!(
+            said.as_deref(),
+            Some("Last steps: photos:DCIM, wifi, deviceid")
+        );
+        for (i, (finished, left)) in [
+            ("photos:DCIM", "Last steps: wifi, deviceid"),
+            ("media-scan", "Last steps: wifi, deviceid"),
+            ("wifi", "Last steps: deviceid"),
+            ("deviceid", "Last step: tidying up"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = item(finished, CategoryId::Photos, done());
+            job(&mut a, Event::ItemFinished { report: r });
+            assert_eq!(a.progress.last_steps().as_deref(), Some(left), "{i}");
+            assert_eq!(a.progress.percent(), 99);
+        }
+        let r = report("transfer", vec![]);
+        job(
+            &mut a,
+            Event::Finished {
+                report: r,
+                backup: None,
+            },
+        );
+        assert_eq!(a.progress.last_steps(), None);
+
+        // A backup's last step is its list of contents.
+        let mut b = running();
+        let started = Event::Started {
+            job: "backup".into(),
+            device: "d".into(),
+            items: vec!["photos:DCIM".into()],
+            total_bytes: 10,
+        };
+        job(&mut b, started);
+        let photos = Event::ItemStarted {
+            item: "photos:DCIM".into(),
+            bytes_total: 10,
+        };
+        job(&mut b, photos);
+        let r = item("photos:DCIM", CategoryId::Photos, done());
+        job(&mut b, Event::ItemFinished { report: r });
+        let said = b.progress.last_steps();
+        assert_eq!(
+            said.as_deref(),
+            Some("Last step: saving the list of what the backup holds")
+        );
     }
 
     #[test]

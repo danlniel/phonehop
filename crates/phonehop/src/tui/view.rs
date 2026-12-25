@@ -449,6 +449,7 @@ fn running(app: &App, page: &mut Page, width: usize, height: usize) {
             format!("No data for {} min", s / 60)
         }
     });
+    let last_steps = p.last_steps();
     if !p.job.is_empty() {
         let mut parts = vec![format!(
             "{} of {}",
@@ -459,7 +460,8 @@ fn running(app: &App, page: &mut Page, width: usize, height: usize) {
             Some(q) => parts.push(q),
             None => {
                 parts.extend(p.rate(app.now).map(|r| format!("{}/s", human_bytes(r))));
-                parts.extend(p.left(app.now).map(left));
+                // The last steps move no data: no time to guess from it.
+                parts.extend(p.left(app.now).filter(|_| last_steps.is_none()).map(left));
             }
         }
         page.cursor = (page.lines.len(), 0);
@@ -469,6 +471,9 @@ fn running(app: &App, page: &mut Page, width: usize, height: usize) {
         if !p.item.is_empty() {
             let text = format!("Item {} of {}: {}", p.current(), p.items, p.item);
             page.plain(&text, width, plain);
+        }
+        if let Some(steps) = &last_steps {
+            page.plain(steps, width, plain);
         }
     } else if let Some(q) = quiet {
         page.plain(&q, width, plain);
@@ -951,6 +956,32 @@ mod tests {
                 "The connection to phone NEW was lost. If",
                 "the phone is restarting, leave the cabl…",
                 "q stop · ? keys",
+            ]
+        );
+    }
+
+    /// All data has moved: the bar waits at 99 %, says what is left, and guesses no time.
+    #[test]
+    fn running_at_99_says_the_last_steps() {
+        let (mut a, t0) = moving();
+        a.tick(t0 + Duration::from_secs(60));
+        job(
+            &mut a,
+            Event::Progress {
+                item: "photos:DCIM".into(),
+                bytes_done: 950 * MB,
+                bytes_total: 950 * MB,
+            },
+        );
+        assert_eq!(
+            frame(&a, 60, 12)[..6],
+            [
+                "Move: 99% done",
+                "",
+                "[#########################################################-]",
+                "1000.0 MB of 1000.0 MB · 16.7 MB/s",
+                "Item 2 of 2: photos:DCIM",
+                "Last steps: photos:DCIM",
             ]
         );
     }
