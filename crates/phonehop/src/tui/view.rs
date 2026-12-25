@@ -462,12 +462,17 @@ fn running(app: &App, page: &mut Page, width: usize, height: usize) {
     if app.stopping {
         page.plain("Stopping after this file…", width, plain);
     }
-    // The newest notices, as many as fit.
+    // The newest notices, as many as fit; the newest one always, cut if it is too long.
     let room = height.saturating_sub(page.lines.len() + 1);
     let mut notes: Vec<String> = Vec::new();
     for l in p.log.iter().rev() {
-        let parts = wrap(&clean(l), width, width);
+        let mut parts = wrap(&clean(l), width, width);
         if notes.len() + parts.len() > room {
+            if notes.is_empty() && room > 0 {
+                parts.truncate(room);
+                parts[room - 1] = fit(&format!("{}…", parts[room - 1]), width);
+                notes = parts;
+            }
             break;
         }
         notes.splice(0..0, parts);
@@ -879,6 +884,32 @@ mod tests {
             ]
         );
         assert_eq!(cursor, Some((0, 3)), "on the line that changes");
+    }
+
+    /// The newest notice is shown even when it is longer than the room left: its start, cut.
+    #[test]
+    fn running_cuts_a_long_newest_notice_to_the_room_left() {
+        let (mut a, _) = moving();
+        let lost = format!(
+            "The connection to phone NEW was lost. {} Waiting up to 120 seconds. Then try 2 of 4.",
+            phonehop_core::device::framework::LOST_PHONE
+        );
+        job(&mut a, Event::Waiting { reason: lost });
+        assert_eq!(
+            frame(&a, 40, 10),
+            [
+                "Move: 25% done",
+                "",
+                "[#########-----------------------------]",
+                "250.0 MB of 1000.0 MB · 10.0 MB/s",
+                "about 2 min left",
+                "Item 2 of 2: photos:DCIM",
+                "",
+                "The connection to phone NEW was lost. If",
+                "the phone is restarting, leave the cabl…",
+                "q stop · ? keys",
+            ]
+        );
     }
 
     #[test]
