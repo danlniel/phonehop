@@ -98,6 +98,35 @@ fn stop_reporting_repeats(out: &mut impl Write, asked: bool) {
     }
 }
 
+/// On every way out of the screen, also an error or a panic: a job that still runs is asked to
+/// stop after its current file, and the terminal is put back before phonehop waits for that.
+struct Leaving<'a> {
+    stop: &'a Mutex<StopFlag>,
+    put_back: &'a dyn Fn(),
+    /// A job runs: say why nothing ends at once.
+    job: bool,
+}
+
+impl<'a> Leaving<'a> {
+    fn new(stop: &'a Mutex<StopFlag>, put_back: &'a dyn Fn()) -> Self {
+        Leaving {
+            stop,
+            put_back,
+            job: false,
+        }
+    }
+}
+
+impl Drop for Leaving<'_> {
+    fn drop(&mut self) {
+        self.stop.lock().unwrap_or_else(|e| e.into_inner()).stop();
+        (self.put_back)();
+        if self.job {
+            output::say("The screen ended: the job stops after the current file.");
+        }
+    }
+}
+
 /// Draw now: after every change; while a job runs, also once a second for its progress.
 fn redraw_due(running: bool, changed: bool, since_drawn: Duration) -> bool {
     changed || (running && since_drawn >= RUNNING_FRAME)
@@ -117,16 +146,26 @@ pub fn run(cli: &Cli) -> Result<i32> {
     let mut terminal = ratatui::try_init().inspect_err(|_| ratatui::restore())?;
     let can_tell = supports_keyboard_enhancement().unwrap_or(false);
     let repeats = report_repeats(&mut std::io::stdout(), can_tell).unwrap_or(false);
+    let put_back = move || {
+        // After a panic its hook has put the screen back: the keyboard is the shell's again.
+        if !std::thread::panicking() {
+            stop_reporting_repeats(&mut std::io::stdout(), repeats);
+        }
+        ratatui::restore();
+    };
     let result = std::thread::scope(|scope| -> std::io::Result<()> {
         let (commands, inbox) = channel();
         let (outbox, messages) = channel();
         scope.spawn(move || worker.run(inbox, outbox));
+        // Dropped before `scope` waits for the worker.
+        let mut leaving = Leaving::new(&stop, &put_back);
         let mut busy = false;
         let mut changed = true;
         let mut drawn = Instant::now();
         loop {
             let now = Instant::now();
             app.tick(now);
+            leaving.job = app.screen == Screen::Running;
             if redraw_due(app.screen == Screen::Running, changed, now - drawn) {
                 terminal.draw(|f| view::draw(f, &app, &theme))?;
                 (drawn, changed) = (now, false);
@@ -142,8 +181,10 @@ pub fn run(cli: &Cli) -> Result<i32> {
                             Some(Command::Quit) if busy => {
                                 // The worker is in the middle of something. What it changed on
                                 // a phone is in the cleanup journal: the next run undoes it.
-                                stop_reporting_repeats(&mut std::io::stdout(), repeats);
-                                ratatui::restore();
+                                // Leaving at once runs no `Drop`: the old phone's adb would
+                                // read its folder on.
+                                phonehop_core::device::adb::end_streams();
+                                put_back();
                                 output::say("Stopped. Run phonehop again to finish or clean up.");
                                 std::process::exit(1);
                             }
@@ -185,8 +226,6 @@ pub fn run(cli: &Cli) -> Result<i32> {
             }
         }
     });
-    stop_reporting_repeats(&mut std::io::stdout(), repeats);
-    ratatui::restore();
     result?;
     Ok(0)
 }
@@ -244,6 +283,30 @@ mod tests {
         assert!(!report_repeats(&mut out, false).unwrap());
         stop_reporting_repeats(&mut out, false);
         assert!(out.is_empty());
+    }
+
+    /// However the screen ends, also by an error or a panic, a job still running is asked to
+    /// stop after its current file, and the terminal is put back before phonehop waits for it.
+    #[test]
+    fn every_way_out_stops_the_job_and_puts_the_terminal_back() {
+        let put_back = std::cell::Cell::new(0);
+        let count = || put_back.set(put_back.get() + 1);
+
+        let stop = Mutex::new(StopFlag::default());
+        let job = stop.lock().unwrap().clone();
+        drop(Leaving::new(&stop, &count));
+        assert!(job.is_set());
+        assert_eq!(put_back.get(), 1);
+
+        let stop = Mutex::new(StopFlag::default());
+        let job = stop.lock().unwrap().clone();
+        let broke = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _leaving = Leaving::new(&stop, &count);
+            panic!("the screen broke");
+        }));
+        assert!(broke.is_err());
+        assert!(job.is_set());
+        assert_eq!(put_back.get(), 2);
     }
 
     #[test]
