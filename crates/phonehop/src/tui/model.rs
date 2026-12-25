@@ -321,7 +321,10 @@ pub struct App {
     pub stopping: bool,
     /// The list of keys is on the screen, scrolled to this line.
     pub help: Option<usize>,
+    /// One per job, as each job finishes: a move that keeps a copy runs two.
     pub reports: Vec<Report>,
+    /// The job ended with an error, which `error` says until the next key.
+    pub failed: bool,
     /// The backup folder the job wrote, as its `Finished` says.
     pub saved_in: Option<String>,
     /// The time of the last `tick`.
@@ -358,6 +361,7 @@ impl App {
             stopping: false,
             help: None,
             reports: Vec::new(),
+            failed: false,
             saved_in: None,
             now: Instant::now(),
             save_to,
@@ -881,6 +885,7 @@ impl App {
                     ..Progress::default()
                 };
                 self.reports.clear();
+                self.failed = false;
                 self.saved_in = None;
                 self.stopping = false;
                 self.go(Screen::Running);
@@ -924,7 +929,11 @@ impl App {
             Message::Ended(r) => {
                 match r {
                     Ok(reports) => self.reports = reports,
-                    Err(e) => self.error = Some(e),
+                    // A move that keeps a copy can fail after its backup: that one stays.
+                    Err(e) => {
+                        self.error = Some(e);
+                        self.failed = true;
+                    }
                 }
                 self.asking_stop = false;
                 self.stopping = false;
@@ -983,8 +992,9 @@ impl App {
                 }
                 p.last_data = Some(now);
             }
-            Event::Finished { backup, .. } => {
+            Event::Finished { report, backup } => {
                 p.ended = true;
+                self.reports.push(report);
                 if backup.is_some() {
                     self.saved_in = backup;
                 }
@@ -1174,7 +1184,7 @@ impl App {
             return v;
         }
         for r in &self.reports {
-            if self.reports.len() > 1 {
+            if self.reports.len() > 1 || self.spec.keep_copy {
                 v.push(format!("{}:", r.job));
             }
             for c in CategoryId::ALL {
@@ -1216,7 +1226,9 @@ impl App {
         }
         v.push(String::new());
         v.extend(self.staying_behind());
-        if self.spec.kind == Kind::Transfer {
+        // Not when only the backup of a kept copy ran: nothing came to the new phone.
+        let wrote = self.reports.iter().any(|r| r.job != "backup");
+        if self.spec.kind == Kind::Transfer && wrote {
             let (apps, data) = (self.picked(CategoryId::Apps), self.moves_app_data());
             v.push(String::new());
             v.push("What to do now:".into());
@@ -1989,6 +2001,39 @@ pub(super) mod tests {
         let lines = a.summary();
         assert!(has(&lines, "Sign in to your apps."), "{lines:#?}");
         assert!(!has(&lines, "Don't use the moved apps on both phones."));
+    }
+
+    /// A move that keeps a copy: the backup ran to its end, then the restore could not start.
+    /// Done shows the backup and where it is, and no steps for after a move: nothing moved.
+    #[test]
+    fn done_shows_a_kept_copy_whose_restore_did_not_start() {
+        let mut a = running();
+        a.spec.keep_copy = true;
+        let copy = report(
+            "backup",
+            vec![item("photos:DCIM", CategoryId::Photos, done())],
+        );
+        let folder = Some("backups/phonehop-1".to_string());
+        job(
+            &mut a,
+            Event::Finished {
+                report: copy,
+                backup: folder,
+            },
+        );
+        a.message(Message::Ended(Err("phone B is not connected".into())));
+        assert_eq!(a.screen, Screen::Done);
+        assert_eq!(a.error.as_deref(), Some("phone B is not connected"));
+        let lines = a.summary();
+        for want in [
+            "backup:",
+            "Photos & videos: 1 done, 0 skipped, 0 failed",
+            "Backup in: backups/phonehop-1",
+            "Not moved:",
+        ] {
+            assert!(has(&lines, want), "{want}\n{lines:#?}");
+        }
+        assert!(!has(&lines, "What to do now:"), "{lines:#?}");
     }
 
     #[test]

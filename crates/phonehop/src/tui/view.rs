@@ -118,6 +118,7 @@ fn title(app: &App) -> String {
         }
         Screen::Running => format!("{verb}: {}% done", p.percent()),
         Screen::Done if app.reports.is_empty() => "It did not start".into(),
+        Screen::Done if app.failed => "It did not finish".into(),
         Screen::Done => match app.reports.iter().map(|r| r.exit_code()).max() {
             Some(0) => "Done".into(),
             _ if app.reports.iter().any(|r| r.stopped.is_some()) => "Stopped early".into(),
@@ -964,6 +965,30 @@ mod tests {
                 "↑↓ scroll · Enter home · q quit · ? keys",
             ]
         );
+    }
+
+    /// A job that failed after a part of it had finished did start: its title says so.
+    #[test]
+    fn done_after_a_kept_copy_whose_restore_failed() {
+        let mut a = running();
+        a.spec.keep_copy = true;
+        let copy = report(
+            "backup",
+            vec![item("photos:DCIM", CategoryId::Photos, done())],
+        );
+        let backup = Some("backups/phonehop-1".to_string());
+        job(
+            &mut a,
+            Event::Finished {
+                report: copy,
+                backup,
+            },
+        );
+        a.message(Message::Ended(Err("phone B is not connected".into())));
+        let f = frame(&a, 60, 12);
+        assert_eq!(f[0], "It did not finish");
+        assert_eq!(f[2], "> backup:");
+        assert_eq!(f[10], "phone B is not connected", "{f:#?}");
     }
 
     #[test]
