@@ -125,6 +125,20 @@ fn different_phones(source: &dyn Device, target: &dyn Device) -> Result<()> {
     Ok(())
 }
 
+/// Waits until both phones can be read, as a move does before it plans: a phone that is
+/// locked, or still starting after a restart, would show too little. For what is planned
+/// before the move (the preview, the question); it says the same and gives up the same way.
+pub fn wait_for_phones(
+    source: &dyn Device,
+    target: &dyn Device,
+    timeout: std::time::Duration,
+    sink: &mut dyn EventSink,
+) -> Result<()> {
+    different_phones(source, target)?;
+    let mut run = JobRun::new("transfer", target, sink, timeout).with_peer(source);
+    run.wait_for_ready_phone(false)
+}
+
 /// Reads what the old phone has and what the new one takes; changes nothing on either.
 pub fn plan_transfer(
     source: &dyn Device,

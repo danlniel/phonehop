@@ -11,6 +11,7 @@ use phonehop_core::device::parse::ListedDevice;
 use phonehop_core::engine::{
     BackupJob, Conflict, Event, Incomplete, Report, RestoreJob, RestorePlan, TransferJob,
     plan_restore, plan_transfer, run_backup, run_restore, run_transfer, run_transfer_with_copy,
+    wait_for_phones,
 };
 use phonehop_core::format::{BackupDir, Password, SeriesKind};
 use phonehop_core::journal::Journal;
@@ -34,6 +35,9 @@ pub trait Phones: Sync {
 
 pub struct Worker<'a> {
     pub phones: &'a dyn Phones,
+    /// How long a phone that is locked or still starting is waited for before a move is
+    /// planned, as the move waits.
+    pub reconnect_timeout: std::time::Duration,
     pub journal: Journal,
     /// Where apps pass through the computer in a move.
     pub staging: PathBuf,
@@ -49,6 +53,7 @@ impl<'a> Worker<'a> {
     pub fn new(phones: &'a dyn Phones, stop: &'a Mutex<StopFlag>) -> Self {
         Worker {
             phones,
+            reconnect_timeout: phonehop_core::engine::RECONNECT_TIMEOUT,
             journal: Journal::in_state_dir(),
             staging: phonehop_core::state_dir::state_dir().join("transfer"),
             stop,
@@ -162,6 +167,9 @@ impl<'a> Worker<'a> {
         let old = self.phones.open(&s.phone)?;
         let new = self.phones.open(&s.new_phone)?;
         let (source, target) = (old.device(), new.device());
+        // A phone that is locked or still starting shows too little. The screen says to
+        // unlock it; when the time is up, the error says why.
+        wait_for_phones(source, target, self.reconnect_timeout, &mut |_: &Event| {})?;
         let plan = plan_transfer(source, target, None, None, &[])?;
         Ok(plan_offer(
             &plan.restore,
@@ -633,6 +641,41 @@ mod tests {
         assert!(!new.exists(&format!("{R}/Music")));
         assert!(!new.exists(&format!("{R}/{CHAT}")));
         assert_eq!(new.apps().len(), 1);
+    }
+
+    /// A restarted old phone that is still locked shows none of its files: the offer of a move
+    /// waits for it, as the move does, and gives up the same way.
+    #[test]
+    fn a_move_offer_waits_for_a_locked_phone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        phones.0[0].unlocks_itself_after(2);
+        let stop = Mutex::default();
+        let mut w = worker(&phones, tmp.path(), &stop);
+        w.reconnect_timeout = std::time::Duration::from_secs(5);
+        let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+        drive(&mut app, &w, &["vv\n\n"]);
+        assert_eq!(app.screen, Screen::Choose(Tab::What), "{:?}", app.error);
+        let photos = app
+            .offer
+            .rows
+            .iter()
+            .find(|r| r.state.category == CategoryId::Photos);
+        assert_eq!(photos.unwrap().note, "1.0 KB");
+
+        // Nobody unlocks it.
+        let phones = old_and_new();
+        phones.0[0].lock();
+        let mut w = worker(&phones, tmp.path(), &stop);
+        w.reconnect_timeout = std::time::Duration::from_millis(50);
+        let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+        drive(&mut app, &w, &["vv\n\n"]);
+        assert_eq!(app.screen, Screen::Home);
+        let error = app.error.unwrap_or_default();
+        assert!(
+            error.contains("locked") && error.contains("unlock it"),
+            "{error}"
+        );
     }
 
     #[test]

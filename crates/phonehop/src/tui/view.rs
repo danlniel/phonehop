@@ -85,6 +85,9 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme) {
     f.set_cursor_position((body.x + x, body.y + y));
 }
 
+/// While a move waits for both phones: it cannot say which one, nor whether it waits.
+const RESTARTED: &str = "If a phone was restarted, unlock it.";
+
 fn verb(kind: Kind) -> &'static str {
     match kind {
         Kind::Backup => "Back up",
@@ -343,6 +346,11 @@ fn page(app: &App, width: usize, height: usize, theme: &Theme) -> Page {
             page.cursor = (0, 2 + cols(&shown) as u16);
             page.lines.push(Line::raw(format!("> {shown}")));
             page.keep = 0..1;
+        }
+        Screen::Busy(_) if app.spec.kind == Kind::Transfer => {
+            for line in wrap(RESTARTED, width, width) {
+                page.plain(&line, width, plain);
+            }
         }
         Screen::Busy(_) => {}
         Screen::Choose(Tab::What) => {
@@ -773,6 +781,22 @@ mod tests {
                 "    phone (only their app media).",
                 "",
                 "Space on/off · Enter start · ? keys",
+            ]
+        );
+    }
+
+    /// Before a move, both phones are waited for: the screen says to unlock one that was
+    /// restarted.
+    #[test]
+    fn a_move_says_to_unlock_a_restarted_phone_while_it_waits() {
+        let mut a = app(&["A", "B"]);
+        keys(&mut a, "vv\n\n");
+        assert_eq!(
+            frame(&a, 40, 10)[..3],
+            [
+                "Getting both phones ready…",
+                "",
+                "If a phone was restarted, unlock it."
             ]
         );
     }

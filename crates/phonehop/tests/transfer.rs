@@ -279,3 +279,80 @@ fn a_restore_can_leave_a_folder_out() {
     assert_eq!(done["files:Download"], "skipped", "{done:?}");
     assert_eq!(done["photos:DCIM"], "done", "{done:?}");
 }
+
+/// The preview, as `phonehop check --from --to`, with the old phone as it is: restarted and
+/// still locked (`looks` before its user unlocks it), or ready (None).
+fn preview(old: &Path, new: &Path, locked_for: Option<&str>, json: bool) -> std::process::Output {
+    let mut c = bin();
+    two(&mut c, old, new).args(["check", "--from", "FAKE01", "--to", "FAKE02"]);
+    if let Some(looks) = locked_for {
+        c.env("PHONEHOP_FAKE_UNLOCKS_AFTER", looks);
+    }
+    if json {
+        c.arg("--json");
+    }
+    c.output().unwrap()
+}
+
+fn line_with<'t>(t: &'t str, what: &str) -> &'t str {
+    t.lines()
+        .find(|l| l.contains(what))
+        .unwrap_or_else(|| panic!("{what}: {t}"))
+}
+
+/// A restarted old phone shows none of its files until it is unlocked. The preview waits for
+/// it as the move does, says why, and then shows what the move would copy.
+#[test]
+fn the_preview_waits_for_a_locked_phone() {
+    let (old, new) = (phone_dir(), tempfile::tempdir().unwrap());
+    let ready = text(&preview(old.path(), new.path(), None, false));
+    let o = preview(old.path(), new.path(), Some("2"), false);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let t = text(&o);
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("Unlock it"),
+        "{t}"
+    );
+    let photos = "Photos & videos";
+    assert_eq!(line_with(&t, photos), line_with(&ready, photos), "{t}");
+
+    // stdout stays JSON alone.
+    let o = preview(old.path(), new.path(), Some("2"), true);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("Unlock it"),
+        "{}",
+        text(&o)
+    );
+    let v = json(&o);
+    let cats = v["categories"].as_array().unwrap();
+    let photos = cats.iter().find(|c| c["category"] == "photos").unwrap();
+    assert_eq!(photos["bytes"], 5120, "{v}");
+    assert!(v["notices"].as_array().unwrap().is_empty(), "{v}");
+}
+
+/// The question names the size of the move: it waits for a locked phone, too.
+#[test]
+fn the_question_waits_for_a_locked_phone() {
+    let (old, new) = (phone_dir(), tempfile::tempdir().unwrap());
+    let ask = |locked_for: Option<&str>| {
+        let mut c = answering(&["n"]);
+        two(&mut c, old.path(), new.path())
+            .args(["transfer", "--from", "FAKE01", "--to", "FAKE02"]);
+        if let Some(looks) = locked_for {
+            c.env("PHONEHOP_FAKE_UNLOCKS_AFTER", looks);
+        }
+        c.output().unwrap()
+    };
+    let ready = text(&ask(None));
+    let o = ask(Some("2"));
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    let t = text(&o);
+    let waited = t.find("Unlock it").unwrap_or_else(|| panic!("{t}"));
+    assert!(waited < t.find("Move from").unwrap(), "{t}");
+    assert_eq!(
+        line_with(&t, "Move from"),
+        line_with(&ready, "Move from"),
+        "{t}"
+    );
+}

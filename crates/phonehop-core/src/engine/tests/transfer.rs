@@ -7,7 +7,9 @@ use crate::Error;
 use crate::category::device_id::SSAID_PATH;
 use crate::category::shared_storage::Conflict;
 use crate::device::{Device, STORAGE_ROOT as R};
-use crate::engine::{RestoreJob, TransferJob, run_transfer, run_transfer_with_copy};
+use crate::engine::{
+    RestoreJob, TransferJob, plan_transfer, run_transfer, run_transfer_with_copy, wait_for_phones,
+};
 use crate::fake_phone::{FakeApp, FakeDevice};
 use crate::format::BackupDir;
 use crate::format::verify::verify;
@@ -1100,4 +1102,34 @@ fn a_move_names_the_old_phone_and_no_backup() {
         "files:Download",
         "kept the phone's own folder Download/x: the old phone has a file there, which was not moved",
     );
+}
+
+/// What is planned before a move, as its preview and its question are, waits for a phone that
+/// was restarted and is locked, as the move does: a locked phone shows none of its files.
+#[test]
+fn a_plan_before_the_move_waits_for_a_locked_phone() {
+    let (old, new) = (old_phone(), rooted_target());
+    old.lock();
+    let mut waiting = Vec::new();
+    let ready = wait_for_phones(&old, &new, Duration::from_secs(5), &mut |e: &Event| {
+        if let Event::Waiting { reason } = e {
+            waiting.push(reason.clone());
+            old.unlock();
+        }
+    });
+    assert!(ready.is_ok(), "{ready:?}");
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert!(waiting[0].contains("Unlock it"), "{waiting:?}");
+    let plan = plan_transfer(&old, &new, None, None, &[]).unwrap();
+    assert!(
+        plan.restore.media.iter().any(|(s, _)| s.contains("DCIM")),
+        "{plan:?}"
+    );
+
+    // Nobody unlocks it: the same error as the move's.
+    old.lock();
+    let err = wait_for_phones(&old, &new, Duration::from_millis(50), &mut |_: &Event| {});
+    let err = err.unwrap_err();
+    assert!(matches!(err, Error::PhoneNotReady(_)), "{err:?}");
+    assert!(err.to_string().contains("locked"), "{err}");
 }

@@ -18,7 +18,7 @@ pub use restore::{RestoreJob, run_restore};
 pub use selection::select;
 pub use transfer::{
     STAGING_RESERVE_BYTES, TransferJob, TransferPlan, plan_transfer, run_transfer,
-    run_transfer_with_copy,
+    run_transfer_with_copy, wait_for_phones,
 };
 
 pub const RECONNECT_TIMEOUT: Duration = Duration::from_secs(120);

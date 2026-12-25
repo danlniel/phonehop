@@ -668,7 +668,12 @@ impl App {
     }
 
     fn load(&mut self) -> Option<Command> {
-        self.go(Screen::Busy("Reading what is there"));
+        // A move waits for both phones first, as the move itself does.
+        self.go(Screen::Busy(if self.spec.kind == Kind::Transfer {
+            "Getting both phones ready"
+        } else {
+            "Reading what is there"
+        }));
         Some(Command::Load(Box::new(self.spec.clone())))
     }
 
