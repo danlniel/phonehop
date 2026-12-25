@@ -33,7 +33,7 @@ Two words used on this page: **root** is full access to the phone, which you onl
 
 After a restart, a phone looks empty to a computer until you unlock it once. A screen that locks later does no harm. So phonehop asks Android whether the phone is unlocked before it copies anything, and again after every interruption.
 
-On macOS and on Linux with systemd, phonehop keeps the computer awake while a backup, a restore or a move runs. Elsewhere it says that it cannot: set the computer not to sleep yourself.
+On macOS and on Linux with systemd, phonehop keeps the computer awake while a backup, a restore or a move runs. Elsewhere, and where the system's tool ends at once (systemd in most containers and in WSL), it says that it cannot: set the computer not to sleep yourself.
 
 Only one backup, restore or move runs per phone at a time. A second one stops at once and says so. But phonehop cannot see a job on another computer, or one over Wi-Fi while it uses the cable. Do not run two of them.
 
@@ -107,7 +107,8 @@ Android has to stop, and the screen goes black for about a minute. The new IDs a
 
 - **The old phone is only read.** The exceptions are those of a backup: with root, an app is stopped while its data is copied, and its keyboard and accessibility settings are put back afterwards.
 - **The new phone is treated as in a restore.** Files it has are kept unless you ask to replace them; a move that stopped is finished by the next move between the same phones.
-- **Nothing readable stays on the computer,** unless you ask for a copy without a password (`--keep-copy` with `--no-encrypt`). Without `--keep-copy`, photos, files and app media go straight from phone to phone. Apps, their data, Wi-Fi networks and device IDs pass through a temporary folder in phonehop's own folder, encrypted with a key that is only in memory, one at a time, and deleted right after. A folder left by a crash cannot be read and is deleted by the next move from that phone.
+- **A file the old phone cannot read is not moved, and the report names it**, as does a file deleted on the old phone while the move runs. Android 9 and 10 send the start of such a file and then nothing of it: phonehop deletes what came in its place on the new phone, notes it first, and reads the rest of the folder again. So a move that stops there is finished by the next one, which does not count that file as already there.
+- **Nothing readable stays on the computer,** unless you ask for a copy without a password (`--keep-copy` with `--no-encrypt`). Without `--keep-copy`, photos, files and app media go straight from phone to phone. Apps, their data, Wi-Fi networks and device IDs pass through a temporary folder in phonehop's own folder, encrypted with a key that is only in memory, one at a time, and deleted right after. A folder left by a crash cannot be read, and the next move from that phone deletes it as soon as it starts.
 - **Both phones are locked for the move** and put right first: what an earlier run left open on either phone is undone before anything else.
 
 ## What phonehop keeps on your computer

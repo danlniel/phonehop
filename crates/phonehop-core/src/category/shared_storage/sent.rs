@@ -43,6 +43,10 @@ pub struct SentFiles {
     listed: bool,
     /// Files a look found cut short by an earlier try: this job's to finish, by key.
     unfinished: HashSet<String>,
+    /// Paths where the phone got something else than the file: the old phone of a transfer
+    /// sent its header and could not open it (Android 9 and 10). Deleted on the phone before
+    /// anything else.
+    not_theirs: BTreeSet<String>,
 }
 
 impl SentFiles {
@@ -195,6 +199,50 @@ impl SentFiles {
     /// The try ended when the phone's clock said this.
     pub(super) fn ended(&mut self, phone_secs: Option<u64>) {
         self.until = phone_secs;
+    }
+
+    /// How many files this try has sent so far.
+    pub(super) fn sent_in_try(&self) -> usize {
+        self.stream.len()
+    }
+
+    /// Of the files this try sent since `from` (see `sent_in_try`), those that `wrong` says
+    /// the phone got something else for. They are not this job's any more, and wait to be
+    /// deleted on the phone. Returns their paths and sizes.
+    pub(super) fn got_wrong(
+        &mut self,
+        from: usize,
+        wrong: impl Fn(&str) -> bool,
+    ) -> Vec<(String, u64)> {
+        let keys: Vec<String> = self.stream[from.min(self.stream.len())..]
+            .iter()
+            .filter(|key| self.files.get(*key).is_some_and(|f| wrong(&f.path)))
+            .cloned()
+            .collect();
+        let mut wrong = Vec::new();
+        for key in keys {
+            let Some(f) = self.files.remove(&key) else {
+                continue;
+            };
+            self.stream.retain(|k| *k != key);
+            self.cut_short.remove(&f.path);
+            if self.writing.as_ref() == Some(&f.path) {
+                self.writing = None;
+            }
+            self.not_theirs.insert(f.path.clone());
+            wrong.push((f.path, f.size));
+        }
+        wrong
+    }
+
+    /// What the phone has in place of files it got something else for (see `got_wrong`).
+    pub(super) fn to_delete(&self) -> &BTreeSet<String> {
+        &self.not_theirs
+    }
+
+    /// They are gone from the phone.
+    pub(super) fn deleted(&mut self) {
+        self.not_theirs.clear();
     }
 
     /// Does every file have its size on the phone?

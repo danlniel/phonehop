@@ -114,6 +114,7 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 | `has_no_storage_for(5)` | The shared storage cannot be listed for five looks |
 | `takes_no_new_files_for(3)` | The phone has just started and refuses new files in shared storage, until it was asked three times for its media |
 | `vanishes_while_listed("/storage/…/a.jpg")` | The next listing of its folder finds this file gone half-way: `stat` says it is missing, and `find` ends with 1 |
+| `vanishes_after_listing("/storage/…/a.jpg")` | The next listing of its folder still has this file; an app deletes it right after |
 | `find_also_says("find: '…': Permission denied")` | The next listing of a folder's files also says this, and `find` ends with 1 |
 | `clock_jumps_ahead(86_400)` | The phone's clock jumps a day ahead; files `tar` was still writing are dated by it |
 | `su_answers_once_unlocked()` | The root app gives no root before the first unlock |
@@ -137,7 +138,7 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 | `tar_cannot_open("/storage/…/a.jpg")` | `tar -c` may not read this file or folder, and answers as its Android version does |
 | `link_vanishes_while_read("/data/…/link")` | On Android 9 and 10, a link to a long name is deleted between two commands that read it |
 | `long_names_arrive_in_pieces()` | From now on `tar -x` on Android 9 and 10 gets a name of more than 100 bytes without its last byte at first, and does not wait for the rest |
-| `name_is_no_text("/storage/…/a.jpg", b"\xe4.jpg")` | The last name of this path is no valid UTF-8: `tar -c` sends these bytes for it |
+| `name_is_no_text("/storage/…/a.jpg", b"\xe4.jpg")` | The last name of this path is no valid UTF-8: `tar -c` sends these bytes for it, and a listing shows them as adb hands them over, changed |
 | `empty_after_restore("/storage/…/a.jpg")` | The next restore of this file leaves it empty, with the right date, and nobody says so |
 | `empty_at_gallery_refresh("/storage/…/a.jpg")` | The same, but only when the gallery is refreshed |
 | `grow_after_restore("/storage/…/a.jpg")` | An app adds to this file right after the next restore wrote it |
@@ -251,7 +252,7 @@ PHONEHOP_TEST_SERIAL=emulator-5554 cargo test -p phonehop-core --lib real_device
 |---|---|---|
 | `ci.yml` | Every pull request, and every push to `main` | The three checks and a release build on Linux, Windows and macOS, the tests with Rust 1.88, and `tests/by-hand.sh` |
 | `advisories.yml` | Every Monday, and a pull request that changes `Cargo.lock` | Known security problems in the crates phonehop uses. Whether Google still has the pinned downloads of adb |
-| `emulator.yml` | Every pull request | Both emulator scripts on Android 9 to 17 (all but 12L and 15), with a program built like the Linux download |
+| `emulator.yml` | Every pull request | `run.sh` and `apps.sh` on Android 9 to 17 (all but 12L and 15), with a program built like the Linux download; and `transfer.sh`, a move between two emulators, from Android 9 to 14 and from 14 to 16 |
 | `release.yml` | A version tag, or a pull request that changes the build | Runs the tests and builds every download; a tag also adds them to its release |
 
 A push to a branch without a pull request runs nothing. Open a draft pull request to see the checks early. If a macOS job finds no runner, run it again.

@@ -4,6 +4,7 @@ use phonehop_core::engine::{
     BackupJob, Conflict, EventSink, RestoreJob, TransferJob, TransferPlan, plan_transfer,
     run_transfer, run_transfer_with_copy,
 };
+use phonehop_core::model::capability::Reason;
 use phonehop_core::model::category::not_copied;
 use phonehop_core::{Error, Result};
 
@@ -28,14 +29,19 @@ fn worst(codes: impl IntoIterator<Item = i32>) -> i32 {
 }
 
 /// What does not move: categories the phones cannot give or take, with the reason, and what
-/// no version of phonehop copies yet.
-fn stays_behind(plan: &TransferPlan) -> Vec<String> {
+/// no version of phonehop copies yet. `unencrypted_copy`: the move goes through a copy
+/// without a password, which takes nothing that holds passwords or logins.
+fn stays_behind(plan: &TransferPlan, unencrypted_copy: bool) -> Vec<String> {
     let states = plan.restore.states.iter();
-    let locked = states.filter(|s| s.category.backup_ready() && !s.availability.is_available());
-    let mut lines: Vec<String> = locked
-        .map(|s| {
-            let why = s.availability.reason().map(|r| r.message());
-            format!("{}: {}", s.category.label(), why.unwrap_or_default())
+    let ready = states.filter(|s| s.category.backup_ready());
+    let mut lines: Vec<String> = ready
+        .filter_map(|s| {
+            let why = match s.availability.reason() {
+                Some(reason) => reason,
+                None if unencrypted_copy && s.category.holds_secrets() => Reason::NeedsPassword,
+                None => return None,
+            };
+            Some(format!("{}: {}", s.category.label(), why.message()))
         })
         .collect();
     lines.push(not_copied());
@@ -80,18 +86,22 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
     let (old, new) = open_pair(cli, "transfer", a.from.as_deref(), a.to.as_deref())?;
     let (source, target) = (old.device(), new.device());
     let plan = plan_transfer(source, target, only.as_deref(), apps.as_deref(), &a.exclude)?;
-    if !a.yes && interactive {
-        let name = |d: &dyn phonehop_core::device::Device| {
-            format!("{} ({})", d.info().display_name(), d.info().serial)
-        };
+    let unencrypted_copy = a.keep_copy.is_some() && a.no_encrypt;
+    // Before the start, also when nobody is asked (spec §8.3).
+    if !cli.json {
         output::say("Not moved:");
-        for line in stays_behind(&plan) {
+        for line in stays_behind(&plan, unencrypted_copy) {
             output::say(format!("  {line}"));
         }
         output::say(
             "Apps come without their logins unless their app data moves. Don't open the moved apps until phonehop is done.",
         );
         output::say(KEEP_THE_OLD_PHONE);
+    }
+    if !a.yes && interactive {
+        let name = |d: &dyn phonehop_core::device::Device| {
+            format!("{} ({})", d.info().display_name(), d.info().serial)
+        };
         let mut q = format!(
             "Move from {} to {} (about {})?",
             name(source),
@@ -107,12 +117,15 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
         }
     }
     let confirm = |q: &str| -> Result<bool> { Ok(a.yes || (interactive && ask(q, false)?)) };
+    // A copy without a password takes no app data and no device IDs: nothing to agree to.
     let confirm_app_data = plan.restore.data_apps() > 0
+        && !unencrypted_copy
         && confirm(&format!(
             "Replace the app data of {} app(s) on the new phone with the old phone's?",
             plan.restore.data_apps()
         ))?;
     let confirm_device_id = !plan.restore.deviceid.is_empty()
+        && !unencrypted_copy
         && confirm(
             "Moving device IDs restarts the new phone's screen (about a minute). Continue?",
         )?;

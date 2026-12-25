@@ -41,5 +41,6 @@ Run on at least one non-rooted and one rooted phone, on macOS and Windows.
 - [ ] Terminal UI on macOS Terminal, Windows Terminal and one Linux terminal: a backup, a restore and a move; `q` during photos asks, then stops after the current file; the terminal is normal afterwards
 - [ ] Terminal UI in a 40 × 10 window and with `NO_COLOR=1`: everything is readable, and Space on a locked row says why
 - [ ] Terminal UI with VoiceOver (macOS) or NVDA (Windows): the selected row is read as you move; nothing is read over and over while a job runs
+- [ ] Terminal UI on Windows with a German or French keyboard: a backup password with @ and { typed with AltGr opens the backup with `phonehop restore` (the CLI)
 - [ ] Play-certified phone: restore an app that Play Protect asks about, pull the cable while the question waits on the phone, plug it back in and run the restore again: the app is installed once, nothing is half-installed, and `phonehop check` shows no open notes
 - [ ] Android 11, a backup with a password from a rooted phone that knows a hidden Wi-Fi network: the restore says that Android 11 cannot add it and to add it by hand, `wifi` counts as failed (exit 2), and the other networks are in saved networks

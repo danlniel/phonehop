@@ -161,6 +161,7 @@ impl Folders {
             backup_id,
             log: None,
             stream: None,
+            current: None,
         };
         let free = if after_apps {
             free_space_if_told(dev)
@@ -448,6 +449,8 @@ struct ThisRun<'a> {
     log: Option<(RestoreLog, u64, String)>,
     /// A stream that began and has no file in the log yet, with its start.
     stream: Option<(String, Option<u64>)>,
+    /// The stream that began last, with its start.
+    current: Option<(String, Option<u64>)>,
 }
 
 impl ThisRun<'_> {
@@ -502,6 +505,15 @@ impl ThisRun<'_> {
 impl SendLog for ThisRun<'_> {
     fn stream(&mut self, folder: &str, from: Option<u64>) -> Result<()> {
         self.stream = Some((folder.to_string(), from));
+        self.current = self.stream.clone();
+        Ok(())
+    }
+
+    fn not_theirs(&mut self, path: &str, phone_secs: Option<u64>) -> Result<()> {
+        // Logged as a file that is not whole, which the next run replaces (`resume`).
+        self.broken(path, phone_secs)?;
+        // The stream's next file goes into a new part of it.
+        self.stream = self.current.clone();
         Ok(())
     }
 

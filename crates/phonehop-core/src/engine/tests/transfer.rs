@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::Error;
 use crate::category::device_id::SSAID_PATH;
-use crate::device::STORAGE_ROOT as R;
+use crate::device::{Device, STORAGE_ROOT as R};
 use crate::engine::{RestoreJob, TransferJob, run_transfer, run_transfer_with_copy};
 use crate::fake_phone::FakeDevice;
 use crate::format::BackupDir;
@@ -56,8 +56,9 @@ fn run(j: TransferJob<'_>) -> (Report, Vec<Event>) {
 }
 
 /// Commands that change a phone. A transfer never sends one to the old phone.
-const CHANGES: [&str; 12] = [
+const CHANGES: [&str; 13] = [
     "tar -x",
+    "rm ",
     "pm install",
     "pm grant",
     "cmd wifi",
@@ -198,6 +199,76 @@ fn either_phone_may_drop_off_once() {
     assert!(lost(&events, "NEW01"), "{events:#?}");
     let got = new.file(&format!("{R}/DCIM/Camera/a.jpg"));
     assert_eq!(got, Some((b"jpeg-a".to_vec(), 1_600_000_000)));
+}
+
+fn waits(events: &[Event]) -> Vec<&String> {
+    let waits = events.iter().filter_map(|e| match e {
+        Event::Waiting { reason } => Some(reason),
+        _ => None,
+    });
+    waits.collect()
+}
+
+/// Wi-Fi needs root on the old phone only, and Android 11 on the new one (spec §8.3): a new
+/// phone without root is never asked for it.
+#[test]
+fn wifi_moves_to_a_new_phone_without_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = old_phone();
+    let new = FakeDevice::android(35).with_serial("NEW01");
+    let mut j = transfer(&old, &new, tmp.path());
+    j.target.only = Some(vec![CategoryId::Wifi]);
+    let (report, events) = run(j);
+    assert_eq!(waits(&events), Vec::<&String>::new());
+    assert_eq!(report.exit_code(), 0, "{report:#?}");
+    assert_eq!(new.wifi_networks()[0].0, "Home");
+
+    // Everything it can: what needs root on the new phone is left out from the start, the
+    // rest moves without a wait.
+    let tmp = tempfile::tempdir().unwrap();
+    let new = FakeDevice::android(35).with_serial("NEW01");
+    let mut j = transfer(&old, &new, tmp.path());
+    j.target.only = None;
+    let (report, events) = run(j);
+    assert_eq!(waits(&events), Vec::<&String>::new());
+    assert_eq!(report.exit_code(), 0, "{report:#?}");
+    let outcome = |item: &str| {
+        let found = report.items.iter().find(|i| i.item == item);
+        found.map(|i| i.outcome.clone())
+    };
+    assert!(matches!(outcome("wifi"), Some(Outcome::Done { .. })));
+    assert!(matches!(outcome("photos:DCIM"), Some(Outcome::Done { .. })));
+    match outcome("appdata") {
+        Some(Outcome::Skipped { reason }) => {
+            assert!(reason.contains("new phone isn't rooted"), "{reason}")
+        }
+        o => panic!("{o:?}: {report:#?}"),
+    }
+    assert_eq!(new.wifi_networks()[0].0, "Home");
+}
+
+/// Root that ends on the old phone fails what is read with it; root that ends on the new
+/// phone fails only what is written with it.
+#[test]
+fn root_that_ends_counts_for_its_own_phone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = old_phone();
+    let new = FakeDevice::android(35).with_serial("NEW01");
+    old.root_ends_after(0);
+    old.disconnect_next_stream(1);
+    let mut j = transfer(&old, &new, tmp.path());
+    j.target.only = Some(vec![CategoryId::Photos, CategoryId::Wifi]);
+    let (report, _) = run(j);
+    let wifi = report.items.iter().find(|i| i.item == "wifi").unwrap();
+    match &wifi.outcome {
+        Outcome::Failed { error } => {
+            assert!(
+                error.contains("the old phone gives no root access"),
+                "{error}"
+            )
+        }
+        o => panic!("{o:?}: {report:#?}"),
+    }
 }
 
 /// phonehop waited for the phone with this serial.
@@ -341,4 +412,252 @@ fn a_kept_copy_is_a_backup_that_verifies() {
     let opened = BackupDir::open(&dir, Some(crate::format::Password::new("pw"))).unwrap();
     assert_eq!(verify(&opened).unwrap().exit_code(), 0);
     assert!(new.app(CHAT).is_some());
+}
+
+/// An old phone with three photos in DCIM/Camera.
+fn photo_phone(sdk: u32) -> FakeDevice {
+    let old = FakeDevice::android(sdk).with_serial("OLD01");
+    old.put_file(&format!("{R}/{A}"), b"jpeg-a", 1_600_000_000);
+    old.put_file(&format!("{R}/{B}"), &[1u8; 100], 1_600_000_001);
+    old.put_file(&format!("{R}/{C}"), &[7u8; 4000], 1_600_000_002);
+    old
+}
+
+const A: &str = "DCIM/Camera/a.jpg";
+const B: &str = "DCIM/Camera/b.jpg";
+const C: &str = "DCIM/Camera/c.jpg";
+
+/// A new phone. With a photo of its own in DCIM, only the files it lacks are named to the
+/// old phone's tar; without, one tar sends the whole folder.
+fn new_phone(one_stream: bool) -> FakeDevice {
+    let new = FakeDevice::android(35).with_serial("NEW01");
+    if !one_stream {
+        new.put_file(&format!("{R}/DCIM/mine.jpg"), b"mine", 1);
+    }
+    new
+}
+
+fn photos(old: &FakeDevice, new: &FakeDevice, dir: &Path) -> (Report, Vec<Event>) {
+    let mut j = transfer(old, new, dir);
+    j.target.only = Some(vec![CategoryId::Photos]);
+    run(j)
+}
+
+fn item<'r>(report: &'r Report, name: &str) -> &'r crate::model::report::ItemReport {
+    let found = report.items.iter().find(|i| i.item == name);
+    found.unwrap_or_else(|| panic!("no {name}: {report:#?}"))
+}
+
+/// a.jpg and c.jpg arrived whole, b.jpg is not on the new phone, and the report says so.
+fn only_b_stayed_behind(old: &FakeDevice, new: &FakeDevice, report: &Report, why: &str) {
+    let dcim = item(report, "photos:DCIM");
+    assert!(
+        matches!(dcim.outcome, Outcome::Done { .. }),
+        "{}: {report:#?}",
+        old.info().sdk
+    );
+    let says = format!("{why} {B}, so it was not moved");
+    assert!(
+        dcim.warnings.iter().any(|w| w == &says),
+        "{}: {:#?}",
+        old.info().sdk,
+        dcim.warnings
+    );
+    assert_eq!(new.file(&format!("{R}/{B}")), None, "{}", old.info().sdk);
+    for (path, data, mtime) in [
+        (A, b"jpeg-a".to_vec(), 1_600_000_000),
+        (C, vec![7u8; 4000], 1_600_000_002),
+    ] {
+        let got = new.file(&format!("{R}/{path}"));
+        assert_eq!(got, Some((data, mtime)), "{}: {path}", old.info().sdk);
+    }
+}
+
+/// A file the old phone cannot open (Android 11 and later send nothing for it) is not
+/// moved, and the report names it: otherwise the user wipes the old phone with it on.
+#[test]
+fn a_file_the_old_phone_cannot_open_is_named() {
+    for one_stream in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = photo_phone(30);
+        old.tar_cannot_open(&format!("{R}/{B}"));
+        let new = new_phone(one_stream);
+        let (report, _) = photos(&old, &new, tmp.path());
+        only_b_stayed_behind(&old, &new, &report, "the old phone could not open");
+    }
+}
+
+/// Android 9 and 10: tar sends a file's header, then cannot open the file, and what comes
+/// next (the next file) would be taken for its data. Nothing of it stays on the new phone,
+/// the rest of the folder still comes, and the next move does the same, not "already there".
+#[test]
+fn a_file_android_10_cannot_open_never_arrives_as_other_data() {
+    for sdk in [28, 29] {
+        for one_stream in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let old = photo_phone(sdk);
+            old.tar_cannot_open(&format!("{R}/{B}"));
+            let new = new_phone(one_stream);
+            let (first, _) = photos(&old, &new, tmp.path());
+            only_b_stayed_behind(&old, &new, &first, "the old phone could not open");
+            let (again, _) = photos(&old, &new, tmp.path());
+            only_b_stayed_behind(&old, &new, &again, "the old phone could not open");
+        }
+    }
+}
+
+/// The new phone goes for good before phonehop could delete what came in place of b.jpg (as
+/// when phonehop is killed then): the next move takes it away, although it has b.jpg's size
+/// and date.
+#[test]
+fn what_came_in_place_of_an_unopened_file_goes_with_the_next_move() {
+    for one_stream in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = photo_phone(29);
+        old.tar_cannot_open(&format!("{R}/{B}"));
+        let new = new_phone(one_stream);
+        new.disconnect_on(&format!("rm -f {R}/{B}; echo @end $?"), 1);
+        new.stay_gone();
+        let mut j = transfer(&old, &new, tmp.path());
+        j.target.only = Some(vec![CategoryId::Photos]);
+        let first = run_transfer(j, &mut |_: &Event| {});
+        assert!(first.is_ok_and(|r| r.exit_code() != 0), "{one_stream}");
+        let left = new
+            .file(&format!("{R}/{B}"))
+            .map(|(data, mtime)| (data.len(), mtime));
+        assert_eq!(left, Some((100, 1_600_000_001)), "{one_stream}");
+        new.come_back();
+        let (again, _) = photos(&old, &new, tmp.path());
+        only_b_stayed_behind(&old, &new, &again, "the old phone could not open");
+    }
+}
+
+/// The new phone is lost when phonehop deletes what came in place of b.jpg, and comes back:
+/// the next try deletes it first.
+#[test]
+fn what_came_in_place_of_an_unopened_file_goes_after_a_lost_phone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = photo_phone(29);
+    old.tar_cannot_open(&format!("{R}/{B}"));
+    let new = new_phone(false);
+    new.disconnect_on(&format!("rm -f {R}/{B}; echo @end $?"), 1);
+    let (report, events) = photos(&old, &new, tmp.path());
+    assert!(lost(&events, "NEW01"), "{events:#?}");
+    only_b_stayed_behind(&old, &new, &report, "the old phone could not open");
+}
+
+/// Files that went away on the old phone since it was listed are not moved: the report
+/// says so, and the folder is not failed for it, also when that file is all a batch names.
+#[test]
+fn a_file_gone_from_the_old_phone_since_the_listing_is_named() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = photo_phone(30);
+    let new = new_phone(false);
+    new.put_file(&format!("{R}/{A}"), b"jpeg-a", 1_600_000_000);
+    new.put_file(&format!("{R}/{C}"), &[7u8; 4000], 1_600_000_002);
+    old.vanishes_after_listing(&format!("{R}/{B}"));
+    let (report, _) = photos(&old, &new, tmp.path());
+    let dcim = item(&report, "photos:DCIM");
+    assert!(matches!(dcim.outcome, Outcome::Done { .. }), "{report:#?}");
+    let says = format!("{B} was not moved: it is no longer on the old phone");
+    assert!(dcim.warnings.contains(&says), "{:#?}", dcim.warnings);
+}
+
+/// A name that is not valid text comes from the phone's listing changed, so tar cannot be
+/// given it: the report says so in both ways of reading a folder.
+#[test]
+fn a_name_that_is_no_text_is_named_in_both_ways_of_reading() {
+    for one_stream in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = photo_phone(30);
+        old.name_is_no_text(&format!("{R}/{B}"), b"b\xff.jpg");
+        let new = new_phone(one_stream);
+        let (report, _) = photos(&old, &new, tmp.path());
+        let dcim = item(&report, "photos:DCIM");
+        assert!(matches!(dcim.outcome, Outcome::Done { .. }), "{report:#?}");
+        let says = "skipped DCIM/Camera/b\u{FFFD}.jpg: its name is not valid text";
+        assert!(
+            dcim.warnings.iter().any(|w| w == says),
+            "{one_stream}: {:#?}",
+            dcim.warnings
+        );
+        let got = new.file(&format!("{R}/{C}"));
+        assert_eq!(got, Some((vec![7u8; 4000], 1_600_000_002)), "{one_stream}");
+    }
+}
+
+/// A name with a line break moves whole when only some files are named, too.
+#[test]
+fn a_name_with_a_line_break_moves_in_both_ways_of_reading() {
+    for one_stream in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = photo_phone(30);
+        let odd = "DCIM/Camera/two\nlines.jpg";
+        old.put_file(&format!("{R}/{odd}"), b"odd", 1_600_000_003);
+        // Where the first half of the name would point.
+        old.put_file(&format!("{R}/DCIM/Camera/two"), b"two", 1_600_000_004);
+        let new = new_phone(one_stream);
+        let (report, _) = photos(&old, &new, tmp.path());
+        let dcim = item(&report, "photos:DCIM");
+        assert!(matches!(dcim.outcome, Outcome::Done { .. }), "{report:#?}");
+        assert_eq!(dcim.warnings, Vec::<String>::new(), "{one_stream}");
+        let got = new.file(&format!("{R}/{odd}"));
+        assert_eq!(got, Some((b"odd".to_vec(), 1_600_000_003)), "{one_stream}");
+        let reads = old.log().into_iter().filter(|c| c.starts_with("tar -c"));
+        let reads: Vec<String> = reads.collect();
+        assert_eq!(reads.len(), 1, "{one_stream}: {reads:#?}");
+    }
+}
+
+/// A batch of names fits the command line as it is sent, quoted: Windows takes 32,767
+/// characters for adb and all it is given.
+#[test]
+fn a_batch_of_names_counts_them_as_they_are_sent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = FakeDevice::android(30).with_serial("OLD01");
+    let quotes = "'".repeat(100);
+    for i in 0..250 {
+        old.put_file(&format!("{R}/DCIM/{quotes}{i}.jpg"), b"q", 1_600_000_000);
+    }
+    let new = new_phone(false);
+    let (report, _) = photos(&old, &new, tmp.path());
+    assert_eq!(report.exit_code(), 0, "{report:#?}");
+    let reads: Vec<usize> = old
+        .log()
+        .iter()
+        .filter(|c| c.starts_with("tar -c"))
+        .map(|c| c.len())
+        .collect();
+    assert!(reads.len() > 1, "{reads:?}");
+    assert!(reads.iter().all(|n| *n <= 24_100), "{reads:?}");
+    let moved = new.file(&format!("{R}/DCIM/{quotes}249.jpg"));
+    assert_eq!(moved, Some((b"q".to_vec(), 1_600_000_000)));
+}
+
+/// What a crash left in the temporary folder of the old phone goes as soon as both phones
+/// are locked, also when the move then has nothing to do.
+#[test]
+fn a_crash_leftover_goes_before_the_move_plans() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = FakeDevice::android(34).with_serial("OLD01");
+    let new = new_phone(true);
+    let left = tmp.path().join("staging/OLD01");
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::write(left.join("part"), b"encrypted").unwrap();
+    let mut j = transfer(&old, &new, tmp.path());
+    j.target.only = Some(vec![CategoryId::Photos]);
+    let nothing = run_transfer(j, &mut |_: &Event| {});
+    assert!(nothing.is_err(), "{nothing:#?}");
+    assert!(!left.exists());
+}
+
+/// Each phone has its own temporary folder, named as its lock is: two moves at once never
+/// share one.
+#[test]
+fn the_temporary_folder_is_named_as_the_phone_lock() {
+    let dir = Path::new("staging");
+    let folder = |serial: &str| crate::engine::transfer::staging_folder(dir, serial);
+    assert_ne!(folder("a.b"), folder("a-b"));
+    assert_eq!(folder("192.168.1.5:5555"), dir.join("192.168.1.5_5555"));
+    assert_eq!(folder("R5CT-1_x"), dir.join("R5CT-1_x"));
 }

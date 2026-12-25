@@ -53,7 +53,10 @@ pub(crate) struct JobRun<'a, 's> {
     /// Set by the user: no later item starts.
     stop_flag: StopFlag,
     reconnect_timeout: Duration,
+    /// Root on `dev`.
     root: Root,
+    /// Root on `peer`, the old phone of a transfer: it is asked only for what is read with it.
+    peer_root: Root,
     /// The phone was not ready when phonehop looked for root.
     waited_at_start: bool,
     said_lock_unclear: bool,
@@ -86,6 +89,7 @@ impl<'a, 's> JobRun<'a, 's> {
             stop_flag: StopFlag::default(),
             reconnect_timeout,
             root: Root::NotNeeded,
+            peer_root: Root::NotNeeded,
             waited_at_start: false,
             said_lock_unclear: false,
             started_at: utc_iso(now_secs()),
@@ -263,19 +267,30 @@ impl<'a, 's> JobRun<'a, 's> {
         true
     }
 
+    /// Does `dev` need root for this? In a transfer it is the new phone, written as in a
+    /// restore.
     fn needs_root(&self, category: CategoryId) -> bool {
         match self.job {
-            "restore" => category.restore_needs_root(),
-            // The old phone is read as in a backup, the new one written as in a restore.
-            "transfer" => category.needs_root() || category.restore_needs_root(),
+            "restore" | "transfer" => category.restore_needs_root(),
             _ => category.needs_root(),
         }
     }
 
-    /// The categories this job works on: whether it has to wait for root, too.
+    /// Does the old phone of a transfer need root for this? It is read as in a backup.
+    fn peer_needs_root(&self, category: CategoryId) -> bool {
+        self.peer.is_some() && category.needs_root()
+    }
+
+    /// The categories this job works on: whether it has to wait for root, too, and on which
+    /// phone.
     pub fn works_on(&mut self, categories: impl IntoIterator<Item = CategoryId>) {
-        if categories.into_iter().any(|c| self.needs_root(c)) {
-            self.root = Root::Needed;
+        for c in categories {
+            if self.needs_root(c) {
+                self.root = Root::Needed;
+            }
+            if self.peer_needs_root(c) {
+                self.peer_root = Root::Needed;
+            }
         }
     }
 
@@ -324,10 +339,14 @@ impl<'a, 's> JobRun<'a, 's> {
         }
         if usable.lacks_root {
             self.root = Root::Gone;
-            self.notice(
-                "The phone gives no root access any more. What needs it fails; the rest goes on."
-                    .into(),
-            );
+            let phone = if self.peer.is_some() {
+                "new phone"
+            } else {
+                "phone"
+            };
+            self.notice(format!(
+                "The {phone} gives no root access any more. What needs it fails; the rest goes on."
+            ));
         }
         Ok(usable.waited)
     }
@@ -338,10 +357,10 @@ impl<'a, 's> JobRun<'a, 's> {
         let Some(peer) = self.peer else {
             return Ok(false);
         };
-        let with_root = self.root == Root::Needed;
+        let with_root = self.peer_root == Root::Needed;
         let usable = usable(peer, with_root, self.reconnect_timeout, &mut *self.sink)?;
         if usable.lacks_root {
-            self.root = Root::Gone;
+            self.peer_root = Root::Gone;
             self.notice(
                 "The old phone gives no root access any more. What needs it fails; the rest goes on."
                     .into(),
@@ -368,10 +387,20 @@ impl<'a, 's> JobRun<'a, 's> {
         Ok(())
     }
 
-    /// This item (`appdata:com.example.chat`) cannot work, because root is gone.
-    fn lacks_root(&self, item: &str) -> bool {
-        let category = item.split(':').next().and_then(CategoryId::from_id);
-        self.root == Root::Gone && category.is_some_and(|c| self.needs_root(c))
+    /// Why this item (`appdata:com.example.chat`) cannot work: root is gone on a phone it
+    /// needs it on.
+    fn lacks_root(&self, item: &str) -> Option<&'static str> {
+        let category = item.split(':').next().and_then(CategoryId::from_id)?;
+        if self.peer_root == Root::Gone && self.peer_needs_root(category) {
+            return Some("the old phone gives no root access any more since it was restarted");
+        }
+        if self.root == Root::Gone && self.needs_root(category) {
+            return Some(match self.peer {
+                Some(_) => "the new phone gives no root access any more since it was restarted",
+                None => "the phone gives no root access any more since it was restarted",
+            });
+        }
+        None
     }
 
     /// Runs a short step of an item (or of the whole job), with the same retries as a copy.
@@ -417,10 +446,8 @@ impl<'a, 's> JobRun<'a, 's> {
         let mut tries = 1;
         let mut said_waiting = false;
         loop {
-            if self.lacks_root(item) {
-                return Err(Error::Phone(
-                    "the phone gives no root access any more since it was restarted".into(),
-                ));
+            if let Some(why) = self.lacks_root(item) {
+                return Err(Error::Phone(why.into()));
             }
             let (mut done, mut shown) = (0u64, 0u64);
             let result = {

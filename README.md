@@ -150,7 +150,7 @@ This version of phonehop does not copy contacts, messages, call history, calenda
 
 With more than one phone connected, choose one with `-d SERIAL`. phonehop runs one job per phone at a time; the same phone over USB and over Wi-Fi counts as two phones. `phonehop COMMAND --help` lists every option.
 
-**The computer stays awake** while a backup, a restore or a move runs, on macOS and on Linux with systemd. On Windows, phonehop cannot do that and says so: set the computer not to sleep yourself. Keep a laptop plugged in and open.
+**The computer stays awake** while a backup, a restore or a move runs, on macOS and on Linux with systemd. On Windows, and where systemd does not let it (in most containers and in WSL), phonehop cannot do that and says so: set the computer not to sleep yourself. Keep a laptop plugged in and open.
 
 ### Choosing what to copy
 
@@ -171,7 +171,7 @@ Without a terminal to ask in, a restore or a move starts right away, even withou
 |---|---|---|
 | `--json` | every command | Prints JSON instead of text, and never asks anything. A restore or a move then starts right away |
 | `--password-file FILE` | backup, restore, verify, inspect, transfer with `--keep-copy` | Reads the password from the first line of a UTF-8 text file; or set `PHONEHOP_PASSWORD` |
-| `--no-encrypt` | backup, transfer with `--keep-copy` | Makes a backup without a password |
+| `--no-encrypt` | backup, transfer with `--keep-copy` | Makes a backup without a password; app data, Wi-Fi networks and device IDs then stay out of it |
 | `--yes` | restore, transfer | Answers yes to the questions, including replacing app data and moving or restoring device IDs. Without it, scripts skip those two |
 | `--pause-play-protect` | restore, transfer | Pauses Play Protect's check while apps install; `--yes` does not include this |
 | `--download-adb` | every command | Downloads adb without asking if it is missing |
@@ -194,6 +194,7 @@ If the program that reads phonehop's output stops early, as in `phonehop backup 
 Plug both phones into the computer and run `phonehop`, or `phonehop transfer --from OLD --to NEW`. A move needs no backup and no password. Photos, files and app media go straight from one phone to the other and never touch the computer's disk; apps and their data pass through an encrypted temporary folder, one at a time, and are deleted right after. With `--keep-copy`, everything goes through a normal backup on the computer instead.
 
 - **Only what the new phone lacks is sent.** If a move stops, run it again: it sends the rest and finishes the file it was writing.
+- **A file the old phone cannot read is not moved, and the report names it.** Copy it another way before you wipe the old phone.
 - **What can move:** photos, files, app media, apps and their permissions always. App data and device IDs need root on both phones, and device IDs move only when you choose them; Wi-Fi networks need root on the old one and Android 11 or newer on the new one. `phonehop check --from OLD --to NEW` shows it before anything moves.
 - **Don't open the moved apps until phonehop is done.** Chat apps look for their backup in their media when they first start.
 - **Afterwards:** sign in to your apps; move two-step login codes with the app's own export; open your chat apps and check the chats. If an app asks you to get it from Google Play, install it from there. With app data moved, don't use the same app on both phones. **Keep the old phone until all of this works.**

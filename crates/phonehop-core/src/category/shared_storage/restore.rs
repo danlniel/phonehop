@@ -5,13 +5,16 @@ use std::io::{self, Read};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::category::phone_tar::{self, BrokenFile, EntryError, Sender, Target, same_name_as};
+use crate::category::phone_tar::{
+    self, BrokenFile, Copied, EntryError, Sender, Target, same_name_as,
+};
 use crate::category::shared_storage::exclude::{PhoneSkips, is_excluded};
 use crate::category::shared_storage::{PhoneFiles, SentFiles, list_files, list_paths};
 use crate::counting_reader::CountingReader;
 use crate::device::clock::PhoneClock;
 use crate::device::cmd::Cmd;
 use crate::device::framework::{MEDIA_TIMEOUT, takes_files};
+use crate::device::quote::sh_quote;
 use crate::device::{Device, STORAGE_ROOT};
 use crate::format::SeriesKind;
 use crate::format::part_reader::SeriesReader;
@@ -108,6 +111,10 @@ pub trait SendLog {
     fn until(&mut self, phone_secs: u64) -> Result<()>;
     /// Every file of the stream arrived whole.
     fn whole(&mut self) -> Result<()>;
+    /// What the phone has at `path` is not what the stream sent for it (the old phone of a
+    /// transfer could not open that file): the next run replaces it, even with the same size
+    /// and date. The stream goes on.
+    fn not_theirs(&mut self, path: &str, phone_secs: Option<u64>) -> Result<()>;
 }
 
 /// No log: nobody finishes these streams later.
@@ -122,6 +129,9 @@ impl SendLog for () {
         Ok(())
     }
     fn until(&mut self, _: u64) -> Result<()> {
+        Ok(())
+    }
+    fn not_theirs(&mut self, _: &str, _: Option<u64>) -> Result<()> {
         Ok(())
     }
 }
@@ -237,9 +247,88 @@ impl Entries<'_> {
     }
 }
 
-/// How much of a file name list goes on one command line: Android takes more, but a phone
-/// with a long environment may not (spec §8.3).
+/// How much of a file name list goes on one command line, quoted: Android takes more, but a
+/// phone with a long environment may not, and Windows takes 32,767 characters for adb and all
+/// it is given (spec §8.3).
 const MAX_NAMES_BYTES: usize = 24_000;
+
+/// `tar -c` of the old phone's storage, to stdout.
+fn tar_c() -> Cmd {
+    Cmd::new("tar").args(["-c", "-f", "-", "-C", STORAGE_ROOT])
+}
+
+/// What one read of the old phone leaves to do.
+enum ReadEnd {
+    /// Nothing: it ended, or the user stopped it.
+    Done,
+    /// Android 9 and 10: tar could not open the files in `unopened`, and the archive broke
+    /// there. What it did not send (`seen` has what it did) is read again without them;
+    /// `error` when that cannot help.
+    Again {
+        seen: HashSet<String>,
+        unopened: HashSet<String>,
+        error: Error,
+    },
+}
+
+/// Why tar did not send a file.
+enum NotRead {
+    Unopened,
+    /// Gone from the phone since it was listed.
+    Gone,
+    Unread,
+}
+
+/// What tar says it could not read, each as `rel` and why; None when it says anything else,
+/// or names something that is no safe path.
+fn complaints(stderr: &str) -> Option<Vec<(String, NotRead)>> {
+    let mut found = Vec::new();
+    for line in stderr.lines().filter(|l| !l.trim().is_empty()) {
+        let said = line.strip_prefix("tar: ")?;
+        let (name, why) = match said.strip_prefix("can't open '") {
+            Some(rest) => (rest.rsplit_once("': ")?.0, NotRead::Unopened),
+            None => {
+                let said = said.strip_prefix("No ").unwrap_or(said); // Android 9
+                let (name, why) = said.rsplit_once(": ")?;
+                match why {
+                    "No such file or directory" => (name, NotRead::Gone),
+                    _ => (name, NotRead::Unread),
+                }
+            }
+        };
+        let name = name.strip_prefix("./")?;
+        found.push((safe_rel_path(name).ok()?, why));
+    }
+    Some(found)
+}
+
+/// Deletes what the phone has in place of files it got something else for (see
+/// `SentFiles::got_wrong`). Only when its `tar -x` is done.
+fn delete_not_theirs(dev: &dyn Device, sent: &mut SentFiles) -> Result<()> {
+    if sent.to_delete().is_empty() {
+        return Ok(());
+    }
+    let paths = sent
+        .to_delete()
+        .iter()
+        .map(|p| format!("{STORAGE_ROOT}/{p}"));
+    let cmd = Cmd::new("rm").arg("-f").args(paths).end_marked();
+    let out = dev.run(&cmd)?;
+    match out.end_mark() {
+        Some((_, 0)) => {}
+        Some((_, code)) => {
+            return Err(Error::Command {
+                cmd: cmd.render(),
+                code,
+                stderr: out.stderr,
+            });
+        }
+        // adb before 35.0.1 lost the phone and did not say so.
+        None => return Err(Error::DeviceGone(dev.info().serial.clone())),
+    }
+    sent.deleted();
+    Ok(())
+}
 
 /// One stream into the phone's `tar -x`: what each entry is checked against, and what it
 /// tells.
@@ -254,6 +343,8 @@ struct Stream<'a, 'd> {
     moved: &'a mut SystemTime,
     blocked: BlockedFolders,
     time_noted: Option<Instant>,
+    /// The folders this stream took, by `storage_key`.
+    folders: HashSet<String>,
 }
 
 impl Stream<'_, '_> {
@@ -311,6 +402,9 @@ impl Stream<'_, '_> {
             stats.stopped = true;
             return Ok(());
         }
+        if !is_file {
+            self.folders.insert(key.clone());
+        }
         stats.accepted.push((key.clone(), rel.clone(), !is_file));
         if let EntryKind::File { size } = kind {
             if rules.on_phone.folders.contains(&key) {
@@ -327,7 +421,9 @@ impl Stream<'_, '_> {
             if let Some((have_size, have_mtime)) =
                 before.flatten().or_else(|| self.sent.new_on_phone(&key))
             {
-                if have_size == size && have_mtime == mtime {
+                // A file an earlier run left not whole may have the size and date, too (see
+                // `SendLog::not_theirs`).
+                if have_size == size && have_mtime == mtime && !rules.cut_short.contains(&key) {
                     stats.identical += 1;
                     return Ok(());
                 }
@@ -409,6 +505,8 @@ impl Stream<'_, '_> {
     /// it and nothing is left out, otherwise named in batches (spec §8.3).
     fn phone(&mut self, from: &PhoneFolder, top: &str) -> Result<()> {
         let mut wanted = Vec::new();
+        // The listing has these names changed: tar cannot be given them.
+        let mut not_text = Vec::new();
         let mut leaves_out = false;
         for (rel, size, mtime) in list_paths(from.source, &from.folder)? {
             let Ok(rel) = safe_rel_path(&rel) else {
@@ -426,14 +524,18 @@ impl Stream<'_, '_> {
             let changed = self.sent.changed_on_phone(&key);
             let before = (!changed).then(|| self.rules.on_phone.files.get(&key).copied());
             let have = before.flatten().or_else(|| self.sent.new_on_phone(&key));
-            if have == Some((size, mtime)) {
+            // What an earlier run left not whole may have the size and date, too.
+            if have == Some((size, mtime)) && !self.rules.cut_short.contains(&key) {
                 self.stats.identical += 1;
                 leaves_out = true;
                 continue;
             }
-            wanted.push(rel);
+            match rel.contains(char::REPLACEMENT_CHARACTER) {
+                true => not_text.push(rel),
+                false => wanted.push(rel),
+            }
         }
-        if wanted.is_empty() {
+        if wanted.is_empty() && not_text.is_empty() {
             return Ok(());
         }
         let inside = format!("{}/", self.sender.key(top));
@@ -443,41 +545,78 @@ impl Stream<'_, '_> {
             .files
             .keys()
             .any(|k| k.starts_with(&inside));
-        let tar = || Cmd::new("tar").args(["-c", "-f", "-", "-C", STORAGE_ROOT]);
         if !leaves_out && !new_has_some && self.sent.is_empty() {
             let patterns = from.skips.patterns.iter();
-            let cmd = tar()
+            let cmd = tar_c()
                 .args(patterns.flat_map(|p| ["--exclude", p.as_str()]))
                 .arg(format!("./{}", from.folder));
-            return self.read(from, &cmd, top, false);
+            // It sends the names that are no text, too, and says so.
+            let ReadEnd::Again { seen, unopened, .. } = self.read(from, &cmd, top, false)? else {
+                return Ok(());
+            };
+            // The rest, named: one stream would send the whole folder again.
+            let left = |rel: &String| !seen.contains(rel) && !unopened.contains(rel);
+            wanted.retain(left);
+            not_text.retain(left);
+        }
+        for rel in not_text {
+            let warning = format!("skipped {rel}: its name is not valid text");
+            self.stats.warnings.push(warning);
         }
         let mut batch: Vec<String> = Vec::new();
         let mut bytes = 0;
         for rel in wanted {
-            let name = format!("./{rel}");
-            if !batch.is_empty() && bytes + name.len() + 1 > MAX_NAMES_BYTES {
-                let cmd = tar().args(std::mem::take(&mut batch));
-                self.read(from, &cmd, top, true)?;
+            // As it goes on the command line: quoted, and a space.
+            let cost = sh_quote(&format!("./{rel}")).len() + 1;
+            if !batch.is_empty() && bytes + cost > MAX_NAMES_BYTES {
+                self.read_named(from, std::mem::take(&mut batch), top)?;
                 if self.stats.stopped {
                     return Ok(());
                 }
                 bytes = 0;
             }
-            bytes += name.len() + 1;
-            batch.push(name);
+            bytes += cost;
+            batch.push(rel);
         }
-        self.read(from, &tar().args(batch), top, true)
+        self.read_named(from, batch, top)
+    }
+
+    /// Reads these files of the old phone; again without those that it could not open, as
+    /// long as that leaves fewer to read.
+    fn read_named(&mut self, from: &PhoneFolder, mut rels: Vec<String>, top: &str) -> Result<()> {
+        while !rels.is_empty() {
+            let cmd = tar_c().args(rels.iter().map(|rel| format!("./{rel}")));
+            let ReadEnd::Again {
+                seen,
+                unopened,
+                error,
+            } = self.read(from, &cmd, top, true)?
+            else {
+                return Ok(());
+            };
+            let before = rels.len();
+            rels.retain(|rel| !seen.contains(rel) && !unopened.contains(rel));
+            if rels.len() == before {
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// Reads one `tar -c` of the old phone into the stream. `named`: only files were named,
     /// so their folders are made first.
-    fn read(&mut self, from: &PhoneFolder, cmd: &Cmd, top: &str, named: bool) -> Result<()> {
+    fn read(&mut self, from: &PhoneFolder, cmd: &Cmd, top: &str, named: bool) -> Result<ReadEnd> {
         let source = from.source;
+        let sent_before = self.sent.sent_in_try();
+        // Every entry that came, folders too, as `rel`.
+        let mut seen: HashSet<String> = HashSet::new();
         let copied = phone_tar::read_entries(source, cmd, |e| {
             let path = e.path_bytes();
             let Ok(raw) = std::str::from_utf8(&path) else {
                 let shown = String::from_utf8_lossy(&path);
+                let shown = shown.strip_prefix("./").unwrap_or(&shown);
                 let warning = format!("skipped {shown}: its name is not valid text");
+                seen.insert(shown.to_string());
                 self.stats.warnings.push(warning);
                 return Ok(());
             };
@@ -489,6 +628,7 @@ impl Stream<'_, '_> {
                     return Ok(());
                 }
             };
+            seen.insert(rel.clone());
             if is_excluded(&rel, from.excludes) {
                 self.stats.excluded += u64::from(!e.header().entry_type().is_dir());
                 return Ok(());
@@ -503,9 +643,93 @@ impl Stream<'_, '_> {
                 false => Ok(()),
             }
         });
+        let unopened = self.not_opened(&copied, sent_before)?;
+        let mut told: Vec<&String> = unopened.iter().collect();
+        told.sort();
+        for rel in told {
+            let warning = format!("the old phone could not open {rel}, so it was not moved");
+            self.stats.warnings.push(warning);
+        }
         match copied.end {
-            Err(Error::Stopped) => Ok(()),
-            end => end.map(drop),
+            Err(Error::Stopped) => Ok(ReadEnd::Done),
+            // A lost phone: the next try reads it all again.
+            Err(error) if !unopened.is_empty() && !matches!(error, Error::DeviceGone(_)) => {
+                Ok(ReadEnd::Again {
+                    seen,
+                    unopened,
+                    error,
+                })
+            }
+            Ok(out) => {
+                if out.code != 0 {
+                    self.not_read(&out.stderr, out.code, &unopened, top);
+                }
+                Ok(ReadEnd::Done)
+            }
+            // Tar sent nothing, and named only files that it could not read.
+            Err(Error::Command { code, stderr, .. })
+                if named && complaints(&stderr).is_some_and(|c| !c.is_empty()) =>
+            {
+                self.not_read(&stderr, code, &unopened, top);
+                Ok(ReadEnd::Done)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The files tar could not open, as `rel`. On Android 9 and 10 it sent their headers
+    /// first, so what the new phone got for them is not theirs: it is undone here, and deleted
+    /// once the new phone's tar is done.
+    fn not_opened(&mut self, copied: &Copied, sent_before: usize) -> Result<HashSet<String>> {
+        let mut unopened: HashSet<String> = copied
+            .unopened
+            .iter()
+            .filter_map(|name| safe_rel_path(name).ok())
+            .collect();
+        // Also a name with a line break, which tar's message cannot be read for.
+        let said = &copied.said;
+        let wrong = |path: &str| {
+            unopened.contains(path) || said.contains(&format!("can't open './{path}': "))
+        };
+        let wrong = self.sent.got_wrong(sent_before, wrong);
+        let now = self.clock.now();
+        for (path, size) in wrong {
+            self.log.not_theirs(&path, now)?;
+            let stats = &mut *self.stats;
+            stats.files -= 1;
+            stats.bytes -= size;
+            stats.restored.retain(|rel| *rel != path);
+            stats
+                .accepted
+                .retain(|(_, rel, folder)| *folder || *rel != path);
+            unopened.insert(path);
+        }
+        Ok(unopened)
+    }
+
+    /// What the old phone's tar said about files it could not read: each by name, or all it
+    /// said. `told`: named already.
+    fn not_read(&mut self, stderr: &str, code: i32, told: &HashSet<String>, top: &str) {
+        let Some(complaints) = complaints(stderr) else {
+            self.stats.warnings.push(format!(
+                "some files in {top} could not be read on the old phone (tar exit {code}): {}",
+                stderr.trim()
+            ));
+            return;
+        };
+        for (rel, why) in complaints {
+            if told.contains(&rel) {
+                continue;
+            }
+            self.stats.warnings.push(match why {
+                NotRead::Unopened => {
+                    format!("the old phone could not open {rel}, so it was not moved")
+                }
+                NotRead::Gone => format!("{rel} was not moved: it is no longer on the old phone"),
+                NotRead::Unread => {
+                    format!("the old phone could not read {rel}, so it was not moved")
+                }
+            });
         }
     }
 
@@ -515,8 +739,7 @@ impl Stream<'_, '_> {
         for (i, _) in rel.match_indices('/') {
             let folder = &rel[..i];
             let key = self.sender.key(folder);
-            let made = self.stats.accepted.iter().any(|(k, _, f)| *f && *k == key);
-            if !made && !self.rules.on_phone.folders.contains(&key) {
+            if !self.folders.contains(&key) && !self.rules.on_phone.folders.contains(&key) {
                 self.send(
                     folder.to_string(),
                     now,
@@ -550,6 +773,8 @@ pub fn restore(
     if !takes_files(dev, MEDIA_TIMEOUT)? {
         return Err(Error::DeviceGone(dev.info().serial.clone()));
     }
+    // What an earlier try could not delete.
+    delete_not_theirs(dev, sent)?;
     sent.look_again(dev)?;
     let folder = entries.folder()?;
     // `rules` are from before the job. Since then apps were installed, the checksums took
@@ -595,6 +820,7 @@ pub fn restore(
             moved: &mut moved,
             blocked: BlockedFolders::default(),
             time_noted: None,
+            folders: HashSet::new(),
         };
         let sending = match (&entries, &folder) {
             (Entries::Backup(series), _) => stream.backup(*series),
@@ -609,7 +835,11 @@ pub fn restore(
     sent.ended(until);
     // The end of the stream; without it the times noted while data flowed count.
     let _ = until.map(|t| log.until(t));
-    sending_failed_or(ended, sent)?;
+    let ended = sending_failed_or(ended, sent);
+    // The new phone's tar is done. Also when the stream failed: then it may be the end.
+    let deleted = delete_not_theirs(dev, sent);
+    ended?;
+    deleted?;
     let sizes = sent.check(dev)?;
     if sizes.broken.is_empty() {
         // Without this mark the next run looks at the stream as at one that broke: no
@@ -1194,6 +1424,49 @@ mod tests {
         assert_eq!(s.conflicts, 0);
     }
 
+    /// What the old phone's tar says about files it did not send, as toybox words it.
+    #[test]
+    fn tar_complaints_name_each_file_and_why_or_nothing() {
+        let read = |stderr: &str| {
+            complaints(stderr).map(|found| {
+                let found = found.into_iter().map(|(rel, why)| {
+                    let why = match why {
+                        NotRead::Unopened => "unopened",
+                        NotRead::Gone => "gone",
+                        NotRead::Unread => "unread",
+                    };
+                    format!("{rel} {why}")
+                });
+                found.collect::<Vec<_>>()
+            })
+        };
+        let said = "tar: can't open './DCIM/a.jpg': Permission denied\n\
+                    tar: ./DCIM/b.jpg: No such file or directory\n\
+                    tar: No ./DCIM/c: Permission denied\n\
+                    tar: ./DCIM/d's: e.jpg: I/O error\n";
+        assert_eq!(
+            read(said).unwrap(),
+            [
+                "DCIM/a.jpg unopened",
+                "DCIM/b.jpg gone",
+                "DCIM/c unread",
+                "DCIM/d's: e.jpg unread"
+            ]
+        );
+        assert_eq!(read(""), Some(Vec::new()));
+        // Anything else, a name with a line break, or a path out of the storage: all of it
+        // is said as it is.
+        for odd in [
+            "tar: short read\n",
+            "something else\n",
+            "tar: can't open './DCIM/a\nb.jpg': Permission denied\n",
+            "tar: ./../x: Permission denied\n",
+            "tar: /DCIM/x: Permission denied\n",
+        ] {
+            assert_eq!(read(odd), None, "{odd:?}");
+        }
+    }
+
     /// What a restore would write into its log.
     #[derive(Debug, Default)]
     struct Lines(Vec<String>);
@@ -1220,6 +1493,10 @@ mod tests {
         }
         fn until(&mut self, phone_secs: u64) -> Result<()> {
             self.0.push(format!("until {phone_secs}"));
+            Ok(())
+        }
+        fn not_theirs(&mut self, path: &str, _: Option<u64>) -> Result<()> {
+            self.0.push(format!("not theirs {path}"));
             Ok(())
         }
     }

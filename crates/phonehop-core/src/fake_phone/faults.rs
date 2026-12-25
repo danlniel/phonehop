@@ -62,6 +62,8 @@ pub(super) struct Faults {
     pub(super) no_media_for: u32,
     /// See `FakeDevice::vanishes_while_listed`.
     pub(super) vanishes: Option<String>,
+    /// See `FakeDevice::vanishes_after_listing`.
+    pub(super) gone_after_listing: Option<String>,
     /// See `FakeDevice::find_also_says`.
     pub(super) find_says: Option<String>,
     /// See `FakeDevice::clock_jumps_ahead`.
@@ -201,6 +203,12 @@ impl FakeDevice {
     /// gallery, a camera) deleted it. `stat` says it is missing, and `find` ends with 1.
     pub fn vanishes_while_listed(&self, path: &str) {
         self.state.lock().unwrap().faults.vanishes = Some(path.into());
+    }
+
+    /// The next listing of a folder that holds this file still has it; right after, an app
+    /// deletes it.
+    pub fn vanishes_after_listing(&self, path: &str) {
+        self.state.lock().unwrap().faults.gone_after_listing = Some(path.into());
     }
 
     /// The next listing of the files of a folder also says this on stderr, and `find` ends
