@@ -116,9 +116,10 @@ impl Drop for Leaving<'_> {
 /// What the worker is doing, as far as leaving goes.
 #[derive(Debug, Default)]
 struct Work {
-    /// It is answering a command.
-    busy: bool,
-    /// That command is a job, which changes phones. Listing phones and reading what they
+    /// Commands sent whose answer has not come: the list of phones may still be on its way
+    /// when a load is asked for.
+    unanswered: usize,
+    /// One of them is a job, which changes phones. Listing phones and reading what they
     /// offer change nothing.
     job: bool,
 }
@@ -136,20 +137,31 @@ enum Leave {
 
 impl Work {
     fn sent(&mut self, c: &Command) {
-        self.busy = true;
-        self.job = matches!(c, Command::Start(_));
+        self.unanswered += 1;
+        self.job |= matches!(c, Command::Start(_));
     }
 
+    /// Each command gets one answer; a job's events come before its own.
     fn got(&mut self, m: &Message) {
-        self.busy = matches!(m, Message::Job(_));
-        self.job &= self.busy;
+        match m {
+            Message::Job(_) => {}
+            Message::Ended(_) => {
+                self.unanswered = self.unanswered.saturating_sub(1);
+                self.job = false;
+            }
+            Message::Phones(_) | Message::Loaded(_) => {
+                self.unanswered = self.unanswered.saturating_sub(1);
+            }
+        }
     }
 
     fn leave(&self) -> Leave {
-        match (self.busy, self.job) {
-            (_, true) => Leave::Hard,
-            (true, false) => Leave::WithoutWaiting,
-            (false, false) => Leave::Now,
+        if self.job {
+            Leave::Hard
+        } else if self.unanswered > 0 {
+            Leave::WithoutWaiting
+        } else {
+            Leave::Now
         }
     }
 }
@@ -368,6 +380,25 @@ mod tests {
         }));
         assert_eq!(w.leave(), Leave::Hard);
         w.got(&Message::Ended(Ok(Vec::new())));
+        assert_eq!(w.leave(), Leave::Now);
+    }
+
+    /// `r` asks for the phones, and a move is picked before the list came: the list's answer
+    /// leaves the load running, and `q` must not wait for it.
+    #[test]
+    fn q_does_not_wait_for_a_load_that_follows_a_list() {
+        use super::model::tests::{app, keys, offer};
+        let mut a = app(&["A", "B"]);
+        let mut w = Work::default();
+        let list = a.key(Key::Char('r')).unwrap();
+        assert!(matches!(list, Command::ListPhones));
+        w.sent(&list);
+        let load = keys(&mut a, "vv\n\n").unwrap();
+        assert!(matches!(load, Command::Load(_)));
+        w.sent(&load);
+        w.got(&Message::Phones(Ok(Vec::new())));
+        assert_eq!(w.leave(), Leave::WithoutWaiting);
+        w.got(&Message::Loaded(Ok(offer())));
         assert_eq!(w.leave(), Leave::Now);
     }
 
