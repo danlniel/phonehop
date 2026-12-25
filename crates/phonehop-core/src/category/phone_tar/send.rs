@@ -12,6 +12,7 @@ use crate::device::{CmdOutput, Device, SinkStream};
 use crate::format::tar_entry::{
     EntryKind, EntryMeta, append_entry, append_ustar_entry, fits_in_ustar,
 };
+use crate::model::source::Source;
 use crate::time::utc_iso;
 use crate::{Error, Result};
 
@@ -89,6 +90,8 @@ pub struct Sender<'a> {
     /// only a part of it is there yet, it goes on in the wrong place, and ends with 0 before
     /// the end. So such names must not go through it.
     needs_short_names: bool,
+    /// Where the entries come from, for the reasons it gives.
+    source: Source,
 }
 
 /// Takes a stream's place in a `tar::Builder`, which writes the end of an archive when it is
@@ -207,7 +210,7 @@ fn above(key: &str) -> impl DoubleEndedIterator<Item = &str> {
 }
 
 impl<'a> Sender<'a> {
-    pub fn new(dev: &'a dyn Device, folder: &str, target: Target) -> Self {
+    pub fn new(dev: &'a dyn Device, folder: &str, target: Target, source: Source) -> Self {
         Sender {
             dev,
             folder: folder.to_string(),
@@ -221,7 +224,13 @@ impl<'a> Sender<'a> {
                 u64::MAX
             },
             needs_short_names: dev.info().sdk < 30,
+            source,
         }
+    }
+
+    /// Where the entries come from.
+    pub fn source(&self) -> Source {
+        self.source
     }
 
     /// A path below the folder as the phone compares it.
@@ -257,11 +266,14 @@ impl<'a> Sender<'a> {
             None => {}
             Some((_, Accepted::Link)) => return Some("it would go through a link".into()),
             Some((other, _)) if path == other => {
-                return Some("the backup has this name twice, and the first one counts".into());
+                return Some(format!(
+                    "{} has this name twice, and the first one counts",
+                    self.source.the()
+                ));
             }
             Some((other, _)) => {
                 return Some(if path.starts_with(&format!("{other}/")) {
-                    format!("the backup has {other} as a file")
+                    format!("{} has {other} as a file", self.source.the())
                 } else {
                     same_name_as(path, other)
                 });
@@ -657,7 +669,7 @@ mod tests {
                         }
 
                         let d = phone();
-                        let mut s = Sender::new(&d, folder, target);
+                        let mut s = Sender::new(&d, folder, target, Source::Backup);
                         s.send(&file("a", 1), &mut &b"a"[..]).unwrap();
                         let sent = s
                             .send(&bad, &mut data.as_slice())
@@ -682,7 +694,7 @@ mod tests {
             for (folder, target) in [(R, Target::SharedStorage), (APP, Target::AppFolder)] {
                 let d = rooted(sdk);
                 d.tar_miscounts_from(4_096);
-                let mut s = Sender::new(&d, folder, target);
+                let mut s = Sender::new(&d, folder, target, Source::Backup);
                 if sdk < 30 {
                     assert_eq!(s.too_large, 1 << 31);
                     s.too_large = 4_096;
@@ -749,7 +761,7 @@ mod tests {
                 entries.push(a_file("z.jpg".into()));
                 let d = rooted(sdk);
                 d.long_names_arrive_in_pieces();
-                let mut s = Sender::new(&d, folder, target);
+                let mut s = Sender::new(&d, folder, target, Source::Backup);
                 for e in &entries {
                     s.send(e, &mut &b"abc"[..e.kind.file_size().unwrap_or(0) as usize])
                         .unwrap();
@@ -783,7 +795,7 @@ mod tests {
     #[test]
     fn what_is_written_alone_gets_only_the_permissions_of_its_mode() {
         let d = rooted(29);
-        let mut s = Sender::new(&d, APP, Target::AppFolder);
+        let mut s = Sender::new(&d, APP, Target::AppFolder, Source::Backup);
         for (path, mode, kind) in [
             ("a", 0o100_640, EntryKind::File { size: 1 }),
             ("b", 0o040_751, EntryKind::Dir),
@@ -808,7 +820,7 @@ mod tests {
         let data = hidden_entry();
         for lost_silently in [true, false] {
             let d = rooted(34);
-            let mut s = Sender::new(&d, R, Target::SharedStorage);
+            let mut s = Sender::new(&d, R, Target::SharedStorage, Source::Backup);
             if lost_silently {
                 d.lose_next_restore_after(700);
             } else {
@@ -819,7 +831,7 @@ mod tests {
         }
         let d = rooted(34);
         d.end_next_restore_after(700, 1);
-        let mut s = Sender::new(&d, R, Target::SharedStorage);
+        let mut s = Sender::new(&d, R, Target::SharedStorage, Source::Backup);
         let r = s.send(&file("x.tar", data.len()), &mut data.as_slice());
         assert!(matches!(r, Err(Error::Command { code: 1, .. })), "{r:?}");
     }
@@ -851,7 +863,7 @@ mod tests {
                 for left in [0, 100, 512, size - 1] {
                     for fails in [true, false] {
                         let d = FakeDevice::android(sdk);
-                        let mut s = Sender::new(&d, R, Target::SharedStorage);
+                        let mut s = Sender::new(&d, R, Target::SharedStorage, Source::Backup);
                         s.send(&file("a", 1), &mut &b"a"[..]).unwrap();
                         let r = s.send(&file("b", size), &mut BreaksOff { left, fails });
                         let error = r.unwrap_err().to_string();
@@ -880,7 +892,7 @@ mod tests {
     fn a_sender_that_is_dropped_ends_its_stream() {
         for sdk in SDKS {
             let d = FakeDevice::android(sdk);
-            let mut s = Sender::new(&d, R, Target::SharedStorage);
+            let mut s = Sender::new(&d, R, Target::SharedStorage, Source::Backup);
             s.send(&file("a.jpg", 300), &mut &[1; 300][..]).unwrap();
             drop(s);
             assert!(d.exists(&format!("{R}/a.jpg")), "{sdk}");
@@ -892,7 +904,7 @@ mod tests {
         let refuses = |target: Target, sent: &str, path: &str, is_folder: bool| {
             let d = rooted(34);
             let folder = if target == Target::AppFolder { APP } else { R };
-            let mut s = Sender::new(&d, folder, target);
+            let mut s = Sender::new(&d, folder, target, Source::Backup);
             s.send(&file(sent, 1), &mut &b"1"[..]).unwrap();
             let kind = if is_folder {
                 EntryKind::Dir

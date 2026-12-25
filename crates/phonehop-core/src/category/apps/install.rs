@@ -151,8 +151,9 @@ fn write_and_commit(
     }
     if written != rec.apks.len() {
         return Err(Error::Format(format!(
-            "{}: the backup has {written} of {} APK files",
+            "{}: {} has {written} of {} APK files",
             rec.package,
+            series.source().the(),
             rec.apks.len()
         )));
     }

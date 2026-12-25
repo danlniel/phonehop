@@ -26,6 +26,7 @@ use crate::model::capability::{not_readable, transfer_states};
 use crate::model::category::{APP_MEDIA_DIR, CategoryId, not_copied};
 use crate::model::event::{Event, EventSink};
 use crate::model::report::{ItemReport, Report};
+use crate::model::source::Source;
 use crate::time::now_secs;
 use crate::{Error, Result, private};
 
@@ -408,7 +409,7 @@ impl Parts for Staged<'_> {
         }
     }
     fn reader<'b>(&'b self, parts: &'b [PartInfo]) -> SeriesReader<'b> {
-        self.dir.series(parts)
+        self.dir.series(parts).read_from(Source::OldPhone)
     }
     fn done_with(&self, parts: &[PartInfo]) {
         for p in parts {
@@ -435,6 +436,9 @@ impl Parts for Staged<'_> {
             excludes: self.excludes,
             skips,
         })
+    }
+    fn source(&self) -> Source {
+        Source::OldPhone
     }
 }
 

@@ -9,6 +9,7 @@ use crate::engine::job_run::JobRun;
 use crate::engine::restore::parts::Parts;
 use crate::engine::{RestoreJob, RestorePlan};
 use crate::model::category::CategoryId;
+use crate::model::source::Source;
 
 pub(crate) fn restore_device_ids(
     run: &mut JobRun,
@@ -53,8 +54,9 @@ pub(crate) fn restore_device_ids(
             let keep = !failed_installs.contains(&i.package);
             if !keep {
                 left_out.push(format!(
-                    "{}: the backup's version of the app could not be installed",
-                    i.package
+                    "{}: {} version of the app could not be installed",
+                    i.package,
+                    src.source().its()
                 ));
             }
             keep
@@ -74,6 +76,7 @@ pub(crate) fn restore_device_ids(
                     Connection::Lost => run.waiting(lost.clone()),
                     Connection::Back => run.notice("The phone is back; phonehop goes on.".into()),
                 },
+                src.source(),
             )
             .map(|warning| (s, warning)),
             Ok(s) => Ok((s, None)),
@@ -101,8 +104,12 @@ pub(crate) fn restore_device_ids(
             warnings.append(&mut left_out);
             warnings.extend(warning);
             if s.invalid > 0 {
+                let of = match src.source() {
+                    Source::Backup => "in the backup",
+                    Source::OldPhone => "of the old phone",
+                };
                 warnings.push(format!(
-                    "{} device IDs in the backup are not valid and were left out",
+                    "{} device IDs {of} are not valid and were left out",
                     s.invalid
                 ));
             }

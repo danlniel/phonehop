@@ -8,6 +8,7 @@ use crate::engine::restore::parts::Parts;
 use crate::engine::{RestoreJob, RestorePlan};
 use crate::journal::Change;
 use crate::model::category::CategoryId;
+use crate::model::source::Source;
 
 pub(crate) fn restore_app_data(
     run: &mut JobRun,
@@ -62,7 +63,8 @@ pub(crate) fn restore_app_data(
                 &item,
                 CategoryId::AppData,
                 format!(
-                    "the phone has an older version of this app ({have}) than the backup ({}); its data was left as it is",
+                    "the phone has an older version of this app ({have}) than {} ({}); its data was left as it is",
+                    src.source().the(),
                     rec.version_code
                 ),
             );
@@ -99,7 +101,13 @@ pub(crate) fn restore_app_data(
                     .iter()
                     .any(|e| matches!(&e.change, Change::AppDataRestore { package } if *package == rec.package));
                 let warnings = if half_done {
-                    vec!["its data on the phone may be only partly replaced: restore it again or clear the app's data".into()]
+                    let again = match src.source() {
+                        Source::Backup => "restore it again",
+                        Source::OldPhone => "move it again",
+                    };
+                    vec![format!(
+                        "its data on the phone may be only partly replaced: {again} or clear the app's data"
+                    )]
                 } else {
                     Vec::new()
                 };

@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use crate::device::Device;
 use crate::device::cmd::Cmd;
 use crate::device::packages::PackageDetails;
+use crate::model::source::Source;
 use crate::{Error, Result};
 
 /// One adb call per app. Arguments: the package, then the permissions. Prints
@@ -37,7 +38,15 @@ pub fn recorded(details: &PackageDetails) -> Vec<String> {
 }
 
 /// What to do when the phone refuses grants and settings over USB.
-pub const USB_SECURITY_HINT: &str = "On a Xiaomi, Redmi or POCO phone, turn on \"USB debugging (Security settings)\" in Developer options, then restore again.";
+pub fn usb_security_hint(source: Source) -> String {
+    let again = match source {
+        Source::Backup => "restore again",
+        Source::OldPhone => "run the move again",
+    };
+    format!(
+        "On a Xiaomi, Redmi or POCO phone, turn on \"USB debugging (Security settings)\" in Developer options, then {again}."
+    )
+}
 
 /// The phone's words when the shell may not grant permissions or change settings: a Xiaomi
 /// phone without "USB debugging (Security settings)".

@@ -8,7 +8,7 @@ use crate::category::device_id::SSAID_PATH;
 use crate::category::shared_storage::Conflict;
 use crate::device::{Device, STORAGE_ROOT as R};
 use crate::engine::{RestoreJob, TransferJob, run_transfer, run_transfer_with_copy};
-use crate::fake_phone::FakeDevice;
+use crate::fake_phone::{FakeApp, FakeDevice};
 use crate::format::BackupDir;
 use crate::format::verify::verify;
 use crate::journal::Journal;
@@ -669,7 +669,7 @@ fn a_file_tar_names_now_goes_although_an_earlier_try_sent_it() {
     only_b_stayed_behind(&old, &new, &report, "the old phone could not open");
     assert_eq!(new.file(&y), None);
     match &item(&report, "photos:DCIM").outcome {
-        Outcome::Done { detail } => assert!(detail.starts_with("3 files restored"), "{detail}"),
+        Outcome::Done { detail } => assert!(detail.starts_with("3 files moved"), "{detail}"),
         o => panic!("{o:?}"),
     }
 }
@@ -1032,4 +1032,72 @@ fn the_temporary_folder_is_named_as_the_phone_lock() {
     assert_ne!(folder("a.b"), folder("a-b"));
     assert_eq!(folder("192.168.1.5:5555"), dir.join("192.168.1.5_5555"));
     assert_eq!(folder("R5CT-1_x"), dir.join("R5CT-1_x"));
+}
+
+/// Every text of a job, as `--json` shows it.
+fn texts(events: &[Event]) -> String {
+    serde_json::to_string(events).unwrap()
+}
+
+/// The restore steps that a move shares name the old phone, never a backup: there is none
+/// the user could look for or restore again.
+#[test]
+fn a_move_names_the_old_phone_and_no_backup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = old_phone();
+    old.put_file(&format!("{R}/Download/d/f.txt"), b"f", 1_600_000_003);
+    old.put_file(&format!("{R}/Download/x"), b"x", 1_600_000_004);
+    let new = rooted_target();
+    // Another signer: the install fails, and the older app stays.
+    new.install_app(FakeApp::new(CHAT, 5).signed_by("someone-else"));
+    new.put_file(&format!("{R}/Download/doc.pdf"), b"mine", 1);
+    new.put_file(&format!("{R}/Download/d"), b"mine", 1);
+    new.put_file(&format!("{R}/Download/x/mine.txt"), b"mine", 1);
+    let (report, events) = run(transfer(&old, &new, tmp.path()));
+    let all = texts(&events);
+    for wrong in [
+        "the backup",
+        "this backup",
+        "restore again",
+        "restore it again",
+    ] {
+        assert!(!all.contains(wrong), "{wrong}: {all}");
+    }
+    let warned = |item: &str, text: &str| {
+        let item = report.items.iter().find(|i| i.item == item).unwrap();
+        let mut said = item.warnings.clone();
+        said.push(match &item.outcome {
+            Outcome::Done { detail } => detail.clone(),
+            Outcome::Skipped { reason } => reason.clone(),
+            Outcome::Failed { error } => error.clone(),
+        });
+        assert!(said.iter().any(|s| s == text), "{item:#?}");
+    };
+    let not_installed = "the old phone's version of the app could not be installed";
+    warned("permissions:com.example.chat", not_installed);
+    warned(
+        "appdata:com.example.chat",
+        "the phone has an older version of this app (5) than the old phone (7); its data was left as it is",
+    );
+    warned(
+        "appmedia:com.example.chat",
+        "the old phone's version of this app was not installed: if you remove the app from the phone, Android deletes these files too, so run the move again afterwards",
+    );
+    warned("deviceid", &format!("{CHAT}: {not_installed}"));
+    warned(
+        "photos:DCIM",
+        "1 files moved (0.0 MB), 0 already there, 0 kept the phone's own version",
+    );
+    warned(
+        "files:Download",
+        "kept the phone's own Download/doc.pdf (4 bytes; the old phone's is 3000 bytes)",
+    );
+    warned(
+        "files:Download",
+        "kept the phone's own file Download/d: the old phone has a folder there; 1 file in it was not moved",
+    );
+    warned(
+        "files:Download",
+        "kept the phone's own folder Download/x: the old phone has a file there, which was not moved",
+    );
 }
