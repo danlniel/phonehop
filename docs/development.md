@@ -252,7 +252,7 @@ PHONEHOP_TEST_SERIAL=emulator-5554 cargo test -p phonehop-core --lib real_device
 |---|---|---|
 | `ci.yml` | Every pull request, and every push to `main` | The three checks and a release build on Linux, Windows and macOS, the tests with Rust 1.88, and `tests/by-hand.sh` |
 | `advisories.yml` | Every Monday, and a pull request that changes `Cargo.lock` | Known security problems in the crates phonehop uses. Whether Google still has the pinned downloads of adb |
-| `emulator.yml` | Every pull request | Both emulator scripts on Android 9 to 17 (all but 12L and 15), with a program built like the Linux download |
+| `emulator.yml` | Every pull request | `run.sh` and `apps.sh` on Android 9 to 17 (all but 12L and 15), with a program built like the Linux download; and `transfer.sh`, a move between two emulators, from Android 9 to 14 and from 14 to 16 |
 | `release.yml` | A version tag, or a pull request that changes the build | Runs the tests and builds every download; a tag also adds them to its release |
 
 A push to a branch without a pull request runs nothing. Open a draft pull request to see the checks early. If a macOS job finds no runner, run it again.
