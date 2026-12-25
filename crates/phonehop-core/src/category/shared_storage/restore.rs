@@ -14,6 +14,7 @@ use crate::counting_reader::CountingReader;
 use crate::device::clock::PhoneClock;
 use crate::device::cmd::Cmd;
 use crate::device::framework::{MEDIA_TIMEOUT, takes_files};
+use crate::device::quote::sh_quote;
 use crate::device::{Device, STORAGE_ROOT};
 use crate::format::SeriesKind;
 use crate::format::part_reader::SeriesReader;
@@ -246,8 +247,9 @@ impl Entries<'_> {
     }
 }
 
-/// How much of a file name list goes on one command line: Android takes more, but a phone
-/// with a long environment may not (spec §8.3).
+/// How much of a file name list goes on one command line, quoted: Android takes more, but a
+/// phone with a long environment may not, and Windows takes 32,767 characters for adb and all
+/// it is given (spec §8.3).
 const MAX_NAMES_BYTES: usize = 24_000;
 
 /// `tar -c` of the old phone's storage, to stdout.
@@ -559,7 +561,8 @@ impl Stream<'_, '_> {
         let mut batch: Vec<String> = Vec::new();
         let mut bytes = 0;
         for rel in wanted {
-            let cost = rel.len() + 3; // "./", the name and a space
+            // As it goes on the command line: quoted, and a space.
+            let cost = sh_quote(&format!("./{rel}")).len() + 1;
             if !batch.is_empty() && bytes + cost > MAX_NAMES_BYTES {
                 self.read_named(from, std::mem::take(&mut batch), top)?;
                 if self.stats.stopped {

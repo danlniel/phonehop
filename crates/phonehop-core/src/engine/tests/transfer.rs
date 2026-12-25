@@ -608,3 +608,28 @@ fn a_name_with_a_line_break_moves_in_both_ways_of_reading() {
         assert_eq!(reads.len(), 1, "{one_stream}: {reads:#?}");
     }
 }
+
+/// A batch of names fits the command line as it is sent, quoted: Windows takes 32,767
+/// characters for adb and all it is given.
+#[test]
+fn a_batch_of_names_counts_them_as_they_are_sent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = FakeDevice::android(30).with_serial("OLD01");
+    let quotes = "'".repeat(100);
+    for i in 0..250 {
+        old.put_file(&format!("{R}/DCIM/{quotes}{i}.jpg"), b"q", 1_600_000_000);
+    }
+    let new = new_phone(false);
+    let (report, _) = photos(&old, &new, tmp.path());
+    assert_eq!(report.exit_code(), 0, "{report:#?}");
+    let reads: Vec<usize> = old
+        .log()
+        .iter()
+        .filter(|c| c.starts_with("tar -c"))
+        .map(|c| c.len())
+        .collect();
+    assert!(reads.len() > 1, "{reads:?}");
+    assert!(reads.iter().all(|n| *n <= 24_100), "{reads:?}");
+    let moved = new.file(&format!("{R}/DCIM/{quotes}249.jpg"));
+    assert_eq!(moved, Some((b"q".to_vec(), 1_600_000_000)));
+}
