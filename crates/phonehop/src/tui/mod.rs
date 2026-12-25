@@ -4,7 +4,7 @@ mod model;
 mod view;
 mod worker;
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::mpsc::{TryRecvError, channel};
@@ -13,7 +13,12 @@ use std::time::{Duration, Instant};
 use phonehop_core::device::parse::ListedDevice;
 use phonehop_core::stop::StopFlag;
 use phonehop_core::{Error, Result};
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 
 use crate::cli::Cli;
 use crate::fake_setup::{fake_phone, has_fake_phone, second_fake_phone};
@@ -75,6 +80,24 @@ fn key(k: KeyEvent) -> Option<Key> {
     })
 }
 
+/// Asks a terminal that has the kitty keyboard protocol to report a held key as a repeat:
+/// `key` then drops the repeats. Elsewhere a repeat looks like a new press, and only
+/// `READ_CONFIRM` keeps a held Enter from starting a job. Says whether it asked.
+fn report_repeats(out: &mut impl Write, supported: bool) -> std::io::Result<bool> {
+    if supported {
+        let flags = KeyboardEnhancementFlags::REPORT_EVENT_TYPES;
+        execute!(out, PushKeyboardEnhancementFlags(flags))?;
+    }
+    Ok(supported)
+}
+
+/// Undoes `report_repeats`, before the screen is put back.
+fn stop_reporting_repeats(out: &mut impl Write, asked: bool) {
+    if asked {
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
+}
+
 /// Draw now: after every change; while a job runs, also once a second for its progress.
 fn redraw_due(running: bool, changed: bool, since_drawn: Duration) -> bool {
     changed || (running && since_drawn >= RUNNING_FRAME)
@@ -92,6 +115,8 @@ pub fn run(cli: &Cli) -> Result<i32> {
     let mut app = App::new(phones, PathBuf::from("."));
     // Also puts the terminal back after a panic.
     let mut terminal = ratatui::try_init().inspect_err(|_| ratatui::restore())?;
+    let can_tell = supports_keyboard_enhancement().unwrap_or(false);
+    let repeats = report_repeats(&mut std::io::stdout(), can_tell).unwrap_or(false);
     let result = std::thread::scope(|scope| -> std::io::Result<()> {
         let (commands, inbox) = channel();
         let (outbox, messages) = channel();
@@ -117,6 +142,7 @@ pub fn run(cli: &Cli) -> Result<i32> {
                             Some(Command::Quit) if busy => {
                                 // The worker is in the middle of something. What it changed on
                                 // a phone is in the cleanup journal: the next run undoes it.
+                                stop_reporting_repeats(&mut std::io::stdout(), repeats);
                                 ratatui::restore();
                                 output::say("Stopped. Run phonehop again to finish or clean up.");
                                 std::process::exit(1);
@@ -159,6 +185,7 @@ pub fn run(cli: &Cli) -> Result<i32> {
             }
         }
     });
+    stop_reporting_repeats(&mut std::io::stdout(), repeats);
     ratatui::restore();
     result?;
     Ok(0)
@@ -200,6 +227,23 @@ mod tests {
         for c in ['@', '{', '\\', '€', 'c'] {
             assert_eq!(press(c), Some(Key::Char(c)), "{c}");
         }
+    }
+
+    /// A terminal with the kitty keyboard protocol is asked to report a held key as a repeat,
+    /// which `key` drops, and to stop again at the end. The others are asked nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_that_can_tell_repeats_is_asked_to() {
+        let mut out = Vec::new();
+        assert!(report_repeats(&mut out, true).unwrap());
+        assert_eq!(out, b"\x1b[>2u");
+        let mut out = Vec::new();
+        stop_reporting_repeats(&mut out, true);
+        assert_eq!(out, b"\x1b[<1u");
+        let mut out = Vec::new();
+        assert!(!report_repeats(&mut out, false).unwrap());
+        stop_reporting_repeats(&mut out, false);
+        assert!(out.is_empty());
     }
 
     #[test]
