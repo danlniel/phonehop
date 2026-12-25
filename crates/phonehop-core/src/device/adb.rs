@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -179,14 +179,19 @@ enum Kind {
 struct Running {
     adb: Adb,
     serial: String,
-    child: Child,
+    /// Shared with `READING` while it reads a stream from the phone.
+    child: Arc<Mutex<Child>>,
     stderr: JoinHandle<Vec<u8>>,
 }
 
 impl Running {
+    fn child(&self) -> MutexGuard<'_, Child> {
+        self.child.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Waits for its end, and tells an answer of the phone from a lost phone.
-    fn finish(mut self, kind: Kind, stdout: Vec<u8>) -> Result<CmdOutput> {
-        let status = self.child.wait()?;
+    fn finish(self, kind: Kind, stdout: Vec<u8>) -> Result<CmdOutput> {
+        let status = self.child().wait()?;
         let stderr = self.stderr.join().unwrap_or_default();
         let stderr = String::from_utf8_lossy(&stderr).to_string();
         let code = status.code().unwrap_or(-1);
@@ -237,18 +242,18 @@ impl AdbDevice {
             adb: self.adb.clone(),
             serial: self.info.serial.clone(),
             stderr: drain(child.stderr.take().unwrap()),
-            child,
+            child: Arc::new(Mutex::new(child)),
         })
     }
 
     fn run_with_timeout(&self, cmd: &Cmd, timeout: Duration) -> Result<CmdOutput> {
-        let mut run = self.spawn(cmd, Stdio::null())?;
-        let out = drain(run.child.stdout.take().unwrap());
+        let run = self.spawn(cmd, Stdio::null())?;
+        let out = drain(run.child().stdout.take().unwrap());
         let deadline = Instant::now() + timeout;
-        while run.child.try_wait()?.is_none() {
+        while run.child().try_wait()?.is_none() {
             if Instant::now() >= deadline {
-                let _ = run.child.kill();
-                let _ = run.child.wait();
+                let _ = run.child().kill();
+                let _ = run.child().wait();
                 return Ok(CmdOutput {
                     code: -1,
                     stdout: Vec::new(),
@@ -287,8 +292,12 @@ impl Device for AdbDevice {
     }
 
     fn read_stream(&self, cmd: &Cmd) -> Result<Box<dyn SourceStream>> {
-        let mut run = self.spawn(cmd, Stdio::null())?;
-        let stdout = run.child.stdout.take();
+        let run = self.spawn(cmd, Stdio::null())?;
+        let stdout = run.child().stdout.take();
+        let mut reading = READING.lock().unwrap_or_else(|e| e.into_inner());
+        reading.retain(|(_, child)| child.strong_count() > 0);
+        reading.push((run.serial.clone(), Arc::downgrade(&run.child)));
+        drop(reading);
         Ok(Box::new(AdbSource {
             run: Some(run),
             stdout,
@@ -296,9 +305,9 @@ impl Device for AdbDevice {
     }
 
     fn write_stream(&self, cmd: &Cmd) -> Result<Box<dyn SinkStream>> {
-        let mut run = self.spawn(cmd, Stdio::piped())?;
-        let stdin = run.child.stdin.take().unwrap();
-        let stdout = drain(run.child.stdout.take().unwrap());
+        let run = self.spawn(cmd, Stdio::piped())?;
+        let stdin = run.child().stdin.take().unwrap();
+        let stdout = drain(run.child().stdout.take().unwrap());
         Ok(Box::new(AdbSink { run, stdin, stdout }))
     }
 
@@ -316,6 +325,38 @@ impl Device for AdbDevice {
         }
         Err(Error::DeviceGone(self.info.serial.clone()))
     }
+}
+
+/// The adb processes that read a stream from a phone now, by the phone's serial.
+static READING: Mutex<Vec<(String, Weak<Mutex<Child>>)>> = Mutex::new(Vec::new());
+
+/// Ends the adb of every stream that reads a phone now, for a way out that runs no `Drop`
+/// (`process::exit`): adb would read the phone's `tar -c` on to its end (spec §14 S20). What
+/// the phone has written is in the cleanup journal, as after any stop.
+pub fn end_streams() {
+    end_streams_of(|_| true);
+}
+
+fn end_streams_of(which: impl Fn(&str) -> bool) {
+    let mut reading = READING.lock().unwrap_or_else(|e| e.into_inner());
+    reading.retain(|(serial, child)| {
+        if !which(serial) {
+            return child.strong_count() > 0;
+        }
+        let Some(child) = child.upgrade() else {
+            return false;
+        };
+        // Busy: it is being waited for, so it ends anyway.
+        let mut child = match child.try_lock() {
+            Ok(c) => c,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        // A child that was waited for already is not signalled: its id may be another's.
+        let _ = child.kill();
+        let _ = child.wait();
+        false
+    });
 }
 
 /// How long adb may take to end by itself once its stream is given up on: long enough to
@@ -352,12 +393,12 @@ impl SourceStream for AdbSource {
     }
 
     fn abandon(mut self: Box<Self>) -> Result<CmdOutput> {
-        let mut run = self.close();
+        let run = self.close();
         let deadline = Instant::now() + ABANDON_GRACE;
-        while run.child.try_wait()?.is_none() {
+        while run.child().try_wait()?.is_none() {
             if Instant::now() >= deadline {
                 // Killed, it says nothing: what the stream was read into failed anyway.
-                let _ = run.child.kill();
+                let _ = run.child().kill();
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -369,9 +410,10 @@ impl SourceStream for AdbSource {
 /// Dropped without an end (an error, a panic): adb would read the phone's stream on.
 impl Drop for AdbSource {
     fn drop(&mut self) {
-        if let Some(run) = &mut self.run {
-            let _ = run.child.kill();
-            let _ = run.child.wait();
+        if let Some(run) = &self.run {
+            let mut child = run.child();
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -638,6 +680,23 @@ mod tests {
         source.read_exact(&mut [0; 4]).unwrap();
         drop(source);
         assert!(!runs(&pid));
+    }
+
+    /// Leaving at once (`process::exit`, the terminal UI's second Ctrl-C) runs no `Drop`: the
+    /// adb of a stream that reads a phone is ended first. Only this test's phone, as the
+    /// others run in parallel.
+    #[cfg(unix)]
+    #[test]
+    fn leaving_at_once_ends_the_streams() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid = tmp.path().join("pid");
+        let mut dev = endless(tmp.path(), &pid);
+        dev.info.serial = "LEAVING".into();
+        let mut source = dev.read_stream(&Cmd::new("tar")).unwrap();
+        source.read_exact(&mut [0; 4]).unwrap();
+        end_streams_of(|serial| serial == "LEAVING");
+        assert!(!runs(&pid));
+        drop(source);
     }
 
     /// adb before 35.0.1 ends with 0 when it loses the phone, whatever had arrived.
