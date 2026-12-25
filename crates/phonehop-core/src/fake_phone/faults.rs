@@ -98,6 +98,10 @@ pub(super) struct Faults {
     pub(super) tar_exit: i32,
     /// Files that `tar -c` finds but cannot open.
     pub(super) unopenable: BTreeSet<String>,
+    /// See `FakeDevice::kill_phonehop_at_the_next_tar_end`.
+    pub(super) killed_at_tar_end: bool,
+    /// See `FakeDevice::a_killed_adb_is_silent`.
+    pub(super) killed_adb_is_silent: bool,
     /// `tar -x` on Android 9 and 10 gets only the first piece of a long name.
     pub(super) names_in_pieces: bool,
     /// Links that are deleted while the phone reads them.
@@ -422,6 +426,17 @@ impl FakeDevice {
     pub fn tar_cannot_open(&self, path: &str) {
         let faults = &mut self.state.lock().unwrap().faults;
         faults.unopenable.insert(path.into());
+    }
+
+    /// phonehop is killed (it panics) when it has read a `tar -c` to its end and is about to
+    /// learn how it ended and what it said.
+    pub fn kill_phonehop_at_the_next_tar_end(&self) {
+        self.state.lock().unwrap().faults.killed_at_tar_end = true;
+    }
+
+    /// When phonehop gives up on a `tar -c`, adb is killed before anything tar said arrives.
+    pub fn a_killed_adb_is_silent(&self) {
+        self.state.lock().unwrap().faults.killed_adb_is_silent = true;
     }
 
     /// Whoever lists the long links finds this one, but it is deleted before its target is read.

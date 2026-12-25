@@ -201,24 +201,12 @@ impl SentFiles {
         self.until = phone_secs;
     }
 
-    /// How many files this try has sent so far.
-    pub(super) fn sent_in_try(&self) -> usize {
-        self.stream.len()
-    }
-
-    /// Of the files this try sent since `from` (see `sent_in_try`), those that `wrong` says
-    /// the phone got something else for. They are not this job's any more, and wait to be
-    /// deleted on the phone. Returns their paths and sizes.
-    pub(super) fn got_wrong(
-        &mut self,
-        from: usize,
-        wrong: impl Fn(&str) -> bool,
-    ) -> Vec<(String, u64)> {
-        let keys: Vec<String> = self.stream[from.min(self.stream.len())..]
-            .iter()
-            .filter(|key| self.files.get(*key).is_some_and(|f| wrong(&f.path)))
-            .cloned()
-            .collect();
+    /// Of the files this job sent, in any try, those that `wrong` says the phone got something
+    /// else for. They are not this job's any more, and wait to be deleted on the phone. Returns
+    /// their paths and sizes.
+    pub(super) fn got_wrong(&mut self, wrong: impl Fn(&str) -> bool) -> Vec<(String, u64)> {
+        let sent = self.files.iter().filter(|(_, f)| wrong(&f.path));
+        let keys: Vec<String> = sent.map(|(key, _)| key.clone()).collect();
         let mut wrong = Vec::new();
         for key in keys {
             let Some(f) = self.files.remove(&key) else {

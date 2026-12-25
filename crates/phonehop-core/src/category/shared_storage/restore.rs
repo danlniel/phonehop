@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::category::phone_tar::{
-    self, BrokenFile, Copied, EntryError, Sender, Target, same_name_as,
+    self, AfterBreak, BrokenFile, Copied, EntryError, Sender, Target, same_name_as,
 };
 use crate::category::shared_storage::exclude::{PhoneSkips, is_excluded};
 use crate::category::shared_storage::{PhoneFiles, SentFiles, list_files, list_paths};
@@ -261,8 +261,8 @@ fn tar_c() -> Cmd {
 enum ReadEnd {
     /// Nothing: it ended, or the user stopped it.
     Done,
-    /// Android 9 and 10: tar could not open the files in `unopened`, and the archive broke
-    /// there. What it did not send (`seen` has what it did) is read again without them;
+    /// Android 9 and 10: tar could not open the files in `unopened`, so what came after them
+    /// was lost. What it did not send (`seen` has what it did) is read again without them;
     /// `error` when that cannot help.
     Again {
         seen: HashSet<String>,
@@ -607,16 +607,19 @@ impl Stream<'_, '_> {
     /// so their folders are made first.
     fn read(&mut self, from: &PhoneFolder, cmd: &Cmd, top: &str, named: bool) -> Result<ReadEnd> {
         let source = from.source;
-        let sent_before = self.sent.sent_in_try();
         // Every entry that came, folders too, as `rel`.
         let mut seen: HashSet<String> = HashSet::new();
-        let copied = phone_tar::read_entries(source, cmd, |e| {
+        // The entry that came last, if it has data.
+        let mut last: Option<String> = None;
+        let copied = phone_tar::read_entries(source, cmd, AfterBreak::GiveUp, |e| {
+            last = None;
             let path = e.path_bytes();
             let Ok(raw) = std::str::from_utf8(&path) else {
                 let shown = String::from_utf8_lossy(&path);
                 let shown = shown.strip_prefix("./").unwrap_or(&shown);
                 let warning = format!("skipped {shown}: its name is not valid text");
                 seen.insert(shown.to_string());
+                last = (e.size() > 0).then(|| shown.to_string());
                 self.stats.warnings.push(warning);
                 return Ok(());
             };
@@ -629,6 +632,7 @@ impl Stream<'_, '_> {
                 }
             };
             seen.insert(rel.clone());
+            last = (e.size() > 0).then(|| rel.clone());
             if is_excluded(&rel, from.excludes) {
                 self.stats.excluded += u64::from(!e.header().entry_type().is_dir());
                 return Ok(());
@@ -643,17 +647,19 @@ impl Stream<'_, '_> {
                 false => Ok(()),
             }
         });
-        let unopened = self.not_opened(&copied, sent_before)?;
-        let mut told: Vec<&String> = unopened.iter().collect();
-        told.sort();
-        for rel in told {
-            let warning = format!("the old phone could not open {rel}, so it was not moved");
-            self.stats.warnings.push(warning);
-        }
+        let unopened = match phone_tar::sends_a_header_first(source) {
+            true => self.not_opened(&copied, &seen, last)?,
+            false => HashSet::new(),
+        };
         match copied.end {
             Err(Error::Stopped) => Ok(ReadEnd::Done),
-            // A lost phone: the next try reads it all again.
-            Err(error) if !unopened.is_empty() && !matches!(error, Error::DeviceGone(_)) => {
+            // A lost phone: the next try reads it all again. A new phone that takes no more:
+            // there is no use in reading on.
+            Err(error)
+                if !unopened.is_empty()
+                    && !copied.not_written
+                    && !matches!(error, Error::DeviceGone(_)) =>
+            {
                 Ok(ReadEnd::Again {
                     seen,
                     unopened,
@@ -677,32 +683,62 @@ impl Stream<'_, '_> {
         }
     }
 
-    /// The files tar could not open, as `rel`. On Android 9 and 10 it sent their headers
-    /// first, so what the new phone got for them is not theirs: it is undone here, and deleted
-    /// once the new phone's tar is done.
-    fn not_opened(&mut self, copied: &Copied, sent_before: usize) -> Result<HashSet<String>> {
+    /// On Android 9 and 10: the files tar could not open, as `rel`, each with a warning. It
+    /// sent their headers first, so what the new phone got for them, in this try or an earlier
+    /// one, is not theirs: it is undone here, and deleted once the new phone's tar is done.
+    /// `seen` and `last`: what came in this read, and the entry that came last.
+    fn not_opened(
+        &mut self,
+        copied: &Copied,
+        seen: &HashSet<String>,
+        last: Option<String>,
+    ) -> Result<HashSet<String>> {
         let mut unopened: HashSet<String> = copied
             .unopened
             .iter()
             .filter_map(|name| safe_rel_path(name).ok())
             .collect();
         // Also a name with a line break, which tar's message cannot be read for.
-        let said = &copied.said;
-        let wrong = |path: &str| {
-            unopened.contains(path) || said.contains(&format!("can't open './{path}': "))
+        let named = |path: &str| {
+            let says = format!("can't open './{path}': ");
+            unopened.contains(path) || copied.said.contains(&says)
         };
-        let wrong = self.sent.got_wrong(sent_before, wrong);
+        // The archive broke right after this file, so its data was not its own, also when
+        // what tar said about it was lost.
+        let broke_after = last.filter(|_| copied.broke);
+        let not_named = broke_after.clone().filter(|rel| !named(rel));
+        // A phone that goes away can open nothing any more. That says nothing about a file
+        // that only an earlier try sent.
+        let goes_away = matches!(copied.end, Err(Error::DeviceGone(_)));
+        let wrong = self.sent.got_wrong(|path| {
+            broke_after.as_deref() == Some(path)
+                || named(path) && (!goes_away || seen.contains(path))
+        });
         let now = self.clock.now();
         for (path, size) in wrong {
             self.log.not_theirs(&path, now)?;
             let stats = &mut *self.stats;
-            stats.files -= 1;
-            stats.bytes -= size;
+            // A file of an earlier try that this one did not get to is not in its numbers.
+            if stats.restored.contains(&path) {
+                stats.files -= 1;
+                stats.bytes -= size;
+            }
             stats.restored.retain(|rel| *rel != path);
             stats
                 .accepted
                 .retain(|(_, rel, folder)| *folder || *rel != path);
             unopened.insert(path);
+        }
+        unopened.extend(broke_after);
+        let mut told: Vec<&String> = unopened.iter().collect();
+        told.sort();
+        for rel in told {
+            let why = match not_named.as_ref() == Some(rel) {
+                true => format!("did not send {rel} whole"),
+                false => format!("could not open {rel}"),
+            };
+            let warning = format!("the old phone {why}, so it was not moved");
+            self.stats.warnings.push(warning);
         }
         Ok(unopened)
     }

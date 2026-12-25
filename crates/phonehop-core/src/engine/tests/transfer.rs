@@ -546,6 +546,270 @@ fn what_came_in_place_of_an_unopened_file_goes_after_a_lost_phone() {
     only_b_stayed_behind(&old, &new, &report, "the old phone could not open");
 }
 
+/// What comes in place of b.jpg's data on Android 9 and 10, when tar cannot open it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum After {
+    /// The start of the next file: the archive cannot be read from there on.
+    Break,
+    /// All that is left, and it is less than b.jpg has.
+    End,
+    /// A whole entry, that of an empty file: the archive can be read to its end.
+    InSync,
+}
+
+/// An Android 9 or 10 phone that cannot open b.jpg, the second of its files.
+fn cannot_open_b(sdk: u32, after: After) -> FakeDevice {
+    let old = photo_phone(sdk);
+    match after {
+        After::Break => {}
+        After::End => old.put_file(&format!("{R}/{B}"), &[1u8; 50_000], 1_600_000_001),
+        After::InSync => old.put_file(&format!("{R}/DCIM/Camera/b2.nomedia"), b"", 1_600_000_005),
+    }
+    old.tar_cannot_open(&format!("{R}/{B}"));
+    old
+}
+
+/// Whatever comes in place of b.jpg's data: it does not stay on the new phone, and the rest
+/// of the folder still moves.
+#[test]
+fn an_unopened_file_of_any_size_leaves_nothing_in_its_place() {
+    for after in [After::Break, After::End, After::InSync] {
+        for one_stream in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (old, new) = (cannot_open_b(29, after), new_phone(one_stream));
+            for _ in 0..2 {
+                let (report, _) = photos(&old, &new, tmp.path());
+                eprintln!("{after:?}, one stream {one_stream}");
+                only_b_stayed_behind(&old, &new, &report, "the old phone could not open");
+            }
+        }
+    }
+}
+
+/// An archive that broke is given up at once: reading the rest of the folder would show no
+/// progress and not see a stop. The rest is read by name.
+#[test]
+fn a_move_gives_up_an_archive_that_broke() {
+    for one_stream in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (old, new) = (cannot_open_b(29, After::Break), new_phone(one_stream));
+        let (report, _) = photos(&old, &new, tmp.path());
+        only_b_stayed_behind(&old, &new, &report, "the old phone could not open");
+        assert_eq!(old.abandoned().len(), 1, "{one_stream}");
+    }
+}
+
+/// phonehop is killed when the bytes that came in place of b.jpg are on the new phone, with
+/// b.jpg's size and date, and before it learns what tar said: the next move does not call
+/// that file "already there".
+#[test]
+fn what_came_in_place_of_an_unopened_file_goes_after_a_kill() {
+    for sdk in [28, 29] {
+        // Not `InSync`: there only tar's message tells.
+        for after in [After::Break, After::End] {
+            for one_stream in [true, false] {
+                let tmp = tempfile::tempdir().unwrap();
+                let (old, new) = (cannot_open_b(sdk, after), new_phone(one_stream));
+                old.kill_phonehop_at_the_next_tar_end();
+                let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    photos(&old, &new, tmp.path())
+                }));
+                assert!(killed.is_err(), "{after:?}, one stream {one_stream}");
+                let (again, _) = photos(&old, &new, tmp.path());
+                eprintln!("{after:?}, one stream {one_stream}");
+                only_b_stayed_behind(&old, &new, &again, "the old phone could not open");
+            }
+        }
+    }
+}
+
+/// The old phone is lost when its `tar -c` ends, so what tar said is lost, too. The same move
+/// does not end with other bytes in b.jpg on the new phone, and the next one says the same.
+#[test]
+fn what_came_in_place_of_an_unopened_file_goes_when_the_old_phone_was_lost() {
+    for after in [After::Break, After::End, After::InSync] {
+        for one_stream in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (old, new) = (cannot_open_b(29, after), new_phone(one_stream));
+            old.cut_next_backup_after(usize::MAX);
+            let (first, events) = photos(&old, &new, tmp.path());
+            assert!(lost(&events, "OLD01"), "{events:#?}");
+            eprintln!("{after:?}, one stream {one_stream}");
+            only_b_stayed_behind(&old, &new, &first, "the old phone could not open");
+            let (again, _) = photos(&old, &new, tmp.path());
+            only_b_stayed_behind(&old, &new, &again, "the old phone could not open");
+        }
+    }
+}
+
+/// What came in place of y.jpg is on the new phone since the first try, whose end was lost. In
+/// the second one the archive breaks before y.jpg comes again, and tar names it all the same:
+/// it goes, and only the files that moved are counted.
+#[test]
+fn a_file_tar_names_now_goes_although_an_earlier_try_sent_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (old, new) = (photo_phone(29), new_phone(false));
+    let y = format!("{R}/DCIM/Camera/y.jpg");
+    old.put_file(&y, &[3u8; 100], 1_600_000_006);
+    old.put_file(&format!("{y}.nomedia"), b"", 1_600_000_007);
+    old.tar_cannot_open(&y);
+    old.cut_next_backup_after(usize::MAX);
+    let mut j = transfer(&old, &new, tmp.path());
+    j.target.only = Some(vec![CategoryId::Photos]);
+    let mut came = None;
+    let report = run_transfer(j, &mut |e: &Event| {
+        if matches!(e, Event::Waiting { .. }) {
+            came = new.file(&y).map(|(data, mtime)| (data.len(), mtime));
+            old.tar_cannot_open(&format!("{R}/{B}"));
+        }
+    });
+    let report = report.unwrap();
+    assert_eq!(came, Some((100, 1_600_000_006)), "the first try sent it");
+    only_b_stayed_behind(&old, &new, &report, "the old phone could not open");
+    assert_eq!(new.file(&y), None);
+    match &item(&report, "photos:DCIM").outcome {
+        Outcome::Done { detail } => assert!(detail.starts_with("3 files restored"), "{detail}"),
+        o => panic!("{o:?}"),
+    }
+}
+
+/// adb is killed before what tar said arrives: the file after which the archive broke is not
+/// taken for whole, and the report names it.
+#[test]
+fn a_file_that_broke_the_archive_is_named_without_tars_word() {
+    for one_stream in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (old, new) = (cannot_open_b(29, After::Break), new_phone(one_stream));
+        old.a_killed_adb_is_silent();
+        let (report, _) = photos(&old, &new, tmp.path());
+        let dcim = item(&report, "photos:DCIM");
+        assert!(matches!(dcim.outcome, Outcome::Done { .. }), "{report:#?}");
+        let says = format!("the old phone did not send {B} whole, so it was not moved");
+        assert_eq!(dcim.warnings, [says], "{one_stream}");
+        assert_eq!(new.file(&format!("{R}/{B}")), None, "{one_stream}");
+        let c = new.file(&format!("{R}/{C}"));
+        assert_eq!(c, Some((vec![7u8; 4000], 1_600_000_002)), "{one_stream}");
+    }
+}
+
+/// The archive breaks after a b.jpg that was not sent, as the new phone keeps its own: the
+/// file sent before it is whole, and stays.
+#[test]
+fn a_file_before_the_one_that_broke_the_archive_stays() {
+    for silent in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (old, new) = (cannot_open_b(29, After::Break), new_phone(false));
+        new.put_file(&format!("{R}/{B}"), b"its own", 7);
+        if silent {
+            old.a_killed_adb_is_silent();
+        }
+        let (report, _) = photos(&old, &new, tmp.path());
+        let dcim = item(&report, "photos:DCIM");
+        assert!(matches!(dcim.outcome, Outcome::Done { .. }), "{report:#?}");
+        let about_a = dcim.warnings.iter().any(|w| w.contains(A));
+        assert!(!about_a, "{:#?}", dcim.warnings);
+        for (path, data, mtime) in [
+            (A, b"jpeg-a".to_vec(), 1_600_000_000),
+            (B, b"its own".to_vec(), 7),
+            (C, vec![7u8; 4000], 1_600_000_002),
+        ] {
+            let got = new.file(&format!("{R}/{path}"));
+            assert_eq!(got, Some((data, mtime)), "{silent}: {path}");
+        }
+    }
+}
+
+/// The new phone's tar gives up after a file that the old phone could not open: that is no
+/// reason to read the old phone again, since nothing more can be written.
+#[test]
+fn a_new_phone_that_takes_no_more_is_not_sent_the_rest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (old, new) = (cannot_open_b(29, After::InSync), new_phone(false));
+    let big = format!("{R}/DCIM/Camera/big.mp4");
+    old.put_file(&big, &[9u8; 200_000], 1_600_000_009);
+    old.put_file(&format!("{R}/DCIM/z.jpg"), b"z", 1_600_000_010);
+    new.end_next_restore_after(50_000, 1);
+    let (report, _) = photos(&old, &new, tmp.path());
+    let dcim = item(&report, "photos:DCIM");
+    assert!(
+        matches!(dcim.outcome, Outcome::Failed { .. }),
+        "{report:#?}"
+    );
+    assert_eq!(file_reads(&old), 1, "{:#?}", old.log());
+}
+
+/// The old phone is lost after a.jpg, b.jpg and c.jpg arrived whole, comes back, and then
+/// restarts while they are read again: tar cannot open any of them, which says nothing about
+/// what the new phone has.
+#[test]
+fn a_phone_that_restarts_takes_nothing_back() {
+    for sdk in [29, 30] {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = photo_phone(sdk);
+        old.put_file(
+            &format!("{R}/DCIM/Camera/d.mp4"),
+            &[4u8; 90_000],
+            1_600_000_003,
+        );
+        let new = new_phone(false);
+        old.cut_next_backup_after(40_000);
+        let mut j = transfer(&old, &new, tmp.path());
+        j.target.only = Some(vec![CategoryId::Photos]);
+        let (mut waited, mut back) = (0, 0);
+        let report = run_transfer(j, &mut |e: &Event| match e {
+            Event::Waiting { .. } => {
+                waited += 1;
+                old.unlock();
+            }
+            Event::Notice { message } if message.contains("phone is back") => {
+                back += 1;
+                if back == 1 {
+                    old.restarts_in_the_next_backup(1);
+                }
+            }
+            _ => {}
+        });
+        let report = report.unwrap();
+        assert!(waited >= 2, "{sdk}: {report:#?}");
+        assert_eq!(report.exit_code(), 0, "{sdk}: {report:#?}");
+        let deleted = new.log().into_iter().filter(|c| c.starts_with("rm "));
+        let deleted: Vec<String> = deleted.collect();
+        assert!(
+            deleted.iter().all(|c| !c.contains("c.jpg")),
+            "{sdk}: {deleted:?}"
+        );
+        if sdk >= 30 {
+            assert_eq!(deleted, Vec::<String>::new());
+        }
+        let c = new.file(&format!("{R}/{C}"));
+        assert_eq!(c, Some((vec![7u8; 4000], 1_600_000_002)), "{sdk}");
+    }
+}
+
+/// Android 11 and later send nothing for a file they cannot open: what an earlier try of the
+/// same move sent of it is whole, and stays.
+#[test]
+fn a_file_that_android_11_sent_before_stays() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (old, new) = (photo_phone(30), new_phone(false));
+    old.put_file(
+        &format!("{R}/DCIM/Camera/d.mp4"),
+        &[4u8; 90_000],
+        1_600_000_003,
+    );
+    old.cut_next_backup_after(40_000);
+    let mut j = transfer(&old, &new, tmp.path());
+    j.target.only = Some(vec![CategoryId::Photos]);
+    let report = run_transfer(j, &mut |e: &Event| {
+        if matches!(e, Event::Waiting { .. }) {
+            old.tar_cannot_open(&format!("{R}/{B}"));
+        }
+    });
+    assert_eq!(report.unwrap().exit_code(), 0);
+    let b = new.file(&format!("{R}/{B}"));
+    assert_eq!(b, Some((vec![1u8; 100], 1_600_000_001)));
+}
+
 /// Files that went away on the old phone since it was listed are not moved: the report
 /// says so, and the folder is not failed for it, also when that file is all a batch names.
 #[test]

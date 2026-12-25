@@ -244,7 +244,7 @@ impl Device for FakeDevice {
     fn read_stream(&self, cmd: &Cmd) -> Result<Box<dyn SourceStream>> {
         self.enter_stream(cmd)?;
         if self.root_refused(cmd).is_some() {
-            return Ok(tar::no_source());
+            return Ok(tar::no_source(self));
         }
         let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
         Ok(Box::new(Watched {
