@@ -247,7 +247,7 @@ It is started with `export` or `import` and a kind: `contacts`, `calls`, `calend
 
 | Kind | Line | Holds |
 |---|---|---|
-| contacts, export | `{"about": {"local_type", "synced", "copies"}}` | First: the phone's own account, the accounts whose contacts something on the phone syncs, and those of them that only copy its contacts for an app. A contact of any other account is the phone's own: no sign-in brings it back |
+| contacts, export | `{"about": {"local_type", "synced", "copies"}}` | First: the phone's own account, the accounts whose contacts something on the phone syncs, and those of them that only copy its contacts for an app. A contact of any other account is the phone's own: no sign-in brings it back. Google's and Xiaomi's clouds count as synced even when the list lacks them, as it can right after a phone's first start |
 | contacts, import | `{"account": "phone"}` or `"default"` | First: only on the phone, or where new contacts go |
 | contacts | `{"account_type", "starred", "groups", "data", "bytes"}` | One contact with its rows; the bytes are its photo. An import has no `account_type` |
 | calls | `{"row"}` | One call |

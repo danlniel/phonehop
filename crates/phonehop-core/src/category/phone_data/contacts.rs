@@ -38,6 +38,10 @@ pub(super) const OWN_ACCOUNTS: [&str; 18] = [
     "UIM Account",
 ];
 
+/// Accounts of a cloud, also when the phone does not name them. Its list can be empty for a moment
+/// after the first start, and their contacts would then come twice: from the backup, and at sign-in.
+const CLOUDS: [&str; 2] = ["com.google", "com.xiaomi"];
+
 /// Which contacts signing in to an account brings back, and which are an app's copies.
 struct Accounts {
     /// Something on the phone syncs the contacts of these. No other account's come back.
@@ -56,9 +60,16 @@ impl Accounts {
             let names = names.filter_map(Value::as_str).map(str::to_string);
             names.filter(|n| !own.contains(n)).collect()
         };
+        let mut synced = names("synced");
+        synced.extend(
+            CLOUDS
+                .map(str::to_string)
+                .into_iter()
+                .filter(|c| !own.contains(c)),
+        );
         Accounts {
-            synced: names("synced"),
             copies: names("copies"),
+            synced,
         }
     }
 
@@ -320,6 +331,23 @@ mod tests {
         assert_eq!((copied.count, copied.in_accounts), (2, 1));
         let r = put_back(&phone(Vec::new()), tmp.path(), &parts, false);
         assert_eq!((r.added, r.in_accounts), (1, 1));
+    }
+
+    /// Right after its first start, a phone can say that nothing syncs contacts.
+    #[test]
+    fn contacts_of_the_big_clouds_are_of_an_account_whatever_the_phone_says() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = phone(vec![
+            line("Ada", "110", json!("com.google")),
+            line("Bob", "112", json!("com.xiaomi")),
+            line("Cem", "115", Value::Null),
+            line("Dana", "116", json!("com.android.huawei.phone")),
+        ]);
+        old.syncs_no_contacts();
+        let (copied, parts) = back_up(&old, tmp.path());
+        assert_eq!((copied.count, copied.in_accounts), (4, 2));
+        let r = put_back(&phone(Vec::new()), tmp.path(), &parts, false);
+        assert_eq!((r.added, r.in_accounts), (2, 2));
     }
 
     /// The SIM has come along to the new phone, or an account has synced: nothing comes twice.

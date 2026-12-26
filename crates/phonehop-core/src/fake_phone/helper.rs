@@ -37,6 +37,8 @@ pub struct PhoneData {
     /// What Android 11 and newer say the phone's own account is called.
     pub local_type: Option<String>,
     #[serde(skip)]
+    pub syncs_no_contacts: bool,
+    #[serde(skip)]
     pub refuses_ops: bool,
     #[serde(skip)]
     pub ignores_messages: bool,
@@ -128,6 +130,11 @@ impl FakeDevice {
     /// A maker's Android that tells the name of the phone's own account.
     pub fn calls_its_own_account(&self, name: &str) {
         self.state.lock().unwrap().data.local_type = Some(name.into());
+    }
+
+    /// It says that nothing on it syncs contacts, as an Android 17 did right after its first start.
+    pub fn syncs_no_contacts(&self) {
+        self.state.lock().unwrap().data.syncs_no_contacts = true;
     }
 
     /// The phone is lost in the next import, after so many entries.
@@ -405,10 +412,14 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Option<Box<dyn Source
         "contacts" => {
             // `getLocalAccountType` is there since Android 11.
             let own = data.local_type.as_ref().filter(|_| dev.info.sdk >= 30);
+            let says = |names: &[&str]| match data.syncs_no_contacts {
+                true => json!([]),
+                false => json!(names),
+            };
             out.line(&json!({"about": {
                 "local_type": own,
-                "synced": ["com.google", "com.whatsapp", "com.xiaomi"],
-                "copies": ["com.whatsapp"],
+                "synced": says(&["com.google", "com.whatsapp", "com.xiaomi"]),
+                "copies": says(&["com.whatsapp"]),
             }}));
             for (contact, photo) in &data.contacts {
                 match files && !photo.is_empty() {

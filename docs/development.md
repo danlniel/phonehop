@@ -160,6 +160,7 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 | `ignores_messages()` | The permission can be set, and messages are not written all the same |
 | `shows_all_messages()` | The phone shows drafts and unsent messages, too |
 | `sends_contacts_to_google()` | Android 16 with an account as the default for new contacts |
+| `syncs_no_contacts()` | An Android right after its first start: nothing on it syncs contacts yet |
 
 The calls for streams queue up: call one four times to break every try.
 
