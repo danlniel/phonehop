@@ -233,13 +233,25 @@ mod tests {
         let dev = FakeDevice::android(34);
         let contact = |account: &str| (json!({ "account_type": account }), Vec::new());
         dev.set_phone_data(PhoneData {
-            contacts: ["vnd.sec.contact.phone", "com.whatsapp"]
-                .map(contact)
-                .into(),
+            contacts: OWN_ACCOUNTS
+                .iter()
+                .chain(&["com.whatsapp", "com.google"])
+                .map(|a| contact(a))
+                .collect(),
             ..PhoneData::default()
         });
         let found = count(&dev, CategoryId::Contacts).unwrap().unwrap();
-        assert_eq!((found.own, found.in_accounts), (1, 1));
+        assert_eq!(
+            (found.own, found.in_accounts),
+            (OWN_ACCOUNTS.len() as u64, 2)
+        );
+        for name in [
+            "com.android.huawei.phone",
+            "com.oppo.contacts.device",
+            "com.xiaomi",
+        ] {
+            assert!(OWN_ACCOUNTS.contains(&name), "{name}");
+        }
     }
 
     #[test]

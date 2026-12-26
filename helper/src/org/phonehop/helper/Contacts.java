@@ -30,6 +30,9 @@ final class Contacts {
         "data9", "data10", "is_super_primary"
     };
 
+    /** From Android 11 on, a maker's Android says what the phone's own account is called. */
+    private static final boolean NAMES_ITS_ACCOUNT = Build.VERSION.SDK_INT >= 30;
+
     private Contacts() {}
 
     static void export(Phone phone, Wire wire, boolean files) throws Exception {
@@ -84,17 +87,25 @@ final class Contacts {
         wire.endExport(count);
     }
 
-    /** The phone's own account, and accounts that only copy the phone's contacts for an app. */
+    /**
+     * The phone's own account; the accounts whose contacts something on the phone syncs; and those
+     * of them that only copy the phone's contacts for an app.
+     */
     private static JSONObject about(Phone phone) throws Exception {
+        JSONArray synced = new JSONArray();
         JSONArray copies = new JSONArray();
         for (SyncAdapterType t : ContentResolver.getSyncAdapterTypes()) {
-            if (ContactsContract.AUTHORITY.equals(t.authority) && !t.supportsUploading()) {
-                copies.put(t.accountType);
+            if (ContactsContract.AUTHORITY.equals(t.authority)) {
+                synced.put(t.accountType);
+                if (!t.supportsUploading()) {
+                    copies.put(t.accountType);
+                }
             }
         }
-        String own = Build.VERSION.SDK_INT >= 33 ? RawContacts.getLocalAccountType(phone) : null;
+        String own = NAMES_ITS_ACCOUNT ? RawContacts.getLocalAccountType(phone) : null;
         return new JSONObject()
                 .put("local_type", own == null ? JSONObject.NULL : own)
+                .put("synced", synced)
                 .put("copies", copies);
     }
 
@@ -129,7 +140,7 @@ final class Contacts {
         ContentValues account = new ContentValues();
         // Without these two columns Android 16 picks the phone's default account.
         if (first != null && first.getString("account").equals("phone")) {
-            boolean named = Build.VERSION.SDK_INT >= 33;
+            boolean named = NAMES_ITS_ACCOUNT;
             account.put("account_name", named ? RawContacts.getLocalAccountName(phone) : null);
             account.put("account_type", named ? RawContacts.getLocalAccountType(phone) : null);
         }

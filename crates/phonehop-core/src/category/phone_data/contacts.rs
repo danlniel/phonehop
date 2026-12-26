@@ -13,13 +13,34 @@ use crate::format::part_reader::SeriesReader;
 use crate::format::part_writer::PartSeriesWriter;
 use crate::model::category::CategoryId;
 
-/// What makers call the phone's own account. Android itself has no name for it.
-pub(super) const OWN_ACCOUNTS: [&str; 2] =
-    ["vnd.sec.contact.phone", "com.android.contacts.default"];
+/// What makers call the phone's own account and those of its SIMs, from public lists. Android
+/// itself has no name for them. `check` goes by these names alone; the helper also asks the phone.
+pub(super) const OWN_ACCOUNTS: [&str; 19] = [
+    "vnd.sec.contact.phone",
+    "com.android.contacts.default",
+    "com.android.huawei.phone",
+    "com.android.hihonor.phone",
+    "com.oppo.contacts.device",
+    "com.android.localphone",
+    "com.xiaomi",
+    "Local Phone Account",
+    "com.sonyericsson.localcontacts",
+    "com.htc.android.pcsc",
+    "com.lge.phone",
+    "vnd.sec.contact.sim",
+    "vnd.sec.contact.sim2",
+    "com.android.huawei.sim",
+    "com.android.huawei.secondsim",
+    "com.android.sim",
+    "SIM Account",
+    "USIM Account",
+    "UIM Account",
+];
 
-/// Which contacts are the phone's own, and which are an app's copies of them.
+/// Which contacts signing in to an account brings back, and which are an app's copies.
 struct Accounts {
-    own: Vec<String>,
+    /// Something on the phone syncs the contacts of these. No other account's come back.
+    synced: Vec<String>,
     copies: Vec<String>,
 }
 
@@ -29,11 +50,14 @@ impl Accounts {
         let about = line.map(|l| l["about"].clone()).unwrap_or_default();
         let mut own: Vec<String> = OWN_ACCOUNTS.map(str::to_string).to_vec();
         own.extend(about["local_type"].as_str().map(str::to_string));
-        let copies = about["copies"].as_array().cloned().unwrap_or_default();
-        let copies = copies.iter().filter_map(Value::as_str).map(str::to_string);
+        let names = |list: &str| -> Vec<String> {
+            let names = about[list].as_array().into_iter().flatten();
+            let names = names.filter_map(Value::as_str).map(str::to_string);
+            names.filter(|n| !own.contains(n)).collect()
+        };
         Accounts {
-            copies: copies.filter(|c| !own.contains(c)).collect(),
-            own,
+            synced: names("synced"),
+            copies: names("copies"),
         }
     }
 
@@ -43,7 +67,7 @@ impl Accounts {
         if account.as_ref().is_some_and(|a| self.copies.contains(a)) {
             return None;
         }
-        let account = account.filter(|a| !self.own.contains(a));
+        let account = account.filter(|a| self.synced.contains(a));
         Some(Contact::from_phone(line, photo, account))
     }
 }
@@ -230,6 +254,61 @@ mod tests {
             "nothing twice"
         );
         assert_eq!(new.phone_data().contacts.len(), 3);
+    }
+
+    /// A maker's name for the phone's own account, or a SIM: signing in does not bring them back.
+    #[test]
+    fn contacts_that_no_sign_in_brings_back_are_the_phones_own() {
+        for (sdk, account) in [
+            (29, "com.android.huawei.phone"),
+            (29, "com.android.huawei.sim"),
+            (29, "vnd.sec.contact.sim"),
+            (29, "a.maker.nobody.knows"),
+            (34, "a.maker.nobody.knows"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let old = FakeDevice::android(sdk);
+            old.set_phone_data(PhoneData {
+                contacts: vec![line("Ada", "110", json!(account))],
+                ..PhoneData::default()
+            });
+            let (copied, parts) = back_up(&old, tmp.path());
+            assert_eq!((copied.count, copied.in_accounts), (1, 0), "{account}");
+            let new = phone(Vec::new());
+            let r = put_back(&new, tmp.path(), &parts, false);
+            assert_eq!((r.added, r.in_accounts), (1, 0), "{account}");
+            let there = &new.phone_data().contacts[0].0;
+            assert!(there["account_type"].is_null(), "a contact of the phone");
+        }
+    }
+
+    /// The name that Android gives counts, even if an app syncs contacts under it.
+    #[test]
+    fn the_account_that_android_calls_the_phones_own_is_that() {
+        for (sdk, in_accounts) in [(30, 0), (29, 1)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let old = FakeDevice::android(sdk);
+            old.set_phone_data(PhoneData {
+                contacts: vec![line("Ada", "110", json!("com.google"))],
+                ..PhoneData::default()
+            });
+            old.calls_its_own_account("com.google");
+            let (copied, _) = back_up(&old, tmp.path());
+            assert_eq!(copied.in_accounts, in_accounts, "Android {sdk}");
+        }
+    }
+
+    /// The SIM has come along to the new phone, or an account has synced: nothing comes twice.
+    #[test]
+    fn a_contact_of_any_account_is_already_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sim = "com.android.huawei.sim";
+        let (_, parts) = back_up(&phone(vec![line("Ada", "110", json!(sim))]), tmp.path());
+        for account in [sim, "vnd.sec.contact.sim", "com.google", "com.xiaomi"] {
+            let new = phone(vec![line("Ada", "110", json!(account))]);
+            let r = put_back(&new, tmp.path(), &parts, false);
+            assert_eq!((r.added, r.already), (0, 1), "{account}");
+        }
     }
 
     #[test]

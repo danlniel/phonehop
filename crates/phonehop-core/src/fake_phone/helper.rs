@@ -34,6 +34,8 @@ pub struct PhoneData {
     // How the phone behaves. Use the methods of `FakeDevice`. (`pub`, so that a test can write
     // `..PhoneData::default()`.)
     pub google_is_default: bool,
+    /// What Android 11 and newer say the phone's own account is called.
+    pub local_type: Option<String>,
     #[serde(skip)]
     pub refuses_ops: bool,
     #[serde(skip)]
@@ -121,6 +123,11 @@ impl FakeDevice {
     /// Android 16 with a Google account as the default for new contacts.
     pub fn sends_contacts_to_google(&self) {
         self.state.lock().unwrap().data.google_is_default = true;
+    }
+
+    /// A maker's Android that tells the name of the phone's own account.
+    pub fn calls_its_own_account(&self, name: &str) {
+        self.state.lock().unwrap().data.local_type = Some(name.into());
     }
 
     /// The phone is lost in the next import, after so many entries.
@@ -396,7 +403,13 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Option<Box<dyn Source
     }
     match kind.as_str() {
         "contacts" => {
-            out.line(&json!({"about": {"local_type": null, "copies": ["com.whatsapp"]}}));
+            // `getLocalAccountType` is there since Android 11.
+            let own = data.local_type.as_ref().filter(|_| dev.info.sdk >= 30);
+            out.line(&json!({"about": {
+                "local_type": own,
+                "synced": ["com.google", "com.whatsapp"],
+                "copies": ["com.whatsapp"],
+            }}));
             for (contact, photo) in &data.contacts {
                 match files && !photo.is_empty() {
                     true => out.line_with(contact, photo),

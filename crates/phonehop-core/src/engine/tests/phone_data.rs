@@ -96,6 +96,23 @@ fn nothing_of_the_helper_stays_on_android_9() {
     nothing_left(&old, tmp.path());
 }
 
+/// A Huawei with Android 10 keeps the phone's own contacts under a name of its own. They are not
+/// "of an account" that a sign-in brings back.
+#[test]
+fn the_own_contacts_of_other_makers_come_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = FakeDevice::android(29);
+    let mut data = people_phone().phone_data();
+    data.contacts.truncate(1);
+    data.contacts[0].0["account_type"] = json!("com.android.huawei.phone");
+    old.set_phone_data(data);
+    let (dir, r) = backup(&old, tmp.path());
+    assert_eq!(detail(&r, "contacts"), "1 contact");
+    let new = FakeDevice::android(34).with_serial("NEW01");
+    let (r, _) = restore(&new, &dir);
+    assert_eq!(detail(&r, "contacts"), "1 contact added");
+}
+
 #[test]
 fn the_four_kinds_come_back_and_a_second_restore_adds_nothing() {
     let tmp = tempfile::tempdir().unwrap();

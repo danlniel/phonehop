@@ -115,7 +115,7 @@ The folders `cache`, `code_cache` and `lib` are left out; in `ext` and `obb` als
 | `CATEGORIES` | The titles of the contact's groups |
 | `PHOTO;ENCODING=b;TYPE=JPEG` or `PNG` | The photo in its full size |
 | `X-PHONEHOP-STARRED` | `1` for a favourite |
-| `X-PHONEHOP-ACCOUNT` | The type of the account it belongs to, such as `com.google`, never its name. Absent: the phone's own. Only those are restored |
+| `X-PHONEHOP-ACCOUNT` | The type of the account it belongs to, such as `com.google`, never its name. Absent: the phone's own, also those that a maker keeps under a name of its own and those of a SIM. Only those are restored |
 | `X-PHONEHOP-TYPE=8` (a parameter) | Android's number of a type that vCard has no word for |
 | `X-PHONEHOP-ROW` | A row of Android's own that vCard has no property for, such as a SIP address, as JSON with Android's column names |
 
