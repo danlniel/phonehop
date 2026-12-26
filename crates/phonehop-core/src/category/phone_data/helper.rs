@@ -304,6 +304,7 @@ impl Lines {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::helper_process::PROCESS;
     use crate::fake_phone::{FakeDevice, PhoneData};
     use crate::journal::recover;
     use serde_json::json;
@@ -609,6 +610,13 @@ mod tests {
     fn the_emulator_test_starts_the_helper_in_the_same_way() {
         let script = include_str!("../../../../../tests/emulator/helper.sh");
         assert!(script.contains(&format!("START='{START}'")));
+    }
+
+    /// `wait_for_end` has to find what `START` starts.
+    #[test]
+    fn a_running_helper_is_found_by_how_it_was_started() {
+        let line = PROCESS.trim_start_matches('^').replace(r"\.", ".");
+        assert!(START.contains(&format!("exec {line}\"$@\"")), "{line}");
     }
 
     /// A picture message is never left without its picture.

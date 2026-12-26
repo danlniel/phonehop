@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use crate::device::Device;
 use crate::device::framework::{LOCK_UNCLEAR, LOST_PHONE, wait_until_usable};
+use crate::device::helper_process;
 use crate::journal::{self, Journal};
 use crate::model::category::CategoryId;
 use crate::model::event::{Event, EventSink, StepProgress};
@@ -221,7 +222,12 @@ impl<'a, 's> JobRun<'a, 's> {
             }
         }
         let mut undone = Vec::new();
-        let open = self.retry("", || journal::undo_pending(dev, journal, &mut undone));
+        let limit = self.helper_limit();
+        let open = self.with_retry_steps("", 0, |step| {
+            journal::undo_pending(dev, journal, limit, &mut undone, &mut |why| {
+                step(StepProgress::Waiting(why));
+            })
+        });
         // Also when the phone was lost meanwhile: no later run says it.
         for message in undone {
             self.notice(format!("{which}{message}"));
@@ -439,6 +445,26 @@ impl<'a, 's> JobRun<'a, 's> {
         Ok(())
     }
 
+    /// How long a helper of an earlier run or try gets to end by itself.
+    fn helper_limit(&self) -> Duration {
+        helper_process::LIMIT.min(self.reconnect_timeout)
+    }
+
+    /// Before a step runs again: a phone that was lost may still write what it got.
+    fn helpers_ended(&mut self) -> Result<()> {
+        let limit = self.helper_limit();
+        for dev in [Some(self.dev), self.peer].into_iter().flatten() {
+            let sink = &mut *self.sink;
+            let ended = helper_process::wait_for_end(dev, limit, &mut |reason| {
+                sink.emit(&Event::Waiting { reason });
+            })?;
+            if let Some(message) = ended {
+                self.notice(message);
+            }
+        }
+        Ok(())
+    }
+
     /// Why this item (`appdata:com.example.chat`) cannot work: root is gone on a phone it
     /// needs it on.
     fn lacks_root(&self, item: &str) -> Option<&'static str> {
@@ -502,7 +528,12 @@ impl<'a, 's> JobRun<'a, 's> {
                 return Err(Error::Phone(why.into()));
             }
             let (mut done, mut shown, mut counted) = (0u64, 0u64, 0u64);
-            let result = {
+            let ready = if tries > 1 {
+                self.helpers_ended()
+            } else {
+                Ok(())
+            };
+            let result = ready.and_then(|()| {
                 let sink = &mut *self.sink;
                 body(&mut |step| {
                     let n = match step {
@@ -533,7 +564,7 @@ impl<'a, 's> JobRun<'a, 's> {
                         });
                     }
                 })
-            };
+            });
             if done > shown {
                 self.sink.emit(&Event::Progress {
                     item: item.to_string(),

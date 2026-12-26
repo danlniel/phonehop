@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use super::FakeDevice;
 use crate::category::phone_data::count::{CALLS, CONTACTS, DEFAULT_ACCOUNT, EVENTS, MMS, SMS};
 use crate::category::phone_data::helper::START;
+use crate::device::helper_process::PROCESS;
 use crate::device::{CmdOutput, SinkStream, SourceStream};
 use crate::{Error, Result};
 
@@ -42,11 +43,25 @@ pub struct PhoneData {
     #[serde(skip)]
     pub lost_after: Option<u64>,
     #[serde(skip)]
+    pub helper_goes_on: Option<u32>,
+    #[serde(skip)]
+    pub old_helper: Option<OldHelper>,
+    #[serde(skip)]
     pub pipe_breaks_after: Option<usize>,
     #[serde(skip)]
     pub cut_export: bool,
     #[serde(skip)]
     pub dies: Option<String>,
+}
+
+/// The helper of a run that is gone.
+#[derive(Debug, Clone, Default)]
+pub struct OldHelper {
+    kind: String,
+    /// The lines that have arrived and are not written yet.
+    rest: Vec<u8>,
+    /// How many more looks find it running.
+    looks: u32,
 }
 
 /// Only Android 17 has it, and there adb's shell may do it from the start.
@@ -113,6 +128,21 @@ impl FakeDevice {
         self.state.lock().unwrap().data.lost_after = Some(entries);
     }
 
+    /// After `lose_import_after`, the helper goes on with what has arrived. It is done after so
+    /// many looks for it, or when the next import writes, whichever comes first. `u32::MAX`: the
+    /// looks do not end it.
+    pub fn helper_goes_on(&self, looks: u32) {
+        self.state.lock().unwrap().data.helper_goes_on = Some(looks);
+    }
+
+    /// A helper of an earlier run that has nothing left to write, for so many looks.
+    pub fn old_helper_runs_for(&self, looks: u32) {
+        self.state.lock().unwrap().data.old_helper = Some(OldHelper {
+            looks,
+            ..OldHelper::default()
+        });
+    }
+
     /// The pipe to the next import breaks after so many lines; the helper answers as if they
     /// were all.
     pub fn break_next_import_after(&self, lines: usize) {
@@ -160,6 +190,26 @@ pub(super) fn app_ops(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
         }
         _ => return None,
     })
+}
+
+/// The answers to the looks for a helper of an earlier run, and to its end.
+pub(super) fn old_helper(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
+    let data = &mut dev.state.lock().unwrap().data;
+    let found = match a {
+        ["pgrep", "-f", PROCESS] => match &mut data.old_helper {
+            Some(old) if old.looks > 0 => {
+                old.looks -= u32::from(old.looks != u32::MAX);
+                return Some(FakeDevice::out(0, "12744\n", ""));
+            }
+            _ => {
+                data.finish_old_helper(dev.info.sdk);
+                false
+            }
+        },
+        ["pkill", "-9", "-f", PROCESS] => data.old_helper.take().is_some(),
+        _ => return None,
+    };
+    Some(FakeDevice::out(i32::from(!found), "", ""))
 }
 
 /// `content query` for one column of the rows that `where` picks, as `phone_data::count` asks.
@@ -432,12 +482,49 @@ impl SinkStream for Imported {
             return Ok(FakeDevice::out(1, "", &why));
         }
         let data = &mut dev.state.lock().unwrap().data;
+        // Both write at the same time, and this one has looked at the phone already.
+        data.finish_old_helper(dev.info.sdk);
         let mut from = Cursor::new(buf);
+        let Some((written, failed, mut why)) = data.write(&job.kind, &mut from, dev.info.sdk)
+        else {
+            if let Some(looks) = data.helper_goes_on.take() {
+                let mut rest = Vec::new();
+                from.read_to_end(&mut rest).unwrap();
+                let kind = job.kind;
+                data.old_helper = Some(OldHelper { kind, rest, looks });
+            }
+            return Err(Error::DeviceGone(dev.info.serial.clone()));
+        };
+        why.truncate(5);
+        let end = json!({"end": {"written": written, "failed": failed, "why": why}});
+        Ok(FakeDevice::out(0, format!("{end}\n"), ""))
+    }
+}
+
+impl PhoneData {
+    fn finish_old_helper(&mut self, sdk: u32) {
+        if let Some(old) = self.old_helper.take() {
+            self.write(&old.kind, &mut Cursor::new(old.rest), sdk);
+        }
+    }
+
+    /// Writes the lines of an import: how many were written, how many failed, and why. None: the
+    /// phone is lost, and `from` is at the first entry that is not written.
+    fn write(
+        &mut self,
+        kind: &str,
+        from: &mut Cursor<Vec<u8>>,
+        sdk: u32,
+    ) -> Option<(u64, u64, Vec<&'static str>)> {
         let (mut written, mut failed) = (0u64, 0u64);
         let mut why = Vec::new();
         let mut account = Value::Null;
         let mut calendar = 0;
-        while let Some(line) = next_line(&mut from) {
+        loop {
+            let at = from.position();
+            let Some(line) = next_line(from) else {
+                return Some((written, failed, why));
+            };
             if let Some(name) = line.get("account") {
                 account = match name == "phone" {
                     true => Value::Null,
@@ -446,32 +533,33 @@ impl SinkStream for Imported {
                 continue;
             }
             if let Some(c) = line.get("calendar") {
-                calendar = local_calendar(data, c);
+                calendar = local_calendar(self, c);
                 continue;
             }
-            if data.lost_after.take_if(|n| *n == written).is_some() {
-                return Err(Error::DeviceGone(dev.info.serial.clone()));
+            if self.lost_after.take_if(|n| *n == written).is_some() {
+                from.set_position(at);
+                return None;
             }
-            let result = match job.kind.as_str() {
-                "contacts" => add_contact(data, &mut from, &line, &account),
+            let result = match kind {
+                "contacts" => add_contact(self, from, &line, &account),
                 "calls" => {
-                    data.calls.push(line["row"].clone());
+                    self.calls.push(line["row"].clone());
                     Ok(())
                 }
                 "messages" if line.get("sms").is_some() => {
-                    if !data.may_write_messages(dev.info.sdk) {
+                    if !self.may_write_messages(sdk) {
                         continue; // Android says "done" and writes nothing
                     }
                     let row = line["sms"].clone();
-                    let seen = data.shows(&row, "type");
-                    data.sms.push(row);
+                    let seen = self.shows(&row, "type");
+                    self.sms.push(row);
                     if !seen {
                         continue; // written, and the helper counts what it can see
                     }
                     Ok(())
                 }
-                "messages" => add_mms(data, &mut from, line, dev.info.sdk),
-                _ => add_event(&mut data.calendars[calendar].1, &line["event"]),
+                "messages" => add_mms(self, from, line, sdk),
+                _ => add_event(&mut self.calendars[calendar].1, &line["event"]),
             };
             match result {
                 Ok(()) => written += 1,
@@ -481,9 +569,6 @@ impl SinkStream for Imported {
                 }
             }
         }
-        why.truncate(5);
-        let end = json!({"end": {"written": written, "failed": failed, "why": why}});
-        Ok(FakeDevice::out(0, format!("{end}\n"), ""))
     }
 }
 

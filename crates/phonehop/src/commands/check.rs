@@ -48,7 +48,8 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
     let phone = open_phone(cli, serial)?;
     let dev = phone.device();
     let info = dev.info();
-    let mut notices = journal::recover_unless_busy(dev, &Journal::in_state_dir())?;
+    let mut notices =
+        journal::recover_unless_busy(dev, &Journal::in_state_dir(), &mut output::say)?;
     let phone_has = survey(dev)?;
     notices.extend(not_known(&phone_has));
     let apps = &phone_has.apps;

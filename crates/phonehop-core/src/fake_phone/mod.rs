@@ -19,7 +19,7 @@ mod tar;
 mod tree;
 
 pub use faults::LostSwap;
-pub use helper::PhoneData;
+pub use helper::{OldHelper, PhoneData};
 pub use packages::{FakeApp, apk_dir};
 #[cfg(unix)]
 pub use program::make_program;
@@ -236,6 +236,7 @@ impl Device for FakeDevice {
                 .or_else(|| system::run(self, cmd, &a))
                 .or_else(|| packages::run(self, cmd, &a))
                 .or_else(|| helper::app_ops(self, &a))
+                .or_else(|| helper::old_helper(self, &a))
             {
                 Some(o) => o,
                 None => Self::out(127, "", "fake: unknown command"),

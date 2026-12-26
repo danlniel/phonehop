@@ -343,7 +343,10 @@ mod tests {
             assert_eq!(recover(&dev, &j).unwrap_err().to_string(), expected);
             let err = j.record("S1", Change::FrameworkStopped).unwrap_err();
             assert_eq!(err.to_string(), expected);
-            assert_eq!(recover_unless_busy(&dev, &j).unwrap(), [expected]);
+            assert_eq!(
+                recover_unless_busy(&dev, &j, &mut |_| {}).unwrap(),
+                [expected]
+            );
             assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
             assert!(dev.log().is_empty(), "{:?}", dev.log());
         }

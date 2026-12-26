@@ -182,6 +182,96 @@ fn a_phone_lost_in_the_middle_gets_each_entry_once() {
     nothing_left(&new, tmp.path());
 }
 
+/// The phone is lost while it writes, and goes on with the entries that have arrived: phonehop
+/// waits for that before it looks at what the phone has. Seen on an emulator (2026-12-26): 600
+/// contacts became 940.
+#[test]
+fn what_a_lost_phone_still_writes_does_not_come_twice() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, _) = backup(&people_phone(), tmp.path());
+    let new = FakeDevice::android(34);
+    new.lose_import_after(1);
+    new.helper_goes_on(3);
+    let mut said = Vec::new();
+    let mut j = restore_job(&new, &dir, Some("pw"));
+    j.only = Some(KINDS.to_vec());
+    let r = run_restore(j, &mut |e: &Event| {
+        if let Event::Waiting { reason } = e {
+            said.push(reason.clone());
+        }
+    });
+    let r = r.unwrap();
+    assert_eq!(new.phone_data().contacts.len(), 2);
+    assert_eq!(
+        detail(&r, "contacts"),
+        "0 contacts added, 2 already on the phone; 1 of an account comes back when you sign in to it"
+    );
+    assert!(said[1].contains("still writing"), "{said:?}");
+    nothing_left(&new, tmp.path());
+}
+
+/// The same when phonehop was killed: the next run waits before it takes the permission away,
+/// because the phone could not finish a picture message without it.
+#[test]
+fn the_next_run_waits_for_what_a_killed_one_sent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, _) = backup(&people_phone(), tmp.path());
+    let messages = |new: &FakeDevice, limit: Duration, said: &mut Vec<String>| {
+        let mut j = restore_job(new, &dir, Some("pw"));
+        j.only = Some(vec![CategoryId::Messages]);
+        j.reconnect_timeout = limit;
+        run_restore(j, &mut |e: &Event| match e {
+            Event::Waiting { reason: t } | Event::Notice { message: t } => said.push(t.clone()),
+            _ => {}
+        })
+        .unwrap()
+    };
+    let killed_run = |looks: u32| {
+        let new = FakeDevice::android(34);
+        new.lose_import_after(1);
+        new.helper_goes_on(looks);
+        new.stay_gone();
+        let mut j = restore_job(&new, &dir, Some("pw"));
+        j.only = Some(vec![CategoryId::Messages]);
+        // Nothing reaches the phone any more, so nothing is undone.
+        let phone = new.clone();
+        let r = run_restore(j, &mut |e: &Event| {
+            if let Event::Waiting { .. } = e {
+                phone.disconnect_next(u32::MAX);
+            }
+        });
+        assert!(r.unwrap().stopped.is_some());
+        assert_eq!(new.phone_data().op("WRITE_SMS"), "allow");
+        new.come_back();
+        new
+    };
+    let all = |new: &FakeDevice| (new.phone_data().sms.len(), new.phone_data().mms.len());
+
+    let new = killed_run(3);
+    let mut said = Vec::new();
+    let r = messages(&new, Duration::from_millis(500), &mut said);
+    assert_eq!(
+        detail(&r, "messages"),
+        "0 messages added, 4 already on the phone"
+    );
+    assert_eq!(all(&new), (3, 1));
+    assert!(said[0].contains("still writing"), "{said:?}");
+    nothing_left(&new, tmp.path());
+
+    // One that never ends is stopped, and that is said.
+    let new = killed_run(u32::MAX);
+    let mut said = Vec::new();
+    let r = messages(&new, Duration::from_millis(20), &mut said);
+    assert_eq!(
+        detail(&r, "messages"),
+        "3 messages added, 1 already on the phone"
+    );
+    assert_eq!(all(&new), (3, 1));
+    let stopped = "phonehop stopped that. A picture message may be missing its picture.";
+    assert!(said.iter().any(|s| s.ends_with(stopped)), "{said:?}");
+    nothing_left(&new, tmp.path());
+}
+
 /// The old phone is lost while it is read: each kind is in the backup once.
 #[test]
 fn a_backup_reads_a_kind_again_when_the_phone_was_lost() {
