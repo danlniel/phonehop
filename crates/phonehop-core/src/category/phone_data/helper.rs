@@ -84,12 +84,13 @@ impl<'a> Helper<'a> {
         Ok(())
     }
 
-    /// Puts the helper on the phone, unless it is there. Can run again after a lost phone.
+    /// Puts the helper on the phone, unless it is there. Can run again after a lost phone. The
+    /// journal names the whole folder: Android 9 puts a compiled copy beside the file.
     fn ensure(&self) -> Result<()> {
-        let file = Change::PhoneTemp {
-            path: DEX_ON_PHONE.into(),
+        let folder = Change::PhoneTemp {
+            path: PHONE_TEMP_ROOT.into(),
         };
-        self.note(file.clone(), |c| *c == file)?;
+        self.note(folder.clone(), |c| *c == folder)?;
         let sum = Cmd::new("sha256sum").arg(DEX_ON_PHONE);
         if self.dev.run(&sum)?.text().starts_with(&sha256(DEX)) {
             return Ok(());
@@ -230,12 +231,12 @@ impl<'a> Helper<'a> {
         Ok(app_ops::get(dev, package, op)? == "allow")
     }
 
-    /// Takes everything back: the app ops, then the helper's file. Can run again.
+    /// Takes everything back: the app ops, then the helper's folder. Can run again.
     pub fn clean_up(&self) -> Result<()> {
         let mut open = self.journal.pending(&self.dev.info().serial)?;
         open.retain(|e| match &e.change {
             Change::AppOp { .. } => true,
-            Change::PhoneTemp { path } => path == DEX_ON_PHONE,
+            Change::PhoneTemp { path } => path == PHONE_TEMP_ROOT,
             _ => false,
         });
         open.sort_by_key(|e| matches!(e.change, Change::PhoneTemp { .. }));
@@ -418,6 +419,28 @@ mod tests {
             dev.unlock();
             assert_eq!(numbers(h).unwrap(), [1]);
         });
+    }
+
+    /// The one thing that phonehop deletes for the helper is this folder, whatever is in it:
+    /// never a path from a phone's answer, and nothing above it.
+    #[test]
+    fn exactly_the_helpers_folder_is_deleted() {
+        for sdk in [28, 34, 37] {
+            let dev = FakeDevice::android(sdk);
+            with(&dev, |h, _| {
+                h.export(CategoryId::Contacts, true, |lines| {
+                    while lines.line()?.is_some() {}
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(dev.exists("/data/local/tmp/phonehop/oat"), sdk == 28);
+                h.clean_up().unwrap();
+            });
+            let log = dev.log();
+            let deletes: Vec<&String> = log.iter().filter(|l| l.contains("rm ")).collect();
+            assert_eq!(deletes, ["rm -rf /data/local/tmp/phonehop"], "{sdk}");
+            assert!(!dev.exists("/data/local/tmp/phonehop"), "{sdk}");
+        }
     }
 
     /// A push that broke leaves a cut file. The next try sends it whole, and one entry in the

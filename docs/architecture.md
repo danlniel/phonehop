@@ -237,7 +237,7 @@ Only what the new phone lacks is read: the old phone's tar gets those files by n
 
 ## The phone helper
 
-Contacts, calls, events and messages are rows that only Android's own code can read and write in full. The command `content` prints them as text that cannot be read back safely, and it cannot send a photo with a contact. So phonehop has a helper: `helper/helper.dex`, about 31 KB, built from the Java files in `helper/src/`. phonehop carries it inside itself, puts it into `/data/local/tmp/phonehop/`, and adb's shell runs it with Android's `app_process`. It is never an installed app, and it is deleted after the job.
+Contacts, calls, events and messages are rows that only Android's own code can read and write in full. The command `content` prints them as text that cannot be read back safely, and it cannot send a photo with a contact. So phonehop has a helper: `helper/helper.dex`, about 31 KB, built from the Java files in `helper/src/`. phonehop carries it inside itself, puts it into `/data/local/tmp/phonehop/`, and adb's shell runs it with Android's `app_process`. It is never an installed app. After the job phonehop deletes the whole folder, because Android 9 puts a compiled copy of the helper beside it.
 
 - **Why Java:** `app_process` runs Android code, and only from there can the content providers be reached. How `Phone.java` gets to them follows [scrcpy](https://github.com/Genymobile/scrcpy).
 - **Why the built file is in the repository:** building phonehop then needs no Android SDK. CI builds the helper again and compares every byte, so the file cannot hold anything that the source does not.
@@ -266,7 +266,7 @@ Without its last line, an answer is cut: the phone counts as lost, and the job t
 
 ## Changes that must be undone
 
-Some steps change the phone for a short time. Examples: an open install session, the helper's file, the permission to write messages (the app op `WRITE_SMS` of adb's shell), a paused Play Protect check, a stopped Android, a keyboard or accessibility service that Android switched off when phonehop stopped its app.
+Some steps change the phone for a short time. Examples: an open install session, the helper's folder, the permission to write messages (the app op `WRITE_SMS` of adb's shell), a paused Play Protect check, a stopped Android, a keyboard or accessibility service that Android switched off when phonehop stopped its app.
 
 The rule: **write the journal entry first, then change the phone, then undo, then remove the entry.** If phonehop is killed in between, the entry is still there, and the next backup, restore or move of that phone undoes it before anything else. It starts an Android that was left stopped, waits until the phone can be used, then undoes the rest: a phone that is still starting cannot change a setting.
 

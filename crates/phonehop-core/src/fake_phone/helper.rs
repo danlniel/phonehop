@@ -316,6 +316,14 @@ fn job(dev: &FakeDevice, a: &[&str], what: &str) -> Option<Job> {
         return None;
     }
     let there = dev.exists(dex);
+    if there && dev.info.sdk == 28 {
+        // Android 9 keeps a compiled copy beside the file (seen in CI, 2026-12-26).
+        let (folder, file) = dex.rsplit_once('/').unwrap();
+        let name = file.trim_end_matches(".dex");
+        for ending in ["odex", "vdex"] {
+            dev.put_file(&format!("{folder}/oat/arm64/{name}.{ending}"), b"code", 1);
+        }
+    }
     let mut st = dev.state.lock().unwrap();
     let dies = if !there {
         Some("java.lang.ClassNotFoundException: org.phonehop.helper.Main\n".into())

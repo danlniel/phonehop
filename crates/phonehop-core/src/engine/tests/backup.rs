@@ -69,7 +69,7 @@ fn backup_writes_everything_and_reports_done() {
             || (cmd.starts_with("sh -c ")
                 && cmd.contains("org.phonehop.helper.Main \"$@\"' sh")
                 && cmd.contains(&format!("{DEX} export ")))
-            || cmd == format!("rm -rf {DEX}")
+            || cmd == "rm -rf /data/local/tmp/phonehop"
     };
     for cmd in dev.log() {
         assert!(

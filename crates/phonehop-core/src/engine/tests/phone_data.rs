@@ -19,6 +19,7 @@ use crate::test_support::{job, people_phone, restore_job, source_phone};
 
 const KINDS: [CategoryId; 4] = CategoryId::PHONE_DATA;
 const DEX: &str = "/data/local/tmp/phonehop/helper.dex";
+const HELPER_GOES: &str = "rm -rf /data/local/tmp/phonehop";
 
 fn detail(r: &Report, item: &str) -> String {
     let found = r.items.iter().find(|i| i.item == item);
@@ -75,9 +76,24 @@ fn transfer<'a>(old: &'a FakeDevice, new: &'a FakeDevice, dir: &Path) -> Transfe
 /// No file, no permission, no open entry.
 fn nothing_left(dev: &FakeDevice, dir: &Path) {
     assert!(!dev.exists(DEX));
+    assert!(!dev.exists("/data/local/tmp/phonehop"));
     assert_eq!(dev.phone_data().op("WRITE_SMS"), "ignore");
     let open = Journal::new(dir.join(".state")).pending(&dev.info().serial);
     assert!(open.unwrap().is_empty());
+}
+
+/// Android 9 keeps a compiled copy of the helper beside it. That goes, too.
+#[test]
+fn nothing_of_the_helper_stays_on_android_9() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = FakeDevice::android(28);
+    old.set_phone_data(people_phone().phone_data());
+    let (_, r) = backup(&old, tmp.path());
+    assert_eq!(
+        detail(&r, "contacts"),
+        "3 contacts, 1 of them of an account"
+    );
+    nothing_left(&old, tmp.path());
 }
 
 #[test]
@@ -156,7 +172,7 @@ fn a_backup_starts_with_them() {
     // The helper is gone before the photos, which take the longest.
     let log = dev.log();
     let at = |what: &str| log.iter().position(|l| l.starts_with(what)).unwrap();
-    assert!(at(&format!("rm -rf {DEX}")) < at("tar -c"), "{log:#?}");
+    assert!(at(HELPER_GOES) < at("tar -c"), "{log:#?}");
 
     let new = FakeDevice::android(34);
     let r = run_restore(restore_job(&new, &dir, None), &mut |_: &Event| {}).unwrap();
@@ -437,7 +453,7 @@ fn what_stays_on_a_lost_phone_is_said_and_taken_away_by_the_next_run() {
     j.only = Some(vec![CategoryId::Contacts]);
     let phone = old.clone();
     let r = run_backup(j, &mut |e: &Event| match e {
-        Event::ItemStarted { .. } => phone.disconnect_on(&format!("rm -rf {DEX}"), u32::MAX),
+        Event::ItemStarted { .. } => phone.disconnect_on(HELPER_GOES, u32::MAX),
         Event::Notice { message } => notices.push(message.clone()),
         _ => {}
     });

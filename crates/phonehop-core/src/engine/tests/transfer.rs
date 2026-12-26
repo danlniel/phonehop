@@ -79,7 +79,7 @@ const CHANGES: [&str; 16] = [
 ];
 
 /// phonehop's helper is a temporary file: taking it away again changes nothing of the user's.
-const HELPER_GOES: &str = "rm -rf /data/local/tmp/phonehop/helper.dex";
+const HELPER_GOES: &str = "rm -rf /data/local/tmp/phonehop";
 
 fn changes(dev: &FakeDevice) -> Vec<String> {
     let log = dev.log().into_iter().filter(|c| c != HELPER_GOES);
