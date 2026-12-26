@@ -18,16 +18,19 @@ pub struct PhoneData {
     /// The `row`s.
     pub calls: Vec<Value>,
     pub sms: Vec<Value>,
-    /// A message, and the files of its parts.
+    /// A message, and the files of its parts. A part with `_data` and no file here is one that
+    /// Android cannot read.
     pub mms: Vec<(Value, BTreeMap<usize, Vec<u8>>)>,
     /// A calendar and its events.
     pub calendars: Vec<(Value, Vec<Value>)>,
+    /// `null`: the phone does not say which SIMs it has.
     pub sims: Vec<Value>,
     /// The app ops of adb's shell that somebody has set.
     pub ops: BTreeMap<String, String>,
     // How the phone behaves. Use the methods of `FakeDevice`. (`pub`, so that a test can write
     // `..PhoneData::default()`.)
     pub refuses_ops: bool,
+    pub ignores_messages: bool,
     pub google_is_default: bool,
     pub lost_after: Option<u64>,
     pub pipe_breaks_after: Option<usize>,
@@ -51,6 +54,7 @@ impl PhoneData {
     /// From Android 12 on, adb's shell holds the permission, and `default` goes by that.
     fn may_write_messages(&self, sdk: u32) -> bool {
         match self.op("WRITE_SMS") {
+            _ if self.ignores_messages => false,
             "allow" => true,
             mode => mode == "default" && sdk >= 31,
         }
@@ -69,6 +73,11 @@ impl FakeDevice {
     /// A Xiaomi phone with "USB debugging (Security settings)" off.
     pub fn refuses_app_ops(&self) {
         self.state.lock().unwrap().data.refuses_ops = true;
+    }
+
+    /// The app op can be set, and messages are not written all the same.
+    pub fn ignores_messages(&self) {
+        self.state.lock().unwrap().data.ignores_messages = true;
     }
 
     /// Android 16 with a Google account as the default for new contacts.
@@ -211,6 +220,11 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Option<Box<dyn Source
     }
     let data = &mut dev.state.lock().unwrap().data;
     let mut out = Out::default();
+    if matches!(kind.as_str(), "calls" | "messages") {
+        for sim in &data.sims {
+            out.line(&json!({"sim": sim}));
+        }
+    }
     match kind.as_str() {
         "contacts" => {
             out.line(&json!({"about": {"local_type": null, "copies": ["com.whatsapp"]}}));
@@ -227,18 +241,21 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Option<Box<dyn Source
             }
         }
         "messages" => {
-            for sim in &data.sims {
-                out.line(&json!({"sim": sim}));
-            }
             for row in &data.sms {
                 out.line(&json!({"sms": row}));
             }
             for (message, parts) in &data.mms {
                 let mut message = message.clone();
-                message["files"] = if files { parts.len() } else { 0 }.into();
+                let rows = message["parts"].as_array().cloned().unwrap_or_default();
+                let with_file = |i: &usize| files && rows[*i].get("_data").is_some();
+                let with_file: Vec<usize> = (0..rows.len()).filter(with_file).collect();
+                message["files"] = with_file.len().into();
                 out.line(&message);
-                for (i, file) in parts.iter().filter(|_| files) {
-                    out.line_with(&json!({"part": i}), file);
+                for i in with_file {
+                    match parts.get(&i) {
+                        Some(file) => out.line_with(&json!({"part": i}), file),
+                        None => out.line(&json!({"part": i, "error": "FileNotFoundException"})),
+                    }
                 }
             }
         }
@@ -374,15 +391,21 @@ fn add_contact(
     Ok(())
 }
 
-fn add_mms(data: &mut PhoneData, from: &mut Cursor<Vec<u8>>, line: Value, sdk: u32) -> Added {
+fn add_mms(data: &mut PhoneData, from: &mut Cursor<Vec<u8>>, mut line: Value, sdk: u32) -> Added {
     let mut files = BTreeMap::new();
     for _ in 0..line["files"].as_u64().unwrap_or(0) {
         let part = next_line(from).expect("a part");
         let index = part["part"].as_u64().unwrap() as usize;
         files.insert(index, bytes_of(from, &part));
+        if let Some(row) = line["parts"].get_mut(index) {
+            row["_data"] = json!("/data/app_parts/x");
+        }
     }
     if !data.may_write_messages(sdk) {
         return Err("FileNotFoundException: App op not allowed");
+    }
+    if line["thread"] == json!([]) {
+        return Err("IllegalArgumentException: Unable to find or allocate a thread ID.");
     }
     data.mms.push((line, files));
     Ok(())

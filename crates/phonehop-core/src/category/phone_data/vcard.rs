@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 
-use crate::category::phone_data::{Row, base64, text};
+use crate::category::phone_data::{Row, base64, number, text};
 use crate::{Error, Result};
 
 /// What Android's own kinds of rows begin with.
@@ -116,11 +116,6 @@ const NO_YEAR: &str = "1604";
 fn mime(row: &Row) -> String {
     let m = text(row, "mimetype");
     m.strip_prefix(ITEM).unwrap_or(&m).to_string()
-}
-
-/// Android keeps the columns of a contact as text, numbers too.
-fn number(row: &Row, column: &str) -> i64 {
-    text(row, column).parse().unwrap_or(0)
 }
 
 const FIRST_CHOICE: &str = "is_super_primary";

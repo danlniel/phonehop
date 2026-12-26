@@ -169,12 +169,10 @@ pub fn restore(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::category::phone_data::tests;
     use crate::category::phone_data::vcard::tests::row;
     use crate::fake_phone::{FakeDevice, PhoneData};
     use crate::format::PartInfo;
-    use crate::format::part_writer::PartSeriesWriter;
-    use crate::journal::Journal;
-    use crate::test_support::part_spec;
     use serde_json::json;
     use std::path::Path;
 
@@ -199,16 +197,13 @@ mod tests {
     }
 
     fn back_up(dev: &FakeDevice, dir: &Path) -> (Copied, Vec<PartInfo>) {
-        let journal = Journal::new(dir.join("state"));
-        let mut w = PartSeriesWriter::new(part_spec(dir, "contacts", CategoryId::Contacts));
-        let copied = backup(&Helper::new(dev, &journal), &mut w, &mut |_| {}).unwrap();
-        (copied, w.finish().unwrap())
+        tests::back_up(dev, dir, CategoryId::Contacts, |h, w| {
+            backup(h, w, &mut |_| {})
+        })
     }
 
     fn put_back(dev: &FakeDevice, dir: &Path, parts: &[PartInfo], google: bool) -> Restored {
-        let journal = Journal::new(dir.join("state"));
-        let series = SeriesReader::new(dir, parts, None);
-        restore(&Helper::new(dev, &journal), &series, google, &mut |_| {}).unwrap()
+        tests::put_back(dev, dir, parts, |h, s| restore(h, s, google, &mut |_| {})).unwrap()
     }
 
     #[test]
