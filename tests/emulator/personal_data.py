@@ -8,6 +8,7 @@ personal_data.py compare KIND BEFORE AFTER             do two exports hold the s
 """
 import io
 import json
+import random
 import re
 import struct
 import sys
@@ -26,14 +27,25 @@ IGNORED = {
 def png(n):
     """A picture of 16 x 16 pixels, another colour for each number."""
     row = b"\0" + bytes([n % 256, n // 256 % 256, 128]) * 16
+    return picture(16, row * 16, 9)
 
+
+def picture(side, rows, level):
     def chunk(kind, data):
         body = kind + data
         return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
 
-    head = struct.pack(">IIBBBBB", 16, 16, 8, 2, 0, 0, 0)
+    head = struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0)
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head)
-            + chunk(b"IDAT", zlib.compress(row * 16)) + chunk(b"IEND", b""))
+            + chunk(b"IDAT", zlib.compress(rows, level)) + chunk(b"IEND", b""))
+
+
+def noise():
+    """A picture of 2.4 MB that no format makes smaller: more than Android takes in one call."""
+    side = 900
+    made = random.Random(1)
+    rows = b"".join(b"\0" + made.randbytes(side * 3) for _ in range(side))
+    return picture(side, rows, 0)
 
 
 OUT = sys.stdout.buffer
@@ -61,7 +73,8 @@ def seed_contacts(count, _):
             {"mimetype": MIME + "note", "data1": "two lines,\nand a semicolon; here"},
             {"mimetype": MIME + "contact_event", "data1": "--04-15", "data2": 3},
         ]
-        line({"starred": int(n == 0), "groups": ["Family"] if n % 2 == 0 else [], "data": data}, png(n))
+        line({"starred": int(n == 0), "groups": ["Family"] if n % 2 == 0 else [], "data": data},
+             noise() if n == 1 else png(n) if n % 4 else None)  # every fourth has no photo
 
 
 def seed_calls(count, _):

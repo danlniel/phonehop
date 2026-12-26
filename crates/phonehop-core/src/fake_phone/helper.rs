@@ -506,8 +506,7 @@ impl SinkStream for Imported {
         // Both write at the same time, and this one has looked at the phone already.
         data.finish_old_helper(dev.info.sdk);
         let mut from = Cursor::new(buf);
-        let Some((written, failed, mut why)) = data.write(&job.kind, &mut from, dev.info.sdk)
-        else {
+        let Some(mut done) = data.write(&job.kind, &mut from, dev.info.sdk) else {
             if let Some(looks) = data.helper_goes_on.take() {
                 let mut rest = Vec::new();
                 from.read_to_end(&mut rest).unwrap();
@@ -516,10 +515,24 @@ impl SinkStream for Imported {
             }
             return Err(Error::DeviceGone(dev.info.serial.clone()));
         };
-        why.truncate(5);
-        let end = json!({"end": {"written": written, "failed": failed, "why": why}});
+        done.why.truncate(5);
+        let end = json!({"end": {
+            "written": done.written,
+            "failed": done.failed,
+            "why": done.why,
+            "without_photo": done.without_photo,
+        }});
         Ok(FakeDevice::out(0, format!("{end}\n"), ""))
     }
+}
+
+/// What an import did, as its last line says it.
+#[derive(Default)]
+struct Done {
+    written: u64,
+    failed: u64,
+    why: Vec<&'static str>,
+    without_photo: u64,
 }
 
 impl PhoneData {
@@ -529,22 +542,16 @@ impl PhoneData {
         }
     }
 
-    /// Writes the lines of an import: how many were written, how many failed, and why. None: the
-    /// phone is lost, and `from` is at the first entry that is not written.
-    fn write(
-        &mut self,
-        kind: &str,
-        from: &mut Cursor<Vec<u8>>,
-        sdk: u32,
-    ) -> Option<(u64, u64, Vec<&'static str>)> {
-        let (mut written, mut failed) = (0u64, 0u64);
-        let mut why = Vec::new();
+    /// Writes the lines of an import. None: the phone is lost, and `from` is at the first entry
+    /// that is not written.
+    fn write(&mut self, kind: &str, from: &mut Cursor<Vec<u8>>, sdk: u32) -> Option<Done> {
+        let mut done = Done::default();
         let mut account = Value::Null;
         let mut calendar = 0;
         loop {
             let at = from.position();
             let Some(line) = next_line(from) else {
-                return Some((written, failed, why));
+                return Some(done);
             };
             if let Some(name) = line.get("account") {
                 account = match name == "phone" {
@@ -557,12 +564,14 @@ impl PhoneData {
                 calendar = local_calendar(self, c);
                 continue;
             }
-            if self.lost_after.take_if(|n| *n == written).is_some() {
+            if self.lost_after.take_if(|n| *n == done.written).is_some() {
                 from.set_position(at);
                 return None;
             }
             let result = match kind {
-                "contacts" => add_contact(self, from, &line, &account),
+                "contacts" => add_contact(self, from, &line, &account).map(|whole| {
+                    done.without_photo += u64::from(!whole);
+                }),
                 "calls" => {
                     self.calls.push(line["row"].clone());
                     Ok(())
@@ -583,10 +592,10 @@ impl PhoneData {
                 _ => add_event(&mut self.calendars[calendar].1, &line["event"]),
             };
             match result {
-                Ok(()) => written += 1,
+                Ok(()) => done.written += 1,
                 Err(reason) => {
-                    failed += 1;
-                    why.push(reason);
+                    done.failed += 1;
+                    done.why.push(reason);
                 }
             }
         }
@@ -595,13 +604,18 @@ impl PhoneData {
 
 type Added = std::result::Result<(), &'static str>;
 
+/// The most that Android takes in one call.
+const ONE_CALL: usize = 1_000_000;
+
+/// Returns whether its photo is there, too. The helper makes a large one smaller, if it is a
+/// picture.
 fn add_contact(
     data: &mut PhoneData,
     from: &mut Cursor<Vec<u8>>,
     line: &Value,
     account: &Value,
-) -> Added {
-    let photo = bytes_of(from, line);
+) -> std::result::Result<bool, &'static str> {
+    let mut photo = bytes_of(from, line);
     // Android 16 refuses local contacts when Google is the default.
     if data.google_is_default && account.is_null() {
         return Err("refused");
@@ -612,8 +626,16 @@ fn add_contact(
         "groups": line["groups"],
         "data": line["data"],
     });
+    if photo.len() > ONE_CALL {
+        photo.truncate(if photo.starts_with(b"\xff\xd8") {
+            1000
+        } else {
+            0
+        });
+    }
+    let whole = line["bytes"].is_null() || !photo.is_empty();
     data.contacts.push((contact, photo));
-    Ok(())
+    Ok(whole)
 }
 
 fn add_mms(data: &mut PhoneData, from: &mut Cursor<Vec<u8>>, mut line: Value, sdk: u32) -> Added {

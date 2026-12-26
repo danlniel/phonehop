@@ -46,7 +46,7 @@ Only one backup, restore or move runs per phone at a time. A second one stops at
 
 **A backup only reads your photos, files and apps.** With root and a password it also copies app data. For that it stops each app, and Android then switches off that app's keyboard and accessibility services. phonehop puts those back afterwards. Alarms and messages of a stopped app wait until you open it. Thumbnails, the phone's trash and the caches of apps are left out on purpose.
 
-**For contacts, messages, calls and the calendar,** phonehop puts one file of about 31 KB on the phone, runs it over the debugging connection, and deletes it. Nothing is installed. On Android 17 it also makes sure that it may read every message, and takes a permission back that it had to ask for. `phonehop check` counts them without that file.
+**For contacts, messages, calls and the calendar,** phonehop puts one file of about 34 KB on the phone, runs it over the debugging connection, and deletes it. Nothing is installed. On Android 17 it also makes sure that it may read every message, and takes a permission back that it had to ask for. `phonehop check` counts them without that file.
 
 **Space is checked first.** A backup starts only when the computer has room for everything, counted without compression, and 16 MB more. The 16 MB are kept free for the list of contents and the report, so these still fit on a full disk.
 
@@ -110,6 +110,7 @@ phonehop only adds what the phone does not have yet. **It never changes or delet
 Two phone numbers are the same when their last 7 digits are, as for Android's own caller ID.
 
 - **Contacts and events of an account** are left out: they come back when you sign in to it. On Android 16 or newer a phone can be set to put every new contact into an account. phonehop then adds no contact before you agree, because that uploads it.
+- **Very large contact photos** are made smaller, to the size at which Android itself keeps them: it takes at most 1 MB at once. If Android cannot read a photo, the contact is added without it, and the summary says so.
 - **Messages need a permission** that Android gives only to the messaging app. phonehop takes it for the time of the restore and then puts it back as it was. **No message is ever sent.** Drafts and messages that were not sent are never copied, so the new phone cannot send an old one.
 - **Calls:** Android keeps only the last 500 of a SIM.
 - **SIMs:** the backup notes which SIM a call or a message belongs to. A restore does not use that yet.

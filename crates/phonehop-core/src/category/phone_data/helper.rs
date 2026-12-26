@@ -43,6 +43,9 @@ pub struct Answer {
     pub failed: u64,
     /// The first reasons, in Android's words.
     pub why: Vec<String>,
+    /// Contacts among the written ones whose photo Android could not take.
+    #[serde(default)]
+    pub without_photo: u64,
 }
 
 /// Sends one line, and the bytes that belong to it.

@@ -7,8 +7,11 @@ import android.content.ContentValues;
 import android.content.SyncAdapterType;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.net.Uri;
 import android.os.Build;
+import android.os.TransactionTooLargeException;
 import android.provider.ContactsContract;
 import android.provider.ContactsContract.CommonDataKinds.GroupMembership;
 import android.provider.ContactsContract.CommonDataKinds.Photo;
@@ -30,6 +33,8 @@ final class Contacts {
         "data9", "data10", "is_super_primary"
     };
 
+    /** Android takes at most 1 MB in one call. The rest of it is for the contact's other rows. */
+    private static final int LARGEST_PHOTO = 700 * 1024;
     /** From Android 11 on, a maker's Android says what the phone's own account is called. */
     private static final boolean NAMES_ITS_ACCOUNT = Build.VERSION.SDK_INT >= 30;
 
@@ -152,8 +157,11 @@ final class Contacts {
         for (JSONObject o = wire.read(); o != null; o = wire.read()) {
             byte[] photo = o.has("bytes") ? wire.readBytes(o.getInt("bytes")) : null;
             try {
-                write(cr, account, o, photo, groups);
+                boolean whole = write(cr, account, o, photo, groups);
                 wire.wrote(1);
+                if (!whole) {
+                    wire.withoutPhoto();
+                }
             } catch (Exception e) {
                 wire.failed(e);
             }
@@ -161,7 +169,60 @@ final class Contacts {
         wire.endImport();
     }
 
-    private static void write(ContentResolver cr, ContentValues account, JSONObject o,
+    /** A contact without its photo is better than none. Returns whether the photo is there, too. */
+    private static boolean write(ContentResolver cr, ContentValues account, JSONObject o,
+            byte[] photo, Map<String, Long> groups) throws Exception {
+        byte[] small = photo == null || photo.length <= LARGEST_PHOTO ? photo : smaller(cr, photo);
+        try {
+            writeAtOnce(cr, account, o, small, groups);
+        } catch (TransactionTooLargeException e) {
+            if (small == null) {
+                throw e;
+            }
+            small = null;
+            writeAtOnce(cr, account, o, null, groups);
+        }
+        return photo == null || small != null;
+    }
+
+    /**
+     * The photo as Android itself would keep it: no side longer than this phone stores. null: it
+     * is no picture. (Android can also take a photo of any size later, for a contact that is there
+     * already. But it does that in the background and does not say how it went, and a phone lost in
+     * between would keep a contact without its photo.)
+     */
+    private static byte[] smaller(ContentResolver cr, byte[] photo) {
+        int most = 720;
+        try (Cursor c = cr.query(ContactsContract.DisplayPhoto.CONTENT_MAX_DIMENSIONS_URI,
+                new String[] {ContactsContract.DisplayPhoto.DISPLAY_MAX_DIM}, null, null, null)) {
+            if (c != null && c.moveToFirst() && c.getInt(0) > 0) {
+                most = c.getInt(0);
+            }
+        }
+        BitmapFactory.Options o = new BitmapFactory.Options();
+        o.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(photo, 0, photo.length, o);
+        o.inSampleSize = Math.max(1, Math.max(o.outWidth, o.outHeight) / most);
+        o.inJustDecodeBounds = false;
+        Bitmap b = BitmapFactory.decodeByteArray(photo, 0, photo.length, o);
+        if (b == null) {
+            return null;
+        }
+        float scale = most / (float) Math.max(b.getWidth(), b.getHeight());
+        if (scale < 1) {
+            b = Bitmap.createScaledBitmap(b, Math.max(1, Math.round(b.getWidth() * scale)),
+                    Math.max(1, Math.round(b.getHeight() * scale)), true);
+        }
+        for (int quality = 95; quality > 30; quality -= 20) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            if (b.compress(Bitmap.CompressFormat.JPEG, quality, out) && out.size() <= LARGEST_PHOTO) {
+                return out.toByteArray();
+            }
+        }
+        return null;
+    }
+
+    private static void writeAtOnce(ContentResolver cr, ContentValues account, JSONObject o,
             byte[] photo, Map<String, Long> groups) throws Exception {
         ArrayList<ContentProviderOperation> ops = new ArrayList<>();
         ContentValues raw = new ContentValues(account);

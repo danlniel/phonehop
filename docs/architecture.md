@@ -237,11 +237,11 @@ Only what the new phone lacks is read: the old phone's tar gets those files by n
 
 ## The phone helper
 
-Contacts, calls, events and messages are rows that only Android's own code can read and write in full. The command `content` prints them as text that cannot be read back safely, and it cannot send a photo with a contact. So phonehop has a helper: `helper/helper.dex`, about 31 KB, built from the Java files in `helper/src/`. phonehop carries it inside itself, puts it into `/data/local/tmp/phonehop/`, and adb's shell runs it with Android's `app_process`. It is never an installed app. After the job phonehop deletes the whole folder, because Android 9 puts a compiled copy of the helper beside it.
+Contacts, calls, events and messages are rows that only Android's own code can read and write in full. The command `content` prints them as text that cannot be read back safely, and it cannot send a photo with a contact. So phonehop has a helper: `helper/helper.dex`, about 34 KB, built from the Java files in `helper/src/`. phonehop carries it inside itself, puts it into `/data/local/tmp/phonehop/`, and adb's shell runs it with Android's `app_process`. It is never an installed app. After the job phonehop deletes the whole folder, because Android 9 puts a compiled copy of the helper beside it.
 
 - **Why Java:** `app_process` runs Android code, and only from there can the content providers be reached. How `Phone.java` gets to them follows [scrcpy](https://github.com/Genymobile/scrcpy).
 - **Why the built file is in the repository:** building phonehop then needs no Android SDK. CI builds the helper again and compares every byte, so the file cannot hold anything that the source does not.
-- **Why it decides nothing:** it only moves rows. What a backup holds, what is there already and what is left out is decided in Rust, where the fake phone can test it. The exceptions are what only the phone knows, such as its time zones.
+- **Why it decides nothing:** it only moves rows. What a backup holds, what is there already and what is left out is decided in Rust, where the fake phone can test it. The exceptions are what only the phone knows or can do, such as its time zones, and making a photo smaller that Android would not take.
 
 It is started with `export` or `import` and a kind: `contacts`, `calls`, `calendar` or `messages`. An export with `no-files` leaves photos and attachments out. Both directions use one JSON object per line. A line with `"bytes": N` is followed by N raw bytes.
 
@@ -258,7 +258,7 @@ It is started with `export` or `import` and a kind: `contacts`, `calls`, `calend
 | calendar, export | `{"zone", "text"}` | The rules of a time zone, as a `VTIMEZONE` |
 | calendar | `{"event"}` | One event, with its times as text and time zone |
 | every export | `{"end": {"count"}}` | Last |
-| every import | `{"end": {"written", "failed", "why"}}` | The answer: how many, and the first five reasons without anybody's data |
+| every import | `{"end": {"written", "failed", "why", "without_photo"}}` | The answer: how many, the first five reasons without anybody's data, and how many of the written contacts have lost their photo |
 
 Without its last line, an answer is cut: the phone counts as lost, and the job tries again. The next try reads what the phone has now, so an entry that arrived is not sent twice.
 

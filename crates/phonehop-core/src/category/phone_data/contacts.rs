@@ -191,6 +191,11 @@ pub fn restore(
             Ok(())
         })
     })?;
+    match answer.without_photo {
+        0 => {}
+        1 => r.notes.push("1 contact was added without its photo: Android could not read it, or it is too large".into()),
+        n => r.notes.push(format!("{n} contacts were added without their photos: Android could not read them, or they are too large")),
+    }
     Ok(r.answered(sent, answer))
 }
 
@@ -355,6 +360,37 @@ mod tests {
             .push(Value::Object(email));
         let new = phone(vec![other]);
         assert_eq!(put_back(&new, tmp.path(), &parts, false).added, 1);
+    }
+
+    /// Android takes at most 1 MB at once, and the helper makes a larger photo smaller. If that
+    /// fails, the contact comes without it, and the report says so.
+    #[test]
+    fn a_contact_with_a_very_large_photo_comes_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let with = |name: &str, photo: &[u8]| {
+            let mut large = photo.to_vec();
+            large.resize(1_500_000, 7);
+            (line(name, "110", Value::Null).0, large)
+        };
+        let old = phone(vec![
+            with("Ada", b"\xff\xd8 a jpeg"),
+            with("Bob", b"broken"),
+        ]);
+        let (_, parts) = back_up(&old, tmp.path());
+        let new = phone(Vec::new());
+        let r = put_back(&new, tmp.path(), &parts, false);
+        assert_eq!((r.added, r.failed), (2, 0));
+        assert_eq!(
+            r.notes,
+            [
+                "1 contact was added without its photo: Android could not read it, or it is too large"
+            ]
+        );
+        let photos: Vec<bool> = (new.phone_data().contacts.iter())
+            .map(|(_, photo)| !photo.is_empty())
+            .collect();
+        assert_eq!(photos, [true, false]);
+        assert_eq!(put_back(&new, tmp.path(), &parts, false).already, 2);
     }
 
     #[test]

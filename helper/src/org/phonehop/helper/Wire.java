@@ -19,6 +19,7 @@ final class Wire {
     private final OutputStream out;
     private long written;
     private long failed;
+    private long withoutPhoto;
     private final JSONArray why = new JSONArray();
 
     Wire(InputStream in, OutputStream out) {
@@ -63,6 +64,11 @@ final class Wire {
         written += n;
     }
 
+    /** A contact that was written, but Android could not take its photo. */
+    void withoutPhoto() {
+        withoutPhoto++;
+    }
+
     void failed(Throwable e) {
         failed++;
         if (why.length() < REASONS) {
@@ -78,6 +84,7 @@ final class Wire {
     void endImport() throws IOException, JSONException {
         JSONObject end = new JSONObject();
         end.put("written", written).put("failed", failed).put("why", why);
+        end.put("without_photo", withoutPhoto);
         line(new JSONObject().put("end", end));
         out.flush();
     }
