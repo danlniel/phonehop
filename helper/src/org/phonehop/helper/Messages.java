@@ -29,7 +29,7 @@ final class Messages {
 
     static void export(Phone phone, Wire wire, boolean files) throws Exception {
         ContentResolver cr = phone.getContentResolver();
-        Calls.sims(cr, wire);
+        Sims.export(wire);
         long count = 0;
         try (Cursor c = Rows.query(cr, SMS, null, null, "date")) {
             for (; c.moveToNext(); count++) {

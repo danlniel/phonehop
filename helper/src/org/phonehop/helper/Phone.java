@@ -22,7 +22,7 @@ import java.util.Map;
  * Copyright (C) 2018-2026 Romain Vimont, Apache License 2.0.
  */
 final class Phone extends ContextWrapper {
-    private static final String SHELL = "com.android.shell";
+    static final String SHELL = "com.android.shell";
     private static final int SHELL_UID = 2000;
     private final ContentResolver resolver;
 

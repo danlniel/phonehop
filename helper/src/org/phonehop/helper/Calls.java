@@ -17,7 +17,7 @@ final class Calls {
 
     static void export(Phone phone, Wire wire) throws Exception {
         ContentResolver cr = phone.getContentResolver();
-        sims(cr, wire);
+        Sims.export(wire);
         long count = 0;
         // 4 is a voicemail: adb's shell may not read those.
         try (Cursor c = Rows.query(cr, CallLog.Calls.CONTENT_URI, null, "type!=4", "date")) {
@@ -26,17 +26,6 @@ final class Calls {
             }
         }
         wire.endExport(count);
-    }
-
-    /** The phone's SIMs. A phone that does not say loses nothing else. */
-    static void sims(ContentResolver cr, Wire wire) throws Exception {
-        try (Cursor c = Rows.query(cr, Uri.parse("content://telephony/siminfo"), null, null, "_id")) {
-            while (c.moveToNext()) {
-                wire.line(new JSONObject().put("sim", Rows.json(c)));
-            }
-        } catch (RuntimeException e) {
-            System.err.println("SIMs: " + Main.reason(e));
-        }
     }
 
     static void importAll(Phone phone, Wire wire) throws Exception {

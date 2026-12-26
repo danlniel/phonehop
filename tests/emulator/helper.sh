@@ -79,6 +79,15 @@ if [ "$SDK" -ge 29 ]; then
 fi
 
 for kind in $KINDS; do
+  case "$kind" in messages | calls) ;; *) continue ;; esac
+  echo "== $kind: the phone says which SIMs it has, with their numbers"
+  helper export "$kind" no-files > "$OUT/sims"
+  # An emulator has one. Its number is made up, and so is the rest of what is printed here.
+  grep '^{"sim":' "$OUT/sims" || fail "$kind: not a word about SIMs"
+  grep -q '^{"sim":{"_id":[0-9]*,"icc_id":"89[0-9]*"' "$OUT/sims" || fail "$kind: no SIM with its number"
+done
+
+for kind in $KINDS; do
   echo "== $kind: written, read back, and nothing changed in what phonehop compares"
   if [ "$kind" = messages ]; then op WRITE_SMS allow; fi
   data seed "$kind" 40 10 | helper import "$kind" > "$OUT/answer"
