@@ -13,6 +13,7 @@ use crate::device::framework::is_usable;
 use crate::device::{CmdOutput, Device, SourceStream, app_ops, root_shell};
 use crate::journal::{Change, Journal, PHONE_TEMP_ROOT, undo_now};
 use crate::model::category::CategoryId;
+use crate::stop::StopFlag;
 use crate::{Error, Result};
 
 const DEX: &[u8] = include_bytes!("../../../../../helper/helper.dex");
@@ -50,11 +51,22 @@ pub type Send<'a> = dyn FnMut(&Value, &[u8]) -> Result<()> + 'a;
 pub struct Helper<'a> {
     dev: &'a dyn Device,
     journal: &'a Journal,
+    stop: StopFlag,
 }
 
 impl<'a> Helper<'a> {
     pub fn new(dev: &'a dyn Device, journal: &'a Journal) -> Self {
-        Helper { dev, journal }
+        Helper {
+            dev,
+            journal,
+            stop: StopFlag::default(),
+        }
+    }
+
+    /// When `flag` is set, an import ends with `Error::Stopped` before its next entry.
+    pub fn stops_on(mut self, flag: StopFlag) -> Self {
+        self.stop = flag;
+        self
     }
 
     pub fn dev(&self) -> &'a dyn Device {
@@ -142,6 +154,10 @@ impl<'a> Helper<'a> {
             .dev
             .write_stream(&Self::command("import", kind, true))?;
         let filled = fill(&mut |line, bytes| {
+            // A part belongs to the message before it.
+            if self.stop.is_set() && line.get("part").is_none() {
+                return Err(Error::Stopped);
+            }
             let mut out = serde_json::to_vec(line)?;
             out.push(b'\n');
             out.extend_from_slice(bytes);
@@ -593,5 +609,25 @@ mod tests {
     fn the_emulator_test_starts_the_helper_in_the_same_way() {
         let script = include_str!("../../../../../tests/emulator/helper.sh");
         assert!(script.contains(&format!("START='{START}'")));
+    }
+
+    /// A picture message is never left without its picture.
+    #[test]
+    fn a_stop_comes_between_two_entries_only() {
+        let (tmp, dev) = (tempfile::tempdir().unwrap(), FakeDevice::android(34));
+        let journal = Journal::new(tmp.path().to_path_buf());
+        let stop = StopFlag::default();
+        let helper = Helper::new(&dev, &journal).stops_on(stop.clone());
+        helper.allow(WRITE_SMS).unwrap();
+        let answer = helper.import(CategoryId::Messages, |send| {
+            send(&json!({"mms": {}, "files": 1}), &[])?;
+            stop.stop();
+            send(&json!({"part": 0, "bytes": 3}), b"png")?;
+            send(&json!({"sms": {"date": 1, "body": "hi"}}), &[])
+        });
+        assert!(matches!(answer, Err(Error::Stopped)), "{answer:?}");
+        let there = dev.phone_data();
+        assert_eq!((there.sms.len(), there.mms.len()), (0, 1));
+        assert_eq!(there.mms[0].1[&0], b"png");
     }
 }

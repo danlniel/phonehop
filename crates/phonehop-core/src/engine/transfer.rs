@@ -33,6 +33,7 @@ use crate::model::event::{Event, EventSink};
 use crate::model::phone::DeviceInfo;
 use crate::model::report::{ItemReport, Report};
 use crate::model::source::Source;
+use crate::stop::StopFlag;
 use crate::time::now_secs;
 use crate::{Error, Result, private};
 
@@ -329,6 +330,7 @@ struct Staged<'a> {
     folder: PathBuf,
     plan: &'a TransferPlan,
     excludes: &'a [String],
+    stop: StopFlag,
     warnings: RefCell<Vec<String>>,
     /// Reads the old phone's contacts, calls, calendar and messages.
     helper: Helper<'a>,
@@ -358,6 +360,7 @@ impl<'a> Staged<'a> {
             folder,
             plan,
             excludes: &job.excludes,
+            stop: job.target.stop.clone(),
             warnings: RefCell::default(),
             helper: Helper::new(source, &job.target.journal),
             kept: RefCell::default(),
@@ -420,6 +423,7 @@ impl<'a> Staged<'a> {
             | SeriesKind::Calendar
             | SeriesKind::Messages) => {
                 let kind = kind.category().expect("each of them has one");
+                w.stops_on(self.stop.clone());
                 let copied = phone_data::backup(kind, &self.helper, w, &mut |_| {})?;
                 self.warn(copied.warnings);
             }

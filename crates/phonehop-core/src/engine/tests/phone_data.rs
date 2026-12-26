@@ -362,6 +362,54 @@ fn what_stays_on_a_lost_phone_is_said_and_taken_away_by_the_next_run() {
     nothing_left(&old, tmp.path());
 }
 
+/// Thousands of messages take minutes: a stop does not wait for them. The next run goes on.
+#[test]
+fn a_stop_ends_a_restore_between_two_messages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, _) = backup(&people_phone(), tmp.path());
+    let new = FakeDevice::android(34);
+    let mut j = restore_job(&new, &dir, Some("pw"));
+    j.only = Some(KINDS.to_vec());
+    let stop = j.stop.clone();
+    let r = run_restore(j, &mut |e: &Event| match e {
+        Event::Counted { item, done: 2, .. } if item == "messages" => stop.stop(),
+        _ => {}
+    });
+    let r = r.unwrap();
+    assert_eq!(r.stopped.as_deref(), Some("stopped by you"));
+    assert_eq!(detail(&r, "messages"), "FAILED: stopped by you");
+    let there = new.phone_data();
+    assert_eq!((there.sms.len(), there.mms.len()), (1, 0));
+    nothing_left(&new, tmp.path());
+    let (r, _) = restore(&new, &dir);
+    assert_eq!(
+        detail(&r, "messages"),
+        "3 messages added, 1 already on the phone"
+    );
+}
+
+/// In a move the old phone is read first: a stop does not wait for that either.
+#[test]
+fn a_stop_ends_a_move_while_it_reads_the_old_phone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = people_phone();
+    let new = FakeDevice::android(34).with_serial("NEW01");
+    let j = transfer(&old, &new, tmp.path());
+    let stop = j.target.stop.clone();
+    let r = run_transfer(j, &mut |e: &Event| match e {
+        Event::ItemStarted { item, .. } if item == "contacts" => stop.stop(),
+        _ => {}
+    });
+    let r = r.unwrap();
+    assert_eq!(r.stopped.as_deref(), Some("stopped by you"));
+    assert!(old.log().iter().any(|l| l.contains("export contacts")));
+    let started = |l: &String| l.contains("helper.dex");
+    assert!(!new.log().iter().any(started), "{:#?}", new.log());
+    for dev in [&old, &new] {
+        nothing_left(dev, tmp.path());
+    }
+}
+
 /// Android takes about 15 picture messages a second, so 5,000 of them are worth a word.
 #[test]
 fn many_picture_messages_are_said_to_take_a_while() {

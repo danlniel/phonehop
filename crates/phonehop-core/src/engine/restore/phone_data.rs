@@ -23,7 +23,7 @@ pub(crate) fn restore_phone_data(
         return;
     }
     let dev = run.dev;
-    let helper = Helper::new(dev, &job.journal);
+    let helper = Helper::new(dev, &job.journal).stops_on(job.stop.clone());
     let mut messages = 0;
     for kind in CategoryId::PHONE_DATA {
         let Some(planned) = plan.phone_data.get(&kind) else {
