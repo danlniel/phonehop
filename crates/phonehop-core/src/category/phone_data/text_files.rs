@@ -1,0 +1,145 @@
+//! The files inside the parts of contacts, calls, calendar and messages.
+
+use std::io::Read;
+
+use crate::format::part_reader::SeriesReader;
+use crate::format::part_writer::PartSeriesWriter;
+use crate::format::safe_path::safe_rel_path;
+use crate::format::tar_entry::{EntryKind, EntryMeta};
+use crate::time::now_secs;
+use crate::{Error, Result};
+
+/// A tar entry needs its size first, and what an encrypted backup holds never lies on the disk
+/// as plain text. So text is collected in memory, and cut into files of about this size.
+const FILE_BYTES: usize = 8 * 1024 * 1024;
+/// phonehop writes no larger ones: a single entry with a photo, or one calendar.
+const MOST_BYTES: u64 = 256 * 1024 * 1024;
+
+pub fn append(w: &mut PartSeriesWriter, path: String, data: &[u8]) -> Result<()> {
+    let size = data.len() as u64;
+    let kind = EntryKind::File { size };
+    let meta = EntryMeta {
+        path,
+        mtime: now_secs(),
+        mode: 0o600,
+        kind,
+    };
+    w.append(&meta, &mut &data[..])
+}
+
+/// `calls/0001.jsonl`, `calls/0002.jsonl`, …
+pub struct TextFiles {
+    folder: &'static str,
+    extension: &'static str,
+    limit: usize,
+    written: u32,
+    text: String,
+}
+
+impl TextFiles {
+    pub fn new(folder: &'static str, extension: &'static str) -> Self {
+        Self::with_limit(folder, extension, FILE_BYTES)
+    }
+
+    fn with_limit(folder: &'static str, extension: &'static str, limit: usize) -> Self {
+        TextFiles {
+            folder,
+            extension,
+            limit,
+            written: 0,
+            text: String::new(),
+        }
+    }
+
+    /// Adds an entry. It is never cut in two.
+    pub fn push(&mut self, w: &mut PartSeriesWriter, entry: &str) -> Result<()> {
+        if self.text.len() + entry.len() > self.limit {
+            self.finish(w)?;
+        }
+        self.text.push_str(entry);
+        Ok(())
+    }
+
+    /// Writes what is left. Without any text there is no file.
+    pub fn finish(&mut self, w: &mut PartSeriesWriter) -> Result<()> {
+        if self.text.is_empty() {
+            return Ok(());
+        }
+        self.written += 1;
+        let path = format!("{}/{:04}.{}", self.folder, self.written, self.extension);
+        append(w, path, std::mem::take(&mut self.text).as_bytes())
+    }
+}
+
+/// Every file of the series, from the first to the last; the checksums first.
+pub fn each_file(
+    series: &SeriesReader,
+    mut each: impl FnMut(&str, &mut dyn Read) -> Result<()>,
+) -> Result<()> {
+    series.verify()?;
+    for part in series.parts() {
+        let mut archive = series.open(part)?;
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            if entry.header().entry_type().is_file() {
+                let name = safe_rel_path(&entry.path()?.to_string_lossy())?;
+                each(&name, &mut entry)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn read_all(file: &mut dyn Read) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    file.take(MOST_BYTES + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > MOST_BYTES {
+        return Err(Error::Format("a file in the backup is too large".into()));
+    }
+    Ok(data)
+}
+
+pub fn read_text(file: &mut dyn Read) -> Result<String> {
+    String::from_utf8(read_all(file)?)
+        .map_err(|_| Error::Format("a file in the backup is not text".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::part_writer::PartSeriesWriter;
+    use crate::model::category::CategoryId;
+    use crate::test_support::part_spec;
+
+    #[test]
+    fn text_is_cut_between_entries_and_read_back_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut w = PartSeriesWriter::new(part_spec(tmp.path(), "calls", CategoryId::Calls));
+        let mut files = TextFiles::with_limit("calls", "jsonl", 10);
+        for piece in [
+            "aaaa\n",
+            "bbbb\n",
+            "cccc\n",
+            "a line that is longer than the limit\n",
+        ] {
+            files.push(&mut w, piece).unwrap();
+        }
+        files.finish(&mut w).unwrap();
+        let parts = w.finish().unwrap();
+        let mut seen = Vec::new();
+        each_file(
+            &SeriesReader::new(tmp.path(), &parts, None),
+            |name, file| {
+                seen.push((name.to_string(), read_text(file)?));
+                Ok(())
+            },
+        )
+        .unwrap();
+        let names: Vec<&str> = seen.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            ["calls/0001.jsonl", "calls/0002.jsonl", "calls/0003.jsonl"]
+        );
+        assert_eq!(seen[0].1, "aaaa\nbbbb\n");
+    }
+}
