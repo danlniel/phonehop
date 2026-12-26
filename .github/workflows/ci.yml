@@ -66,3 +66,22 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y age zstd
       - run: cargo build -p phonehop --features fake
       - run: tests/by-hand.sh target/debug/phonehop
+  helper:
+    # The program that phonehop runs on the phone is committed as a built file. It must be what
+    # its source builds to. On a difference, the job keeps its own build for a look.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: build it again and compare
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'build-tools;36.0.0' 'platforms;android-36' < <(yes) > /dev/null
+          helper/build.sh built
+          cmp built/helper.dex helper/helper.dex
+      - if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: helper
+          path: built/
+          retention-days: 3
