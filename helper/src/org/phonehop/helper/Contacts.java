@@ -1,0 +1,204 @@
+package org.phonehop.helper;
+
+import android.content.ContentProviderOperation;
+import android.content.ContentResolver;
+import android.content.ContentUris;
+import android.content.ContentValues;
+import android.content.SyncAdapterType;
+import android.content.res.AssetFileDescriptor;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Build;
+import android.provider.ContactsContract;
+import android.provider.ContactsContract.CommonDataKinds.GroupMembership;
+import android.provider.ContactsContract.CommonDataKinds.Photo;
+import android.provider.ContactsContract.Data;
+import android.provider.ContactsContract.Groups;
+import android.provider.ContactsContract.RawContacts;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Map;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+final class Contacts {
+    private static final String[] DATA = {
+        "mimetype", "data1", "data2", "data3", "data4", "data5", "data6", "data7", "data8",
+        "data9", "data10", "is_super_primary"
+    };
+
+    private Contacts() {}
+
+    static void export(Phone phone, Wire wire, boolean files) throws Exception {
+        ContentResolver cr = phone.getContentResolver();
+        wire.line(new JSONObject().put("about", about(phone)));
+        Map<Long, String> groups = new HashMap<>();
+        try (Cursor c = Rows.query(cr, Groups.CONTENT_URI, new String[] {"_id", "title"},
+                "deleted=0", null)) {
+            while (c.moveToNext()) {
+                groups.put(c.getLong(0), c.getString(1));
+            }
+        }
+        long count = 0;
+        try (Cursor c = Rows.query(cr, RawContacts.CONTENT_URI,
+                new String[] {"_id", "account_type", "starred"}, "deleted=0", "_id")) {
+            while (c.moveToNext()) {
+                long id = c.getLong(0);
+                JSONObject o = new JSONObject();
+                o.put("account_type", c.isNull(1) ? JSONObject.NULL : c.getString(1));
+                o.put("starred", c.getInt(2));
+                JSONArray data = new JSONArray();
+                JSONArray in = new JSONArray();
+                boolean hasPhoto = false;
+                try (Cursor d = Rows.query(cr, Data.CONTENT_URI, DATA, "raw_contact_id=" + id,
+                        "_id")) {
+                    while (d.moveToNext()) {
+                        String kind = d.getString(0);
+                        if (Photo.CONTENT_ITEM_TYPE.equals(kind)) {
+                            hasPhoto = true;
+                        } else if (GroupMembership.CONTENT_ITEM_TYPE.equals(kind)) {
+                            String title = groups.get(d.getLong(1));
+                            if (title != null) {
+                                in.put(title);
+                            }
+                        } else {
+                            data.put(Rows.json(d));
+                        }
+                    }
+                }
+                o.put("data", data).put("groups", in);
+                byte[] photo = files && hasPhoto ? photo(cr, id) : null;
+                if (photo != null) {
+                    o.put("bytes", photo.length);
+                }
+                wire.line(o);
+                if (photo != null) {
+                    wire.bytes(photo);
+                }
+                count++;
+            }
+        }
+        wire.endExport(count);
+    }
+
+    /** The phone's own account, and accounts that only copy the phone's contacts for an app. */
+    private static JSONObject about(Phone phone) throws Exception {
+        JSONArray copies = new JSONArray();
+        for (SyncAdapterType t : ContentResolver.getSyncAdapterTypes()) {
+            if (ContactsContract.AUTHORITY.equals(t.authority) && !t.supportsUploading()) {
+                copies.put(t.accountType);
+            }
+        }
+        String own = Build.VERSION.SDK_INT >= 33 ? RawContacts.getLocalAccountType(phone) : null;
+        return new JSONObject()
+                .put("local_type", own == null ? JSONObject.NULL : own)
+                .put("copies", copies);
+    }
+
+    /** The photo in its full size; the small one when there is no other. */
+    private static byte[] photo(ContentResolver cr, long id) {
+        Uri raw = ContentUris.withAppendedId(RawContacts.CONTENT_URI, id);
+        Uri full = Uri.withAppendedPath(raw, RawContacts.DisplayPhoto.CONTENT_DIRECTORY);
+        try (AssetFileDescriptor f = cr.openAssetFileDescriptor(full, "r");
+                InputStream in = f.createInputStream()) {
+            return all(in);
+        } catch (IOException | RuntimeException none) {
+            try (Cursor c = Rows.query(cr, Data.CONTENT_URI, new String[] {"data15"},
+                    "raw_contact_id=" + id + " AND mimetype='" + Photo.CONTENT_ITEM_TYPE + "'",
+                    null)) {
+                return c.moveToFirst() ? c.getBlob(0) : null;
+            }
+        }
+    }
+
+    static byte[] all(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[1 << 16];
+        for (int n = in.read(buf); n >= 0; n = in.read(buf)) {
+            out.write(buf, 0, n);
+        }
+        return out.toByteArray();
+    }
+
+    static void importAll(Phone phone, Wire wire) throws Exception {
+        ContentResolver cr = phone.getContentResolver();
+        JSONObject first = wire.read();
+        ContentValues account = new ContentValues();
+        // Without these two columns Android 16 picks the phone's default account.
+        if (first != null && first.getString("account").equals("phone")) {
+            boolean named = Build.VERSION.SDK_INT >= 33;
+            account.put("account_name", named ? RawContacts.getLocalAccountName(phone) : null);
+            account.put("account_type", named ? RawContacts.getLocalAccountType(phone) : null);
+        }
+        Map<String, Long> groups = new HashMap<>();
+        for (JSONObject o = wire.read(); o != null; o = wire.read()) {
+            byte[] photo = o.has("bytes") ? wire.readBytes(o.getInt("bytes")) : null;
+            try {
+                write(cr, account, o, photo, groups);
+                wire.wrote(1);
+            } catch (Exception e) {
+                wire.failed(e);
+            }
+        }
+        wire.endImport();
+    }
+
+    private static void write(ContentResolver cr, ContentValues account, JSONObject o,
+            byte[] photo, Map<String, Long> groups) throws Exception {
+        ArrayList<ContentProviderOperation> ops = new ArrayList<>();
+        ContentValues raw = new ContentValues(account);
+        raw.put("starred", o.optInt("starred"));
+        ops.add(ContentProviderOperation.newInsert(RawContacts.CONTENT_URI).withValues(raw).build());
+        JSONArray data = o.getJSONArray("data");
+        for (int i = 0; i < data.length(); i++) {
+            ops.add(row(Rows.values(data.getJSONObject(i), null)));
+        }
+        JSONArray in = o.getJSONArray("groups");
+        for (int i = 0; i < in.length(); i++) {
+            ContentValues v = new ContentValues();
+            v.put("mimetype", GroupMembership.CONTENT_ITEM_TYPE);
+            v.put(GroupMembership.GROUP_ROW_ID, group(cr, account, in.getString(i), groups));
+            ops.add(row(v));
+        }
+        if (photo != null) {
+            ContentValues v = new ContentValues();
+            v.put("mimetype", Photo.CONTENT_ITEM_TYPE);
+            v.put(Photo.PHOTO, photo); // Android makes the full and the small size from it
+            ops.add(row(v));
+        }
+        cr.applyBatch(ContactsContract.AUTHORITY, ops);
+    }
+
+    private static ContentProviderOperation row(ContentValues v) {
+        return ContentProviderOperation.newInsert(Data.CONTENT_URI)
+                .withValues(v).withValueBackReference(Data.RAW_CONTACT_ID, 0).build();
+    }
+
+    /** The group with this title in the same account; made when it is not there. */
+    private static long group(ContentResolver cr, ContentValues account, String title,
+            Map<String, Long> known) {
+        Long id = known.get(title);
+        if (id != null) {
+            return id;
+        }
+        String type = account.getAsString("account_type");
+        String where = "deleted=0 AND title=? AND account_type" + (type == null ? " IS NULL" : "=?");
+        String[] args = type == null ? new String[] {title} : new String[] {title, type};
+        try (Cursor c = cr.query(Groups.CONTENT_URI, new String[] {"_id"}, where, args, null)) {
+            if (c != null && c.moveToFirst()) {
+                id = c.getLong(0);
+            }
+        }
+        if (id == null) {
+            ContentValues v = new ContentValues(account);
+            v.put("title", title);
+            v.put("group_visible", 1);
+            id = ContentUris.parseId(cr.insert(Groups.CONTENT_URI, v));
+        }
+        known.put(title, id);
+        return id;
+    }
+}
