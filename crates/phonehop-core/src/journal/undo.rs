@@ -392,6 +392,26 @@ mod tests {
         assert!(j.pending(&serial).unwrap().is_empty());
     }
 
+    /// Without its permission or its file, a helper that still writes could leave half a message.
+    #[test]
+    fn nothing_is_taken_from_a_helper_that_still_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (j, dev) = (Journal::new(tmp.path()), FakeDevice::android(34));
+        let serial = dev.info().serial.clone();
+        let path = format!("{PHONE_TEMP_ROOT}/helper.dex");
+        j.record(&serial, Change::PhoneTemp { path }).unwrap();
+        j.record(&serial, write_sms("ignore")).unwrap();
+        dev.old_helper_runs_for(2);
+        assert_eq!(recover(&dev, &j).unwrap().len(), 2);
+        let log = dev.log();
+        let last_look = log.iter().rposition(|c| c.contains("pgrep")).unwrap();
+        for undo in ["appops set", "rm -rf"] {
+            let at = log.iter().position(|c| c.contains(undo)).unwrap();
+            assert!(at > last_look, "{undo}: {log:?}");
+        }
+        assert_eq!(log.iter().filter(|c| c.contains("pgrep")).count(), 3);
+    }
+
     /// The user switched "USB debugging (Security settings)" off meanwhile: the permission is
     /// still there, so the entry stays, and the next run tries again.
     #[test]
