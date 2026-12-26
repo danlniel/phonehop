@@ -317,7 +317,7 @@ The other way round works as far as possible. An older phonehop ignores manifest
 
 A backup made by 0.2.0 or older has no app media, and those versions did not say so. phonehop says it when it checks, shows or restores such a backup.
 
-Contacts, messages, calls and calendars came with 0.4.0. Every older version knows these four names as "coming later": it checks such a backup, says that it cannot restore them yet, and restores the rest.
+Contacts, messages, calls and calendars came with 0.4.0. Their names were in the format from the start, so 0.1.0 and 0.2.0 can read such a manifest. 0.3.1 checks such a backup, skips the four with "made by a newer phonehop; update phonehop to restore it", and restores the rest.
 
 For a change to the format this means:
 
