@@ -105,7 +105,7 @@ phonehop only adds what the phone does not have yet. **It never changes or delet
 | SMS | the same time, the same number, the same text, and the same direction (received or sent) |
 | Picture message | the same direction and the same ID from the network; or the same time, numbers and text |
 | Call | the same time, number, kind (such as missed) and length |
-| Event | the same ID, and for a changed date of a repeated event the same date; or the same calendar, start and title |
+| Event | the same ID; or the same calendar, start and title. For a changed date of a repeated event, also the same date of the series |
 
 Two phone numbers are the same when their last 7 digits are, as for Android's own caller ID.
 

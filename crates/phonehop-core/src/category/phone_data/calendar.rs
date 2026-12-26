@@ -78,10 +78,12 @@ fn keys_of(
         format!("{} {}", of("text"), of("tz"))
     };
     let (calendar, title) = (keys::words(calendar), keys::words(title));
+    // A changed date of a repeated event can have the start and the title of the whole series.
+    let instance = instance.map(when).unwrap_or_default();
     [
-        format!("{calendar}|{}|{title}", when(start)),
+        format!("{calendar}|{}|{title}|{instance}", when(start)),
         // Every event of a backup has a UID.
-        format!("uid|{uid}|{}", instance.map(when).unwrap_or_default()),
+        format!("uid|{uid}|{instance}"),
     ]
 }
 
@@ -201,6 +203,40 @@ mod tests {
         });
         let (_, parts) = back_up(&old, tmp.path());
         let new = old; // its rows have no UID
+        let r = put_back(&new, tmp.path(), &parts);
+        assert_eq!((r.added, r.already), (0, 2));
+    }
+
+    /// Only the place of the first date was changed, so it has the start and the title of its
+    /// series. An interrupted restore left it out; the next one brings it.
+    #[test]
+    fn a_changed_first_date_is_not_its_series() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = FakeDevice::android(34);
+        let mut series = events()[1].clone();
+        series["exdate"] = Value::Null;
+        let mut first = series.clone();
+        first["_id"] = json!(2);
+        first["original_id"] = series["_id"].clone();
+        first["instance"] = series["start"].clone();
+        first["end"] = at("20260316T100000");
+        first["eventLocation"] = json!("Room 2");
+        first["eventStatus"] = json!(1);
+        for gone in ["rrule", "duration", "exdate"] {
+            first.as_object_mut().unwrap().remove(gone);
+        }
+        old.set_phone_data(PhoneData {
+            calendars: vec![(calendar("LOCAL"), vec![series, first])],
+            ..PhoneData::default()
+        });
+        let (_, parts) = back_up(&old, tmp.path());
+        let new = FakeDevice::android(34);
+        assert_eq!(put_back(&new, tmp.path(), &parts).added, 2);
+        let mut cut = new.phone_data();
+        cut.calendars[0].1.truncate(1); // what a lost phone can leave
+        new.set_phone_data(cut);
+        let r = put_back(&new, tmp.path(), &parts);
+        assert_eq!((r.added, r.already), (1, 1));
         let r = put_back(&new, tmp.path(), &parts);
         assert_eq!((r.added, r.already), (0, 2));
     }
