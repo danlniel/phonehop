@@ -245,11 +245,7 @@ mod tests {
             (found.own, found.in_accounts),
             (OWN_ACCOUNTS.len() as u64, 2)
         );
-        for name in [
-            "com.android.huawei.phone",
-            "com.oppo.contacts.device",
-            "com.xiaomi",
-        ] {
+        for name in ["com.android.huawei.phone", "com.oppo.contacts.device"] {
             assert!(OWN_ACCOUNTS.contains(&name), "{name}");
         }
     }

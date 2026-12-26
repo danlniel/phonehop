@@ -407,7 +407,7 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Option<Box<dyn Source
             let own = data.local_type.as_ref().filter(|_| dev.info.sdk >= 30);
             out.line(&json!({"about": {
                 "local_type": own,
-                "synced": ["com.google", "com.whatsapp"],
+                "synced": ["com.google", "com.whatsapp", "com.xiaomi"],
                 "copies": ["com.whatsapp"],
             }}));
             for (contact, photo) in &data.contacts {

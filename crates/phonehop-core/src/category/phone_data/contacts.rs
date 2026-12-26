@@ -15,14 +15,15 @@ use crate::model::category::CategoryId;
 
 /// What makers call the phone's own account and those of its SIMs, from public lists. Android
 /// itself has no name for them. `check` goes by these names alone; the helper also asks the phone.
-pub(super) const OWN_ACCOUNTS: [&str; 19] = [
+/// An account that people sign in to must not be here, such as `com.xiaomi` for Xiaomi's cloud:
+/// its contacts would come back twice.
+pub(super) const OWN_ACCOUNTS: [&str; 18] = [
     "vnd.sec.contact.phone",
     "com.android.contacts.default",
     "com.android.huawei.phone",
     "com.android.hihonor.phone",
     "com.oppo.contacts.device",
     "com.android.localphone",
-    "com.xiaomi",
     "Local Phone Account",
     "com.sonyericsson.localcontacts",
     "com.htc.android.pcsc",
@@ -306,13 +307,28 @@ mod tests {
         }
     }
 
+    /// `com.xiaomi` is the account that people sign in to, for Xiaomi's cloud. The phone's own
+    /// contacts have another name there.
+    #[test]
+    fn contacts_of_xiaomis_cloud_are_left_for_the_account() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = phone(vec![
+            line("Ada", "110", json!("com.xiaomi")),
+            line("Bob", "112", json!("com.android.contacts.default")),
+        ]);
+        let (copied, parts) = back_up(&old, tmp.path());
+        assert_eq!((copied.count, copied.in_accounts), (2, 1));
+        let r = put_back(&phone(Vec::new()), tmp.path(), &parts, false);
+        assert_eq!((r.added, r.in_accounts), (1, 1));
+    }
+
     /// The SIM has come along to the new phone, or an account has synced: nothing comes twice.
     #[test]
     fn a_contact_of_any_account_is_already_there() {
         let tmp = tempfile::tempdir().unwrap();
         let sim = "com.android.huawei.sim";
         let (_, parts) = back_up(&phone(vec![line("Ada", "110", json!(sim))]), tmp.path());
-        for account in [sim, "vnd.sec.contact.sim", "com.google", "com.xiaomi"] {
+        for account in [sim, "vnd.sec.contact.sim", "com.google"] {
             let new = phone(vec![line("Ada", "110", json!(account))]);
             let r = put_back(&new, tmp.path(), &parts, false);
             assert_eq!((r.added, r.already), (0, 1), "{account}");
