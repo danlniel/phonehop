@@ -167,7 +167,7 @@ With more than one phone connected, choose one with `-d SERIAL`. phonehop runs o
 | `--exclude 'Download/*.iso'` | backup, transfer | Skips matching files; can be repeated. `*` stands for any characters and `?` for one; `\*` and `\?` stand for the character itself. phonehop tells you when a pattern left nothing out |
 | `--skip-folder Movies` | restore | Leaves out one folder: a top-level one, or `Android/media/APP` for one app's media; can be repeated |
 | `--overwrite` | restore, transfer | Replaces files the phone already has. Without a terminal, or with `--json`, it also needs `--yes` |
-| `--contacts-to-google` | restore, transfer | On Android 16 or newer, when new contacts go to an account such as Google: puts the phone's own contacts there too, which uploads them. phonehop asks first; `--yes` does not include it. Without a yes, the contacts are skipped |
+| `--contacts-to-google` | restore, transfer | On Android 16 or newer, when new contacts go to an account such as Google: puts the phone's own contacts there too, which uploads them. phonehop asks first; `--yes` does not include it. Without a yes, no contact is added: they are skipped, or count as failed (exit code 2) when `--only` names them |
 | `--keep-copy FOLDER` | transfer | Also keeps a normal backup on this computer. It is made first, then restored, so the move takes longer |
 
 ### Scripts
@@ -280,7 +280,7 @@ Choose DataBackup if your phone is rooted and you want backups without a compute
 
 **Old messages don't show in the messaging app.** Close it, open it again and give it a minute. phonehop's report says how many were added.
 
-**The contacts were skipped, because new contacts go to an account.** Answer yes when phonehop asks, or use `--contacts-to-google`; this uploads them. To keep them on the phone only, choose "Device" for new contacts in the Contacts app. Then run the same command again.
+**The contacts were not added, because new contacts go to an account.** Answer yes when phonehop asks, or use `--contacts-to-google`; this uploads them. To keep them on the phone only, choose "Device" for new contacts in the Contacts app. Then run the same command again.
 
 **An app asks you to get it from Google Play** after a restore or a move. Some apps check that the Play Store installed them. Install the app from Google Play; phonehop cannot do that for you.
 

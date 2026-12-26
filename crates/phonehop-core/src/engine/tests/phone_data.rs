@@ -365,12 +365,21 @@ fn contacts_go_to_an_account_only_after_a_yes() {
     let (r, _) = restore(&new, &dir);
     let said = detail(&r, "contacts");
     assert!(
-        said.starts_with("skipped: new contacts on this phone go to an account"),
-        "{said}"
+        said.starts_with("FAILED: new contacts on this phone go to an account"),
+        "asked for by name: a script must see that they are missing: {said}"
     );
     assert!(said.contains("--contacts-to-google"), "{said}");
+    assert_eq!(r.exit_code(), 2);
     assert!(new.phone_data().contacts.is_empty());
     assert_eq!(detail(&r, "calls"), "2 calls added", "the rest goes on");
+    let mut j = restore_job(&new, &dir, Some("pw"));
+    j.only = None;
+    let r = run_restore(j, &mut |_: &Event| {}).unwrap();
+    assert!(
+        detail(&r, "contacts").starts_with("skipped: new contacts"),
+        "{r:?}"
+    );
+    assert_eq!(r.exit_code(), 0, "nobody asked for them");
     let mut j = restore_job(&new, &dir, Some("pw"));
     j.only = Some(vec![CategoryId::Contacts]);
     j.contacts_to_google = true;

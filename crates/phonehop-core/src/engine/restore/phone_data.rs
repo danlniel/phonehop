@@ -1,6 +1,7 @@
 //! Puts contacts, call history, calendar and messages on the phone: only what it does not have
 //! yet (spec §9).
 
+use crate::Error;
 use crate::category::phone_data::count::contacts_go_to_an_account;
 use crate::category::phone_data::{self, Restored, helper::Helper};
 use crate::engine::backup::clean_up;
@@ -37,6 +38,12 @@ pub(crate) fn restore_phone_data(
         if kind == CategoryId::Contacts && !job.contacts_to_google {
             match run.retry(item, || contacts_go_to_an_account(dev)) {
                 Ok(false) => {}
+                // Asked for by name, they fail, like a kind that is locked here: a script must
+                // see that they are missing.
+                Ok(true) if job.only.as_ref().is_some_and(|o| o.contains(&kind)) => {
+                    run.fail(item, kind, &Error::Phone(ASK_FIRST.into()));
+                    continue;
+                }
                 Ok(true) => {
                     run.skipped(item, kind, ASK_FIRST.into());
                     continue;

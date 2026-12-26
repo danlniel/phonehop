@@ -1239,7 +1239,7 @@ impl App {
             v.push(if s.contacts_to_google {
                 "Contacts go to the account that the phone uses for new ones, such as Google. That uploads them.".into()
             } else {
-                "Contacts are skipped: the phone would upload them to an account, such as Google. Agree above to put them there.".into()
+                "No contact is added: the phone would upload them to an account, such as Google. Agree above to put them there.".into()
             });
         }
         if !v.is_empty() {
@@ -2169,11 +2169,11 @@ pub(super) mod tests {
                 .position(|c| *c == Consent::ContactsToGoogle);
             assert_eq!(at.is_some(), asked, "{to_account} {picked}");
             assert!(!a.spec.contacts_to_google, "off until the user turns it on");
-            assert_eq!(says(&a, "Contacts are skipped"), asked);
+            assert_eq!(says(&a, "No contact is added"), asked);
             if let Some(at) = at {
                 keys(&mut a, &"v".repeat(at));
                 keys(&mut a, " ");
-                assert!(!says(&a, "Contacts are skipped") && says(&a, "uploads them"));
+                assert!(!says(&a, "No contact is added") && says(&a, "uploads them"));
                 assert!(started(keys(&mut a, "\n")).contacts_to_google);
             }
         }

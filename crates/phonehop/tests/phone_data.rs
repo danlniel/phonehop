@@ -87,11 +87,14 @@ fn contacts_go_to_an_account_only_with_their_own_flag() {
     let made = backup(&tmp.path().join("backups"));
     let google = file(tmp.path(), "google.json", GOOGLE);
     let phone = phone_dir();
-    for (flags, added) in [
-        (&["--yes"][..], false),
-        (&[], false),
-        (&["--yes", "--contacts-to-google"], true),
-        (&["--contacts-to-google"], true),
+    let named = "contacts,calls";
+    for (flags, added, code) in [
+        (&["--yes"][..], false, 0),
+        (&[], false, 0),
+        // Asked for by name: a script must see that they are missing.
+        (&["--yes", "--only", named], false, 2),
+        (&["--yes", "--contacts-to-google"], true, 0),
+        (&["--contacts-to-google", "--only", named], true, 0),
     ] {
         let mut c = bin();
         let c = fake(&mut c, phone.path())
@@ -99,6 +102,7 @@ fn contacts_go_to_an_account_only_with_their_own_flag() {
             .env("PHONEHOP_FAKE_PHONE_DATA", &google);
         let out = within_time(c.arg("restore").args(flags).arg(&made));
         let t = text(&out);
+        assert_eq!(out.status.code(), Some(code), "{flags:?}: {t}");
         assert_eq!(t.contains("1 contact added"), added, "{flags:?}: {t}");
         let says_how = t.contains("--contacts-to-google");
         assert_eq!(says_how, !added, "{flags:?}: {t}");

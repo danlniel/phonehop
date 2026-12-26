@@ -64,7 +64,7 @@ pub fn thousands(n: u64) -> String {
 /// Asked before contacts go into an account. `phone`: "this phone" or "the new phone".
 pub fn contacts_question(phone: &str) -> String {
     format!(
-        "New contacts on {phone} go to an account, such as Google. Put these contacts there too? That uploads them. With no, contacts are skipped."
+        "New contacts on {phone} go to an account, such as Google. Put these contacts there too? That uploads them. With no, none is added."
     )
 }
 

@@ -916,7 +916,7 @@ mod tests {
         assert_eq!(
             frame(&a, 40, 10)[5..9],
             [
-                "> Contacts are skipped: the phone would",
+                "> No contact is added: the phone would",
                 "    upload them to an account, such as",
                 "    Google. Agree above to put them",
                 "    there.",
