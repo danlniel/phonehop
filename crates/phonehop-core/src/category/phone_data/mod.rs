@@ -170,6 +170,30 @@ mod tests {
     use crate::journal::Journal;
     use crate::test_support::part_spec;
 
+    /// A later phonehop may put a file of its own beside them. This one passes over it.
+    #[test]
+    fn a_file_that_a_later_version_added_is_passed_over() {
+        for kind in CategoryId::PHONE_DATA {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut w = PartSeriesWriter::new(part_spec(tmp.path(), kind.id(), kind));
+            for path in [
+                "later.json",
+                "contacts/later.json",
+                "calls/later.json",
+                "calendar/later.json",
+                "sms/later.json",
+            ] {
+                text_files::append(&mut w, path.into(), b"\xff not for us").unwrap();
+            }
+            let parts = w.finish().unwrap();
+            let dev = FakeDevice::android(34);
+            let r = put_back(&dev, tmp.path(), &parts, |h, s| {
+                restore(kind, h, s, false, &mut |_| {})
+            });
+            assert_eq!(r.unwrap(), Restored::default(), "{kind:?}");
+        }
+    }
+
     /// Runs `job` as the engine does: phonehop leaves nothing on the phone.
     fn with_helper<T>(dev: &FakeDevice, dir: &Path, job: impl FnOnce(&Helper) -> T) -> T {
         let journal = Journal::new(dir.join("state"));

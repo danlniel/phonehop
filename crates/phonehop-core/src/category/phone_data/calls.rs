@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::Result;
 use crate::category::phone_data::helper::Helper;
-use crate::category::phone_data::text_files::{TextFiles, each_file, read_text};
+use crate::category::phone_data::text_files::{TextFiles, each_file, is_ours, read_text};
 use crate::category::phone_data::{Copied, Count, Restored, Row, Sims, keep, keys, text};
 use crate::format::part_reader::SeriesReader;
 use crate::format::part_writer::PartSeriesWriter;
@@ -83,7 +83,7 @@ pub fn restore(helper: &Helper, series: &SeriesReader, count: &mut Count) -> Res
     let (mut seen, mut sent) = (0, 0);
     let answer = helper.import(CategoryId::Calls, |send| {
         each_file(series, |name, file| {
-            if !name.starts_with("calls/") {
+            if !is_ours(name, "calls", "jsonl") {
                 return Ok(()); // sims.json
             }
             for line in read_text(file)?.lines() {

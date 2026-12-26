@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::Result;
 use crate::category::phone_data::helper::Helper;
-use crate::category::phone_data::text_files::{append, each_file, read_text};
+use crate::category::phone_data::text_files::{append, each_file, is_ours, read_text};
 use crate::category::phone_data::{Copied, Count, Restored, ical, keys, text};
 use crate::format::part_reader::SeriesReader;
 use crate::format::part_writer::PartSeriesWriter;
@@ -108,7 +108,10 @@ pub fn restore(helper: &Helper, series: &SeriesReader, count: &mut Count) -> Res
     let mut r = Restored::default();
     let (mut seen, mut sent) = (0, 0);
     let answer = helper.import(CategoryId::Calendar, |send| {
-        each_file(series, |_, file| {
+        each_file(series, |name, file| {
+            if !is_ours(name, "calendar", "ics") {
+                return Ok(());
+            }
             let calendar = ical::read(&read_text(file)?)?;
             if calendar.account != LOCAL {
                 r.in_accounts += calendar.events.len() as u64;

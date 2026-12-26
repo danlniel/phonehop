@@ -322,6 +322,6 @@ Contacts, messages, calls and calendars came with 0.4.0. Their names were in the
 For a change to the format this means:
 
 - Add optional fields with a default. Never rename a field, remove one or change what it means.
-- New data gets a new series name.
+- New data gets a new series name. A new file in the series of contacts, messages, calls or calendars is possible, too: 0.4.0 passes over a file whose folder and ending it does not know.
 - `category` and `reason` in the manifest only take values that 0.1.0 knows, or it cannot read the manifest at all. A new category goes into `newer_categories` and `newer_category`, next to a `category` from which the old versions restore nothing in the new series. 0.2.0 fails in the same way on a new value in `newer_reason`. From 0.2.1 on, a reader takes a value it does not know as "other": it skips that data with a warning and restores the rest.
 - Raise `version` only when an old reader would do something wrong with the new backup. It then refuses the backup and asks for an update.

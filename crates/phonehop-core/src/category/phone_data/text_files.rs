@@ -90,6 +90,13 @@ pub fn each_file(
     Ok(())
 }
 
+/// Whether this phonehop knows the file. A later version may put others beside `calls/0001.jsonl`.
+pub fn is_ours(name: &str, folder: &str, extension: &str) -> bool {
+    name.split_once('/').is_some_and(|(f, file)| {
+        f == folder && file.rsplit_once('.').is_some_and(|(_, e)| e == extension)
+    })
+}
+
 pub fn read_all(file: &mut dyn Read) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     file.take(MOST_BYTES + 1).read_to_end(&mut data)?;

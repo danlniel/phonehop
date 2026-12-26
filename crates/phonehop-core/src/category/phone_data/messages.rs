@@ -9,7 +9,9 @@ use serde_json::{Value, json};
 use crate::category::phone_data::helper::{
     Helper, Lines, NO_MESSAGES, READ_RESTRICTED, Send, WRITE_SMS,
 };
-use crate::category::phone_data::text_files::{TextFiles, append, each_file, read_all, read_text};
+use crate::category::phone_data::text_files::{
+    TextFiles, append, each_file, is_ours, read_all, read_text,
+};
 use crate::category::phone_data::{Copied, Count, Restored, Row, Sims, keep, keys, number, text};
 use crate::format::part_reader::SeriesReader;
 use crate::format::part_writer::{PartSeriesWriter, append_json_entry};
@@ -383,7 +385,7 @@ pub fn restore(helper: &Helper, series: &SeriesReader, count: &mut Count) -> Res
         // The files of a message follow it, so it is sent when the next one begins.
         let (mut open, mut files): (Option<Mms>, _) = (None, BTreeMap::new());
         each_file(series, |name, file: &mut dyn Read| {
-            if name.starts_with("sms/") {
+            if is_ours(name, "sms", "jsonl") {
                 for line in read_text(file)?.lines() {
                     let mut row = keep(&serde_json::from_str(line)?, SMS);
                     if s.wants(&row, "type", &[sms_key(&row)]) {

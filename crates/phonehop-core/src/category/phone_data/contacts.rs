@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::Result;
 use crate::category::phone_data::helper::Helper;
-use crate::category::phone_data::text_files::{TextFiles, each_file, read_text};
+use crate::category::phone_data::text_files::{TextFiles, each_file, is_ours, read_text};
 use crate::category::phone_data::vcard::{self, Contact, ITEM};
 use crate::category::phone_data::{Copied, Count, Restored, keys, text};
 use crate::format::part_reader::SeriesReader;
@@ -164,7 +164,10 @@ pub fn restore(
             &json!({"account": if to_google { "default" } else { "phone" }}),
             &[],
         )?;
-        each_file(series, |_, file| {
+        each_file(series, |name, file| {
+            if !is_ours(name, "contacts", "vcf") {
+                return Ok(());
+            }
             for contact in vcard::read(&read_text(file)?)? {
                 seen += 1;
                 count(seen);
