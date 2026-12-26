@@ -12,7 +12,8 @@ The short version:
 
 1. Read the summary at the end of the backup. Every folder and app that phonehop can copy is done, skipped with a reason, or failed with an error. Look at the `skipped` lines and the warnings, too. The sizes there are the bytes in the files. `phonehop check` shows the space used on the phone, which is usually a little more for the same files.
 2. Run `phonehop verify` on the backup, with its password. "Backup is OK" means that the backup finished and is undamaged. It also says so when app data was skipped because the phone is not rooted.
-3. Save by other means what this version of phonehop does not copy. The summary and "Backup is OK" name these, whether your phone has them or not:
+3. Compare the numbers of contacts, messages, calls and events in the summary with those of `phonehop check`. The summary counts those of accounts, such as Google, among them; `check` shows them on their own.
+4. Save by other means what this version of phonehop does not copy. The summary and "Backup is OK" name these, whether your phone has them or not:
    - RCS chats (the messaging app keeps them for itself);
    - message drafts and messages that were not sent;
    - voicemail and blocked numbers;
@@ -30,6 +31,8 @@ Two words used on this page: **root** is full access to the phone, which you onl
 | The phone restarts | The same. It also waits until Android has started, you have unlocked the phone and its files can be read. Each of these gets up to 2 minutes | Leave the cable in, and unlock the phone |
 | The phone stays away or locked | Stops, and lists what is done and what is not | Run the same command again |
 | phonehop is killed, also by Ctrl+C on a command or by closing its window, or the computer goes off | The next run from the same computer and [connection](#after-a-restore-that-stopped) puts right what it can | Run the same command again |
+| The phone is still writing contacts or messages that it got before the interruption | Waits up to a minute for it, and says so. Otherwise the next try would not see them, and add them twice. If the phone does not finish, phonehop stops that and says so; a picture message may then be missing its picture | Nothing |
+| You stop a restore or a move with `q` in the full-screen interface | Ends after the current file; with contacts, messages, calls and events, after the current entry | Run the same command again |
 | The computer's disk fills up during a backup | Removes the folder or app it was writing, and stops. What was done before that stays usable | Make room, then make a new backup |
 | The phone fills up during a restore | Stops before a file that does not fit | Make room, then run the same restore again |
 
@@ -42,6 +45,8 @@ Only one backup, restore or move runs per phone at a time. A second one stops at
 ## Backups
 
 **A backup only reads your photos, files and apps.** With root and a password it also copies app data. For that it stops each app, and Android then switches off that app's keyboard and accessibility services. phonehop puts those back afterwards. Alarms and messages of a stopped app wait until you open it. Thumbnails, the phone's trash and the caches of apps are left out on purpose.
+
+**For contacts, messages, calls and the calendar,** phonehop puts one file of about 31 KB on the phone, runs it over the debugging connection, and deletes it. Nothing is installed. On Android 17 it also makes sure that it may read every message, and takes a permission back that it had to ask for. `phonehop check` counts them without that file.
 
 **Space is checked first.** A backup starts only when the computer has room for everything, counted without compression, and 16 MB more. The 16 MB are kept free for the list of contents and the report, so these still fit on a full disk.
 
@@ -90,6 +95,25 @@ If these folders are empty on the phone, phonehop starts only when all photos, f
 
 Android installs an app whole or not at all. An install that was cut off is cancelled by the next try or the next run. An app is never replaced by an older version. If you let phonehop pause Play Protect, it switches it back on at the end of the installs, or in its next run.
 
+### Contacts, messages, calls and calendar
+
+phonehop only adds what the phone does not have yet. **It never changes or deletes an entry that is there.** This is what counts as "already there":
+
+| | The phone has one with |
+|---|---|
+| Contact | the same name, and a phone number or an e-mail address in common. Without any number and address on both sides, the name is enough |
+| SMS | the same time, the same number, the same text, and the same direction (received or sent) |
+| Picture message | the same direction and the same ID from the network; or the same time, numbers and text |
+| Call | the same time, number, kind (such as missed) and length |
+| Event | the same ID, and for a changed date of a repeated event the same date; or the same calendar, start and title |
+
+Two phone numbers are the same when their last 7 digits are, as for Android's own caller ID.
+
+- **Contacts and events of an account** are left out: they come back when you sign in to it. On Android 16 or newer a phone can be set to put every new contact into an account. phonehop then adds no contact before you agree, because that uploads it.
+- **Messages need a permission** that Android gives only to the messaging app. phonehop takes it for the time of the restore and then puts it back as it was. **No message is ever sent.** Drafts and messages that were not sent are never copied, so the new phone cannot send an old one.
+- **Calls:** Android keeps only the last 500 of a SIM.
+- **SIMs:** the backup notes which SIM a call or a message belongs to. A restore does not use that yet.
+
 ### App data (root)
 
 This step deletes before it writes: the app's data on the phone makes way for the backup's. phonehop asks once for all apps, or not at all with `--yes`. Before it deletes anything, it checks for each app that:
@@ -112,7 +136,7 @@ Android has to stop, and the screen goes black for about a minute. The new IDs a
 - **A file the old phone cannot read is not moved, and the report names it.** The same goes for a file that was deleted on the old phone while the move ran.
 - **Android 9 and 10 send other data in place of a file they cannot open.** For a moment, the new phone then has a file with the right name, size and date and the wrong content. phonehop nearly always sees this right after that file. It makes a note, deletes the file on the new phone, and reads the rest of the folder again. If the move stops after the note, the next move deletes the file.
 - **One gap is left there.** If phonehop is killed in the second or so before the note, the next move counts the wrong file as already there. Rarely, the other data fits exactly in place of the file. Then phonehop learns of it only when that part of the folder has been read. If it is killed before that, or the old phone is lost and does not come back, the next move counts the wrong file as already there, too. So if a move from Android 9 or 10 ended like that, open the files of the folder it was moving when it was cut off, before you wipe the old phone.
-- **Nothing readable stays on the computer,** unless you ask for a copy without a password (`--keep-copy` with `--no-encrypt`). Without `--keep-copy`, photos, files and app media go straight from phone to phone. Apps, their data, Wi-Fi networks and device IDs pass through a temporary folder in phonehop's own folder, encrypted with a key that is only in memory, one at a time, and deleted right after. A folder left by a crash cannot be read, and the next move from that phone deletes it as soon as it starts.
+- **Nothing readable stays on the computer,** unless you ask for a copy without a password (`--keep-copy` with `--no-encrypt`). Without `--keep-copy`, photos, files and app media go straight from phone to phone. Apps, their data, contacts, messages, calls, the calendar, Wi-Fi networks and device IDs pass through a temporary folder in phonehop's own folder, encrypted with a key that is only in memory, one at a time, and deleted right after. A folder left by a crash cannot be read, and the next move from that phone deletes it as soon as it starts.
 - **Both phones are locked for the move** and put right first: what an earlier run left open on either phone is undone before anything else.
 
 ## What phonehop keeps on your computer
@@ -125,11 +149,13 @@ Android has to stop, and the screen goes black for about a minute. The new IDs a
 
 It holds the **journal**, a list of changes on a phone that must be undone, and the notes about restores that stopped. phonehop writes the entry first (for an app install, right after it began) and removes it when the change is undone. `backup`, `restore`, `transfer` and `check` look there first. adb is there too if phonehop downloaded it.
 
+For contacts, messages, calls and the calendar, the journal has an entry for the file on the phone, and one for the permission to write messages. If phonehop is stopped, its next run takes both away.
+
 The notes hold serial numbers of phones, names of files and apps, and the settings to put back, but no passwords and nothing from inside your files. Do not delete the folder while a restore is unfinished. If the journal is damaged, `backup`, `restore` and `transfer` stop and name the file, because they can no longer tell what needs undoing. `check` still runs. Look at the file, then move it away to go on.
 
 ## Known gaps
 
-In these cases a restore can replace a file that it should keep. Both are rare.
+In the first two cases a restore can replace a file that it should keep. Both are rare.
 
 - **An app saves a file while its folder is being sent.** phonehop looks at a folder, then sends it, which can take minutes. If an app saves a file there in that time, under a name that is also in the backup, the backup's file can replace it. After an interruption phonehop looks again.
 - **phonehop takes your file for an unfinished one.** After a restore that stopped, it finds the cut-short file by size and date. It is wrong when you make a restored file smaller and the file keeps its date, as some photo compressors do, or when you change the cut-short file within 30 seconds of the interruption. The same goes for a file that phonehop called not whole, if you put an older copy of your own in its place. The next restore of that backup then sends the backup's file again. A file that is larger than the backup's is always kept.
@@ -137,6 +163,10 @@ In these cases a restore can replace a file that it should keep. Both are rare.
 **To avoid the first one, leave the phone alone while a restore runs,** do not open the apps whose files are being restored, and pause cloud sync.
 
 **A file can also stay in the backup.** `é` can be stored as one character or as `e` and an accent. From Android 11 on, phonehop takes both for one name, as phones made for Android 11 do. If a backup has both names in one folder, it restores only the first one, and a warning names the other. Some phones that were updated from an older Android could hold both.
+
+**A contact is not filled up.** It counts as there when its name and one number or address are the same. So what only the backup's version has, such as an old street address, is not added. A contact that you renamed after the backup comes back under its old name, beside yours.
+
+**An entry can miss a part** when the phone is lost, or phonehop is killed, while it is written: a picture message without its picture, an event without its reminder. The next restore adds the whole picture message beside it; the event stays as it is.
 
 phonehop is in pre-release. What has been tested on real phones, and what has not, is in the [README](../README.md).
 
@@ -156,6 +186,8 @@ Where each part is, and tests that show it. All paths are below `crates/phonehop
 | Which file was cut short | `journal/restore_log.rs`, `category/shared_storage/resume.rs` | `engine/tests/resumed_restore.rs` |
 | Sizes after a restore | `category/phone_tar/check.rs`, `category/shared_storage/sent.rs` | `engine/tests/interrupted.rs` |
 | App data | `category/app_data/restore.rs` | in the same file |
+| Contacts, messages, calls and calendar: what is there already, one file per kind | `category/phone_data/` | in the same files, `engine/tests/phone_data.rs`, and `tests/emulator/personal.sh` with a real Android |
+| A phone that still writes for an earlier try or run | `device/helper_process.rs`, called in `engine/job_run.rs` and `journal/undo.rs` | `engine/tests/phone_data.rs` |
 
 The rule for changes that must be undone is in [architecture.md](architecture.md#changes-that-must-be-undone). What a reader of a backup must refuse is in [backup-format.md](backup-format.md#reading-a-backup-safely).
 

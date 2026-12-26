@@ -1,7 +1,7 @@
 # Architecture
 
 phonehop backs up an Android phone to a computer and restores the backup to a phone, over a cable or Wi-Fi.
-It is one program for the computer. It talks to the phone through `adb` and installs nothing on it.
+It is one program for the computer. It talks to the phone through `adb` and installs nothing on it; for personal data it runs [a small helper](#the-phone-helper) from a temporary file.
 
 This page is for people who want to change the code. It says where things are, what may use what, and where new code goes.
 What a backup looks like on disk is in [backup-format.md](backup-format.md).
@@ -85,6 +85,8 @@ crates/phonehop-core/src/
     settings.rs       read and write a system setting
     framework.rs      stop and start Android's upper half, and wait for it
     root_shell.rs     run as root, read and write system files
+    app_ops.rs        what adb's shell may do, such as writing messages
+    helper_process.rs waits for a helper that an earlier try or run left running
 
   format/
     header.rs         header.json, readable without the password
@@ -111,6 +113,9 @@ crates/phonehop-core/src/
     apps/             APK files, installing, Play Protect
     app_data/         app data (root); long_links reads what tar on Android 9 and 10 cannot;
                       kept_settings puts back what Android switches off when it stops an app
+    phone_data/       contacts, calls, calendar and messages: helper (runs it), one file per kind,
+                      vcard and ical (the files in a backup), keys (what is there already),
+                      count (how many, without the helper)
     permissions.rs
     wifi.rs
     device_id.rs
@@ -159,7 +164,7 @@ Three rules hold for everything it prints and asks:
 
 | Word | Meaning |
 |---|---|
-| category | A kind of data: `photos`, `files`, `appmedia`, `apps`, `permissions`, `appdata`, `wifi`, `deviceid` |
+| category | A kind of data: `photos`, `files`, `appmedia`, `apps`, `permissions`, `appdata`, `contacts`, `messages`, `calls`, `calendar`, `wifi`, `deviceid` |
 | item | One line of the report: `photos:DCIM`, `apps:com.example.chat`, `wifi` |
 | part | One file of a backup: a tar archive, compressed, and encrypted if there is a password |
 | series | The parts that belong together, such as `media/DCIM` |
@@ -174,11 +179,12 @@ Three rules hold for everything it prints and asks:
 | 2. Lock the phone; undo what an interrupted job left on it | `journal` |
 | 3. Decide which categories run, and why others do not | `engine/selection`, `model/capability` |
 | 4. List folders and apps, with sizes | `category`, `device/packages` |
-| 5. Check the free space, create the backup folder, reserve room for step 9 | `engine/backup`, `format/backup_dir` |
-| 6. Photos and files: one series per top-level folder. App media: one per app | `engine/backup/shared_storage` |
-| 7. Each app: APK files, permissions, data | `engine/backup/apps` |
-| 8. Wi-Fi networks, then device IDs | `engine/backup/wifi`, `device_id` |
-| 9. Give the reserved room back; write the manifest, the checksums, the report | `format/backup_dir` |
+| 5. Check the free space, create the backup folder, reserve room for step 10 | `engine/backup`, `format/backup_dir` |
+| 6. Contacts, calls, calendar, messages: small, and hard to replace, so they come first | `engine/backup/phone_data` |
+| 7. Photos and files: one series per top-level folder. App media: one per app | `engine/backup/shared_storage` |
+| 8. Each app: APK files, permissions, data | `engine/backup/apps` |
+| 9. Wi-Fi networks, then device IDs | `engine/backup/wifi`, `device_id` |
+| 10. Give the reserved room back; write the manifest, the checksums, the report | `format/backup_dir` |
 
 The bytes flow through memory in small pieces. No copy is made on the phone:
 
@@ -199,8 +205,9 @@ The report is written last. A backup without one was interrupted.
 | 5. Install apps | `engine/restore/apps`, `category/apps/install` |
 | 6. Grant permissions, then restore app data | `engine/restore/permissions`, `app_data` |
 | 7. Photos, files and app media, then refresh the gallery. App media needs its app first: Android deletes the folder with the app | `engine/restore/shared_storage` |
-| 8. Wi-Fi networks; before device IDs, wait until Android has saved them | `engine/restore/wifi` |
-| 9. Device IDs, last, because Android restarts for them | `engine/restore/device_id` |
+| 8. Contacts, calls, calendar, messages: contacts first, so that the others show names | `engine/restore/phone_data` |
+| 9. Wi-Fi networks; before device IDs, wait until Android has saved them | `engine/restore/wifi` |
+| 10. Device IDs, last, because Android restarts for them | `engine/restore/device_id` |
 
 ```
 part file → format/part_reader (checksum, decrypt, unpack) → category/phone_tar → adb → tar on the phone
@@ -218,18 +225,48 @@ A move is a restore whose parts come from the old phone (`engine/transfer.rs`).
 | 2. Lock both phones; undo what an earlier run left on either | `journal`, `engine/job_run` |
 | 3. Plan: what the old phone gives and the new one takes, and why not (`transfer_states`) | `engine/transfer`, `model/capability` |
 | 4. Check the space on the new phone and, for the largest app, on the computer | `engine/restore/shared_storage`, `engine/transfer` |
-| 5. The restore steps, in their order: apps, permissions, app data, photos, files and app media, Wi-Fi, device IDs | `engine/restore` |
+| 5. The restore steps, in their order: apps, permissions, app data, photos, files and app media, contacts, calls, calendar and messages, Wi-Fi, device IDs | `engine/restore` |
 
 ```
 photos, files, app media:  tar -c on the old phone → category/shared_storage → tar -x on the new phone
-apps, app data, Wi-Fi, IDs: old phone → an encrypted temporary part (key only in memory) → the restore code → deleted
+apps, app data, contacts,
+messages, …, Wi-Fi, IDs:   old phone → an encrypted temporary part (key only in memory) → the restore code → deleted
 ```
 
 Only what the new phone lacks is read: the old phone's tar gets those files by name, in batches, and their folders are made first. A file the old phone cannot open is left out and named. On Android 9 and 10 its tar has sent the file's header by then, so the bytes that follow arrive as its data, and the archive nearly always breaks right after them. The move then gives the stream up without waiting for what tar says. What the new phone got for that file is noted in the restore log as not whole (`SendLog::not_theirs`) and deleted once the new phone's tar is done, and the rest of the batch is read again without it. The same goes for any file this job sent that tar says it cannot open. With `--overwrite`, a file of the new phone would be lost that way, so the old phone is first asked whether it can open what would replace it (`cannot_open`). A lost phone is named in the error; the job waits for it, and for the other phone too, then tries again (`JobRun::with_peer`).
 
+## The phone helper
+
+Contacts, calls, events and messages are rows that only Android's own code can read and write in full. The command `content` prints them as text that cannot be read back safely, and it cannot send a photo with a contact. So phonehop has a helper: `helper/helper.dex`, about 31 KB, built from the Java files in `helper/src/`. phonehop carries it inside itself, puts it into `/data/local/tmp/phonehop/`, and adb's shell runs it with Android's `app_process`. It is never an installed app, and it is deleted after the job.
+
+- **Why Java:** `app_process` runs Android code, and only from there can the content providers be reached. How `Phone.java` gets to them follows [scrcpy](https://github.com/Genymobile/scrcpy).
+- **Why the built file is in the repository:** building phonehop then needs no Android SDK. CI builds the helper again and compares every byte, so the file cannot hold anything that the source does not.
+- **Why it decides nothing:** it only moves rows. What a backup holds, what is there already and what is left out is decided in Rust, where the fake phone can test it. The exceptions are what only the phone knows, such as its time zones.
+
+It is started with `export` or `import` and a kind: `contacts`, `calls`, `calendar` or `messages`. An export with `no-files` leaves photos and attachments out. Both directions use one JSON object per line. A line with `"bytes": N` is followed by N raw bytes.
+
+| Kind | Line | Holds |
+|---|---|---|
+| contacts, export | `{"about": {"local_type", "copies"}}` | First: the phone's own account, and the accounts that only copy its contacts for an app |
+| contacts, import | `{"account": "phone"}` or `"default"` | First: only on the phone, or where new contacts go |
+| contacts | `{"account_type", "starred", "groups", "data", "bytes"}` | One contact with its rows; the bytes are its photo. An import has no `account_type` |
+| calls | `{"row"}` | One call |
+| calls and messages, export | `{"sim"}` | First: one SIM; `null` when the phone does not say |
+| messages | `{"sms"}` | One text message |
+| messages | `{"mms", "thread", "addrs", "parts", "files"}` | One picture message; then `files` times a line `{"part", "bytes"}` with the bytes of that part. An export has `error` in place of `bytes` for a file it could not read |
+| calendar | `{"calendar"}` | A calendar; its events follow |
+| calendar, export | `{"zone", "text"}` | The rules of a time zone, as a `VTIMEZONE` |
+| calendar | `{"event"}` | One event, with its times as text and time zone |
+| every export | `{"end": {"count"}}` | Last |
+| every import | `{"end": {"written", "failed", "why"}}` | The answer: how many, and the first five reasons without anybody's data |
+
+Without its last line, an answer is cut: the phone counts as lost, and the job tries again. The next try reads what the phone has now, so an entry that arrived is not sent twice.
+
+**The helper can outlive phonehop.** When the cable comes out, or phonehop is killed, it still writes what it has received, for up to about 20 seconds in our tests. Somebody who looks at the phone in that time does not see all of it, and would add the rest twice. So `device/helper_process.rs` waits for it before the next try, and before an earlier run's changes are undone. It waits for at most a minute, then it ends the helper. It finds the helper by its exact command line, so nothing else on the phone is touched.
+
 ## Changes that must be undone
 
-Some steps change the phone for a short time. Examples: an open install session, a paused Play Protect check, a stopped Android, a keyboard or accessibility service that Android switched off when phonehop stopped its app.
+Some steps change the phone for a short time. Examples: an open install session, the helper's file, the permission to write messages (the app op `WRITE_SMS` of adb's shell), a paused Play Protect check, a stopped Android, a keyboard or accessibility service that Android switched off when phonehop stopped its app.
 
 The rule: **write the journal entry first, then change the phone, then undo, then remove the entry.** If phonehop is killed in between, the entry is still there, and the next backup, restore or move of that phone undoes it before anything else. It starts an Android that was left stopped, waits until the phone can be used, then undoes the rest: a phone that is still starting cannot change a setting.
 
@@ -265,6 +302,7 @@ A job does not print. It sends **events** to an `EventSink` and returns a **repo
 |---|---|
 | `started` | The plan is ready: items and total size |
 | `item_started`, `progress`, `item_finished` | For one item |
+| `counted` | For one item without a size, such as `contacts`: how many entries are done, and of how many |
 | `waiting` | The phone is gone, starting or locked, or the user must do something on it |
 | `notice` | Something to know that is not an item, such as a lost phone that is back |
 | `finished` | The report, and the backup's folder |

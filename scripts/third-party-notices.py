@@ -4,7 +4,7 @@
 Usage: third-party-notices.py TARGET OUTPUT
 
 It lists the crates that `cargo` builds into the program for TARGET, with every license file
-they come with, then Rust's standard library, and for Linux the C library musl.
+they come with, then scrcpy, Rust's standard library, and for Linux the C library musl.
 It stops with an error when a crate has no license file in its top folder, unless the MIT text
 is enough for that crate. It cannot tell whether a crate brings every text it needs, or whether
 a file only points to another one: look at the files of a new crate yourself.
@@ -108,6 +108,9 @@ def main():
             if name not in names:
                 names.append(name)
     parts = [(", ".join(names), text) for text, names in by_text.items()]
+    # How the phone helper reaches Android's content providers is adapted from it.
+    here = os.path.dirname(os.path.abspath(__file__))
+    parts.append(("scrcpy (parts of phonehop's phone helper)", read(os.path.join(here, "..", "helper", "LICENSE-scrcpy.txt"))))
     parts.append(("the Rust standard library, " + output_of("rustc", "--version").strip(), rust_library()))
     if "musl" in target:
         parts.append(("musl, the C library", read("/usr/share/doc/musl/copyright")))

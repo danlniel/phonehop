@@ -75,6 +75,7 @@ It compares whole commands, word by word. A command it does not know fails with 
 | `files.rs` | `ls`, `du`, `df`, `find`, `mkdir` |
 | `tar.rs` | `tar` |
 | `packages.rs` | `pm`, `dumpsys package`, install sessions, permissions, app data folders |
+| `helper.rs` | the phone helper, `content` (the counts of `check`), app ops, `pgrep` and `pkill` |
 | `system.rs` | settings, Wi-Fi, device IDs, stopping and starting Android, root scripts |
 | `tree.rs` | Nothing. It finds files the way Android does: links, and names in shared storage whatever their case |
 | `faults.rs` | Nothing. It holds what can go wrong |
@@ -145,6 +146,21 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 | `list_old_size("/storage/…/a.jpg", 0)` | Listings show a size that the file no longer has |
 | `tar_miscounts_from(1024)` | 1 KiB stands for the 2 GiB that `tar` on Android 9 and 10 gets wrong, so the test needs no such file |
 
+`helper.rs` has its own, for contacts, calls, calendars and messages. `set_phone_data` gives the phone its `PhoneData`:
+
+| Call | What happens |
+|---|---|
+| `lose_import_after(2)` | The phone is lost in the next import, after two entries |
+| `helper_goes_on(3)` | After that, the helper writes on with what has arrived. It is done after three looks for it, or when the next import writes; with `u32::MAX`, looks do not end it |
+| `old_helper_runs_for(2)` | A helper of an earlier run is still there for two looks, with nothing left to write |
+| `break_next_import_after(2)` | The pipe breaks after two lines, and the helper answers as if they were all |
+| `cut_next_export()` | The next export ends before its last line |
+| `helper_dies("…")` | The next start of the helper fails and says this |
+| `refuses_app_ops()` | Like a Xiaomi phone with "USB debugging (Security settings)" off |
+| `ignores_messages()` | The permission can be set, and messages are not written all the same |
+| `shows_all_messages()` | The phone shows drafts and unsent messages, too |
+| `sends_contacts_to_google()` | Android 16 with an account as the default for new contacts |
+
 The calls for streams queue up: call one four times to break every try.
 
 The fake phone's clock (`date +%s`) stands still at `PARTIAL_MTIME` (until `clock_jumps_ahead`), the date `tar -x` gives a file it was still writing when the stream broke. A test in which the user changes a file after a restore stopped gives it a later date.
@@ -161,6 +177,8 @@ With the feature `fake`, the program takes a phone from environment variables:
 | `PHONEHOP_FAKE_SDK` | Android version as an API level (default 34) |
 | `PHONEHOP_FAKE_ROOT=adbd` | The phone has root |
 | `PHONEHOP_FAKE_APPS` | A JSON file with the installed apps |
+| `PHONEHOP_FAKE_PHONE_DATA` | A JSON file with contacts, calls, messages and calendars: `PhoneData` in `fake_phone/helper.rs`; `_2` for the second phone |
+| `PHONEHOP_FAKE_DUMP_PHONE_DATA` | A file for what the phone holds of these afterwards; `_2` for the second phone |
 | `PHONEHOP_FAKE_FILES` | A JSON file with files outside the shared storage: `{"/data/data/com.a.b/files/x": "text"}` |
 | `PHONEHOP_FAKE_BROKEN_APP` | An installed app whose APK files cannot be read |
 | `PHONEHOP_FAKE_LOCKED=1` | The phone was restarted and nobody has entered the PIN |
@@ -177,6 +195,20 @@ mkdir -p /tmp/try/phone/DCIM /tmp/try/state
 export PHONEHOP_FAKE_DEVICE=/tmp/try/phone PHONEHOP_STATE_DIR=/tmp/try/state
 cargo run -p phonehop --features fake -- check
 ```
+
+## The phone helper
+
+What it is and why it exists is in [architecture.md](architecture.md#the-phone-helper). After a change in `helper/src/`, build it again and commit `helper/helper.dex` with the source:
+
+```bash
+helper/build.sh helper      # needs ANDROID_HOME, JDK 21, platforms;android-36 and build-tools;36.0.0
+```
+
+These versions are fixed, because CI builds the helper too and compares every byte with the committed file. Another version of Java or of the build tools gives other bytes. If you do not have them, take the file from CI: when the two differ, the job `helper` keeps what it built for three days.
+
+**To copy one more column,** add its name to the list in `category/phone_data/`: `COLUMNS` in `calls.rs`; `SMS`, `MMS`, `ADDRESS` or `PART` in `messages.rs`. The helper sends every column of these and needs no change. It leaves out a column that the phone it writes to does not have. A contact's rows go through `vcard.rs`, and an event's columns through `EVENT` in `CalendarsHelper.java` and `ical.rs`: there, also decide how the file says it. Then add the column to the tests of the same file, to `tests/emulator/personal_data.py`, and to [backup-format.md](backup-format.md).
+
+Never put a value of a row into an error, a warning or a log. How many there are is all that phonehop says about them.
 
 ## Did the behavior change?
 
@@ -214,10 +246,14 @@ The fake phone shows that phonehop does what we think. Only a real Android shows
 cargo build --release
 tests/emulator/run.sh emulator-5554 ./target/release/phonehop    # files
 tests/emulator/apps.sh emulator-5554 ./target/release/phonehop   # apps; set ANDROID_HOME first
+tests/emulator/helper.sh emulator-5554                           # the phone helper alone
+tests/emulator/personal.sh emulator-5554 ./target/release/phonehop   # contacts, calls, calendar and messages
 tests/emulator/transfer.sh emulator-5556 emulator-5554 ./target/release/phonehop   # a move, old phone first
 ```
 
-`transfer.sh` moves everything without root, moves again, sends single files, replaces one, is killed in the middle and finishes, keeps a copy, and moves app data with `adb root`. In CI, `second-emulator.sh` starts the old phone beside the new one.
+`helper.sh` reads and writes the four kinds with the helper alone, and looks at what only Android can answer, such as the permission to write messages. `personal.sh` makes up contacts, calls, events and messages (`personal_data.py`), then checks the counts, backs up, wipes, restores, and restores again: the second time adds nothing. It also kills a restore and starts it again at once: every entry must be there once. What both share is in `personal_lib.sh`. All of this deletes the contacts, calls, events and messages of the emulator.
+
+`transfer.sh` moves everything without root, with contacts, calls, events and messages if the old phone gives them, moves again, sends single files, replaces one, is killed in the middle and finishes, keeps a copy, and moves app data with `adb root`. In CI, `second-emulator.sh` starts the old phone beside the new one.
 
 Where phonehop has a known bug, `apps.sh` leaves that part out and prints `KNOWN BUG, NOT CHECKED`. On GitHub the run shows it as a warning. Remove the skip together with the bug. There is none now.
 
@@ -251,9 +287,9 @@ PHONEHOP_TEST_SERIAL=emulator-5554 cargo test -p phonehop-core --lib real_device
 
 | Workflow | When | What |
 |---|---|---|
-| `ci.yml` | Every pull request, and every push to `main` | The three checks and a release build on Linux, Windows and macOS, the tests with Rust 1.88, and `tests/by-hand.sh` |
+| `ci.yml` | Every pull request, and every push to `main` | The three checks and a release build on Linux, Windows and macOS, the tests with Rust 1.88, and `tests/by-hand.sh`. Builds the phone helper again and compares it with the committed one |
 | `advisories.yml` | Every Monday, and a pull request that changes `Cargo.lock` | Known security problems in the crates phonehop uses. Whether Google still has the pinned downloads of adb |
-| `emulator.yml` | Every pull request | `run.sh` and `apps.sh` on Android 9 to 17 (all but 12L and 15), with a program built like the Linux download; and `transfer.sh`, a move between two emulators, from Android 9 to 14 and from 14 to 16 |
+| `emulator.yml` | Every pull request | `run.sh`, `apps.sh`, `helper.sh` and `personal.sh` on Android 9 to 17 (all but 12L and 15), with a program built like the Linux download; and `transfer.sh`, a move between two emulators, from Android 9 to 14 and from 14 to 16 |
 | `release.yml` | A version tag, or a pull request that changes the build | Runs the tests and builds every download; a tag also adds them to its release |
 
 A push to a branch without a pull request runs nothing. Open a draft pull request to see the checks early. If a macOS job finds no runner, run it again.
@@ -266,7 +302,7 @@ Actions are pinned to a commit, with the version in a comment. Change both toget
 
 A tag uploads its downloads only when the tests pass on the tagged commit and every target builds. The Mac's tests run in its build job, so a release needs only one macOS runner. If the tag has no release yet, the workflow makes a draft. Publishing it stays a person's step.
 
-Each download has a `THIRD-PARTY-NOTICES.txt` with the licenses of the software inside it: the crates, Rust's standard library and, on Linux, musl. `scripts/third-party-notices.py` writes it during the build. It stops the build when a crate has no license file in its top folder, unless MIT is enough for that crate: then the script fills in the MIT text and the authors named in `Cargo.toml`. It cannot tell whether a crate brings every text it needs, so look at the license files of a new crate yourself. To see the file for one target:
+Each download has a `THIRD-PARTY-NOTICES.txt` with the licenses of the software inside it: the crates, scrcpy (parts of the phone helper follow it), Rust's standard library and, on Linux, musl. `scripts/third-party-notices.py` writes it during the build. It stops the build when a crate has no license file in its top folder, unless MIT is enough for that crate: then the script fills in the MIT text and the authors named in `Cargo.toml`. It cannot tell whether a crate brings every text it needs, so look at the license files of a new crate yourself. To see the file for one target:
 
 ```bash
 python3 scripts/third-party-notices.py x86_64-pc-windows-msvc /tmp/notices.txt
