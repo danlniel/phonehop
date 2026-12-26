@@ -115,7 +115,7 @@ final class Contacts {
         Uri full = Uri.withAppendedPath(raw, RawContacts.DisplayPhoto.CONTENT_DIRECTORY);
         try (AssetFileDescriptor f = cr.openAssetFileDescriptor(full, "r");
                 InputStream in = f.createInputStream()) {
-            return all(in);
+            return all(in, Integer.MAX_VALUE);
         } catch (IOException | RuntimeException none) {
             try (Cursor c = Rows.query(cr, Data.CONTENT_URI, new String[] {"data15"},
                     "raw_contact_id=" + id + " AND mimetype='" + Photo.CONTENT_ITEM_TYPE + "'",
@@ -125,10 +125,14 @@ final class Contacts {
         }
     }
 
-    static byte[] all(InputStream in) throws IOException {
+    /** Everything; null when it is more than `most` bytes. */
+    static byte[] all(InputStream in, int most) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buf = new byte[1 << 16];
         for (int n = in.read(buf); n >= 0; n = in.read(buf)) {
+            if (out.size() + n > most) {
+                return null;
+            }
             out.write(buf, 0, n);
         }
         return out.toByteArray();

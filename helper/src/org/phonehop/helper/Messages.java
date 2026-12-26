@@ -92,13 +92,12 @@ final class Messages {
             Uri uri = Uri.parse("content://mms/part/" + parts.getJSONObject(i).getLong("_id"));
             byte[] file = null;
             try (InputStream in = cr.openInputStream(uri)) {
-                file = Contacts.all(in);
+                file = Contacts.all(in, LARGEST_FILE);
+                if (file == null) {
+                    part.put("error", "larger than 64 MB");
+                }
             } catch (IOException | RuntimeException e) {
                 part.put("error", Main.reason(e));
-            }
-            if (file != null && file.length > LARGEST_FILE) {
-                file = null;
-                part.put("error", "larger than 64 MB");
             }
             if (file != null) {
                 part.put("bytes", file.length);
