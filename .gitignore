@@ -73,6 +73,8 @@ platform-tools/
 platform-tools*.zip
 /helper/build/
 *.dex
+# phonehop embeds the helper as built; CI checks that its source builds to it.
+!/helper/helper.dex
 /tests/emulator/out/
 
 # ---------------------------------------------------------------------------
