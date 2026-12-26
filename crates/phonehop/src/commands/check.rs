@@ -13,7 +13,7 @@ use crate::cli::Cli;
 use crate::fake_setup::save_fake_phone;
 use crate::output::{self, Text, print_json};
 use crate::phones::{open_pair, open_phone};
-use crate::render::{AppRow, app_table, category_lines, human_bytes, space_used};
+use crate::render::{AppRow, app_table, category_lines, counted, human_bytes, space_used};
 
 /// The "needs a rooted phone" hint only helps when some row is locked for that reason.
 fn needs_root_hint(states: &[CategoryState]) -> bool {
@@ -36,7 +36,7 @@ fn not_known(phone_has: &Survey) -> Vec<String> {
     match phone_has.lock {
         LockState::Unlocked => {}
         LockState::Unclear => notices.push(LOCK_UNCLEAR.into()),
-        LockState::Locked => notices.push("the phone is locked since it was restarted, so the sizes of its files cannot be read: unlock it, then run check again".into()),
+        LockState::Locked => notices.push("the phone is locked since it was restarted, so the sizes of its files cannot be read, nor its contacts and messages counted: unlock it, then run check again".into()),
     }
     if let Some(gap) = &phone_has.media_gap {
         notices.push(format!("{gap}; the size of app media leaves that out"));
@@ -64,6 +64,9 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
                 human_bytes(phone_has.apk_bytes())
             )),
             CategoryId::Permissions => parts.push(format!("for {}", apps_word(apps.len()))),
+            c if phone_has.counts.contains_key(&c) => {
+                parts.push(counted(c, phone_has.counts[&c]));
+            }
             c => parts.extend(phone_has.bytes(c).map(space_used)),
         }
         if s.category.holds_secrets() {
@@ -79,7 +82,7 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
             .states
             .iter()
             .map(|s| {
-                serde_json::json!({
+                let mut v = serde_json::json!({
                     "category": s.category.id(),
                     "label": s.category.label(),
                     "availability": s.availability,
@@ -87,7 +90,12 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
                     "bytes": phone_has.bytes(s.category),
                     "needs_password": s.category.holds_secrets() && s.availability.is_available(),
                     "default_selected": s.category.default_selected(),
-                })
+                });
+                if let Some(n) = phone_has.counts.get(&s.category) {
+                    v["count"] = n.own.into();
+                    v["count_in_accounts"] = n.in_accounts.into();
+                }
+                v
             })
             .collect();
         let apps_json: Vec<_> = apps
@@ -230,14 +238,19 @@ pub fn preview(cli: &Cli, from: Option<&str>, to: Option<&str>) -> Result<i32> {
             .states
             .iter()
             .map(|s| {
-                serde_json::json!({
+                let mut v = serde_json::json!({
                     "category": s.category.id(),
                     "label": s.category.label(),
                     "availability": s.availability,
                     "message": s.availability.reason().map(|r| r.message()),
                     "bytes": move_size(&plan, s.category).filter(|_| wanted(s.category)),
                     "default_selected": s.category.default_selected(),
-                })
+                });
+                // All of them: also those of an account, which come back with that account.
+                if let Some(n) = plan.restore.counts.get(&s.category) {
+                    v["count"] = (*n).into();
+                }
+                v
             })
             .collect();
         print_json(
@@ -267,6 +280,9 @@ pub fn preview(cli: &Cli, from: Option<&str>, to: Option<&str>) -> Result<i32> {
                     .map(|b| format!("{}, {}", apps_word(plan.restore.apps.len()), human_bytes(b))),
                 CategoryId::Permissions => {
                     Some(format!("for {}", apps_word(plan.restore.permission_apps())))
+                }
+                c if plan.restore.counts.contains_key(&c) => {
+                    Some(c.entries(plan.restore.counts[&c]))
                 }
                 c if !c.default_selected() => Some(format!("only with --only {}", c.id())),
                 _ => size.map(human_bytes),

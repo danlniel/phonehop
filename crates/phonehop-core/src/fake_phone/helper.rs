@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, Cursor, Read, Write};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::FakeDevice;
@@ -12,7 +13,8 @@ use crate::device::{CmdOutput, SinkStream, SourceStream};
 use crate::{Error, Result};
 
 /// What the content providers hold. Each `Value` is a line of an export, or its content.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PhoneData {
     /// A contact, and its photo.
     pub contacts: Vec<(Value, Vec<u8>)>,
@@ -30,13 +32,20 @@ pub struct PhoneData {
     pub ops: BTreeMap<String, String>,
     // How the phone behaves. Use the methods of `FakeDevice`. (`pub`, so that a test can write
     // `..PhoneData::default()`.)
-    pub refuses_ops: bool,
-    pub ignores_messages: bool,
-    pub shows_all_messages: bool,
     pub google_is_default: bool,
+    #[serde(skip)]
+    pub refuses_ops: bool,
+    #[serde(skip)]
+    pub ignores_messages: bool,
+    #[serde(skip)]
+    pub shows_all_messages: bool,
+    #[serde(skip)]
     pub lost_after: Option<u64>,
+    #[serde(skip)]
     pub pipe_breaks_after: Option<usize>,
+    #[serde(skip)]
     pub cut_export: bool,
+    #[serde(skip)]
     pub dies: Option<String>,
 }
 

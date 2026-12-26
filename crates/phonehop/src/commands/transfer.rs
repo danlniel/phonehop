@@ -2,10 +2,11 @@
 
 use phonehop_core::engine::{
     BackupJob, Conflict, EventSink, RECONNECT_TIMEOUT, RestoreJob, TransferJob, TransferPlan,
-    plan_transfer, run_transfer, run_transfer_with_copy, wait_for_phones,
+    contacts_go_to_an_account, plan_transfer, run_transfer, run_transfer_with_copy,
+    wait_for_phones,
 };
 use phonehop_core::model::capability::Reason;
-use phonehop_core::model::category::not_copied;
+use phonehop_core::model::category::{CategoryId, not_copied};
 use phonehop_core::{Error, Result};
 
 use crate::awake::KeepAwake;
@@ -15,7 +16,7 @@ use crate::output;
 use crate::password;
 use crate::phones::open_pair;
 use crate::prompt::{self, ask};
-use crate::render::{JsonEvents, TextProgress, human_bytes};
+use crate::render::{JsonEvents, TextProgress, about, contacts_question};
 
 /// The worst of several exit codes: a job that failed or stopped beats one with failed items.
 fn worst(codes: impl IntoIterator<Item = i32>) -> i32 {
@@ -51,12 +52,13 @@ fn stays_behind(plan: &TransferPlan, unencrypted_copy: bool) -> Vec<String> {
 /// What the user chose for the new phone: the same for a move and for the restore of a kept
 /// copy.
 struct Choices {
-    only: Option<Vec<phonehop_core::model::category::CategoryId>>,
+    only: Option<Vec<CategoryId>>,
     apps: Option<Vec<String>>,
     conflict: Conflict,
     pause: bool,
     confirm_app_data: bool,
     confirm_device_id: bool,
+    contacts_to_google: bool,
 }
 
 impl Choices {
@@ -67,6 +69,7 @@ impl Choices {
         r.pause_play_protect = self.pause;
         r.confirm_app_data = self.confirm_app_data;
         r.confirm_device_id = self.confirm_device_id;
+        r.contacts_to_google = self.contacts_to_google;
         r
     }
 }
@@ -119,11 +122,15 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
             format!("{} ({})", d.info().display_name(), d.info().serial)
         };
         let mut q = format!(
-            "Move from {} to {} (about {})?",
+            "Move from {} to {}{}?",
             name(source),
             name(target),
-            human_bytes(plan.bytes())
+            about(plan.bytes())
         );
+        if let Some(slow) = plan.restore.slow_messages() {
+            q.push(' ');
+            q.push_str(&slow);
+        }
         if a.overwrite {
             q.push_str(" Files the new phone already has will be REPLACED.");
         }
@@ -145,6 +152,13 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
         && confirm(
             "Moving device IDs restarts the new phone's screen (about a minute). Continue?",
         )?;
+    // It uploads them, so `--yes` alone does not mean it.
+    let contacts_to_google = a.contacts_to_google
+        || (plan.restore.phone_data.contains_key(&CategoryId::Contacts)
+            && !a.yes
+            && interactive
+            && contacts_go_to_an_account(target)?
+            && ask(&contacts_question("the new phone"), false)?);
     let pause = a.pause_play_protect
         || (plan.restore.installs() > 0
             && interactive
@@ -164,6 +178,7 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
         pause,
         confirm_app_data,
         confirm_device_id,
+        contacts_to_google,
     };
     let (awake, says) = KeepAwake::start();
     let mut sink: Box<dyn EventSink> = if cli.json {

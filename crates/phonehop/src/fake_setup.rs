@@ -11,7 +11,8 @@ pub fn fake_phone() -> Option<Phone> {
 }
 
 /// The second fake phone, FAKE02: its variables end in `_2` (`PHONEHOP_FAKE_DEVICE_2`,
-/// `PHONEHOP_FAKE_SDK_2`, `PHONEHOP_FAKE_ROOT_2`, `PHONEHOP_FAKE_APPS_2`).
+/// `PHONEHOP_FAKE_SDK_2`, `PHONEHOP_FAKE_ROOT_2`, `PHONEHOP_FAKE_APPS_2`,
+/// `PHONEHOP_FAKE_PHONE_DATA_2`).
 #[cfg(feature = "fake")]
 pub fn second_fake_phone() -> Option<Phone> {
     fake_phone_number("_2")
@@ -49,6 +50,11 @@ fn fake_phone_number(n: &str) -> Option<Phone> {
         for app in apps {
             d.install_app(app);
         }
+    }
+    // Contacts, calls, messages and calendars: `phonehop_core::fake_phone::PhoneData`.
+    if let Some(f) = std::env::var_os(var("PHONE_DATA")) {
+        let data = std::fs::read(f).expect("fake phone data file");
+        d.set_phone_data(serde_json::from_slice(&data).expect("fake phone data json"));
     }
     // An app whose APKs are no plain files, so its backup fails.
     if let Ok(package) = std::env::var("PHONEHOP_FAKE_BROKEN_APP") {
@@ -134,6 +140,9 @@ pub fn save_fake_phone(phone: &Phone) -> Result<()> {
         }
         if let Some(f) = var("DUMP_APPS") {
             std::fs::write(f, serde_json::to_vec_pretty(&d.apps())?)?;
+        }
+        if let Some(f) = var("DUMP_PHONE_DATA") {
+            std::fs::write(f, serde_json::to_vec_pretty(&d.phone_data())?)?;
         }
         if let Some(f) = var("DUMP_COMMANDS") {
             std::fs::write(f, d.log().join("\n"))?;

@@ -1,5 +1,8 @@
-use phonehop_core::engine::{Conflict, Incomplete, RestoreJob, plan_restore, run_restore};
+use phonehop_core::engine::{
+    Conflict, Incomplete, RestoreJob, contacts_go_to_an_account, plan_restore, run_restore,
+};
 use phonehop_core::format::BackupDir;
+use phonehop_core::model::category::CategoryId;
 use phonehop_core::{Error, Result};
 
 use crate::awake::KeepAwake;
@@ -9,7 +12,7 @@ use crate::output;
 use crate::password::{Missing, open_backup};
 use crate::phones::open_phone;
 use crate::prompt::{self, ask};
-use crate::render::{JsonEvents, TextProgress};
+use crate::render::{JsonEvents, TextProgress, contacts_question};
 
 pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
     let interactive = prompt::can_ask(cli);
@@ -51,6 +54,10 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
             q.push(' ');
             q.push_str(&lacks);
         }
+        if let Some(slow) = plan.slow_messages() {
+            q.push(' ');
+            q.push_str(&slow);
+        }
         if a.overwrite {
             q.push_str(" Files the phone already has will be REPLACED.");
         }
@@ -68,6 +75,13 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
         ))?;
     let confirm_device_id = !plan.deviceid.is_empty()
         && confirm("Restoring device IDs restarts the phone's screen (about a minute). Continue?")?;
+    // It uploads them, so `--yes` alone does not mean it.
+    let contacts_to_google = a.contacts_to_google
+        || (plan.phone_data.contains_key(&CategoryId::Contacts)
+            && !a.yes
+            && interactive
+            && contacts_go_to_an_account(dev)?
+            && ask(&contacts_question("this phone"), false)?);
     let pause = a.pause_play_protect
         || (plan.installs() > 0
             && interactive
@@ -87,6 +101,7 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
     job.pause_play_protect = pause;
     job.confirm_app_data = confirm_app_data;
     job.confirm_device_id = confirm_device_id;
+    job.contacts_to_google = contacts_to_google;
     job.skip_folders = a.skip_folder.clone();
     let (awake, says) = KeepAwake::start();
     let result = if cli.json {

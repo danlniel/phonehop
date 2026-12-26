@@ -3,6 +3,7 @@ use std::path::Path;
 use phonehop_core::Result;
 use phonehop_core::format::{BackupDir, PartInfo, SeriesKind};
 use phonehop_core::model::capability::Reason;
+use phonehop_core::model::category::CategoryId;
 
 use crate::cli::Cli;
 use crate::output::{Text, print_json};
@@ -53,6 +54,13 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
             entries,
             parts.len()
         ));
+    }
+    for kind in CategoryId::PHONE_DATA {
+        if m.parts.iter().any(|p| p.category == kind) {
+            let count = m.count(kind).map(|n| kind.entries(n));
+            let count = count.unwrap_or_else(|| "in this backup".into());
+            out.line(format!("  {:<10} {count}", kind.id()));
+        }
     }
     if !m.apps.is_empty() {
         out.line("");
