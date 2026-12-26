@@ -41,6 +41,13 @@ wipe() {
   fi
 }
 
+# The script before may have just restarted adbd (`adb unroot`). Not wait-for-device: it has no
+# time limit. The helper runs as adb's shell, uid 2000.
+for i in $(seq 0 60); do
+  [ "$(sh_phone "id -u" 2>/dev/null)" = 2000 ] && break
+  [ "$i" = 60 ] && fail "no adb shell with uid 2000 within 60 s"
+  sleep 1
+done
 SDK="$(sh_phone "getprop ro.build.version.sdk")"
 sh_phone "mkdir -p /data/local/tmp/phonehop"
 "$ADB" -s "$S" push "$HERE/../../helper/helper.dex" "$DEX" >/dev/null
