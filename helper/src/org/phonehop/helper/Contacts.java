@@ -1,5 +1,6 @@
 package org.phonehop.helper;
 
+import android.accounts.Account;
 import android.content.ContentProviderOperation;
 import android.content.ContentResolver;
 import android.content.ContentUris;
@@ -253,6 +254,15 @@ final class Contacts {
                 .withValues(v).withValueBackReference(Data.RAW_CONTACT_ID, 0).build();
     }
 
+    /** The account that a contact written with `account` gets; null: the phone alone. */
+    private static Account home(ContentResolver cr, ContentValues account) {
+        if (!account.containsKey("account_type") && Build.VERSION.SDK_INT >= 36) {
+            return RawContacts.DefaultAccount.getDefaultAccountForNewContacts(cr).getAccount();
+        }
+        String type = account.getAsString("account_type");
+        return type == null ? null : new Account(account.getAsString("account_name"), type);
+    }
+
     /** The group with this title in the same account; made when it is not there. */
     private static long group(ContentResolver cr, ContentValues account, String title,
             Map<String, Long> known) {
@@ -260,9 +270,11 @@ final class Contacts {
         if (id != null) {
             return id;
         }
-        String type = account.getAsString("account_type");
-        String where = "deleted=0 AND title=? AND account_type" + (type == null ? " IS NULL" : "=?");
-        String[] args = type == null ? new String[] {title} : new String[] {title, type};
+        Account home = home(cr, account);
+        String where = "deleted=0 AND title=? AND "
+                + (home == null ? "account_type IS NULL" : "account_type=? AND account_name=?");
+        String[] args = home == null ? new String[] {title}
+                : new String[] {title, home.type, home.name};
         try (Cursor c = cr.query(Groups.CONTENT_URI, new String[] {"_id"}, where, args, null)) {
             if (c != null && c.moveToFirst()) {
                 id = c.getLong(0);
