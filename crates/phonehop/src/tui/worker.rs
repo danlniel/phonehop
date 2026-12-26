@@ -10,8 +10,8 @@ use phonehop_core::device::Device;
 use phonehop_core::device::parse::ListedDevice;
 use phonehop_core::engine::{
     BackupJob, Conflict, Event, Incomplete, Report, RestoreJob, RestorePlan, TransferJob,
-    exact_rule, plan_restore, plan_transfer, run_backup, run_restore, run_transfer,
-    run_transfer_with_copy, wait_for_phones,
+    contacts_go_to_an_account, exact_rule, plan_restore, plan_transfer, run_backup, run_restore,
+    run_transfer, run_transfer_with_copy, wait_for_phones,
 };
 use phonehop_core::format::{BackupDir, Password, SeriesKind};
 use phonehop_core::journal::Journal;
@@ -25,7 +25,7 @@ use super::model::{Command, Kind, LoadError, Message, Offer, Pick, Row, Spec};
 use crate::awake::KeepAwake;
 use crate::fake_setup::save_fake_phone;
 use crate::phones::Phone;
-use crate::render::human_bytes;
+use crate::render::{counted, human_bytes};
 
 /// Where phones come from: adb, or the tests' fake ones.
 pub trait Phones: Sync {
@@ -126,8 +126,7 @@ impl<'a> Worker<'a> {
             rows: found.states.iter().copied().map(row).collect(),
             apps: apps.collect(),
             folders: tops.chain(media).collect(),
-            warnings: Vec::new(),
-            password: None,
+            ..Offer::default()
         })
     }
 
@@ -155,9 +154,11 @@ impl<'a> Worker<'a> {
         };
         let lacks = Incomplete::of(&dir).map_err(other)?.sentence();
         let phone = self.phones.open(&s.phone).map_err(other)?;
-        let target = phone.device().info();
+        let dev = phone.device();
+        let target = dev.info();
         let plan = plan_restore(target, &manifest, encrypted, None, None).map_err(other)?;
         let mut offer = plan_offer(&plan, pair(&manifest.source, target));
+        offer.contacts_to_account = to_account(&plan, dev).map_err(other)?;
         offer.password = password;
         // The words that `phonehop restore` adds to its question.
         if !encrypted {
@@ -182,10 +183,9 @@ impl<'a> Worker<'a> {
         )?;
         *self.lock_unclear.borrow_mut() = unclear;
         let plan = plan_transfer(source, target, None, None, &[])?;
-        Ok(plan_offer(
-            &plan.restore,
-            pair(source.info(), target.info()),
-        ))
+        let mut offer = plan_offer(&plan.restore, pair(source.info(), target.info()));
+        offer.contacts_to_account = to_account(&plan.restore, target)?;
+        Ok(offer)
     }
 
     /// Runs the job of `s`, as its command would.
@@ -277,6 +277,7 @@ impl<'a> Worker<'a> {
         j.pause_play_protect = s.pause_play_protect;
         j.confirm_app_data = s.replace_app_data;
         j.confirm_device_id = s.restart_for_device_id;
+        j.contacts_to_google = s.contacts_to_google;
         j.journal = self.journal.clone();
         j.stop = stop.clone();
         j
@@ -333,7 +334,12 @@ fn pair(old: &DeviceInfo, new: &DeviceInfo) -> String {
     }
 }
 
-/// The size of a category on the phone, for a backup.
+/// There are contacts to write, and the phone would put them into an account.
+fn to_account(plan: &RestorePlan, target: &dyn Device) -> Result<bool> {
+    Ok(plan.phone_data.contains_key(&CategoryId::Contacts) && contacts_go_to_an_account(target)?)
+}
+
+/// The size of a category on the phone, or how many it has, for a backup.
 fn phone_note(found: &Survey, c: CategoryId) -> String {
     let size = found.bytes(c).map(human_bytes);
     match c {
@@ -343,6 +349,7 @@ fn phone_note(found: &Survey, c: CategoryId) -> String {
             size.unwrap_or_default()
         ),
         CategoryId::Permissions => format!("for {}", apps_word(found.apps.len())),
+        c if found.counts.contains_key(&c) => counted(c, found.counts[&c]),
         _ => size.unwrap_or_default(),
     }
 }
@@ -366,7 +373,11 @@ fn plan_offer(plan: &RestorePlan, title: String) -> Offer {
         CategoryId::Apps => format!("{}, {}", apps_word(plan.installs()), human_bytes(apk)),
         CategoryId::Permissions => format!("for {}", apps_word(plan.permission_apps())),
         CategoryId::AppData => human_bytes(data),
-        _ => String::new(),
+        c => plan
+            .counts
+            .get(&c)
+            .map(|n| c.entries(*n))
+            .unwrap_or_default(),
     };
     let folders = plan.media.iter().filter_map(|m| {
         let folder = SeriesKind::parse(&m.0).folder()?;
@@ -389,8 +400,8 @@ fn plan_offer(plan: &RestorePlan, title: String) -> Offer {
             .map(|a| pick(&a.package, a.apk_bytes + a.data_bytes))
             .collect(),
         folders: folders.collect(),
-        warnings: Vec::new(),
-        password: None,
+        slow_messages: plan.slow_messages(),
+        ..Offer::default()
     }
 }
 
@@ -537,6 +548,41 @@ mod tests {
         let stop = Mutex::default();
         let w = worker(&phones, tmp.path(), &stop);
         assert!(back_up(&phones, &w, tmp.path()).is_dir());
+    }
+
+    /// Contacts for an account wait for a yes on Confirm; the counts are on the rows.
+    #[test]
+    fn moves_contacts_to_an_account_after_a_yes_only() {
+        for agrees in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut phones = old_and_new();
+            let ada = r#"{"contacts": [[{"account_type": null, "data": []}, []]],
+                "sms": [{"address": "110", "date": 1, "type": 1, "body": "hi"}]}"#;
+            phones.0[0].set_phone_data(serde_json::from_str(ada).unwrap());
+            phones.0[1] = FakeDevice::android(36).with_serial("NEW");
+            phones.0[1].sends_contacts_to_google();
+            let stop = Mutex::default();
+            let w = worker(&phones, tmp.path(), &stop);
+            let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+            drive(&mut app, &w, &["vv\n\n"]);
+            assert_eq!(app.screen, Screen::Choose(Tab::What), "{:?}", app.error);
+            let note = |c: CategoryId| {
+                let row = app.offer.rows.iter().find(|r| r.state.category == c);
+                row.map(|r| r.note.clone()).unwrap_or_default()
+            };
+            assert_eq!(note(CategoryId::Contacts), "1 contact");
+            assert_eq!(note(CategoryId::Messages), "1 message");
+            assert_eq!(note(CategoryId::Calls), "0 calls");
+            // Play Protect is the first consent, the contacts are the second.
+            let agree = if agrees { "\nv \n" } else { "\n\n" };
+            drive(&mut app, &w, &[agree]);
+            assert_eq!(app.screen, Screen::Done, "{:?}", app.error);
+            assert_eq!(done(&app, "contacts"), agrees, "{:#?}", app.reports);
+            assert!(done(&app, "messages"));
+            let there = phones.0[1].phone_data();
+            assert_eq!(there.contacts.len(), usize::from(agrees));
+            assert_eq!(there.sms.len(), 1);
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@ use crate::model::category::CategoryId;
 use crate::model::event::StepProgress;
 use crate::model::report::{ItemReport, Outcome};
 
-const ASK_FIRST: &str = "new contacts on this phone go to an account, such as Google, and phonehop does not upload yours without asking. Allow it (--contacts-to-google), or choose \"Device\" for new contacts in the Contacts app, then restore the contacts again";
+const ASK_FIRST: &str = "new contacts on this phone go to an account, such as Google, and phonehop does not upload yours without asking. Say yes when phonehop asks (or use --contacts-to-google), or choose \"Device\" for new contacts in the Contacts app, then restore the contacts again";
 
 pub(crate) fn restore_phone_data(
     run: &mut JobRun,

@@ -13,7 +13,7 @@ use ratatui::widgets::Paragraph;
 
 use super::model::{App, Ask, Consent, HOME, Kind, Opt, Pick, Screen, Tab};
 use crate::output::clean;
-use crate::render::human_bytes;
+use crate::render::{human_bytes, thousands};
 
 pub const MIN_WIDTH: u16 = 40;
 pub const MIN_HEIGHT: u16 = 10;
@@ -408,6 +408,10 @@ fn page(app: &App, width: usize, height: usize, theme: &Theme) -> Page {
                     Consent::DeviceId => {
                         (s.restart_for_device_id, "Restart the screen for device IDs")
                     }
+                    // Whole in the smallest window: a cut one would hide what it does.
+                    Consent::ContactsToGoogle => {
+                        (s.contacts_to_google, "Upload contacts to the account")
+                    }
                 };
                 page.row(
                     here(i),
@@ -451,11 +455,11 @@ fn running(app: &App, page: &mut Page, width: usize, height: usize) {
     });
     let last_steps = p.last_steps();
     if !p.job.is_empty() {
-        let mut parts = vec![format!(
-            "{} of {}",
-            human_bytes(p.done_bytes()),
-            human_bytes(p.total_bytes)
-        )];
+        let mut parts = Vec::new();
+        if p.total_bytes > 0 {
+            let (done, total) = (human_bytes(p.done_bytes()), human_bytes(p.total_bytes));
+            parts.push(format!("{done} of {total}"));
+        }
         match quiet {
             Some(q) => parts.push(q),
             None => {
@@ -465,11 +469,16 @@ fn running(app: &App, page: &mut Page, width: usize, height: usize) {
             }
         }
         page.cursor = (page.lines.len(), 0);
-        for line in join(&parts, width) {
-            page.plain(&line, width, plain);
+        if !parts.is_empty() {
+            for line in join(&parts, width) {
+                page.plain(&line, width, plain);
+            }
         }
         if !p.item.is_empty() {
-            let text = format!("Item {} of {}: {}", p.current(), p.items, p.item);
+            let mut text = format!("Item {} of {}: {}", p.current(), p.items, p.item);
+            if let Some((done, total)) = p.counted {
+                text.push_str(&format!(", {} of {}", thousands(done), thousands(total)));
+            }
             page.plain(&text, width, plain);
         }
         if let Some(steps) = &last_steps {
@@ -852,6 +861,69 @@ mod tests {
         );
     }
 
+    #[test]
+    fn running_shows_how_many_of_how_many() {
+        let mut a = running();
+        let items = vec!["contacts".to_string(), "messages".to_string()];
+        let started = Event::Started {
+            job: "transfer".into(),
+            device: "d".into(),
+            items,
+            total_bytes: 0,
+        };
+        job(&mut a, started);
+        let begin = Event::ItemStarted {
+            item: "messages".into(),
+            bytes_total: 0,
+        };
+        job(&mut a, begin);
+        let counted = Event::Counted {
+            item: "messages".into(),
+            done: 3200,
+            total: 12345,
+        };
+        job(&mut a, counted);
+        let (f, cursor) = draw_at(&a, 40, 10);
+        assert_eq!(
+            f[..5],
+            [
+                "Move: 12% done",
+                "",
+                "[####----------------------------------]",
+                "Item 1 of 2: messages, 3,200 of 12,345",
+                "",
+            ]
+        );
+        assert_eq!(cursor, Some((0, 3)), "on the line that changes");
+    }
+
+    #[test]
+    fn confirm_with_contacts_for_an_account_in_the_smallest_window() {
+        let mut a = app(&["A", "B"]);
+        keys(&mut a, "vv\n\n");
+        let mut o = super::super::model::tests::offer_with_contacts();
+        o.contacts_to_account = true;
+        a.message(Message::Loaded(Ok(o)));
+        keys(&mut a, "\n");
+        assert_eq!(
+            frame(&a, 40, 10)[2..4],
+            [
+                "> [x] Pause Play Protect while installi…",
+                "  [ ] Upload contacts to the account",
+            ]
+        );
+        keys(&mut a, "vvvvvv");
+        assert_eq!(
+            frame(&a, 40, 10)[5..9],
+            [
+                "> Contacts are skipped: the phone would",
+                "    upload them to an account, such as",
+                "    Google. Agree above to put them",
+                "    there.",
+            ]
+        );
+    }
+
     /// The window scrolls by whole texts: the end of one that is taller could never be read.
     #[test]
     fn every_text_of_confirm_fits_in_the_smallest_window() {
@@ -859,7 +931,9 @@ mod tests {
         for kind in ["\n", "v\nv\n/b\n", "vv\n\n"] {
             let mut a = app(&["A", "B"]);
             keys(&mut a, kind);
-            a.message(Message::Loaded(Ok(super::super::model::tests::offer())));
+            let mut o = super::super::model::tests::offer_with_contacts();
+            o.contacts_to_account = true;
+            a.message(Message::Loaded(Ok(o)));
             a.spec.encrypt = false;
             keys(&mut a, "\n");
             assert_eq!(a.screen, Screen::Confirm, "{kind:?}");

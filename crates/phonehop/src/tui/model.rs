@@ -46,6 +46,10 @@ pub struct Offer {
     /// backup without a password (someone may have replaced one made with a password), and
     /// what an incomplete backup lacks.
     pub warnings: Vec<String>,
+    /// New contacts on the phone that is written go to an account, such as Google (Android 16+).
+    pub contacts_to_account: bool,
+    /// Said when there are so many picture messages that they take a while.
+    pub slow_messages: Option<String>,
     /// The reading of the typed password that opened the backup (`Spec::open_with`).
     pub password: Option<Password>,
 }
@@ -97,6 +101,7 @@ pub struct Spec {
     pub pause_play_protect: bool,
     pub replace_app_data: bool,
     pub restart_for_device_id: bool,
+    pub contacts_to_google: bool,
 }
 
 impl Spec {
@@ -120,6 +125,7 @@ impl Spec {
             pause_play_protect: true,
             replace_app_data: false,
             restart_for_device_id: false,
+            contacts_to_google: false,
         }
     }
 
@@ -202,6 +208,7 @@ pub enum Consent {
     PlayProtect,
     AppData,
     DeviceId,
+    ContactsToGoogle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,13 +240,16 @@ pub const READ_CONFIRM: Duration = Duration::from_millis(1200);
 /// What an Enter on Confirm that did not count says.
 pub const READ_FIRST: &str = "Read this first, then press Enter again.";
 
-/// Items that move no data of their own: permissions, Wi-Fi networks, device IDs.
+/// Items whose data is not in the job's bytes: permissions, Wi-Fi networks, device IDs, and
+/// contacts, calls, events and messages, which are counted.
 fn without_data(item: &str) -> bool {
     let category = item.split(':').next().and_then(CategoryId::from_id);
-    matches!(
-        category,
-        Some(CategoryId::Permissions | CategoryId::Wifi | CategoryId::DeviceId)
-    )
+    category.is_some_and(|c| {
+        matches!(
+            c,
+            CategoryId::Permissions | CategoryId::Wifi | CategoryId::DeviceId
+        ) || CategoryId::PHONE_DATA.contains(&c)
+    })
 }
 
 /// How far the running job is. The times are those of `App::tick`.
@@ -254,6 +264,8 @@ pub struct Progress {
     pub item: String,
     pub item_done: u64,
     pub item_total: u64,
+    /// How many contacts, calls, events or messages of the item are done, of how many.
+    pub counted: Option<(u64, u64)>,
     /// The job has sent `Finished`.
     pub ended: bool,
     /// The items of the job that have not finished yet.
@@ -279,7 +291,15 @@ impl Progress {
             return 99;
         }
         let share = (self.done_bytes() * 100).checked_div(self.total_bytes);
-        share.unwrap_or(0).min(99)
+        share.unwrap_or_else(|| self.percent_of_items()).min(99)
+    }
+
+    /// For a job without bytes, such as one of contacts and messages: by items, and by the
+    /// counts within one.
+    fn percent_of_items(&self) -> u64 {
+        let (done, total) = self.counted.unwrap_or((0, 1));
+        let of_item = (done * 100).checked_div(total).unwrap_or(0).min(100);
+        (self.finished as u64 * 100 + of_item) / (self.items as u64).max(1)
     }
 
     /// The job had data to move, and none is left: the items still to come move none. An
@@ -319,7 +339,8 @@ impl Progress {
 
     /// What the job does while the bar waits at 99 %: None before that.
     pub fn last_steps(&self) -> Option<String> {
-        if self.ended || self.job.is_empty() || !self.data_done() {
+        let all_finished = self.items > 0 && self.unfinished.is_empty();
+        if self.ended || self.job.is_empty() || !(self.data_done() || all_finished) {
             return None;
         }
         Some(if !self.unfinished.is_empty() {
@@ -501,6 +522,11 @@ impl App {
         self.picked(CategoryId::AppData) && self.spec.replace_app_data
     }
 
+    /// The phone would put the restored contacts into an account, which uploads them.
+    fn asks_about_contacts(&self) -> bool {
+        self.picked(CategoryId::Contacts) && self.offer.contacts_to_account
+    }
+
     /// What has to be agreed to before this job starts.
     pub fn consents(&self) -> Vec<Consent> {
         let mut v = Vec::new();
@@ -513,6 +539,9 @@ impl App {
             }
             if self.picked(CategoryId::DeviceId) {
                 v.push(Consent::DeviceId);
+            }
+            if self.asks_about_contacts() {
+                v.push(Consent::ContactsToGoogle);
             }
         }
         v
@@ -927,6 +956,9 @@ impl App {
                     Consent::DeviceId => {
                         self.spec.restart_for_device_id = !self.spec.restart_for_device_id
                     }
+                    Consent::ContactsToGoogle => {
+                        self.spec.contacts_to_google = !self.spec.contacts_to_google
+                    }
                 }
                 None
             }
@@ -1024,6 +1056,7 @@ impl App {
                 p.item = item;
                 p.item_done = 0;
                 p.item_total = bytes_total;
+                p.counted = None;
                 p.last_data = Some(now);
             }
             Event::Progress {
@@ -1035,7 +1068,10 @@ impl App {
                 p.item_total = bytes_total;
                 p.last_data = Some(now);
             }
-            Event::Counted { .. } => p.last_data = Some(now),
+            Event::Counted { done, total, .. } => {
+                p.counted = Some((done, total));
+                p.last_data = Some(now);
+            }
             Event::Waiting { reason } => p.log.push(reason),
             Event::Notice { message } => p.log.push(message),
             Event::ItemFinished { report } => {
@@ -1045,6 +1081,7 @@ impl App {
                     p.past_bytes += p.item_total;
                     p.item_done = 0;
                     p.item_total = 0;
+                    p.counted = None;
                 }
                 if let Outcome::Failed { error } = &report.outcome {
                     p.log.push(format!("{}: {error}", report.item));
@@ -1198,6 +1235,13 @@ impl App {
         let s = &self.spec;
         let mut v = self.offer.warnings.clone();
         v.extend(self.move_warnings());
+        if s.writes() && self.asks_about_contacts() {
+            v.push(if s.contacts_to_google {
+                "Contacts go to the account that the phone uses for new ones, such as Google. That uploads them.".into()
+            } else {
+                "Contacts are skipped: the phone would upload them to an account, such as Google. Agree above to put them there.".into()
+            });
+        }
         if !v.is_empty() {
             v.push(String::new());
         }
@@ -1229,6 +1273,10 @@ impl App {
             } else {
                 "Files the phone already has are kept".into()
             });
+            if self.picked(CategoryId::Messages) {
+                v.push("Messages: your messaging app stays the default. Nothing is sent.".into());
+                v.extend(self.offer.slow_messages.clone());
+            }
         }
         v.push(String::new());
         v.extend(self.staying_behind());
@@ -1285,12 +1333,30 @@ impl App {
         }
         v.push(String::new());
         v.extend(self.staying_behind());
-        // Not when only the backup of a kept copy ran: nothing came to the new phone.
-        let wrote = self.reports.iter().any(|r| r.job != "backup");
-        if self.spec.kind == Kind::Transfer && wrote {
-            let (apps, data) = (self.picked(CategoryId::Apps), self.moves_app_data());
+        let now = self.what_to_do_now();
+        if !now.is_empty() {
             v.push(String::new());
             v.push("What to do now:".into());
+            v.extend(now);
+        }
+        v
+    }
+
+    fn what_to_do_now(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        // Not when only the backup of a kept copy ran: nothing came to the new phone.
+        let mut wrote = self.reports.iter().filter(|r| r.job != "backup").peekable();
+        if wrote.peek().is_none() {
+            return v;
+        }
+        let messages = wrote.flat_map(|r| &r.items).any(|i| {
+            i.category == CategoryId::Messages && matches!(i.outcome, Outcome::Done { .. })
+        });
+        if messages {
+            v.push("Open your messaging app. If the old messages do not show yet, close it and open it again.".into());
+        }
+        if self.spec.kind == Kind::Transfer {
+            let (apps, data) = (self.picked(CategoryId::Apps), self.moves_app_data());
             if apps {
                 v.push(if data {
                     "Sign in to the apps that ask for it.".into()
@@ -1390,6 +1456,8 @@ pub(super) mod tests {
                 pick("Android/media/com.a.one"),
             ],
             warnings: vec![],
+            contacts_to_account: false,
+            slow_messages: None,
             password: None,
         }
     }
@@ -2063,6 +2131,165 @@ pub(super) mod tests {
             said.as_deref(),
             Some("Last step: saving the list of what the backup holds")
         );
+    }
+
+    /// The offer of a phone that has contacts and messages, too.
+    pub fn offer_with_contacts() -> Offer {
+        let mut o = offer();
+        for (c, note) in [
+            (CategoryId::Contacts, "2 contacts"),
+            (CategoryId::Messages, "3 messages"),
+        ] {
+            o.rows.push(row(c, Availability::Available, note));
+        }
+        o
+    }
+
+    #[test]
+    fn contacts_into_an_account_need_a_consent_that_is_off() {
+        for (to_account, picked, asked) in [
+            (false, true, false),
+            (true, true, true),
+            (true, false, false),
+        ] {
+            let mut a = app(&["A", "B"]);
+            keys(&mut a, "vv\nv\n");
+            let mut o = offer_with_contacts();
+            o.contacts_to_account = to_account;
+            a.message(Message::Loaded(Ok(o)));
+            if !picked {
+                keys(&mut a, "vvvv ");
+            }
+            keys(&mut a, "\n");
+            assert_eq!(a.screen, Screen::Confirm);
+            let says = |a: &App, what: &str| a.confirm_lines().iter().any(|l| l.contains(what));
+            let at = a
+                .consents()
+                .iter()
+                .position(|c| *c == Consent::ContactsToGoogle);
+            assert_eq!(at.is_some(), asked, "{to_account} {picked}");
+            assert!(!a.spec.contacts_to_google, "off until the user turns it on");
+            assert_eq!(says(&a, "Contacts are skipped"), asked);
+            if let Some(at) = at {
+                keys(&mut a, &"v".repeat(at));
+                keys(&mut a, " ");
+                assert!(!says(&a, "Contacts are skipped") && says(&a, "uploads them"));
+                assert!(started(keys(&mut a, "\n")).contacts_to_google);
+            }
+        }
+    }
+
+    /// Nobody needs to fear that phonehop sends the old messages, or takes over as the app for
+    /// them. A backup writes none.
+    #[test]
+    fn confirm_says_what_becomes_of_messages() {
+        for (kind, said) in [("vv\nv\n", true), ("\nv\n", false)] {
+            let mut a = app(&["A", "B"]);
+            keys(&mut a, kind);
+            let mut o = offer_with_contacts();
+            o.slow_messages = Some("About 6000 picture messages: a while.".into());
+            a.message(Message::Loaded(Ok(o)));
+            a.spec.encrypt = false;
+            keys(&mut a, "\n");
+            assert_eq!(a.screen, Screen::Confirm);
+            for what in ["Nothing is sent.", "About 6000 picture messages"] {
+                let says = a.confirm_lines().iter().any(|l| l.contains(what));
+                assert_eq!(says, said, "{kind:?}: {what}");
+            }
+        }
+    }
+
+    /// The notice of the job is gone with the Running screen.
+    #[test]
+    fn done_says_to_open_the_messaging_app_after_messages_came() {
+        let done = || Outcome::Done {
+            detail: "2 messages added".into(),
+        };
+        let failed = || Outcome::Failed { error: "no".into() };
+        for (job, outcome, said) in [
+            ("restore", done(), true),
+            ("transfer", done(), true),
+            ("backup", done(), false),
+            ("restore", failed(), false),
+        ] {
+            let mut a = running();
+            a.spec.kind = Kind::Restore;
+            let items = vec![item("messages", CategoryId::Messages, outcome)];
+            a.message(Message::Ended(Ok(vec![report(job, items)])));
+            let v = a.summary();
+            let at = v.iter().position(|l| l == "What to do now:");
+            assert_eq!(at.is_some(), said, "{job}: {v:?}");
+            let app = v.iter().any(|l| l.starts_with("Open your messaging app."));
+            assert_eq!(app, said, "{job}: {v:?}");
+        }
+    }
+
+    /// A job of contacts and messages has no bytes: the bar goes by items and counts.
+    #[test]
+    fn a_job_without_bytes_goes_by_counts() {
+        let mut a = running();
+        let started = Event::Started {
+            job: "restore".into(),
+            device: "d".into(),
+            items: vec!["contacts".into(), "messages".into()],
+            total_bytes: 0,
+        };
+        job(&mut a, started);
+        let begin = |item: &str| Event::ItemStarted {
+            item: item.into(),
+            bytes_total: 0,
+        };
+        let counted = |item: &str, done, total| Event::Counted {
+            item: item.into(),
+            done,
+            total,
+        };
+        let done = |name: &str, c| Event::ItemFinished {
+            report: item(
+                name,
+                c,
+                Outcome::Done {
+                    detail: "ok".into(),
+                },
+            ),
+        };
+        job(&mut a, begin("contacts"));
+        assert_eq!(a.progress.percent(), 0);
+        job(&mut a, counted("contacts", 50, 100));
+        assert_eq!((a.progress.percent(), a.progress.last_steps()), (25, None));
+        job(&mut a, done("contacts", CategoryId::Contacts));
+        assert_eq!((a.progress.percent(), a.progress.counted), (50, None));
+        job(&mut a, begin("messages"));
+        // More than the phone told before, and a phone that told nothing.
+        job(&mut a, counted("messages", 7, 5));
+        assert_eq!(a.progress.percent(), 99);
+        job(&mut a, counted("messages", 0, 0));
+        assert_eq!(a.progress.percent(), 50);
+        job(&mut a, done("messages", CategoryId::Messages));
+        assert_eq!(a.progress.percent(), 99, "the job has not ended");
+        let last = a.progress.last_steps();
+        assert_eq!(last.as_deref(), Some("Last step: tidying up"));
+    }
+
+    /// The photos are done, and the messages still come: the bar waits, and says for what.
+    #[test]
+    fn counted_items_after_the_data_are_last_steps() {
+        let mut a = running();
+        let started = Event::Started {
+            job: "transfer".into(),
+            device: "d".into(),
+            items: vec!["photos:DCIM".into(), "messages".into()],
+            total_bytes: 1000,
+        };
+        job(&mut a, started);
+        let skipped = Outcome::Skipped {
+            reason: "no".into(),
+        };
+        let r = item("photos:DCIM", CategoryId::Photos, skipped);
+        job(&mut a, Event::ItemFinished { report: r });
+        assert_eq!(a.progress.percent(), 99);
+        let last = a.progress.last_steps();
+        assert_eq!(last.as_deref(), Some("Last steps: messages"));
     }
 
     /// A job that moves no data says no last steps at 0 %. When an app was skipped (the new
