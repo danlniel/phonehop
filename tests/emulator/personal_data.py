@@ -136,6 +136,16 @@ def plain(value):
     return str(value)
 
 
+def only_newer(before, after):
+    """Columns that a newer Android has and the older one does not: in no row before, and 0 in
+    every row after. Anything else that differs is a difference."""
+    for table in ("row", "sms", "mms"):
+        old, new = ([v[table] for v in rows if table in v] for rows in (before, after))
+        for column in sorted(set().union(*new) - set().union(*old)) if old else []:
+            if all(row.get(column) == "0" for row in new):
+                yield table, column
+
+
 def compare(kind, before, after):
     def read(path):
         rows = []
@@ -145,10 +155,18 @@ def compare(kind, before, after):
             if "zone" in value:  # each phone names the version of its own time zone data
                 value["text"] = re.sub(r"X-TZINFO:.*\r\n", "", value["text"])
             if "sim" not in value and "about" not in value:
-                rows.append(json.dumps(plain(value), sort_keys=True, ensure_ascii=False))
-        return sorted(rows)
+                rows.append(plain(value))
+        return rows
+
+    def lines(rows):
+        return sorted(json.dumps(r, sort_keys=True, ensure_ascii=False) for r in rows)
 
     a, b = read(before), read(after)
+    for table, column in list(only_newer(a, b)):
+        print(f"   only the newer Android has the column {column}")
+        for row in b:
+            row.get(table, {}).pop(column, None)
+    a, b = lines(a), lines(b)
     for only, name in ((set(a) - set(b), "only before"), (set(b) - set(a), "only after")):
         for row in sorted(only)[:5]:
             print(f"{name}: {row}", file=sys.stderr)
