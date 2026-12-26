@@ -164,7 +164,8 @@ def compare(kind, before, after):
         rows = []
         for value in frames(path):
             if kind == "contacts":
-                value.pop("checksum", None)  # Android compresses photos again
+                # Android compresses photos again, so only whether there is one stays the same.
+                value["photo"] = value.pop("checksum", None) is not None
             if "zone" in value:  # each phone names the version of its own time zone data
                 value["text"] = re.sub(r"X-TZINFO:.*\r\n", "", value["text"])
             if "sim" not in value and "about" not in value:
@@ -201,7 +202,8 @@ def compared(kind, value):
         text = [p["text"] for p in value["parts"] if p.get("text")]
         return pick(value["mms"], "m_id", "date", "msg_box") + sorted(a["address"] for a in value["addrs"]) + text
     if kind == "contacts" and "data" in value:
-        return sorted(str(d.get("data1")) for d in value["data"]) + sorted(value["groups"])
+        photo = f"photo: {'checksum' in value}"
+        return sorted(str(d.get("data1")) for d in value["data"]) + sorted(value["groups"]) + [photo]
     if kind == "calendar" and "event" in value:
         e = value["event"]
         columns = {**e.get("columns", {}), **e}
