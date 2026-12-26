@@ -96,6 +96,11 @@ for kind in $KINDS; do
   data check "$kind" "$OUT/$kind.1" 40 10
 done
 if [ "$SDK" -ge 29 ]; then
+  echo "== Android shows adb's shell only messages that were received or sent"
+  # 5: could not be sent. It is written, and neither counted nor read back.
+  echo '{"sms":{"address":"+15550000001","date":1770000000000,"type":5,"read":1,"seen":1,"body":"not sent"}}' |
+    helper import messages > "$OUT/answer"
+  grep -q '"written":0,"failed":0' "$OUT/answer" || fail "an unsent message: $(cat "$OUT/answer")"
   # Only those with messages: the messaging app may keep empty ones of its own.
   THREADS="$(sh_phone "content query --uri 'content://mms-sms/conversations?simple=true' --projection _id --where 'message_count>0'" | grep -c '^Row' || true)"
   [ "$THREADS" = 41 ] || fail "$THREADS conversations instead of 40 people and 1 group"

@@ -142,4 +142,21 @@ mod tests {
         );
         assert_eq!(seen[0].1, "aaaa\nbbbb\n");
     }
+
+    /// Nothing of a damaged series reaches the phone.
+    #[test]
+    fn a_damaged_part_is_found_before_the_first_file_is_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut w = PartSeriesWriter::new(part_spec(tmp.path(), "calls", CategoryId::Calls));
+        append(&mut w, "calls/0001.jsonl".into(), b"{}\n").unwrap();
+        let mut parts = w.finish().unwrap();
+        parts[0].sha256 = "0".repeat(64);
+        let mut read = 0;
+        let result = each_file(&SeriesReader::new(tmp.path(), &parts, None), |_, _| {
+            read += 1;
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::Checksum(_))), "{result:?}");
+        assert_eq!(read, 0);
+    }
 }

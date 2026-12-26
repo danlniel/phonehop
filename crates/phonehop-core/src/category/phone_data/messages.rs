@@ -65,11 +65,10 @@ const PART: &[&str] = &[
     "seq", "ct", "name", "chset", "cd", "fn", "cid", "cl", "ctt_s", "ctt_t", "text",
 ];
 
-/// The boxes of a message, the same numbers for SMS (`type`) and MMS (`msg_box`).
-const DRAFT: i64 = 3;
-const OUTBOX: i64 = 4;
-const FAILED: i64 = 5;
-const QUEUED: i64 = 6;
+/// The boxes of a message, the same numbers for SMS (`type`) and MMS (`msg_box`). The others
+/// hold drafts and what was never sent.
+const RECEIVED: i64 = 1;
+const SENT: i64 = 2;
 /// An MMS that was announced and never downloaded: its address works for the old SIM only.
 const NOT_DOWNLOADED: i64 = 130;
 /// Stands for the phone's own number in an MMS.
@@ -125,7 +124,7 @@ fn sms_key(row: &Row) -> String {
     format!(
         "{}|{}|{who}|{}",
         text(row, "date"),
-        at_rest(number(row, "type")),
+        number(row, "type"),
         text(row, "body")
     )
 }
@@ -137,7 +136,7 @@ fn mms_keys(mms: &Row, addrs: &[Row], texts: &[String]) -> Vec<String> {
         .map(|a| keys::number(&text(a, "address")))
         .collect();
     who.sort();
-    let of_box = at_rest(number(mms, "msg_box"));
+    let of_box = number(mms, "msg_box");
     let content = format!(
         "{}|{of_box}|{}|{}",
         text(mms, "date"),
@@ -150,13 +149,15 @@ fn mms_keys(mms: &Row, addrs: &[Row], texts: &[String]) -> Vec<String> {
     id.into_iter().chain([content]).collect()
 }
 
-/// A message that was waiting to be sent is "not sent" on the new phone: it must not go out
-/// again, years later maybe.
-fn at_rest(of_box: i64) -> i64 {
-    match of_box {
-        OUTBOX | QUEUED => FAILED,
-        b => b,
-    }
+/// Android shows adb's shell only messages that were received or sent. If a phone has others all
+/// the same, they stay behind: the new one must not send an old text, and it would not show
+/// phonehop that it has them, so every restore would bring them again.
+fn is_settled(row: &Row, of_box: &str) -> bool {
+    matches!(number(row, of_box), RECEIVED | SENT)
+}
+
+fn never_sent(n: u64) -> Option<String> {
+    (n > 0).then(|| format!("{n} message(s) were never sent, so they were left out"))
 }
 
 /// On Android 17 a phone may refuse to show restricted messages. Then they stay behind.
@@ -177,7 +178,8 @@ pub fn backup(helper: &Helper, w: &mut PartSeriesWriter, count: &mut Count) -> R
     let mut copied = Copied::default();
     copied.warnings.extend(show_restricted(helper)?);
     let mut files = TextFiles::new("sms", "jsonl");
-    let (mut sims, mut folders, mut not_loaded, mut unread) = (Sims::default(), 0, 0, 0);
+    let (mut sims, mut folders) = (Sims::default(), 0);
+    let (mut unsent, mut not_loaded, mut unread) = (0, 0, 0);
     helper.export(CategoryId::Messages, true, |lines| {
         while let Some(line) = lines.line()? {
             if sims.take(&line) {
@@ -185,14 +187,16 @@ pub fn backup(helper: &Helper, w: &mut PartSeriesWriter, count: &mut Count) -> R
             }
             if let Some(row) = line.get("sms") {
                 let row = keep(row, SMS);
-                if number(&row, "type") == DRAFT {
+                if !is_settled(&row, "type") {
+                    unsent += 1;
                     continue;
                 }
                 files.push(w, &format!("{}\n", Value::Object(row)))?;
             } else {
                 files.finish(w)?; // the texts come first
                 let (message, data) = read_mms(&line, lines, &mut unread)?;
-                if number(&message.mms, "msg_box") == DRAFT {
+                if !is_settled(&message.mms, "msg_box") {
+                    unsent += 1;
                     continue;
                 }
                 if number(&message.mms, "m_type") == NOT_DOWNLOADED {
@@ -213,6 +217,7 @@ pub fn backup(helper: &Helper, w: &mut PartSeriesWriter, count: &mut Count) -> R
     })?;
     files.finish(w)?;
     sims.write(w)?;
+    copied.warnings.extend(never_sent(unsent));
     if not_loaded > 0 {
         copied.warnings.push(format!("{not_loaded} picture message(s) were never downloaded by the old phone, so they are left out"));
     }
@@ -289,8 +294,6 @@ impl Mms {
 
     /// Sends the message as the helper takes it.
     fn send(mut self, mut files: Files, send: &mut Send) -> Result<()> {
-        let of_box = at_rest(number(&self.mms, "msg_box"));
-        self.mms.insert("msg_box".into(), of_box.into());
         // Google Messages does not show a message that says it came over RCS.
         if let Some(rest) = text(&self.mms, "tr_id").strip_prefix("proto:") {
             self.mms
@@ -336,13 +339,19 @@ struct Sender<'a, 'b> {
     r: Restored,
     seen: u64,
     sent: u64,
+    unsent: u64,
     count: &'a mut Count<'b>,
 }
 
 impl Sender<'_, '_> {
-    fn is_new(&mut self, keys: &[String]) -> bool {
+    /// Whether this one goes to the phone.
+    fn wants(&mut self, row: &Row, of_box: &str, keys: &[String]) -> bool {
         self.seen += 1;
         (self.count)(self.seen);
+        if !is_settled(row, of_box) {
+            self.unsent += 1;
+            return false;
+        }
         let new = !keys.iter().any(|k| self.there.contains(k));
         self.sent += u64::from(new);
         self.r.already += u64::from(!new);
@@ -352,7 +361,7 @@ impl Sender<'_, '_> {
     fn mms(&mut self, message: Option<Mms>, files: &mut Files, send: &mut Send) -> Result<()> {
         let files = std::mem::take(files);
         match message {
-            Some(m) if self.is_new(&m.keys()) => m.send(files, send),
+            Some(m) if self.wants(&m.mms, "msg_box", &m.keys()) => m.send(files, send),
             _ => Ok(()),
         }
     }
@@ -367,6 +376,7 @@ pub fn restore(helper: &Helper, series: &SeriesReader, count: &mut Count) -> Res
         r: Restored::default(),
         seen: 0,
         sent: 0,
+        unsent: 0,
         count,
     };
     let answer = helper.import(CategoryId::Messages, |send| {
@@ -376,9 +386,7 @@ pub fn restore(helper: &Helper, series: &SeriesReader, count: &mut Count) -> Res
             if name.starts_with("sms/") {
                 for line in read_text(file)?.lines() {
                     let mut row = keep(&serde_json::from_str(line)?, SMS);
-                    if s.is_new(&[sms_key(&row)]) {
-                        let of_box = at_rest(number(&row, "type"));
-                        row.insert("type".into(), of_box.into());
+                    if s.wants(&row, "type", &[sms_key(&row)]) {
                         for_any_sim(&mut row);
                         send(&json!({ "sms": row }), &[])?;
                     }
@@ -401,6 +409,7 @@ pub fn restore(helper: &Helper, series: &SeriesReader, count: &mut Count) -> Res
     if s.sent > 0 && answer.written == 0 && ignored {
         return Err(Error::Phone(NO_MESSAGES.into()));
     }
+    s.r.notes.extend(never_sent(s.unsent));
     Ok(s.r.answered(s.sent, answer))
 }
 
@@ -449,20 +458,28 @@ mod tests {
         (line, BTreeMap::from([(1, picture.to_vec())]))
     }
 
+    /// Three texts and two picture messages, and what Android shows only to the messaging app.
     fn old_phone() -> FakeDevice {
         let dev = FakeDevice::android(34);
-        let mut waiting = mms("id-2", 21, 4, "waiting", b"jpeg-2");
-        waiting.0["mms"].as_object_mut().unwrap().remove("m_id");
+        let mut sent = mms("id-2", 21, 2, "sent", b"jpeg-2");
+        sent.0["mms"].as_object_mut().unwrap().remove("m_id");
         let mut not_loaded = mms("id-3", 22, 1, "", b"");
         not_loaded.0["mms"]["m_type"] = json!(130);
+        let waiting = mms("id-4", 23, 4, "waiting", b"jpeg-4");
         dev.set_phone_data(PhoneData {
             sms: vec![
                 sms("+491705551234", 10, 1, "hello 👋"),
                 sms("+491705551234", 11, 6, "still to be sent"),
                 sms("+491705551234", 12, 3, "a draft"),
-                sms("Bank", 13, 1, "code"),
+                sms("+491705551234", 13, 2, "an answer"),
+                sms("Bank", 14, 1, "code"),
             ],
-            mms: vec![mms("id-1", 20, 1, "look", b"jpeg-1"), waiting, not_loaded],
+            mms: vec![
+                mms("id-1", 20, 1, "look", b"jpeg-1"),
+                sent,
+                not_loaded,
+                waiting,
+            ],
             ..PhoneData::default()
         });
         dev
@@ -472,15 +489,7 @@ mod tests {
     fn messages_come_back_once_with_their_pictures() {
         let tmp = tempfile::tempdir().unwrap();
         let (copied, parts) = back_up(&old_phone(), tmp.path());
-        assert_eq!(
-            copied.count, 5,
-            "no draft, and nothing that was never downloaded"
-        );
-        assert!(
-            copied.warnings[0].contains("1 picture message"),
-            "{:?}",
-            copied.warnings
-        );
+        assert_eq!((copied.count, copied.warnings.len()), (5, 0));
 
         let new = FakeDevice::android(34);
         let r = put_back(&new, tmp.path(), &parts).unwrap();
@@ -488,10 +497,9 @@ mod tests {
         let data = new.phone_data();
         assert_eq!(data.sms[0]["body"], "hello 👋");
         assert_eq!(
-            data.sms[1]["type"], 5,
-            "an old text is never sent by the new phone"
+            (&data.sms[1]["type"], &data.mms[1].0["mms"]["msg_box"]),
+            (&json!(2), &json!(2))
         );
-        assert_eq!(data.mms[1].0["mms"]["msg_box"], 5);
         for gone in ["_id", "thread_id", "creator"] {
             assert!(
                 data.sms[0].get(gone).is_none() && data.mms[0].0["mms"].get(gone).is_none(),
@@ -515,6 +523,59 @@ mod tests {
 
         let r = put_back(&new, tmp.path(), &parts).unwrap();
         assert_eq!((r.added, r.already), (0, 5));
+    }
+
+    /// Android shows unsent messages only to the messaging app. If a phone shows them all the
+    /// same, they stay behind: the next one would hide them, and get them again every time.
+    #[test]
+    fn unsent_messages_are_left_out_and_said() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = old_phone();
+        old.shows_all_messages();
+        let (copied, _) = back_up(&old, tmp.path());
+        assert_eq!(copied.count, 5);
+        let said = copied.warnings.join("\n");
+        assert!(said.contains("3 message(s) were never sent"), "{said}");
+        assert!(
+            said.contains("1 picture message(s) were never downloaded"),
+            "{said}"
+        );
+    }
+
+    /// From another phonehop, maybe. The new phone must not send an old text.
+    #[test]
+    fn an_unsent_message_in_a_backup_is_not_restored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let unsent = [
+            sms("110", 1, 6, "a"),
+            sms("110", 2, 4, "b"),
+            sms("110", 3, 1, "c"),
+        ];
+        let lines: String = unsent.iter().map(|m| format!("{m}\n")).collect();
+        let waiting = Mms {
+            mms: keep(&mms("id", 1, 4, "a", b"").0["mms"], MMS),
+            ..Mms::default()
+        };
+        let (_, parts) = tests::back_up(
+            &FakeDevice::android(34),
+            tmp.path(),
+            CategoryId::Messages,
+            |_, w| {
+                append(w, "sms/0001.jsonl".into(), lines.as_bytes())?;
+                append_json_entry(w, "mms/000001/message.json", &waiting)?;
+                Ok(Copied::default())
+            },
+        );
+        let new = FakeDevice::android(34);
+        let r = put_back(&new, tmp.path(), &parts).unwrap();
+        assert_eq!((r.added, r.already, r.failed), (1, 0, 0));
+        assert!(
+            r.notes[0].contains("3 message(s) were never sent"),
+            "{:?}",
+            r.notes
+        );
+        let data = new.phone_data();
+        assert_eq!((data.sms.len(), data.mms.len()), (1, 0));
     }
 
     #[test]

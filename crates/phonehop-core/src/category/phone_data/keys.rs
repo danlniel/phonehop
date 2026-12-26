@@ -35,6 +35,11 @@ mod tests {
     fn numbers_are_the_same_when_their_last_seven_digits_are() {
         assert_eq!(number("+49 170 555-1234"), number("0170/5551234"));
         assert_ne!(number("+49 170 5551234"), number("+49 170 5551235"));
+        assert_eq!(
+            number("030 5551234"),
+            number("031 5551234"),
+            "not the eighth"
+        );
         assert_eq!(number("110"), "110");
         assert_eq!(number(" Bank "), "bank");
         assert_eq!(number("Ada@Example.com"), "ada@example.com");

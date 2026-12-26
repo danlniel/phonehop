@@ -31,6 +31,7 @@ pub struct PhoneData {
     // `..PhoneData::default()`.)
     pub refuses_ops: bool,
     pub ignores_messages: bool,
+    pub shows_all_messages: bool,
     pub google_is_default: bool,
     pub lost_after: Option<u64>,
     pub pipe_breaks_after: Option<usize>,
@@ -49,6 +50,13 @@ impl PhoneData {
             _ => "ignore",
         };
         self.ops.get(op).map_or(untouched, String::as_str)
+    }
+
+    /// Android shows adb's shell only messages that were received or sent. (A row of a test
+    /// without a box counts as one of them.)
+    fn shows(&self, row: &Value, of_box: &str) -> bool {
+        let settled = row[of_box].as_u64().is_none_or(|b| b == 1 || b == 2);
+        self.shows_all_messages || (settled && row["m_type"] != 130)
     }
 
     /// From Android 12 on, adb's shell holds the permission, and `default` goes by that.
@@ -78,6 +86,11 @@ impl FakeDevice {
     /// The app op can be set, and messages are not written all the same.
     pub fn ignores_messages(&self) {
         self.state.lock().unwrap().data.ignores_messages = true;
+    }
+
+    /// A phone that shows adb's shell drafts and unsent messages, too.
+    pub fn shows_all_messages(&self) {
+        self.state.lock().unwrap().data.shows_all_messages = true;
     }
 
     /// Android 16 with a Google account as the default for new contacts.
@@ -241,10 +254,13 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Option<Box<dyn Source
             }
         }
         "messages" => {
-            for row in &data.sms {
+            for row in data.sms.iter().filter(|m| data.shows(m, "type")) {
                 out.line(&json!({"sms": row}));
             }
             for (message, parts) in &data.mms {
+                if !data.shows(&message["mms"], "msg_box") {
+                    continue;
+                }
                 let mut message = message.clone();
                 let rows = message["parts"].as_array().cloned().unwrap_or_default();
                 let with_file = |i: &usize| files && rows[*i].get("_data").is_some();
@@ -345,14 +361,16 @@ impl SinkStream for Imported {
                     if !data.may_write_messages(dev.info.sdk) {
                         continue; // Android says "done" and writes nothing
                     }
-                    data.sms.push(line["sms"].clone());
+                    let row = line["sms"].clone();
+                    let seen = data.shows(&row, "type");
+                    data.sms.push(row);
+                    if !seen {
+                        continue; // written, and the helper counts what it can see
+                    }
                     Ok(())
                 }
                 "messages" => add_mms(data, &mut from, line, dev.info.sdk),
-                _ => {
-                    data.calendars[calendar].1.push(event_row(&line["event"]));
-                    Ok(())
-                }
+                _ => add_event(&mut data.calendars[calendar].1, &line["event"]),
             };
             match result {
                 Ok(()) => written += 1,
@@ -411,9 +429,21 @@ fn add_mms(data: &mut PhoneData, from: &mut Cursor<Vec<u8>>, mut line: Value, sd
     Ok(())
 }
 
-/// An event as an export gives it.
-fn event_row(event: &Value) -> Value {
+/// Writes an event as an export gives it. An exception is tied to its event by the event's UID.
+fn add_event(events: &mut Vec<Value>, event: &Value) -> Added {
     let mut row = event["columns"].clone();
+    // The helper fills these in itself, as the calendar's sync adapter.
+    for own in ["_sync_id", "original_sync_id", "original_id", "dirty"] {
+        assert!(row.get(own).is_none(), "{own} is not phonehop's to send");
+    }
+    let of = |e: &&Value| e.get("instance").is_none() && e["uid2445"] == event["uid"];
+    if event.get("instance").is_some() {
+        let Some(parent) = events.iter().rfind(of) else {
+            return Err("IllegalStateException: the repeated event of an exception is missing");
+        };
+        row["original_id"] = parent["_id"].clone();
+    }
+    row["_id"] = json!(events.len() + 1);
     row["uid2445"] = event["uid"].clone();
     row["guests"] = json!([]);
     for key in ["start", "end", "instance", "reminders"] {
@@ -421,7 +451,8 @@ fn event_row(event: &Value) -> Value {
             row[key] = value.clone();
         }
     }
-    row
+    events.push(row);
+    Ok(())
 }
 
 /// None at the end of the input, also when the last line was cut.
