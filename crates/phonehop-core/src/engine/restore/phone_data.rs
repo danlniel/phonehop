@@ -110,18 +110,50 @@ fn report(kind: CategoryId, r: Restored, mut warnings: Vec<String>) -> ItemRepor
     warnings.extend(r.notes);
     let outcome = match r.failed {
         0 => Outcome::Done { detail },
-        n => Outcome::Failed {
-            error: format!(
-                "{} could not be added ({}); {detail}",
-                kind.entries(n),
-                r.why.join("; ")
-            ),
-        },
+        n => {
+            let why = match r.why.is_empty() {
+                true => ", and Android does not say why".into(),
+                false => format!(" ({})", r.why.join("; ")),
+            };
+            let entries = kind.entries(n);
+            Outcome::Failed {
+                error: format!("{entries} could not be added{why}; {detail}"),
+            }
+        }
     };
     ItemReport {
         item: kind.id().into(),
         category: kind,
         outcome,
         warnings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reason_is_named_only_when_there_is_one() {
+        let error = |why: &[&str]| {
+            let r = Restored {
+                added: 1,
+                failed: 3,
+                why: why.iter().map(|w| w.to_string()).collect(),
+                ..Restored::default()
+            };
+            match report(CategoryId::Messages, r, Vec::new()).outcome {
+                Outcome::Failed { error } => error,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(
+            error(&["refused", "too large"]),
+            "3 messages could not be added (refused; too large); 1 message added"
+        );
+        assert_eq!(
+            error(&[]),
+            "3 messages could not be added, and Android does not say why; 1 message added"
+        );
     }
 }
