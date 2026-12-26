@@ -44,6 +44,12 @@ pub enum Change {
     RestoreFiles { backup: String, log: String },
     /// The data of `package` is being replaced.
     AppDataRestore { package: String },
+    /// What adb's shell may do was changed (`appops set`); `old` is the mode it had before.
+    AppOp {
+        package: String,
+        op: String,
+        old: String,
+    },
 }
 
 impl Change {
@@ -55,6 +61,7 @@ impl Change {
             Change::FrameworkStopped => "framework_stopped",
             Change::RestoreFiles { .. } => "restore_files",
             Change::AppDataRestore { .. } => "app_data_restore",
+            Change::AppOp { .. } => "app_op",
         }
     }
 }

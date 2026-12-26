@@ -10,6 +10,7 @@ use crate::{Error, Result};
 
 mod faults;
 mod files;
+mod helper;
 mod packages;
 #[cfg(unix)]
 mod program;
@@ -18,6 +19,7 @@ mod tar;
 mod tree;
 
 pub use faults::LostSwap;
+pub use helper::PhoneData;
 pub use packages::{FakeApp, apk_dir};
 #[cfg(unix)]
 pub use program::make_program;
@@ -35,6 +37,7 @@ struct State {
     faults: faults::Faults,
     sys: system::SysState,
     pkg: packages::PkgState,
+    data: PhoneData,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +80,7 @@ impl FakeDevice {
                 faults: Default::default(),
                 sys: Default::default(),
                 pkg: Default::default(),
+                data: Default::default(),
             })),
         };
         d.put_dir(STORAGE_ROOT, 0);
@@ -229,6 +233,7 @@ impl Device for FakeDevice {
             _ => match files::run(self, &a)
                 .or_else(|| system::run(self, cmd, &a))
                 .or_else(|| packages::run(self, cmd, &a))
+                .or_else(|| helper::app_ops(self, &a))
             {
                 Some(o) => o,
                 None => Self::out(127, "", "fake: unknown command"),

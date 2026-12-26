@@ -4,9 +4,9 @@ use crate::device::Device;
 use crate::device::cmd::{CONFIRMATION, Cmd};
 use crate::{Error, Result};
 
-/// Runs a `settings` command that the phone confirms: adb before 35.0.1 ends with 0 when it
-/// loses the phone, and an empty answer would look like an unset setting or a change made.
-fn confirmed(dev: &dyn Device, cmd: Cmd) -> Result<String> {
+/// Runs a command that the phone confirms: adb before 35.0.1 ends with 0 when it loses the
+/// phone, and an empty answer would look like an unset value or a change made.
+pub(super) fn confirmed(dev: &dyn Device, cmd: Cmd) -> Result<String> {
     let cmd = cmd.confirmed();
     let out = dev.run(&cmd)?.check(&cmd)?;
     if !out.is_confirmed() {

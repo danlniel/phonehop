@@ -3,7 +3,7 @@
 use crate::device::cmd::Cmd;
 use crate::device::root_shell::run_root;
 use crate::device::settings::{get_setting, put_setting};
-use crate::device::{Device, framework};
+use crate::device::{Device, app_ops, framework};
 use crate::journal::phone_lock::PHONE_BUSY;
 use crate::journal::{Change, Entry, Journal, PHONE_TEMP_ROOT};
 use crate::{Error, Result};
@@ -72,6 +72,19 @@ pub fn undo(dev: &dyn Device, change: &Change) -> Result<Option<String>> {
             }
             Ok(Some(done))
         }
+        Change::AppOp { package, op, old } => match app_ops::set(dev, package, op, old) {
+            Ok(()) => Ok(Some(format!(
+                "took the permission {op} back from adb's shell"
+            ))),
+            Err(e @ Error::DeviceGone(_)) => Err(e),
+            // As with a setting: a phone that refuses this may have refused the change, too.
+            Err(e) => match app_ops::get(dev, package, op) {
+                Ok(now) if now == *old => {
+                    Ok(Some(format!("adb's shell has no permission {op} any more")))
+                }
+                _ => Err(e),
+            },
+        },
         Change::RestoreFiles { .. } | Change::AppDataRestore { .. } => Ok(None),
     }
 }
@@ -319,6 +332,58 @@ mod tests {
         let notices = recover(&dev, &j).unwrap();
         assert_eq!(j.pending(&s).unwrap().len(), 1);
         assert!(notices[0].contains("could not undo"), "{notices:?}");
+    }
+
+    fn write_sms(old: &str) -> Change {
+        Change::AppOp {
+            package: app_ops::SHELL.into(),
+            op: "WRITE_SMS".into(),
+            old: old.into(),
+        }
+    }
+
+    #[test]
+    fn an_app_op_goes_back_to_its_old_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (j, dev) = (Journal::new(tmp.path()), FakeDevice::android(34));
+        let serial = dev.info().serial.clone();
+        let now = || app_ops::get(&dev, app_ops::SHELL, "WRITE_SMS").unwrap();
+        j.record(&serial, write_sms("ignore")).unwrap();
+        app_ops::set(&dev, app_ops::SHELL, "WRITE_SMS", "allow").unwrap();
+
+        dev.cut_next_answer_to("appops set", 0, 0); // the phone is lost, and old adb says nothing
+        let lost = recover(&dev, &j);
+        assert!(matches!(lost, Err(Error::DeviceGone(_))), "{lost:?}");
+        assert_eq!(j.pending(&serial).unwrap().len(), 1);
+
+        let notices = recover(&dev, &j).unwrap();
+        assert!(notices[0].contains("permission WRITE_SMS"), "{notices:?}");
+        assert_eq!(now(), "ignore");
+        assert!(j.pending(&serial).unwrap().is_empty());
+
+        // A phone that refuses the change refused the first one, too: nothing is left to undo.
+        dev.refuses_app_ops();
+        j.record(&serial, write_sms("ignore")).unwrap();
+        assert_eq!(recover(&dev, &j).unwrap().len(), 1);
+        assert!(j.pending(&serial).unwrap().is_empty());
+    }
+
+    /// The user switched "USB debugging (Security settings)" off meanwhile: the permission is
+    /// still there, so the entry stays, and the next run tries again.
+    #[test]
+    fn an_app_op_that_cannot_be_put_back_stays_in_the_journal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (j, dev) = (Journal::new(tmp.path()), FakeDevice::android(34));
+        let serial = dev.info().serial.clone();
+        app_ops::set(&dev, app_ops::SHELL, "WRITE_SMS", "allow").unwrap();
+        dev.refuses_app_ops();
+        j.record(&serial, write_sms("ignore")).unwrap();
+        let notices = recover(&dev, &j).unwrap();
+        assert!(
+            notices[0].contains("could not undo an earlier change (app_op)"),
+            "{notices:?}"
+        );
+        assert_eq!(j.pending(&serial).unwrap().len(), 1);
     }
 
     #[test]
