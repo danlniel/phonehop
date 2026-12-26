@@ -10,6 +10,7 @@ use crate::{Error, Result};
 
 mod faults;
 mod files;
+mod helper;
 mod packages;
 #[cfg(unix)]
 mod program;
@@ -18,6 +19,7 @@ mod tar;
 mod tree;
 
 pub use faults::LostSwap;
+pub use helper::{OldHelper, PhoneData};
 pub use packages::{FakeApp, apk_dir};
 #[cfg(unix)]
 pub use program::make_program;
@@ -35,6 +37,7 @@ struct State {
     faults: faults::Faults,
     sys: system::SysState,
     pkg: packages::PkgState,
+    data: PhoneData,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +80,7 @@ impl FakeDevice {
                 faults: Default::default(),
                 sys: Default::default(),
                 pkg: Default::default(),
+                data: Default::default(),
             })),
         };
         d.put_dir(STORAGE_ROOT, 0);
@@ -195,7 +199,9 @@ impl Device for FakeDevice {
         if a.starts_with(&["pm", "install-commit"]) {
             self.commit_wait()?;
         }
+        let of_people = helper::query(self, &a).or_else(|| helper::default_account(self, &a));
         let mut out = match a.as_slice() {
+            _ if of_people.is_some() => of_people.expect("just seen"),
             ["getprop"] => Self::out(0, self.getprop(), ""),
             ["id"] if self.adb_is_root() || (cmd.is_root() && self.info.root == RootMode::Su) => {
                 Self::out(0, "uid=0(root) gid=0(root)\n", "")
@@ -229,6 +235,8 @@ impl Device for FakeDevice {
             _ => match files::run(self, &a)
                 .or_else(|| system::run(self, cmd, &a))
                 .or_else(|| packages::run(self, cmd, &a))
+                .or_else(|| helper::app_ops(self, &a))
+                .or_else(|| helper::old_helper(self, &a))
             {
                 Some(o) => o,
                 None => Self::out(127, "", "fake: unknown command"),
@@ -248,7 +256,7 @@ impl Device for FakeDevice {
         }
         let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
         Ok(Box::new(Watched {
-            inner: tar::read_stream(self, &a),
+            inner: helper::read_stream(self, &a).unwrap_or_else(|| tar::read_stream(self, &a)),
             dev: self.clone(),
             line: cmd.render_for(self.info.root),
         }))
@@ -270,6 +278,7 @@ impl Device for FakeDevice {
         let confirmed = cmd.wants_confirmation();
         if let Some(sink) = system::write_stream(self, &a, confirmed)
             .or_else(|| packages::write_stream(self, &a, confirmed))
+            .or_else(|| helper::write_stream(self, &a))
         {
             return Ok(sink);
         }
@@ -302,7 +311,7 @@ impl Device for FakeDevice {
     }
 }
 
-/// A `tar -c` stream of the fake phone that notes when phonehop gives up on it.
+/// A stream of the fake phone that notes when phonehop gives up on it.
 struct Watched {
     inner: Box<dyn SourceStream>,
     dev: FakeDevice,

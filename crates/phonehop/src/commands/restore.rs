@@ -4,6 +4,7 @@ use phonehop_core::{Error, Result};
 
 use crate::awake::KeepAwake;
 use crate::cli::{Cli, RestoreArgs, parse_categories, parse_packages};
+use crate::commands::ask_about_contacts;
 use crate::fake_setup::save_fake_phone;
 use crate::output;
 use crate::password::{Missing, open_backup};
@@ -51,6 +52,10 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
             q.push(' ');
             q.push_str(&lacks);
         }
+        if let Some(slow) = plan.slow_messages() {
+            q.push(' ');
+            q.push_str(&slow);
+        }
         if a.overwrite {
             q.push_str(" Files the phone already has will be REPLACED.");
         }
@@ -68,6 +73,10 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
         ))?;
     let confirm_device_id = !plan.deviceid.is_empty()
         && confirm("Restoring device IDs restarts the phone's screen (about a minute). Continue?")?;
+    let contacts_to_google = match a.contacts_to_google {
+        true => Some(true),
+        false => ask_about_contacts(interactive && !a.yes, &plan, dev, "this phone")?,
+    };
     let pause = a.pause_play_protect
         || (plan.installs() > 0
             && interactive
@@ -87,6 +96,7 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
     job.pause_play_protect = pause;
     job.confirm_app_data = confirm_app_data;
     job.confirm_device_id = confirm_device_id;
+    job.contacts_to_google = contacts_to_google;
     job.skip_folders = a.skip_folder.clone();
     let (awake, says) = KeepAwake::start();
     let result = if cli.json {

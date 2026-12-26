@@ -9,11 +9,33 @@ pub mod verify;
 use clap::CommandFactory;
 use clap::error::ErrorKind;
 use phonehop_core::Result;
+use phonehop_core::device::Device;
+use phonehop_core::engine::{RestorePlan, contacts_go_to_an_account};
+use phonehop_core::model::category::CategoryId;
 
 use crate::cli::{Cli, Command};
 use crate::output::Text;
+use crate::prompt;
 use crate::render;
 use crate::tui;
+
+/// Whether contacts may go into the account that the phone uses for new ones, if it does. `name`:
+/// "this phone" or "the new phone". None: nobody was asked. `--yes` alone does not mean it,
+/// because it uploads them, so with that flag nobody has answered.
+fn ask_about_contacts(
+    may_ask: bool,
+    plan: &RestorePlan,
+    phone: &dyn Device,
+    name: &str,
+) -> Result<Option<bool>> {
+    let matters = may_ask
+        && plan.phone_data.contains_key(&CategoryId::Contacts)
+        && contacts_go_to_an_account(phone)?;
+    match matters {
+        true => prompt::ask(&render::contacts_question(name), false).map(Some),
+        false => Ok(None),
+    }
+}
 
 /// Returns the process exit code.
 pub fn dispatch(cli: &Cli) -> Result<i32> {

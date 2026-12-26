@@ -8,6 +8,7 @@ use crate::engine::restore::parts::Parts;
 use crate::engine::{RestoreJob, RestorePlan};
 use crate::journal::Change;
 use crate::model::category::CategoryId;
+use crate::model::event::StepProgress;
 use crate::model::source::Source;
 
 pub(crate) fn restore_app_data(
@@ -81,7 +82,11 @@ pub(crate) fn restore_app_data(
         let bytes = rec.data_bytes * src.passes();
         run.started(&item, bytes);
         let result = run.with_retry(&item, bytes, |p| {
-            let got = src.get(parts, p)?;
+            let got = src.get(parts, &mut |step| {
+                if let StepProgress::Bytes(n) = step {
+                    p(n);
+                }
+            })?;
             let restored = app_data::restore(dev, &job.journal, &rec.package, src.reader(&got), p);
             src.done_with(&got);
             restored

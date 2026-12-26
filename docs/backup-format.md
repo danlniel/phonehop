@@ -18,6 +18,10 @@ phonehop_20260102-030405Z_Pixel-7/
   appmedia/<number>.0001.tar.zst.age        the same in an encrypted backup
   apps/<key>/apk.0001.tar.zst[.age]         the APK files of one app
   apps/<key>/data.0001.tar.zst.age          the data of one app
+  contacts.0001.tar.zst[.age]               contacts (from 0.4.0 on, like the next three)
+  calls.0001.tar.zst[.age]                  the call history
+  calendar.0001.tar.zst[.age]               calendars
+  messages.0001.tar.zst[.age]               SMS and MMS
   wifi.0001.tar.zst.age                     Wi-Fi networks
   deviceid.0001.tar.zst.age                 device IDs
   manifest.json[.age]                       what the backup holds
@@ -62,6 +66,10 @@ A **series** is all the parts that belong together. Its name is usually the path
 | `appmedia/<app>` | App media: one folder of `Android/media`, usually named after an app | From the storage's root: `Android/media/<app>/…` |
 | `apps/<key>/apk` | One app's APK files | `base.apk` and its split APKs |
 | `apps/<key>/data` | One app's data | `ce/…`, `de/…`, `ext/…`, `obb/…` (see below) |
+| `contacts` | Contacts | `contacts/0001.vcf`, … |
+| `calls` | The call history | `calls/0001.jsonl`, …, `sims.json` |
+| `calendar` | Calendars | `calendar/0001.ics`, … |
+| `messages` | SMS and MMS | `sms/0001.jsonl`, …, `mms/000001/message.json` and its files, …, `sims.json` |
 | `wifi` | Wi-Fi networks | `wifi.json` |
 | `deviceid` | Device IDs | `ssaid.json` |
 
@@ -69,6 +77,7 @@ A **series** is all the parts that belong together. Its name is usually the path
 - **Folder names.** In an encrypted backup, the files of `media/DCIM` are not called `DCIM`: they have a number (`media/0001.0001.tar.zst.age`), because the names of folders tell which apps someone uses. The same goes for `appmedia/<app>`, with numbers of its own. The series keeps its name in the manifest. Backups made by 0.2.0 and older have the folder's name in both.
 - **Photos or files.** `DCIM`, `Pictures` and `Movies` belong to the category `photos`, every other folder to `files`. Of `Android`, only `Android/media` is read in shared storage: it belongs to the category `appmedia`.
 - **App media is not secret-only.** Like photos, it is also in backups without a password. It needs no root.
+- **Contacts, calls, calendars and messages are not secret-only either.** Without a password, anyone who gets the folder can read them. A kind that the phone has nothing of has no part.
 - **Splitting.** A new part starts when the current one already holds 2 GiB of tar data, counted as 512 bytes per entry plus the content rounded up to 512. It also starts when the next file would take the part to nearly 4 GiB, because FAT32 drives hold no larger file. One file is never split, so a part with a very big video can still be larger. On a FAT32 drive that folder fails, and the report names the file.
 - **File names.** Part names must also work on Windows. Characters that Windows refuses (`< > : " \ | ? *` and control characters) become `_`, and so does a dot or space at the end. If two folders then share a name, the second one gets `~2`. The real name is in the manifest, in `series`.
 
@@ -89,6 +98,94 @@ A **series** is all the parts that belong together. Its name is usually the path
 | `obb/` | `Android/obb/<package>` in the shared storage |
 
 The folders `cache`, `code_cache` and `lib` are left out; in `ext` and `obb` also `Cache` or any other spelling of the first two, because shared storage takes it for the same folder. A `lib` folder in `ext` or `obb` can hold the user's own files, so the report of the backup names it.
+
+### Contacts
+
+`contacts/0001.vcf`, `0002.vcf`, …: vCard 3.0, UTF-8, lines of at most 75 bytes. A new file starts after about 8 MiB; a card is never cut in two. There is one card per contact and account, as Android keeps them. phonehop reads only cards that it wrote.
+
+| Property | Holds |
+|---|---|
+| `FN` | The name that is shown. A contact without a name has its company, number or address here, and `N:;;;;` |
+| `N`, `X-PHONETIC-FIRST-NAME`, `X-PHONETIC-MIDDLE-NAME`, `X-PHONETIC-LAST-NAME` | The name in its parts |
+| `TEL`, `EMAIL`, `ADR`, `URL` | With `TYPE=` for the types that vCard has, and `PREF` for the first choice |
+| `ORG`, `TITLE`, `NICKNAME`, `NOTE` | As in vCard. `ORG` is company and department |
+| `BDAY` | A birthday. Without a year, as Apple writes it: `BDAY;X-APPLE-OMIT-YEAR=1604:1604-04-15` |
+| `X-ABDATE`, `X-ABRELATEDNAMES` | Other dates and related people, with Apple's names |
+| `item1.X-ABLabel` | The label of the property with the same `item1.`: the user's own word, or one of Apple's such as `_$!<Mother>!$_` |
+| `CATEGORIES` | The titles of the contact's groups |
+| `PHOTO;ENCODING=b;TYPE=JPEG` or `PNG` | The photo in its full size |
+| `X-PHONEHOP-STARRED` | `1` for a favourite |
+| `X-PHONEHOP-ACCOUNT` | The type of the account it belongs to, such as `com.google`, never its name. Absent: the phone's own, also those that a maker keeps under a name of its own and those of a SIM. Only those are restored |
+| `X-PHONEHOP-TYPE=8` (a parameter) | Android's number of a type that vCard has no word for |
+| `X-PHONEHOP-ROW` | A row of Android's own that vCard has no property for, such as a SIP address, as JSON with Android's column names |
+
+Copies that apps such as WhatsApp keep of the phone's contacts are left out, and so are rows that apps add to a contact.
+
+### Calls and messages
+
+JSON lines: one JSON object per line, UTF-8, with Android's column names (`CallLog.Calls`, `Telephony.Sms`, `Telephony.Mms`). A column without a value is left out. A new file starts after about 8 MiB; a line is never cut in two.
+
+`calls/0001.jsonl`, without voicemail:
+
+```json
+{"number":"+15550100","date":1767000000000,"duration":60,"type":1,"presentation":1,"new":0,"is_read":1,"subscription_id":"1"}
+```
+
+`sms/0001.jsonl`, received (`type` 1) and sent (`type` 2) messages only:
+
+```json
+{"address":"+15550100","date":1767000000000,"date_sent":1766999999000,"type":1,"read":1,"seen":1,"body":"Hello","sub_id":1}
+```
+
+Dates are milliseconds since 1970, except in an MMS: its `date` and `date_sent` are seconds.
+
+**A picture message** has a folder of its own, `mms/000001/`, `mms/000002/`, …, after all SMS. `message.json` comes first in the tar, then the files it names:
+
+```json
+{
+  "mms": { "date": 1767000000, "msg_box": 1, "m_type": 132, "m_id": "abc@example", "read": 1 },
+  "thread": ["+15550100", "+15550101"],
+  "addrs": [{ "address": "+15550100", "type": 137, "charset": 106 }],
+  "parts": [
+    { "seq": 0, "ct": "text/plain", "text": "Look!" },
+    { "seq": 1, "ct": "image/jpeg", "cl": "a.jpg", "file": "1.jpg" }
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `mms` | The columns of the message. `msg_box` is 1 (received) or 2 (sent) |
+| `thread` | The others in the conversation |
+| `addrs` | Who it is from and to. `type` 137 is the sender, 151 a receiver. `insert-address-token` stands for the phone's own number |
+| `parts` | Text and attachments in their order. `file` is the name of a file beside `message.json`: the place in this list, and an ending that goes by `ct`, `bin` when phonehop knows no other. The name that the sender gave is only in `cl`, `fn` or `name` |
+
+**`sims.json`** is the last file of `calls` and of `messages`. It lists the SIMs that the phone knows, so that `subscription_id` and `sub_id` can be understood:
+
+```json
+[{ "_id": 1, "icc_id": "8900000000000000001", "sim_id": 0, "display_name": "Example", "carrier_name": "Example", "number": "", "mcc": "001", "mnc": "01" }]
+```
+
+`null` instead of a list: the phone did not say. No file: the phone has no SIM, or there is no call or message. No version uses it for a restore yet.
+
+### Calendars
+
+`calendar/0001.ics`, `0002.ics`, …: iCalendar, one file per calendar that has events. phonehop reads only files that it wrote.
+
+| Property | Holds |
+|---|---|
+| `X-WR-CALNAME`, `X-APPLE-CALENDAR-COLOR`, `X-WR-TIMEZONE` | Name, color and time zone of the calendar |
+| `X-PHONEHOP-ACCOUNT` | The type of the calendar's account. `LOCAL`: the phone's own. Only those are restored |
+| `VTIMEZONE` | The rules of the time zones that the events name, from the phone |
+| `UID` | The event's own. Without one: made from the calendar, title, start and rule, so that every backup of the event has the same |
+| `DTSTART`, `DTEND` or `DURATION` | With `TZID`, in UTC (`Z`), or `VALUE=DATE` for a whole day. A repeated event has a duration |
+| `RRULE`, `RDATE`, `EXRULE`, `EXDATE` | How it repeats. A cancelled date is an `EXDATE` |
+| `RECURRENCE-ID` | A changed date of a repeated event, right after that event and with its `UID` |
+| `SUMMARY`, `DESCRIPTION`, `LOCATION`, `STATUS`, `TRANSP`, `CLASS` | As in iCalendar |
+| `ATTENDEE` | Guests. They are not restored, so that nobody gets an invitation |
+| `VALARM` | A reminder, `TRIGGER:-PT15M` before the start |
+
+A reader should take at most 256 MiB for one `.vcf`, `.jsonl`, `.ics` or `message.json`. An attachment has at most 64 MiB.
 
 ### `wifi.json` and `ssaid.json`
 
@@ -119,7 +216,7 @@ Wi-Fi passwords and device IDs are only in these parts, never in the manifest or
 | `created_at` | When the backup started, UTC |
 | `tool_version` | The phonehop version that made it |
 | `source` | The phone: `serial`, `model`, `manufacturer`, `android_release`, `sdk`, `abi`, `root` (`None`, `Adbd` or `Su`) |
-| `categories` | One entry per category: `category`, `included`, and why it could not be backed up: `reason` or `newer_reason` |
+| `categories` | One entry per category: `category`, `included`, and why it could not be backed up: `reason` or `newer_reason`. For contacts, calls, calendar and messages also `count`, how many there are in the backup, and for messages `picture_messages`, how many of them are MMS (both from 0.4.0 on) |
 | `newer_categories` | The same for categories that 0.2.0 and older do not know: `appmedia`. Absent in their backups |
 | `parts` | One entry per part, in the order they were written |
 | `options` | `compression_level` and `excludes` |
@@ -195,7 +292,7 @@ A restore does not use this file. It checks each part against the `sha256` in th
 - the phone's model and the date, in the folder's name;
 - how many top-level folders the phone's shared storage has, but not their names (up to 0.2.0, the parts were named after them, such as `media/WhatsApp`);
 - how many apps there are, and how many have app media, but not which: their folders are numbers;
-- whether there is app data, Wi-Fi or device IDs;
+- whether there are contacts, calls, calendars, messages, app data, Wi-Fi or device IDs;
 - the number, the sizes and the checksums of the parts;
 - the phonehop version, in `header.json`.
 
@@ -220,9 +317,11 @@ The other way round works as far as possible. An older phonehop ignores manifest
 
 A backup made by 0.2.0 or older has no app media, and those versions did not say so. phonehop says it when it checks, shows or restores such a backup.
 
+Contacts, messages, calls and calendars came with 0.4.0. Their names were in the format from the start, so 0.1.0 and 0.2.0 can read such a manifest. 0.3.1 checks such a backup, skips the four with "made by a newer phonehop; update phonehop to restore it", and restores the rest.
+
 For a change to the format this means:
 
 - Add optional fields with a default. Never rename a field, remove one or change what it means.
-- New data gets a new series name.
+- New data gets a new series name. A new file in the series of contacts, messages, calls or calendars is possible, too: 0.4.0 passes over a file whose folder and ending it does not know.
 - `category` and `reason` in the manifest only take values that 0.1.0 knows, or it cannot read the manifest at all. A new category goes into `newer_categories` and `newer_category`, next to a `category` from which the old versions restore nothing in the new series. 0.2.0 fails in the same way on a new value in `newer_reason`. From 0.2.1 on, a reader takes a value it does not know as "other": it skips that data with a warning and restores the rest.
 - Raise `version` only when an old reader would do something wrong with the new backup. It then refuses the backup and asks for an update.

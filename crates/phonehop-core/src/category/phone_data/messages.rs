@@ -1,0 +1,754 @@
+//! SMS and MMS (spec §9). Android 10 or newer.
+
+use std::collections::{BTreeMap, HashSet};
+use std::io::Read;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::category::phone_data::helper::{
+    Helper, Lines, NO_MESSAGES, READ_RESTRICTED, Send, WRITE_SMS,
+};
+use crate::category::phone_data::text_files::{
+    TextFiles, append, each_file, is_ours, read_all, read_text,
+};
+use crate::category::phone_data::{Copied, Count, Restored, Row, Sims, keep, keys, number, text};
+use crate::format::part_reader::SeriesReader;
+use crate::format::part_writer::{PartSeriesWriter, append_json_entry};
+use crate::model::category::CategoryId;
+use crate::{Error, Result};
+
+const SMS: &[&str] = &[
+    "address",
+    "date",
+    "date_sent",
+    "type",
+    "read",
+    "seen",
+    "status",
+    "subject",
+    "body",
+    "service_center",
+    "protocol",
+    "reply_path_present",
+    "locked",
+    "error_code",
+    "sub_id",
+];
+const MMS: &[&str] = &[
+    "date",
+    "date_sent",
+    "msg_box",
+    "read",
+    "seen",
+    "sub",
+    "sub_cs",
+    "ct_t",
+    "ct_l",
+    "m_type",
+    "m_id",
+    "m_cls",
+    "m_size",
+    "tr_id",
+    "v",
+    "pri",
+    "rr",
+    "d_rpt",
+    "st",
+    "resp_st",
+    "retr_st",
+    "exp",
+    "locked",
+    "sub_id",
+    "text_only",
+];
+const ADDRESS: &[&str] = &["address", "type", "charset"];
+const PART: &[&str] = &[
+    "seq", "ct", "name", "chset", "cd", "fn", "cid", "cl", "ctt_s", "ctt_t", "text",
+];
+
+/// The boxes of a message, the same numbers for SMS (`type`) and MMS (`msg_box`). The others
+/// hold drafts and what was never sent.
+const RECEIVED: i64 = 1;
+const SENT: i64 = 2;
+/// An MMS that was announced and never downloaded: its address works for the old SIM only.
+const NOT_DOWNLOADED: i64 = 130;
+/// Stands for the phone's own number in an MMS.
+const OWN_NUMBER: &str = "insert-address-token";
+/// What Android says about an attachment when the app op is missing.
+const NOT_ALLOWED: &str = "App op not allowed";
+/// The first Android that hides some messages from other apps.
+const RESTRICTS_MESSAGES: u32 = 37;
+
+/// The files of a picture message, by their names in the backup.
+type Files = BTreeMap<String, Vec<u8>>;
+
+/// `message.json` of a picture message.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Mms {
+    mms: Row,
+    /// The others in the conversation.
+    #[serde(default)]
+    thread: Vec<String>,
+    #[serde(default)]
+    addrs: Vec<Row>,
+    #[serde(default)]
+    parts: Vec<Part>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Part {
+    #[serde(flatten)]
+    columns: Row,
+    /// The name of the file beside `message.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+}
+
+/// Endings for the files of a backup that somebody unpacks. Never from the sender's name.
+fn ending(kind: &str) -> &str {
+    match kind {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "video/mp4" => "mp4",
+        "video/3gpp" => "3gp",
+        "audio/amr" => "amr",
+        "audio/mp4" => "m4a",
+        "text/x-vcard" | "text/vcard" => "vcf",
+        _ => "bin",
+    }
+}
+
+fn sms_key(row: &Row) -> String {
+    let who = keys::number(&text(row, "address"));
+    format!(
+        "{}|{}|{who}|{}",
+        text(row, "date"),
+        number(row, "type"),
+        text(row, "body")
+    )
+}
+
+/// Any of them in common means the same message.
+fn mms_keys(mms: &Row, addrs: &[Row], texts: &[String]) -> Vec<String> {
+    let mut who: Vec<String> = addrs
+        .iter()
+        .map(|a| keys::number(&text(a, "address")))
+        .collect();
+    who.sort();
+    let of_box = number(mms, "msg_box");
+    let content = format!(
+        "{}|{of_box}|{}|{}",
+        text(mms, "date"),
+        who.join(","),
+        texts.concat()
+    );
+    let id = text(mms, "m_id");
+    // The helper writes the addresses last: a message without them may be half of one.
+    let id = (!id.is_empty() && !addrs.is_empty()).then(|| format!("id|{of_box}|{id}"));
+    id.into_iter().chain([content]).collect()
+}
+
+/// Android shows adb's shell only messages that were received or sent. If a phone has others all
+/// the same, they stay behind: the new one must not send an old text, and it would not show
+/// phonehop that it has them, so every restore would bring them again.
+fn is_settled(row: &Row, of_box: &str) -> bool {
+    matches!(number(row, of_box), RECEIVED | SENT)
+}
+
+fn never_sent(n: u64) -> Option<String> {
+    (n > 0).then(|| format!("{n} message(s) were never sent, so they were left out"))
+}
+
+/// On Android 17 a phone may refuse to show restricted messages. Then they stay behind.
+fn show_restricted(helper: &Helper) -> Result<Option<String>> {
+    if helper.dev().info().sdk < RESTRICTS_MESSAGES {
+        return Ok(None);
+    }
+    match helper.allow(READ_RESTRICTED) {
+        Err(e @ Error::DeviceGone(_)) => Err(e),
+        Err(_) => Ok(Some(
+            "messages that only the messaging app may see were left out".into(),
+        )),
+        Ok(()) => Ok(None),
+    }
+}
+
+pub fn backup(helper: &Helper, w: &mut PartSeriesWriter, count: &mut Count) -> Result<Copied> {
+    let mut copied = Copied::default();
+    copied.warnings.extend(show_restricted(helper)?);
+    let mut files = TextFiles::new("sms", "jsonl");
+    let (mut sims, mut folders) = (Sims::default(), 0);
+    let (mut unsent, mut not_loaded, mut unread) = (0, 0, 0);
+    helper.export(CategoryId::Messages, true, |lines| {
+        while let Some(line) = lines.line()? {
+            if sims.take(&line) {
+                continue;
+            }
+            if let Some(row) = line.get("sms") {
+                let row = keep(row, SMS);
+                if !is_settled(&row, "type") {
+                    unsent += 1;
+                    continue;
+                }
+                files.push(w, &format!("{}\n", Value::Object(row)))?;
+            } else {
+                files.finish(w)?; // the texts come first
+                let (message, data) = read_mms(&line, lines, &mut unread)?;
+                if !is_settled(&message.mms, "msg_box") {
+                    unsent += 1;
+                    continue;
+                }
+                if number(&message.mms, "m_type") == NOT_DOWNLOADED {
+                    not_loaded += 1;
+                    continue;
+                }
+                folders += 1;
+                let folder = format!("mms/{folders:06}");
+                append_json_entry(w, &format!("{folder}/message.json"), &message)?;
+                for (name, data) in data {
+                    append(w, format!("{folder}/{name}"), &data)?;
+                }
+            }
+            copied.count += 1;
+            count(copied.count);
+        }
+        Ok(())
+    })?;
+    files.finish(w)?;
+    if copied.count > 0 {
+        sims.write(w)?;
+    }
+    copied.picture_messages = Some(folders);
+    copied.warnings.extend(never_sent(unsent));
+    if not_loaded > 0 {
+        copied.warnings.push(format!("{not_loaded} picture message(s) were never downloaded by the old phone, so they are left out"));
+    }
+    if unread > 0 {
+        copied.warnings.push(format!("{unread} attachment(s) could not be read from the phone; their messages are there without them"));
+    }
+    Ok(copied)
+}
+
+/// One picture message with its files, by their names in the backup.
+fn read_mms(line: &Value, lines: &mut Lines, unread: &mut u64) -> Result<(Mms, Files)> {
+    let rows = |name: &str| line[name].as_array().cloned().unwrap_or_default();
+    let mut message = Mms {
+        mms: keep(&line["mms"], MMS),
+        thread: rows("thread")
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        addrs: rows("addrs").iter().map(|a| keep(a, ADDRESS)).collect(),
+        parts: Vec::new(),
+    };
+    let mut files = BTreeMap::new();
+    for _ in 0..line["files"].as_u64().unwrap_or(0) {
+        let part = lines.line()?.unwrap_or_default();
+        if let Some(n) = part["bytes"].as_u64() {
+            files.insert(part["part"].as_u64().unwrap_or(0), lines.bytes(n)?);
+        }
+    }
+    let mut data = Files::new();
+    for (i, row) in (0u64..).zip(rows("parts")) {
+        let columns = keep(&row, PART);
+        let file = files.remove(&i).map(|bytes| {
+            let name = format!("{i}.{}", ending(&text(&columns, "ct")));
+            data.insert(name.clone(), bytes);
+            name
+        });
+        // A file that could not be read: an empty attachment helps nobody.
+        if file.is_none() && row.get("_data").is_some() && !columns.contains_key("text") {
+            *unread += 1;
+        } else {
+            message.parts.push(Part { columns, file });
+        }
+    }
+    Ok((message, data))
+}
+
+/// The messages that the phone has.
+fn on_phone(helper: &Helper) -> Result<HashSet<String>> {
+    let mut there = HashSet::new();
+    helper.export(CategoryId::Messages, false, |lines| {
+        while let Some(line) = lines.line()? {
+            if let Some(row) = line["sms"].as_object() {
+                there.insert(sms_key(row));
+            } else if line.get("mms").is_some() {
+                let (m, _) = read_mms(&line, lines, &mut 0)?;
+                there.extend(m.keys());
+            }
+        }
+        Ok(())
+    })?;
+    Ok(there)
+}
+
+impl Mms {
+    fn keys(&self) -> Vec<String> {
+        let texts: Vec<String> = self
+            .parts
+            .iter()
+            .map(|p| text(&p.columns, "text"))
+            .collect();
+        mms_keys(&self.mms, &self.addrs, &texts)
+    }
+
+    /// Sends the message as the helper takes it.
+    fn send(mut self, mut files: Files, send: &mut Send) -> Result<()> {
+        // Google Messages does not show a message that says it came over RCS.
+        if let Some(rest) = text(&self.mms, "tr_id").strip_prefix("proto:") {
+            self.mms
+                .insert("tr_id".into(), format!("phonehop-{rest}").into());
+        }
+        for_any_sim(&mut self.mms);
+        if self.thread.is_empty() {
+            let others = self.addrs.iter().map(|a| text(a, "address"));
+            self.thread = others.filter(|a| a != OWN_NUMBER).collect();
+        }
+        let mut data = Vec::new();
+        for (i, part) in self.parts.iter_mut().enumerate() {
+            if let Some(name) = part.file.take() {
+                let bytes = files.remove(&name);
+                data.push((
+                    i,
+                    bytes.ok_or_else(|| {
+                        Error::Format(format!("{name} of a message is not in the backup"))
+                    })?,
+                ));
+            }
+        }
+        let mut line = serde_json::to_value(&self)?;
+        line["files"] = data.len().into();
+        send(&line, &[])?;
+        for (i, bytes) in data {
+            send(&json!({"part": i, "bytes": bytes.len()}), &bytes)?;
+        }
+        Ok(())
+    }
+}
+
+/// -1 is Android's own word for "of no SIM that is here". `restricted`: Android 17 hides a
+/// message without it from other apps. The helper drops a column that the phone does not have.
+fn for_any_sim(row: &mut Row) {
+    row.insert("sub_id".into(), (-1).into());
+    row.insert("restricted".into(), 0.into());
+}
+
+/// Counts and sends what the phone does not have.
+struct Sender<'a, 'b> {
+    there: HashSet<String>,
+    r: Restored,
+    seen: u64,
+    sent: u64,
+    unsent: u64,
+    count: &'a mut Count<'b>,
+}
+
+impl Sender<'_, '_> {
+    /// Whether this one goes to the phone.
+    fn wants(&mut self, row: &Row, of_box: &str, keys: &[String]) -> bool {
+        self.seen += 1;
+        (self.count)(self.seen);
+        if !is_settled(row, of_box) {
+            self.unsent += 1;
+            return false;
+        }
+        let new = !keys.iter().any(|k| self.there.contains(k));
+        self.sent += u64::from(new);
+        self.r.already += u64::from(!new);
+        new
+    }
+
+    fn mms(&mut self, message: Option<Mms>, files: &mut Files, send: &mut Send) -> Result<()> {
+        let files = std::mem::take(files);
+        match message {
+            Some(m) if self.wants(&m.mms, "msg_box", &m.keys()) => m.send(files, send),
+            _ => Ok(()),
+        }
+    }
+}
+
+pub fn restore(helper: &Helper, series: &SeriesReader, count: &mut Count) -> Result<Restored> {
+    show_restricted(helper)?;
+    let there = on_phone(helper)?;
+    helper.allow(WRITE_SMS)?;
+    let mut s = Sender {
+        there,
+        r: Restored::default(),
+        seen: 0,
+        sent: 0,
+        unsent: 0,
+        count,
+    };
+    let answer = helper.import(CategoryId::Messages, |send| {
+        // The files of a message follow it, so it is sent when the next one begins.
+        let (mut open, mut files): (Option<Mms>, _) = (None, BTreeMap::new());
+        each_file(series, |name, file: &mut dyn Read| {
+            if is_ours(name, "sms", "jsonl") {
+                for line in read_text(file)?.lines() {
+                    let mut row = keep(&serde_json::from_str(line)?, SMS);
+                    if s.wants(&row, "type", &[sms_key(&row)]) {
+                        for_any_sim(&mut row);
+                        send(&json!({ "sms": row }), &[])?;
+                    }
+                }
+            } else if name.ends_with("/message.json") {
+                s.mms(open.take(), &mut files, send)?;
+                open = Some(serde_json::from_slice(&read_all(file)?)?);
+            } else if let Some((_, name)) =
+                name.strip_prefix("mms/").and_then(|n| n.split_once('/'))
+            {
+                files.insert(name.to_string(), read_all(file)?);
+            }
+            Ok(())
+        })?;
+        s.mms(open.take(), &mut files, send)
+    })?;
+    // Android says "done" to a shell without the app op and writes no text. For a picture it
+    // says why.
+    let ignored = answer.failed < s.sent || answer.why.iter().any(|w| w.contains(NOT_ALLOWED));
+    if s.sent > 0 && answer.written == 0 && ignored {
+        return Err(Error::Phone(NO_MESSAGES.into()));
+    }
+    s.r.notes.extend(never_sent(s.unsent));
+    Ok(s.r.answered(s.sent, answer))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::category::phone_data::tests;
+    use crate::fake_phone::{FakeDevice, PhoneData};
+    use crate::format::PartInfo;
+
+    fn back_up(dev: &FakeDevice, dir: &Path) -> (Copied, Vec<PartInfo>) {
+        tests::back_up(dev, dir, CategoryId::Messages, |h, w| {
+            backup(h, w, &mut |_| {})
+        })
+    }
+
+    fn put_back(dev: &FakeDevice, dir: &Path, parts: &[PartInfo]) -> Result<Restored> {
+        tests::put_back(dev, dir, parts, |h, s| restore(h, s, &mut |_| {}))
+    }
+
+    fn sms(number: &str, date: u64, kind: u64, body: &str) -> Value {
+        json!({
+            "_id": date, "thread_id": 5, "address": number, "date": date, "type": kind, "read": 1,
+            "seen": 1, "body": body, "sub_id": 1, "creator": "com.example.sms",
+        })
+    }
+
+    fn mms(
+        id: &str,
+        date: u64,
+        box_: u64,
+        text: &str,
+        picture: &[u8],
+    ) -> (Value, BTreeMap<usize, Vec<u8>>) {
+        let line = json!({
+            "mms": {"_id": 7, "thread_id": 5, "date": date, "msg_box": box_, "m_type": 132, "m_id": id, "tr_id": "proto:abc", "sub_id": 1},
+            "thread": ["+491705551234"],
+            "addrs": [{"_id": 1, "msg_id": 7, "address": "+491705551234", "type": 137, "charset": 106}],
+            "parts": [
+                {"_id": 1, "mid": 7, "seq": 0, "ct": "text/plain", "text": text},
+                {"_id": 2, "mid": 7, "seq": 1, "ct": "image/jpeg", "name": "../../p.jpg", "_data": "/data/x/p"},
+            ],
+        });
+        (line, BTreeMap::from([(1, picture.to_vec())]))
+    }
+
+    /// Three texts and two picture messages, and what Android shows only to the messaging app.
+    fn old_phone() -> FakeDevice {
+        let dev = FakeDevice::android(34);
+        let mut sent = mms("id-2", 21, 2, "sent", b"jpeg-2");
+        sent.0["mms"].as_object_mut().unwrap().remove("m_id");
+        let mut not_loaded = mms("id-3", 22, 1, "", b"");
+        not_loaded.0["mms"]["m_type"] = json!(130);
+        let waiting = mms("id-4", 23, 4, "waiting", b"jpeg-4");
+        dev.set_phone_data(PhoneData {
+            sms: vec![
+                sms("+491705551234", 10, 1, "hello 👋"),
+                sms("+491705551234", 11, 6, "still to be sent"),
+                sms("+491705551234", 12, 3, "a draft"),
+                sms("+491705551234", 13, 2, "an answer"),
+                sms("Bank", 14, 1, "code"),
+            ],
+            mms: vec![
+                mms("id-1", 20, 1, "look", b"jpeg-1"),
+                sent,
+                not_loaded,
+                waiting,
+            ],
+            ..PhoneData::default()
+        });
+        dev
+    }
+
+    #[test]
+    fn messages_come_back_once_with_their_pictures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (copied, parts) = back_up(&old_phone(), tmp.path());
+        assert_eq!((copied.count, copied.warnings.len()), (5, 0));
+
+        let new = FakeDevice::android(34);
+        let r = put_back(&new, tmp.path(), &parts).unwrap();
+        assert_eq!((r.added, r.already, r.failed), (5, 0, 0));
+        let data = new.phone_data();
+        assert_eq!(data.sms[0]["body"], "hello 👋");
+        assert_eq!(
+            (&data.sms[1]["type"], &data.mms[1].0["mms"]["msg_box"]),
+            (&json!(2), &json!(2))
+        );
+        for gone in ["_id", "thread_id", "creator"] {
+            assert!(
+                data.sms[0].get(gone).is_none() && data.mms[0].0["mms"].get(gone).is_none(),
+                "{gone}"
+            );
+        }
+        assert_eq!(
+            (&data.sms[0]["sub_id"], &data.sms[0]["restricted"]),
+            (&json!(-1), &json!(0))
+        );
+        assert_eq!(data.mms[0].1[&1], b"jpeg-1");
+        assert_eq!(data.mms[0].0["thread"], json!(["+491705551234"]));
+        assert_eq!(
+            data.mms[0].0["mms"]["tr_id"], "phonehop-abc",
+            "Google Messages hides proto:"
+        );
+        assert_eq!(
+            data.mms[0].0["parts"][1]["name"], "../../p.jpg",
+            "only a name for Android"
+        );
+
+        let r = put_back(&new, tmp.path(), &parts).unwrap();
+        assert_eq!((r.added, r.already), (0, 5));
+    }
+
+    /// Android shows unsent messages only to the messaging app. If a phone shows them all the
+    /// same, they stay behind: the next one would hide them, and get them again every time.
+    #[test]
+    fn unsent_messages_are_left_out_and_said() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = old_phone();
+        old.shows_all_messages();
+        let (copied, _) = back_up(&old, tmp.path());
+        assert_eq!(copied.count, 5);
+        let said = copied.warnings.join("\n");
+        assert!(said.contains("3 message(s) were never sent"), "{said}");
+        assert!(
+            said.contains("1 picture message(s) were never downloaded"),
+            "{said}"
+        );
+    }
+
+    /// From another phonehop, maybe. The new phone must not send an old text.
+    #[test]
+    fn an_unsent_message_in_a_backup_is_not_restored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let unsent = [
+            sms("110", 1, 6, "a"),
+            sms("110", 2, 4, "b"),
+            sms("110", 3, 1, "c"),
+        ];
+        let lines: String = unsent.iter().map(|m| format!("{m}\n")).collect();
+        let waiting = Mms {
+            mms: keep(&mms("id", 1, 4, "a", b"").0["mms"], MMS),
+            ..Mms::default()
+        };
+        let (_, parts) = tests::back_up(
+            &FakeDevice::android(34),
+            tmp.path(),
+            CategoryId::Messages,
+            |_, w| {
+                append(w, "sms/0001.jsonl".into(), lines.as_bytes())?;
+                append_json_entry(w, "mms/000001/message.json", &waiting)?;
+                Ok(Copied::default())
+            },
+        );
+        let new = FakeDevice::android(34);
+        let r = put_back(&new, tmp.path(), &parts).unwrap();
+        assert_eq!((r.added, r.already, r.failed), (1, 0, 0));
+        assert!(
+            r.notes[0].contains("3 message(s) were never sent"),
+            "{:?}",
+            r.notes
+        );
+        let data = new.phone_data();
+        assert_eq!((data.sms.len(), data.mms.len()), (1, 0));
+    }
+
+    #[test]
+    fn a_phone_that_ignores_the_writes_is_told_apart_from_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, parts) = back_up(&old_phone(), tmp.path());
+        let new = FakeDevice::android(34);
+        new.refuses_app_ops();
+        let e = put_back(&new, tmp.path(), &parts).unwrap_err().to_string();
+        assert!(e.contains("doesn't let phonehop write messages"), "{e}");
+        assert!(new.phone_data().sms.is_empty());
+    }
+
+    /// The phone was lost before the addresses, which the helper writes last.
+    #[test]
+    fn half_a_picture_message_does_not_count_as_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, parts) = back_up(&old_phone(), tmp.path());
+        let new = FakeDevice::android(34);
+        let mut half = mms("id-1", 20, 1, "look", b"jpeg-1");
+        half.0["addrs"] = json!([]);
+        new.set_phone_data(PhoneData {
+            mms: vec![half],
+            ..PhoneData::default()
+        });
+        let r = put_back(&new, tmp.path(), &parts).unwrap();
+        assert_eq!((r.added, r.already), (5, 0));
+    }
+
+    /// The names in the backup come from phonehop, not from whoever sent the picture.
+    #[test]
+    fn a_picture_message_is_a_folder_with_its_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, parts) = back_up(&old_phone(), tmp.path());
+        let mut names = Vec::new();
+        each_file(&SeriesReader::new(tmp.path(), &parts, None), |name, _| {
+            names.push(name.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            names,
+            [
+                "sms/0001.jsonl",
+                "mms/000001/message.json",
+                "mms/000001/1.jpg",
+                "mms/000002/message.json",
+                "mms/000002/1.jpg",
+            ]
+        );
+    }
+
+    /// A file that Android cannot give is left out and counted. The text of the message stays.
+    #[test]
+    fn an_attachment_that_cannot_be_read_is_left_out_and_said() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut lost = mms("id-1", 20, 1, "look", b"");
+        lost.0["parts"].as_array_mut().unwrap().push(json!(
+            {"_id": 3, "seq": 2, "ct": "text/html", "_data": "/data/x/h", "text": "<b>look</b>"}
+        ));
+        lost.1.clear();
+        let old = FakeDevice::android(34);
+        old.set_phone_data(PhoneData {
+            mms: vec![lost],
+            ..PhoneData::default()
+        });
+        let (copied, parts) = back_up(&old, tmp.path());
+        assert_eq!(copied.count, 1);
+        assert!(
+            copied.warnings[0].starts_with("1 attachment(s)"),
+            "{:?}",
+            copied.warnings
+        );
+
+        let new = FakeDevice::android(34);
+        assert_eq!(put_back(&new, tmp.path(), &parts).unwrap().added, 1);
+        let back = &new.phone_data().mms[0].0["parts"];
+        let kinds: Vec<&Value> = back.as_array().unwrap().iter().map(|p| &p["ct"]).collect();
+        assert_eq!(kinds, ["text/plain", "text/html"]);
+    }
+
+    /// Android needs somebody for the conversation. That is no reason to blame the whole phone.
+    #[test]
+    fn a_message_that_android_refuses_is_one_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut nobody = mms("id-1", 20, 1, "look", b"jpeg-1");
+        nobody.0["thread"] = json!([]);
+        nobody.0["addrs"][0]["address"] = json!("insert-address-token");
+        let old = FakeDevice::android(34);
+        old.set_phone_data(PhoneData {
+            mms: vec![nobody],
+            ..PhoneData::default()
+        });
+        let (_, parts) = back_up(&old, tmp.path());
+        let r = put_back(&FakeDevice::android(34), tmp.path(), &parts).unwrap();
+        assert_eq!((r.added, r.failed), (0, 1));
+        assert!(r.why[0].contains("thread ID"), "{:?}", r.why);
+    }
+
+    /// The app op is there, and the phone still writes nothing.
+    #[test]
+    fn a_phone_that_says_yes_and_writes_nothing_is_no_success() {
+        let only_sms = PhoneData {
+            sms: vec![sms("110", 1, 1, "a")],
+            ..PhoneData::default()
+        };
+        let only_mms = PhoneData {
+            mms: vec![mms("id", 1, 1, "a", b"p")],
+            ..PhoneData::default()
+        };
+        for data in [only_sms, only_mms] {
+            let tmp = tempfile::tempdir().unwrap();
+            let old = FakeDevice::android(34);
+            old.set_phone_data(data);
+            let (_, parts) = back_up(&old, tmp.path());
+            let new = FakeDevice::android(34);
+            new.ignores_messages();
+            let e = put_back(&new, tmp.path(), &parts).unwrap_err().to_string();
+            assert!(e.contains("doesn't let phonehop write messages"), "{e}");
+        }
+    }
+
+    const RESTRICTED: &str = "READ_RESTRICTED_MESSAGES";
+
+    /// Android 17 lets adb's shell see them from the start: nothing to change, nothing to undo.
+    #[test]
+    fn restricted_messages_that_the_shell_may_see_need_no_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = FakeDevice::android(37);
+        let sms = vec![sms("110", 1, 1, "a")];
+        dev.set_phone_data(PhoneData {
+            sms,
+            ..PhoneData::default()
+        });
+        let (copied, _) = back_up(&dev, tmp.path());
+        assert_eq!((copied.count, copied.warnings.len()), (1, 0));
+        assert!(
+            !dev.log().iter().any(|l| l.starts_with("appops set")),
+            "{:?}",
+            dev.log()
+        );
+    }
+
+    #[test]
+    fn restricted_messages_that_the_shell_may_not_see_need_its_app_op() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = FakeDevice::android(37);
+        let hidden = || PhoneData {
+            ops: BTreeMap::from([(RESTRICTED.into(), "ignore".into())]),
+            ..PhoneData::default()
+        };
+        dev.set_phone_data(hidden());
+        let (copied, _) = back_up(&dev, tmp.path());
+        assert!(copied.warnings.is_empty());
+        let log = dev.log();
+        let sets = log.iter().filter_map(|l| l.strip_prefix("appops set "));
+        let modes: Vec<&str> = sets.map(|l| l.split(' ').nth(2).unwrap()).collect();
+        assert_eq!(modes, ["allow", "ignore"], "and back to what it was");
+        assert_eq!(dev.phone_data().op(RESTRICTED), "ignore");
+
+        let tmp = tempfile::tempdir().unwrap();
+        dev.set_phone_data(hidden());
+        dev.refuses_app_ops();
+        let (copied, _) = back_up(&dev, tmp.path());
+        assert!(
+            copied.warnings[0].contains("only the messaging app"),
+            "{:?}",
+            copied.warnings
+        );
+    }
+}

@@ -1,9 +1,11 @@
 //! Undoes what an earlier run left on a phone (spec §10).
 
+use std::time::Duration;
+
 use crate::device::cmd::Cmd;
 use crate::device::root_shell::run_root;
 use crate::device::settings::{get_setting, put_setting};
-use crate::device::{Device, framework};
+use crate::device::{Device, app_ops, framework, helper_process};
 use crate::journal::phone_lock::PHONE_BUSY;
 use crate::journal::{Change, Entry, Journal, PHONE_TEMP_ROOT};
 use crate::{Error, Result};
@@ -72,6 +74,19 @@ pub fn undo(dev: &dyn Device, change: &Change) -> Result<Option<String>> {
             }
             Ok(Some(done))
         }
+        Change::AppOp { package, op, old } => match app_ops::set(dev, package, op, old) {
+            Ok(()) => Ok(Some(format!(
+                "took the permission {op} back from adb's shell"
+            ))),
+            Err(e @ Error::DeviceGone(_)) => Err(e),
+            // As with a setting: a phone that refuses this may have refused the change, too.
+            Err(e) => match app_ops::get(dev, package, op) {
+                Ok(now) if now == *old => {
+                    Ok(Some(format!("adb's shell has no permission {op} any more")))
+                }
+                _ => Err(e),
+            },
+        },
         Change::RestoreFiles { .. } | Change::AppDataRestore { .. } => Ok(None),
     }
 }
@@ -122,14 +137,22 @@ pub fn start_stopped_android(dev: &dyn Device, journal: &Journal) -> Result<Opti
 /// Second part of `recover`. Can be run again after a lost phone: `undone` keeps one notice
 /// for each entry that is undone and forgotten. Returns the notices about the others: an undo
 /// that fails keeps its entry, and entries this version cannot read are left alone.
+/// A helper that still writes gets up to `limit` first, and `waiting` is told: without its
+/// permission it would leave a message half written.
 pub fn undo_pending(
     dev: &dyn Device,
     journal: &Journal,
+    limit: Duration,
     undone: &mut Vec<String>,
+    waiting: &mut dyn FnMut(String),
 ) -> Result<Vec<String>> {
     let serial = &dev.info().serial;
     let mut entries: Vec<Entry> = journal.pending(serial)?;
     entries.sort_by_key(|e| !matches!(e.change, Change::FrameworkStopped));
+    let of_helper = |c: &Change| matches!(c, Change::AppOp { .. } | Change::PhoneTemp { .. });
+    if entries.iter().any(|e| of_helper(&e.change)) {
+        undone.extend(helper_process::wait_for_end(dev, limit, waiting)?);
+    }
     let mut open = Vec::new();
     for e in &entries {
         match undo(dev, &e.change) {
@@ -152,16 +175,30 @@ pub fn undo_pending(
 /// Undoes what an earlier run left on this phone, before anything else (spec §10). A job
 /// runs the two parts itself, and waits in between until the phone is ready.
 pub fn recover(dev: &dyn Device, journal: &Journal) -> Result<Vec<String>> {
+    recover_and_tell(dev, journal, &mut |_| {})
+}
+
+fn recover_and_tell(
+    dev: &dyn Device,
+    journal: &Journal,
+    waiting: &mut dyn FnMut(String),
+) -> Result<Vec<String>> {
     let mut notices: Vec<String> = start_stopped_android(dev, journal)?.into_iter().collect();
-    let open = undo_pending(dev, journal, &mut notices)?;
+    let limit = helper_process::LIMIT;
+    let open = undo_pending(dev, journal, limit, &mut notices, waiting)?;
     notices.extend(open);
     Ok(notices)
 }
 
 /// `recover` for a command that takes no part in the one-job-per-phone rule (`check`):
 /// while a job runs on this phone, its open changes are its own and stay. A damaged journal
-/// is a notice here: `check` changes nothing on the phone, so it can still run.
-pub fn recover_unless_busy(dev: &dyn Device, journal: &Journal) -> Result<Vec<String>> {
+/// is a notice here: `check` changes nothing on the phone, so it can still run. `waiting` is
+/// told when the phone still writes for an earlier run.
+pub fn recover_unless_busy(
+    dev: &dyn Device,
+    journal: &Journal,
+    waiting: &mut dyn FnMut(String),
+) -> Result<Vec<String>> {
     let serial = &dev.info().serial;
     if !journal.file().exists() && !journal.phone_lock_path(serial).exists() {
         return Ok(Vec::new()); // nothing to undo, no job ever ran: create nothing
@@ -171,7 +208,7 @@ pub fn recover_unless_busy(dev: &dyn Device, journal: &Journal) -> Result<Vec<St
             "{PHONE_BUSY}; unfinished changes of earlier runs were not looked at"
         )]);
     };
-    match recover(dev, journal) {
+    match recover_and_tell(dev, journal, waiting) {
         Err(e @ Error::JournalDamaged(_)) => Ok(vec![e.to_string()]),
         r => r,
     }
@@ -321,6 +358,78 @@ mod tests {
         assert!(notices[0].contains("could not undo"), "{notices:?}");
     }
 
+    fn write_sms(old: &str) -> Change {
+        Change::AppOp {
+            package: app_ops::SHELL.into(),
+            op: "WRITE_SMS".into(),
+            old: old.into(),
+        }
+    }
+
+    #[test]
+    fn an_app_op_goes_back_to_its_old_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (j, dev) = (Journal::new(tmp.path()), FakeDevice::android(34));
+        let serial = dev.info().serial.clone();
+        let now = || app_ops::get(&dev, app_ops::SHELL, "WRITE_SMS").unwrap();
+        j.record(&serial, write_sms("ignore")).unwrap();
+        app_ops::set(&dev, app_ops::SHELL, "WRITE_SMS", "allow").unwrap();
+
+        dev.cut_next_answer_to("appops set", 0, 0); // the phone is lost, and old adb says nothing
+        let lost = recover(&dev, &j);
+        assert!(matches!(lost, Err(Error::DeviceGone(_))), "{lost:?}");
+        assert_eq!(j.pending(&serial).unwrap().len(), 1);
+
+        let notices = recover(&dev, &j).unwrap();
+        assert!(notices[0].contains("permission WRITE_SMS"), "{notices:?}");
+        assert_eq!(now(), "ignore");
+        assert!(j.pending(&serial).unwrap().is_empty());
+
+        // A phone that refuses the change refused the first one, too: nothing is left to undo.
+        dev.refuses_app_ops();
+        j.record(&serial, write_sms("ignore")).unwrap();
+        assert_eq!(recover(&dev, &j).unwrap().len(), 1);
+        assert!(j.pending(&serial).unwrap().is_empty());
+    }
+
+    /// Without its permission or its file, a helper that still writes could leave half a message.
+    #[test]
+    fn nothing_is_taken_from_a_helper_that_still_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (j, dev) = (Journal::new(tmp.path()), FakeDevice::android(34));
+        let serial = dev.info().serial.clone();
+        let path = format!("{PHONE_TEMP_ROOT}/helper.dex");
+        j.record(&serial, Change::PhoneTemp { path }).unwrap();
+        j.record(&serial, write_sms("ignore")).unwrap();
+        dev.old_helper_runs_for(2);
+        assert_eq!(recover(&dev, &j).unwrap().len(), 2);
+        let log = dev.log();
+        let last_look = log.iter().rposition(|c| c.contains("pgrep")).unwrap();
+        for undo in ["appops set", "rm -rf"] {
+            let at = log.iter().position(|c| c.contains(undo)).unwrap();
+            assert!(at > last_look, "{undo}: {log:?}");
+        }
+        assert_eq!(log.iter().filter(|c| c.contains("pgrep")).count(), 3);
+    }
+
+    /// The user switched "USB debugging (Security settings)" off meanwhile: the permission is
+    /// still there, so the entry stays, and the next run tries again.
+    #[test]
+    fn an_app_op_that_cannot_be_put_back_stays_in_the_journal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (j, dev) = (Journal::new(tmp.path()), FakeDevice::android(34));
+        let serial = dev.info().serial.clone();
+        app_ops::set(&dev, app_ops::SHELL, "WRITE_SMS", "allow").unwrap();
+        dev.refuses_app_ops();
+        j.record(&serial, write_sms("ignore")).unwrap();
+        let notices = recover(&dev, &j).unwrap();
+        assert!(
+            notices[0].contains("could not undo an earlier change (app_op)"),
+            "{notices:?}"
+        );
+        assert_eq!(j.pending(&serial).unwrap().len(), 1);
+    }
+
     #[test]
     fn an_unset_setting_is_deleted_again() {
         let tmp = tempfile::tempdir().unwrap();
@@ -436,7 +545,7 @@ mod tests {
         dev.set_setting("global", KEY, "0");
         let held = j.lock_phone(&s).unwrap();
         j.record(&s, setting_change(Some("1"))).unwrap();
-        let notices = recover_unless_busy(&dev, &j).unwrap();
+        let notices = recover_unless_busy(&dev, &j, &mut |_| {}).unwrap();
         assert!(
             notices.len() == 1 && notices[0].contains("another phonehop is working"),
             "{notices:?}"
@@ -444,7 +553,7 @@ mod tests {
         assert_eq!(j.pending(&s).unwrap().len(), 1);
         assert_eq!(dev.setting("global", KEY).as_deref(), Some("0"));
         drop(held);
-        recover_unless_busy(&dev, &j).unwrap();
+        recover_unless_busy(&dev, &j, &mut |_| {}).unwrap();
         assert!(j.pending(&s).unwrap().is_empty());
         assert_eq!(dev.setting("global", KEY).as_deref(), Some("1"));
     }
@@ -454,7 +563,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let j = Journal::new(tmp.path().join("state"));
         let dev = FakeDevice::android(34);
-        assert!(recover_unless_busy(&dev, &j).unwrap().is_empty());
+        assert!(
+            recover_unless_busy(&dev, &j, &mut |_| {})
+                .unwrap()
+                .is_empty()
+        );
         assert!(!tmp.path().join("state").exists());
     }
 }

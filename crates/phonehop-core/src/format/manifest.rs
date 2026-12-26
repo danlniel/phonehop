@@ -91,10 +91,22 @@ pub struct CategoryRecord {
     /// A reason added after 0.1.0 (0.1.0 ignores this field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newer_reason: Option<Reason>,
+    /// How many contacts, calls, events or messages it holds (0.4). Never anything else about
+    /// them: `inspect --json` prints the manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
+    /// How many of the messages are MMS, with a picture or without: those take long to write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_messages: Option<u64>,
 }
 
 impl CategoryRecord {
     pub fn new(category: CategoryId, included: bool, reason: Option<Reason>) -> Self {
+        // 0.2.0 stops at a reason it does not know; `why` gives this one back.
+        let reason = match reason {
+            Some(Reason::NeedsAndroid12) => Some(Reason::NeedsNewerAndroid),
+            r => r,
+        };
         let (reason, newer_reason) = match reason {
             Some(r) if !r.known_to_v010() => (None, Some(r)),
             r => (r, None),
@@ -104,11 +116,23 @@ impl CategoryRecord {
             included,
             reason,
             newer_reason,
+            count: None,
+            picture_messages: None,
         }
     }
 
+    pub fn counting(mut self, count: Option<u64>) -> Self {
+        self.count = count;
+        self
+    }
+
     pub fn why(&self) -> Option<Reason> {
-        self.newer_reason.or(self.reason)
+        match self.newer_reason.or(self.reason) {
+            Some(Reason::NeedsNewerAndroid) if self.category.of_old_android() => {
+                Some(Reason::NeedsAndroid12)
+            }
+            r => r,
+        }
     }
 }
 
@@ -235,16 +259,41 @@ impl Manifest {
             made_with_root: self.made_with_root(),
             encrypted,
             unknown_to_maker: self.unknown_to_maker(),
+            phone_too_old: self.phone_too_old(),
         }
     }
 
-    /// Categories that the phonehop that made this backup did not have yet: it copied nothing
-    /// of them, and did not say so.
+    /// Categories that the old phone's Android did not show.
+    fn phone_too_old(&self) -> Vec<CategoryId> {
+        let too_old = |r: &&CategoryRecord| !r.included && r.why() == Some(Reason::NeedsAndroid12);
+        let records = self.categories.iter().filter(too_old);
+        records.map(|r| r.category).collect()
+    }
+
+    /// How many entries of this kind it holds, if it says so.
+    pub fn count(&self, category: CategoryId) -> Option<u64> {
+        let record = self.categories.iter().find(|r| r.category == category);
+        record.and_then(|r| r.count)
+    }
+
+    /// How many of its messages are MMS, if it says so.
+    pub fn picture_messages(&self) -> Option<u64> {
+        self.categories.iter().find_map(|r| r.picture_messages)
+    }
+
+    /// Categories that this phonehop can copy, and the one that made this backup could not yet:
+    /// it did not know them, or said "in a later version".
     pub fn unknown_to_maker(&self) -> Vec<CategoryId> {
         CategoryId::ALL
             .into_iter()
-            .filter(|c| c.known_to_v020() != *c)
-            .filter(|c| !self.categories.iter().any(|r| r.category == *c))
+            .filter(
+                |c| match self.categories.iter().find(|r| r.category == *c) {
+                    None => c.known_to_v020() != *c,
+                    Some(r) => {
+                        !r.included && r.why() == Some(Reason::NotYetSupported) && c.backup_ready()
+                    }
+                },
+            )
             .collect()
     }
 
@@ -379,7 +428,8 @@ mod tests {
             "apps/../apk",
             "apps/com.x/other",
             "media/a/b",
-            "contacts",
+            "contacts/x",
+            "holograms",
             "apps/x/apk",
         ] {
             assert_eq!(SeriesKind::parse(odd), SeriesKind::Unknown, "{odd}");
@@ -597,6 +647,69 @@ mod tests {
         assert_eq!(old.parts.len(), 4);
         assert_eq!(old.categories.len(), 3);
         assert!(old.categories[2].reason.is_none() && !old.categories[2].included);
+    }
+
+    /// 0.2.0 stops at a reason it does not know, so the lock of an old Android is written as the
+    /// one it knows, and read back with the right words.
+    #[test]
+    fn the_lock_of_an_old_android_is_written_for_old_readers() {
+        let r = CategoryRecord::new(CategoryId::Calls, false, Some(Reason::NeedsAndroid12));
+        assert_eq!(
+            (r.reason, r.newer_reason),
+            (None, Some(Reason::NeedsNewerAndroid))
+        );
+        assert_eq!(r.why(), Some(Reason::NeedsAndroid12));
+        let w = CategoryRecord::new(CategoryId::Wifi, false, Some(Reason::NeedsNewerAndroid));
+        assert_eq!(w.why(), Some(Reason::NeedsNewerAndroid));
+    }
+
+    /// In 0.1.0 apps were "coming later", up to 0.3 contacts. What this phonehop cannot copy
+    /// either is still coming, and no reason to call the maker of its own backups an older one.
+    #[test]
+    fn an_older_backup_says_that_its_maker_could_not_copy_them() {
+        let mut m = sample();
+        let later = |c| CategoryRecord::new(c, false, Some(Reason::NotYetSupported));
+        m.categories = CategoryId::ALL.into_iter().map(later).collect();
+        let ready = CategoryId::ALL.into_iter().filter(|c| c.backup_ready());
+        assert_eq!(m.unknown_to_maker(), ready.collect::<Vec<_>>());
+        // No record at all: a backup made by hand, or by a test.
+        m.categories.clear();
+        assert_eq!(m.unknown_to_maker(), [CategoryId::AppMedia]);
+    }
+
+    /// Both ignore the counts, and skip a series whose category they call "coming later".
+    #[test]
+    fn older_versions_read_a_manifest_with_contacts() {
+        let mut m = sample();
+        let contacts = CategoryRecord::new(CategoryId::Contacts, true, None).counting(Some(312));
+        m.categories.push(contacts);
+        m.categories.push(CategoryRecord::new(
+            CategoryId::Calls,
+            false,
+            Some(Reason::NeedsAndroid12),
+        ));
+        m.categories.push(CategoryRecord {
+            picture_messages: Some(40),
+            ..CategoryRecord::new(CategoryId::Messages, true, None).counting(Some(900))
+        });
+        m.parts.push(PartInfo {
+            path: "contacts.0001.tar.zst".into(),
+            series: "contacts".into(),
+            category: CategoryId::Contacts,
+            ..m.parts[0].clone()
+        });
+        let text = serde_json::to_string(&m).unwrap();
+        let v010: v010::Manifest = serde_json::from_str(&text).unwrap();
+        let v020: v020::Manifest = serde_json::from_str(&text).unwrap();
+        assert_eq!(v010.parts[3].category, v010::CategoryId::Contacts);
+        assert_eq!(v020.categories.len(), 5);
+        let again: Manifest = serde_json::from_str(&text).unwrap();
+        assert_eq!(again, m);
+        assert_eq!(again.count(CategoryId::Contacts), Some(312));
+        assert_eq!(again.count(CategoryId::Photos), None);
+        assert_eq!(again.picture_messages(), Some(40));
+        assert_eq!(sample().picture_messages(), None);
+        assert_eq!(text.matches("picture_messages").count(), 1, "{text}");
     }
 
     #[test]

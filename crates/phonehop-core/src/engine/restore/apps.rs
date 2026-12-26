@@ -11,7 +11,6 @@ use crate::engine::{RestoreJob, RestorePlan};
 use crate::format::AppRecord;
 use crate::model::capability::{Reason, app_restore_state};
 use crate::model::category::CategoryId;
-use crate::model::event::StepProgress;
 use crate::model::package_name::valid_package;
 use crate::model::source::Source;
 
@@ -182,7 +181,7 @@ pub(crate) fn restore_apps(
                 let bytes = rec.apk_bytes * src.passes();
                 run.started(&item, bytes);
                 let result = run.with_retry_steps(&item, bytes, |step| {
-                    let got = src.get(parts, &mut |n| step(StepProgress::Bytes(n)))?;
+                    let got = src.get(parts, step)?;
                     let installed = apps::install(
                         dev,
                         &job.journal,

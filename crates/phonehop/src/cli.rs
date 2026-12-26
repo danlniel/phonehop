@@ -80,7 +80,7 @@ pub struct BackupArgs {
     #[arg(long, default_value = ".")]
     pub to: PathBuf,
     /// Only these categories (comma-separated): photos, files, appmedia, apps,
-    /// permissions, appdata, wifi, deviceid
+    /// permissions, appdata, contacts, messages, calls, calendar, wifi, deviceid
     #[arg(long)]
     pub only: Option<String>,
     /// Only these apps (comma-separated package names), for apps, permissions, app
@@ -109,7 +109,7 @@ pub struct RestoreArgs {
     #[arg(short = 'd', long)]
     pub device: Option<String>,
     /// Only these categories (comma-separated): photos, files, appmedia, apps,
-    /// permissions, appdata, wifi, deviceid
+    /// permissions, appdata, contacts, messages, calls, calendar, wifi, deviceid
     #[arg(long)]
     pub only: Option<String>,
     /// Only these apps (comma-separated package names), for apps, permissions, app
@@ -128,6 +128,10 @@ pub struct RestoreArgs {
     /// Answer yes to the questions of a restore, also to replace app data and restore device IDs
     #[arg(long, short = 'y')]
     pub yes: bool,
+    /// On Android 16 or newer, where new contacts can go to an account such as Google: put the
+    /// phone's own contacts there too, which uploads them. --yes does not include this
+    #[arg(long)]
+    pub contacts_to_google: bool,
     /// Leave out this folder (repeatable), e.g. --skip-folder Download or
     /// --skip-folder Android/media/com.example.chat
     #[arg(long = "skip-folder", value_name = "FOLDER")]
@@ -143,7 +147,7 @@ pub struct TransferArgs {
     #[arg(long)]
     pub to: Option<String>,
     /// Only these categories (comma-separated): photos, files, appmedia, apps,
-    /// permissions, appdata, wifi, deviceid
+    /// permissions, appdata, contacts, messages, calls, calendar, wifi, deviceid
     #[arg(long)]
     pub only: Option<String>,
     /// Only these apps (comma-separated package names), for apps, permissions, app
@@ -162,6 +166,10 @@ pub struct TransferArgs {
     /// Answer yes to the questions of a move, also to replace app data and move device IDs
     #[arg(long, short = 'y')]
     pub yes: bool,
+    /// On Android 16 or newer, where new contacts can go to an account such as Google: put the
+    /// phone's own contacts there too, which uploads them. --yes does not include this
+    #[arg(long)]
+    pub contacts_to_google: bool,
     /// Also keep a normal backup of the old phone in this folder: a backup, then a restore of it
     #[arg(long)]
     pub keep_copy: Option<PathBuf>,

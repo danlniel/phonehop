@@ -59,7 +59,7 @@ fn run(j: TransferJob<'_>) -> (Report, Vec<Event>) {
 }
 
 /// Commands that change a phone. A transfer never sends one to the old phone.
-const CHANGES: [&str; 13] = [
+const CHANGES: [&str; 16] = [
     "tar -x",
     "rm ",
     "pm install",
@@ -73,10 +73,16 @@ const CHANGES: [&str; 13] = [
     "start",
     "touch",
     "sh -c mkdir",
+    "appops set",
+    "content insert",
+    "content delete",
 ];
 
+/// phonehop's helper is a temporary file: taking it away again changes nothing of the user's.
+const HELPER_GOES: &str = "rm -rf /data/local/tmp/phonehop";
+
 fn changes(dev: &FakeDevice) -> Vec<String> {
-    let log = dev.log().into_iter();
+    let log = dev.log().into_iter().filter(|c| c != HELPER_GOES);
     log.filter(|c| CHANGES.iter().any(|w| c.starts_with(w)))
         .collect()
 }
@@ -147,7 +153,7 @@ fn everything_moves_in_the_restore_order() {
         says("Don't use the moved apps on both phones"),
         "{notices:?}"
     );
-    assert!(says("does not copy contacts"), "{notices:?}");
+    assert!(says("does not copy RCS chats"), "{notices:?}");
 }
 
 #[test]

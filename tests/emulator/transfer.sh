@@ -2,6 +2,7 @@
 # Phone → phone end-to-end on two emulators (spec §12). Usage: transfer.sh <old> <new> <phonehop>
 # Needs what apps.sh needs (ANDROID_HOME with build-tools, a JDK). The first part runs without
 # root; the phones get `adb root` for the app data part.
+# It DELETES the contacts, calls, messages and events of both emulators.
 set -euo pipefail
 OLD="$1"
 NEW="$2"
@@ -11,12 +12,14 @@ PKG=org.phonehop.e2e
 R=/storage/emulated/0
 MEDIA="Android/media/$PKG"
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=tests/emulator/personal_lib.sh
+. "$HERE/personal_lib.sh"
+only_emulator "$OLD"
+only_emulator "$NEW"
 OUT="$(mktemp -d)"
-trap 'rm -rf "$OUT"' EXIT
+trap 'stop_helper "$OLD"; stop_helper "$NEW"; rm -rf "$OUT"' EXIT
 export PHONEHOP_STATE_DIR="$OUT/state"
 
-on() { "$ADB" -s "$1" shell "$2" | tr -d '\r'; }
-fail() { echo "FAIL: $*" >&2; exit 1; }
 move() { "$PH" transfer --from "$OLD" --to "$NEW" --yes "$@"; }
 
 wait_for_storage() {
@@ -77,6 +80,10 @@ seed() {
   on "$OLD" "mkdir -p '$R/$MEDIA/e2e notes'"
   "$ADB" -s "$OLD" push "$OUT/voice.opus" "$R/$MEDIA/e2e notes/voice 1.opus" >/dev/null
   on "$OLD" "find $R/DCIM/Camera '$R/Download/ph e2e' '$R/$MEDIA' -type f -exec touch -d 2020-01-02T03:04:05 {} +"
+  wipe_personal "$OLD"
+  wipe_personal "$NEW"
+  seed_personal "$OLD" 40 10 "${KINDS[@]}"
+  export_personal "$OLD" "$OUT/people-old" "${KINDS[@]}"
 }
 
 same_files() {
@@ -84,6 +91,17 @@ same_files() {
   listing "$NEW" > "$OUT/new.txt"
   [ "$(wc -l < "$OUT/old.txt" | tr -d ' ')" = 4 ] || fail "the old phone does not have its 4 files"
   diff "$OUT/old.txt" "$OUT/new.txt" || fail "names, sizes or dates differ after $1"
+}
+
+# Contacts, calls, messages and calendar: the new phone has the old one's, each once, and the old
+# phone is as before.
+same_people() {
+  local s
+  for s in "$OLD" "$NEW"; do
+    nothing_left "$s"
+    export_personal "$s" "$OUT/people" "${KINDS[@]}"
+    same_personal "$OUT/people-old" "$OUT/people" "${KINDS[@]}" || fail "$s: people differ after $1"
+  done
 }
 
 app_moved() {
@@ -104,25 +122,39 @@ adb_as "$OLD" unroot 2000
 adb_as "$NEW" unroot 2000
 wait_for_storage "$OLD"
 wait_for_storage "$NEW"
+# The new phone of each pair can take what the old one gives.
+KINDS=()
+while read -r kind; do KINDS+=("$kind"); done <<<"$(kinds "$OLD")"
+echo "== the old phone gets files, an app and: ${KINDS[*]}"
 seed
 
 echo "== a preview moves nothing"
 "$PH" check --from "$OLD" --to "$NEW" > "$OUT/preview.txt"
 cat "$OUT/preview.txt"
 grep -q "Nothing was moved" "$OUT/preview.txt" || fail "no preview"
+grep -q " 40 contacts" "$OUT/preview.txt" || fail "the preview does not count the contacts"
+nothing_left "$OLD"
+nothing_left "$NEW"
 [ -z "$(listing "$NEW")" ] || fail "the preview changed the new phone"
 
 echo "== everything, not rooted"
-START=$(date +%s)
+BEGAN=$(date +%s)
 move
-echo "   took $(($(date +%s) - START)) s for about 60 MB"
+echo "   took $(($(date +%s) - BEGAN)) s for about 60 MB"
 same_files "the first transfer"
+same_people "the first transfer"
 app_moved
 
 echo "== again: nothing is sent twice"
 move --json > "$OUT/again.json" || { cat "$OUT/again.json"; fail "the second run"; }
 tail -1 "$OUT/again.json" | grep -q '"event":"finished"' || fail "the second run did not finish"
 grep -q '"0 files moved (0.0 MB), 2 already there' "$OUT/again.json" || { cat "$OUT/again.json"; fail "the second run sent photos again"; }
+for kind in "${KINDS[@]}"; do
+  case "$kind" in calendar) WORD=events ;; *) WORD="$kind" ;; esac
+  grep -q "\"0 $WORD added, [0-9]* already on the phone\"" "$OUT/again.json" ||
+    { cat "$OUT/again.json"; fail "the second run added $kind again"; }
+done
+same_people "the second transfer"
 
 echo "== only what is missing: the old phone's tar is given those files by name"
 on "$NEW" "rm '$R/DCIM/Camera/e2e photo.jpg' '$R/Download/ph e2e/it'\\''s [1].bin'"

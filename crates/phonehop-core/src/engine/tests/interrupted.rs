@@ -27,7 +27,9 @@ fn one_disconnect_is_retried() {
     let dev = source_phone();
     dev.disconnect_next_stream(1);
     let mut waited = false;
-    let (dir, report) = run_backup(job(&dev, tmp.path()), &mut |e: &Event| {
+    let mut j = job(&dev, tmp.path());
+    j.only = Some(vec![CategoryId::Photos, CategoryId::Files]);
+    let (dir, report) = run_backup(j, &mut |e: &Event| {
         if matches!(e, Event::Waiting { .. }) {
             waited = true;
         }
@@ -51,7 +53,9 @@ fn a_fourth_disconnect_stops_the_job_with_a_report() {
     let tmp = tempfile::tempdir().unwrap();
     let dev = source_phone();
     dev.disconnect_next_stream(4);
-    let (_dir, report) = run_backup(job(&dev, tmp.path()), &mut |_: &Event| {}).unwrap();
+    let mut j = job(&dev, tmp.path());
+    j.only = Some(vec![CategoryId::Photos, CategoryId::Files]);
+    let (_dir, report) = run_backup(j, &mut |_: &Event| {}).unwrap();
     assert!(report.stopped.is_some());
     assert_eq!(report.exit_code(), 1);
     let item = |n: &str| report.items.iter().find(|i| i.item == n).unwrap();

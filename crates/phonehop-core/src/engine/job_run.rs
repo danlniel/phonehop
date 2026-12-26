@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use crate::device::Device;
 use crate::device::framework::{LOCK_UNCLEAR, LOST_PHONE, wait_until_usable};
+use crate::device::helper_process;
 use crate::journal::{self, Journal};
 use crate::model::category::CategoryId;
 use crate::model::event::{Event, EventSink, StepProgress};
@@ -16,6 +17,9 @@ use crate::{Error, Result};
 /// Progress events go out once per this many bytes: about 10 000 for a 10 GB job, not one
 /// per read (`--json` prints every event).
 const PROGRESS_STEP: u64 = 1024 * 1024;
+
+/// A step that counts entries says so about this often.
+const COUNTED_EVENTS: u64 = 200;
 
 /// How often a step is tried when the phone is lost while it runs. Before each new try
 /// phonehop waits for the phone.
@@ -218,7 +222,12 @@ impl<'a, 's> JobRun<'a, 's> {
             }
         }
         let mut undone = Vec::new();
-        let open = self.retry("", || journal::undo_pending(dev, journal, &mut undone));
+        let limit = self.helper_limit();
+        let open = self.with_retry_steps("", 0, |step| {
+            journal::undo_pending(dev, journal, limit, &mut undone, &mut |why| {
+                step(StepProgress::Waiting(why));
+            })
+        });
         // Also when the phone was lost meanwhile: no later run says it.
         for message in undone {
             self.notice(format!("{which}{message}"));
@@ -436,6 +445,26 @@ impl<'a, 's> JobRun<'a, 's> {
         Ok(())
     }
 
+    /// How long a helper of an earlier run or try gets to end by itself.
+    pub fn helper_limit(&self) -> Duration {
+        helper_process::LIMIT.min(self.reconnect_timeout)
+    }
+
+    /// Before a step runs again: a phone that was lost may still write what it got.
+    fn helpers_ended(&mut self) -> Result<()> {
+        let limit = self.helper_limit();
+        for dev in [Some(self.dev), self.peer].into_iter().flatten() {
+            let sink = &mut *self.sink;
+            let ended = helper_process::wait_for_end(dev, limit, &mut |reason| {
+                sink.emit(&Event::Waiting { reason });
+            })?;
+            if let Some(message) = ended {
+                self.notice(message);
+            }
+        }
+        Ok(())
+    }
+
     /// Why this item (`appdata:com.example.chat`) cannot work: root is gone on a phone it
     /// needs it on.
     fn lacks_root(&self, item: &str) -> Option<&'static str> {
@@ -498,12 +527,26 @@ impl<'a, 's> JobRun<'a, 's> {
             if let Some(why) = self.lacks_root(item) {
                 return Err(Error::Phone(why.into()));
             }
-            let (mut done, mut shown) = (0u64, 0u64);
-            let result = {
+            let (mut done, mut shown, mut counted) = (0u64, 0u64, 0u64);
+            let ready = if tries > 1 {
+                self.helpers_ended()
+            } else {
+                Ok(())
+            };
+            let result = ready.and_then(|()| {
                 let sink = &mut *self.sink;
                 body(&mut |step| {
                     let n = match step {
                         StepProgress::Bytes(n) => n,
+                        StepProgress::Count { done, total } => {
+                            let step = (total / COUNTED_EVENTS).max(1);
+                            if done > counted && (done == total || done >= counted + step) {
+                                counted = done;
+                                let item = item.to_string();
+                                sink.emit(&Event::Counted { item, done, total });
+                            }
+                            return;
+                        }
                         StepProgress::Waiting(reason) => {
                             if !std::mem::replace(&mut said_waiting, true) {
                                 sink.emit(&Event::Waiting { reason });
@@ -521,7 +564,7 @@ impl<'a, 's> JobRun<'a, 's> {
                         });
                     }
                 })
-            };
+            });
             if done > shown {
                 self.sink.emit(&Event::Progress {
                     item: item.to_string(),
@@ -632,6 +675,54 @@ mod tests {
                 "{result:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_step_that_counts_says_so_about_200_times_and_at_its_end() {
+        let dev = FakeDevice::android(34);
+        let mut seen = Vec::new();
+        let mut sink = |e: &Event| {
+            if let Event::Counted { item, done, total } = e {
+                assert_eq!((item.as_str(), *total), ("messages", 10_000));
+                seen.push(*done);
+            }
+        };
+        let mut run = JobRun::new("backup", &dev, &mut sink, Duration::ZERO);
+        run.with_retry_steps("messages", 0, |step| {
+            (1..=10_000).for_each(|done| {
+                step(StepProgress::Count {
+                    done,
+                    total: 10_000,
+                })
+            });
+            Ok(())
+        })
+        .unwrap();
+        drop(run);
+        assert!((190..=210).contains(&seen.len()), "{}", seen.len());
+        assert_eq!(seen.last(), Some(&10_000));
+    }
+
+    /// A few entries: each is said once. So is the end, also when a step says it again.
+    #[test]
+    fn a_step_that_counts_few_entries_says_each_once() {
+        let dev = FakeDevice::android(34);
+        let mut seen = Vec::new();
+        let mut sink = |e: &Event| {
+            if let Event::Counted { done, .. } = e {
+                seen.push(*done);
+            }
+        };
+        let mut run = JobRun::new("backup", &dev, &mut sink, Duration::ZERO);
+        run.with_retry_steps("contacts", 0, |step| {
+            for done in [1, 2, 3, 3] {
+                step(StepProgress::Count { done, total: 3 });
+            }
+            Ok(())
+        })
+        .unwrap();
+        drop(run);
+        assert_eq!(seen, [1, 2, 3]);
     }
 
     /// What earlier runs left open on either phone is undone before a transfer starts, and

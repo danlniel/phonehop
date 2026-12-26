@@ -4,7 +4,7 @@ use std::io::IsTerminal;
 use std::time::{Duration, Instant};
 
 use phonehop_core::Error;
-use phonehop_core::engine::{Event, EventSink, ItemReport, Outcome, Report};
+use phonehop_core::engine::{Counted, Event, EventSink, ItemReport, Outcome, Report};
 use phonehop_core::model::capability::{Availability, CategoryState};
 use phonehop_core::model::category::{CategoryId, not_copied};
 
@@ -31,12 +31,41 @@ pub fn space_used(n: u64) -> String {
     format!("{} used on the phone", human_bytes(n))
 }
 
-/// For sizes said before the copy: for photos and files, a backup knows only `du`'s then.
-fn about(n: u64) -> String {
+/// " (about 1.2 GB)", for sizes said before the copy: for photos and files, a backup knows only
+/// `du`'s then. Nothing for what is counted instead, such as contacts.
+pub fn about(n: u64) -> String {
     match n {
-        0 => human_bytes(0),
-        n => format!("about {}", human_bytes(n)),
+        0 => String::new(),
+        n => format!(" (about {})", human_bytes(n)),
     }
+}
+
+/// "312 contacts", or "312 on the phone, 245 more in an account".
+pub fn counted(c: CategoryId, n: Counted) -> String {
+    match n.in_accounts {
+        0 => c.entries(n.own),
+        more => format!("{} on the phone, {more} more in an account", n.own),
+    }
+}
+
+/// 12345 → "12,345".
+pub fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
+}
+
+/// Asked before contacts go into an account. `phone`: "this phone" or "the new phone".
+pub fn contacts_question(phone: &str) -> String {
+    format!(
+        "New contacts on {phone} go to an account, such as Google. Put these contacts there too? That uploads them. With no, none is added."
+    )
 }
 
 /// Said where a backup is called fine: it does not have everything that is on the phone.
@@ -187,16 +216,13 @@ impl EventSink for TextProgress {
                 total_bytes,
                 ..
             } => {
-                s.line(format!(
-                    "Starting {job} of {device} ({})",
-                    about(*total_bytes)
-                ));
+                s.line(format!("Starting {job} of {device}{}", about(*total_bytes)));
                 if let Some(line) = self.at_start.take() {
                     s.line(line);
                 }
             }
             Event::ItemStarted { item, bytes_total } => {
-                s.line(format!("  {item} ({})", about(*bytes_total)));
+                s.line(format!("  {item}{}", about(*bytes_total)));
             }
             Event::Progress {
                 bytes_done,
@@ -211,6 +237,13 @@ impl EventSink for TextProgress {
                         human_bytes(*bytes_done),
                         human_bytes(*bytes_total)
                     ));
+                }
+            }
+            Event::Counted { done, total, .. } => {
+                if self.tty && self.last.elapsed() >= Duration::from_millis(100) {
+                    self.last = Instant::now();
+                    let (done, total) = (thousands(*done), thousands(*total));
+                    output::say_in_place(&format!("    {done} of {total}   "));
                 }
             }
             Event::Notice { message } => s.line(format!("  note: {message}")),
@@ -350,6 +383,18 @@ mod tests {
             "{s}"
         );
         assert!(s.contains("photos:DCIM"), "{s}");
+    }
+
+    #[test]
+    fn counts_and_sizes_in_words() {
+        let n = |own, in_accounts| Counted { own, in_accounts };
+        let contacts = |c| counted(CategoryId::Contacts, c);
+        assert_eq!(contacts(n(312, 0)), "312 contacts");
+        assert_eq!(contacts(n(0, 5)), "0 on the phone, 5 more in an account");
+        assert_eq!(about(0), "");
+        assert_eq!(about(2048), " (about 2.0 KB)");
+        let numbers = [0, 999, 1000, 12_345, 1_234_567].map(thousands);
+        assert_eq!(numbers, ["0", "999", "1,000", "12,345", "1,234,567"]);
     }
 
     #[test]

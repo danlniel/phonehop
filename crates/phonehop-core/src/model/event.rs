@@ -22,6 +22,12 @@ pub enum Event {
         bytes_done: u64,
         bytes_total: u64,
     },
+    /// The progress of contacts, calls, events and messages: their bytes say little.
+    Counted {
+        item: String,
+        done: u64,
+        total: u64,
+    },
     Waiting {
         reason: String,
     },
@@ -53,6 +59,8 @@ impl<F: FnMut(&Event)> EventSink for F {
 pub enum StepProgress {
     /// So many more bytes were sent.
     Bytes(u64),
+    /// So many entries are done, of so many (0: not known).
+    Count { done: u64, total: u64 },
     /// The phone has everything and is taking its time; the text says what to do.
     Waiting(String),
 }

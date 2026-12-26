@@ -1,18 +1,23 @@
 //! Phone → phone (spec §8.3). Photos, files and app media stream straight from the old phone
-//! into the new one. Apps, app data, Wi-Fi and device IDs pass through a small temporary
-//! folder, one series at a time, encrypted with a key that is never written down, so that
-//! they go through exactly the restore code that a backup goes through.
+//! into the new one. Apps, app data, contacts, calls, calendar, messages, Wi-Fi and device IDs
+//! pass through a small temporary folder, one series at a time, encrypted with a key that is
+//! never written down, so that they go through exactly the restore code that a backup goes
+//! through.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::category::app_data::{self, KeptSettings};
+use crate::category::phone_data::count::picture_messages;
+use crate::category::phone_data::{self, helper::Helper};
 use crate::category::shared_storage::{AppMedia, Entries, PhoneFolder, PhoneSkips, list_app_media};
 use crate::category::{apps, device_id, wifi};
 use crate::device::Device;
 use crate::device::packages::{self, PhoneApp};
-use crate::engine::backup::{FolderPlan, media_left_out, plan_backup, plan_folders};
+use crate::engine::backup::{
+    FolderPlan, clean_up, expected, media_left_out, plan_backup, plan_folders,
+};
 use crate::engine::job_run::{JobRun, ROOT_ONLY_NOW, megabytes, root_only_now};
 use crate::engine::restore::parts::Parts;
 use crate::engine::restore::{Folders, restore_steps};
@@ -24,15 +29,19 @@ use crate::format::{AppRecord, BackupDir, PartInfo, Password, SeriesKind, app_ke
 use crate::journal::{Journal, phone_file_name};
 use crate::model::capability::{not_readable, transfer_states};
 use crate::model::category::{APP_MEDIA_DIR, CategoryId, not_copied};
-use crate::model::event::{Event, EventSink};
+use crate::model::event::{Event, EventSink, StepProgress};
 use crate::model::phone::DeviceInfo;
-use crate::model::report::{ItemReport, Report};
+use crate::model::report::{ItemReport, Outcome, Report};
 use crate::model::source::Source;
+use crate::stop::StopFlag;
 use crate::time::now_secs;
 use crate::{Error, Result, private};
 
-/// Free space kept on the computer beside the largest app that passes through it.
+/// Free space kept on the computer beside the largest series that passes through it.
 pub const STAGING_RESERVE_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Room for one picture message on the computer. Android does not say their size beforehand.
+const PICTURE_MESSAGE_BYTES: u64 = 300 * 1024;
 
 pub struct TransferJob<'a> {
     pub source: &'a dyn Device,
@@ -77,14 +86,17 @@ impl TransferPlan {
         self.restore.is_empty()
     }
 
-    /// The most that one series of an app needs on the computer while it passes through.
-    pub fn largest_app(&self) -> u64 {
-        let parts = self.restore.app_parts.values().flatten();
+    /// The most that one series needs on the computer while it passes through: an app's, or the
+    /// messages.
+    pub fn largest_series(&self) -> u64 {
+        let apps = self.restore.app_parts.values().flatten();
+        let parts = apps.chain(self.restore.phone_data.values().flatten());
         parts.map(|p| p.uncompressed_bytes).max().unwrap_or(0)
     }
 
-    /// Bytes that go to the new phone: photos, files and app media once, the rest twice
-    /// (old phone → computer → new phone).
+    /// Bytes that go to the new phone: photos, files and app media once, apps and their data
+    /// twice (old phone → computer → new phone). Contacts, calls, events and messages are
+    /// counted, not measured.
     pub fn bytes(&self) -> u64 {
         let media: u64 = self
             .restore
@@ -242,6 +254,22 @@ pub fn plan_transfer(
         apps.insert(rec.key.clone(), app.clone());
         records.push(rec);
     }
+    let counts = expected(source, &selected)?;
+    let mut pictures = 0;
+    let mut phone_data = BTreeMap::new();
+    for kind in CategoryId::PHONE_DATA {
+        if !selected.contains(&kind) {
+            continue;
+        }
+        if kind == CategoryId::Messages {
+            pictures = picture_messages(source)?;
+        }
+        let bytes = match kind {
+            CategoryId::Messages => pictures.saturating_mul(PICTURE_MESSAGE_BYTES),
+            _ => 0,
+        };
+        phone_data.insert(kind, from_phone(kind.id(), kind, bytes));
+    }
     // Device IDs alone need the packages only.
     let packages: Vec<String> = found.apps.iter().map(|a| a.package().to_string()).collect();
     let mut restore = RestorePlan {
@@ -251,6 +279,9 @@ pub fn plan_transfer(
         media: Vec::new(),
         wifi: Vec::new(),
         deviceid: Vec::new(),
+        phone_data,
+        counts,
+        picture_messages: pictures,
         app_parts,
         unknown: Vec::new(),
         rejected,
@@ -299,7 +330,10 @@ struct Staged<'a> {
     folder: PathBuf,
     plan: &'a TransferPlan,
     excludes: &'a [String],
+    stop: StopFlag,
     warnings: RefCell<Vec<String>>,
+    /// Reads the old phone's contacts, calls, calendar and messages.
+    helper: Helper<'a>,
     /// The old phone's keyboard and accessibility settings, noted before its first app is
     /// stopped to copy its data.
     kept: RefCell<Option<KeptSettings>>,
@@ -326,7 +360,9 @@ impl<'a> Staged<'a> {
             folder,
             plan,
             excludes: &job.excludes,
+            stop: job.target.stop.clone(),
             warnings: RefCell::default(),
+            helper: Helper::new(source, &job.target.journal),
             kept: RefCell::default(),
             stopped: RefCell::default(),
         })
@@ -341,8 +377,14 @@ impl<'a> Staged<'a> {
         self.warnings.borrow_mut().extend(warnings);
     }
 
-    fn read(&self, series: &str, w: &mut PartSeriesWriter, p: &mut dyn FnMut(u64)) -> Result<()> {
+    fn read(
+        &self,
+        series: &str,
+        w: &mut PartSeriesWriter,
+        told: &mut dyn FnMut(StepProgress),
+    ) -> Result<()> {
         let source = self.source;
+        let mut bytes = |n| told(StepProgress::Bytes(n));
         match SeriesKind::parse(series) {
             SeriesKind::AppApk { key } => {
                 let app = self.app(&key)?;
@@ -363,14 +405,14 @@ impl<'a> Staged<'a> {
                             .into(),
                     ));
                 }
-                let stats = apps::backup(source, &now, w, p)?;
+                let stats = apps::backup(source, &now, w, &mut bytes)?;
                 self.warn(stats.warnings);
             }
             SeriesKind::AppData { key } => {
                 let package = self.app(&key)?.package().to_string();
                 self.keep_settings();
                 self.stopped.borrow_mut().insert(package.clone());
-                let stats = app_data::backup(source, &package, w, p)?;
+                let stats = app_data::backup(source, &package, w, &mut bytes)?;
                 self.warn(stats.warnings);
             }
             SeriesKind::Wifi => {
@@ -381,6 +423,19 @@ impl<'a> Staged<'a> {
                 let apps = self.plan.apps.values();
                 let packages: Vec<String> = apps.map(|a| a.package().to_string()).collect();
                 device_id::backup(source, &packages, w)?;
+            }
+            kind @ (SeriesKind::Contacts
+            | SeriesKind::Calls
+            | SeriesKind::Calendar
+            | SeriesKind::Messages) => {
+                let kind = kind.category().expect("each of them has one");
+                w.stops_on(self.stop.clone());
+                let total = self.plan.restore.counts.get(&kind).copied().unwrap_or(0);
+                let copied = phone_data::backup(kind, &self.helper, w, &mut |done| {
+                    let total = total.max(done);
+                    told(StepProgress::Count { done, total });
+                })?;
+                self.warn(copied.warnings);
             }
             _ => return Err(Error::Format(format!("{series} is not read into parts"))),
         }
@@ -401,8 +456,10 @@ impl<'a> Staged<'a> {
         *self.kept.borrow_mut() = Some(kept);
     }
 
-    /// Puts the old phone's settings back, and says which of its apps were stopped.
+    /// Takes phonehop's helper off the old phone, puts its settings back, and says which of its
+    /// apps were stopped.
     fn finish(&self, run: &mut JobRun) {
+        clean_up(run, &self.helper);
         if let Some(kept) = self.kept.borrow().as_ref() {
             let put = run.retry("", || app_data::put_back(self.source, self.journal, kept));
             if let Err(e) = put {
@@ -429,7 +486,11 @@ impl Drop for Staged<'_> {
 }
 
 impl Parts for Staged<'_> {
-    fn get(&self, planned: &[PartInfo], progress: &mut dyn FnMut(u64)) -> Result<Vec<PartInfo>> {
+    fn get(
+        &self,
+        planned: &[PartInfo],
+        progress: &mut dyn FnMut(StepProgress),
+    ) -> Result<Vec<PartInfo>> {
         let Some(first) = planned.first() else {
             return Ok(Vec::new());
         };
@@ -481,6 +542,39 @@ impl Parts for Staged<'_> {
     }
 }
 
+/// The messages pass through this computer. Without room for them, they are taken out of the plan,
+/// and everything else moves.
+fn messages_without_room(
+    job: &TransferJob<'_>,
+    plan: &mut TransferPlan,
+) -> Result<Option<ItemReport>> {
+    let kind = CategoryId::Messages;
+    let parts = plan.restore.phone_data.get(&kind).into_iter().flatten();
+    let bytes: u64 = parts.map(|p| p.uncompressed_bytes).sum();
+    if bytes == 0 {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(&job.staging)?;
+    let needed = bytes.saturating_add(STAGING_RESERVE_BYTES);
+    let here = (job.free_space)(&job.staging)?;
+    if needed <= here {
+        return Ok(None);
+    }
+    plan.restore.phone_data.remove(&kind);
+    let error = format!(
+        "this computer needs {} free in {} for the messages to pass through, and has {}. Make room, then run the same move again",
+        megabytes(needed),
+        job.staging.display(),
+        megabytes(here)
+    );
+    Ok(Some(ItemReport {
+        item: kind.id().into(),
+        category: kind,
+        outcome: Outcome::Failed { error },
+        warnings: Vec::new(),
+    }))
+}
+
 pub fn run_transfer(job: TransferJob<'_>, sink: &mut dyn EventSink) -> Result<Report> {
     let (source, target) = (job.source, job.target.device);
     different_phones(source, target)?;
@@ -500,11 +594,13 @@ pub fn run_transfer(job: TransferJob<'_>, sink: &mut dyn EventSink) -> Result<Re
         std::fs::remove_dir_all(&left)?;
     }
     let (only, named) = (restore.only.as_deref(), restore.apps.as_deref());
-    let plan = run.retry("", || {
+    let mut plan = run.retry("", || {
         plan_transfer(source, target, only, named, &job.excludes)
     })?;
     let mut left_out = plan.restore.skipped.clone();
     left_out.extend(plan.restore.rejected.iter().cloned());
+    left_out.extend(messages_without_room(&job, &mut plan)?);
+    let plan = plan;
     let agreed = |c: &CategoryId| match c {
         CategoryId::AppData => restore.confirm_app_data,
         CategoryId::DeviceId => restore.confirm_device_id,
@@ -527,7 +623,7 @@ pub fn run_transfer(job: TransferJob<'_>, sink: &mut dyn EventSink) -> Result<Re
             &backup_id,
         )
     })?;
-    let largest = plan.largest_app();
+    let largest = plan.largest_series();
     if largest > 0 {
         std::fs::create_dir_all(&job.staging)?;
         let needed = largest.saturating_add(STAGING_RESERVE_BYTES);

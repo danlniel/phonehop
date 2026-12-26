@@ -1,0 +1,13 @@
+Error while accessing provider:telephony
+java.lang.SecurityException: Access SIMINFO table from not phone/system UID
+	at android.os.Parcel.createExceptionOrNull(Parcel.java:3376)
+	at android.os.Parcel.createException(Parcel.java:3360)
+	at android.os.Parcel.readException(Parcel.java:3343)
+	at android.database.DatabaseUtils.readExceptionFromParcel(DatabaseUtils.java:230)
+	at android.database.DatabaseUtils.readExceptionFromParcel(DatabaseUtils.java:182)
+	at android.content.ContentProviderProxy.query(ContentProviderNative.java:496)
+	at com.android.commands.content.Content$QueryCommand.onExecute(Content.java:661)
+	at com.android.commands.content.Content$Command.execute(Content.java:522)
+	at com.android.commands.content.Content.main(Content.java:735)
+	at com.android.internal.os.RuntimeInit.nativeFinishInit(Native Method)
+	at com.android.internal.os.RuntimeInit.main(RuntimeInit.java:367)

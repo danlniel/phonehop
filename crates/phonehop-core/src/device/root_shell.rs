@@ -18,16 +18,27 @@ pub fn run_root(dev: &dyn Device, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Writes stdin to the file named by its argument (as root).
+/// Writes stdin to the file named by its argument.
 pub const WRITE_FILE_SCRIPT: &str = "cat > \"$1\"";
 
-/// Writes `data` into the file `path` as root. The phone confirms that it has all of it: adb
-/// before 35.0.1 ends with 0 when it loses the phone.
+/// Writes `data` into the file `path` as root.
 pub fn write_file(dev: &dyn Device, path: &str, data: &[u8]) -> Result<()> {
-    let cmd = Cmd::new("sh")
-        .args(["-c", WRITE_FILE_SCRIPT, "sh", path])
-        .root()
-        .confirmed();
+    write(dev, write_cmd(path).root(), data)
+}
+
+/// The same as adb's shell, for its own folder.
+pub fn write_shell_file(dev: &dyn Device, path: &str, data: &[u8]) -> Result<()> {
+    write(dev, write_cmd(path), data)
+}
+
+fn write_cmd(path: &str) -> Cmd {
+    Cmd::new("sh").args(["-c", WRITE_FILE_SCRIPT, "sh", path])
+}
+
+/// The phone confirms that it has all of it: adb before 35.0.1 ends with 0 when it loses the
+/// phone.
+fn write(dev: &dyn Device, cmd: Cmd, data: &[u8]) -> Result<()> {
+    let cmd = cmd.confirmed();
     let mut sink = dev.write_stream(&cmd)?;
     let wrote = sink.write_all(data);
     let out = sink.finish()?;

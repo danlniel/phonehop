@@ -44,6 +44,12 @@ pub enum Change {
     RestoreFiles { backup: String, log: String },
     /// The data of `package` is being replaced.
     AppDataRestore { package: String },
+    /// What adb's shell may do was changed (`appops set`); `old` is the mode it had before.
+    AppOp {
+        package: String,
+        op: String,
+        old: String,
+    },
 }
 
 impl Change {
@@ -55,6 +61,7 @@ impl Change {
             Change::FrameworkStopped => "framework_stopped",
             Change::RestoreFiles { .. } => "restore_files",
             Change::AppDataRestore { .. } => "app_data_restore",
+            Change::AppOp { .. } => "app_op",
         }
     }
 }
@@ -336,7 +343,10 @@ mod tests {
             assert_eq!(recover(&dev, &j).unwrap_err().to_string(), expected);
             let err = j.record("S1", Change::FrameworkStopped).unwrap_err();
             assert_eq!(err.to_string(), expected);
-            assert_eq!(recover_unless_busy(&dev, &j).unwrap(), [expected]);
+            assert_eq!(
+                recover_unless_busy(&dev, &j, &mut |_| {}).unwrap(),
+                [expected]
+            );
             assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
             assert!(dev.log().is_empty(), "{:?}", dev.log());
         }

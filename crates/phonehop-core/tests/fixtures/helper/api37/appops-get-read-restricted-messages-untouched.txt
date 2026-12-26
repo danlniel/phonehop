@@ -1,0 +1,1 @@
+Uid mode: READ_RESTRICTED_MESSAGES: allow
