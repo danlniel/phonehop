@@ -108,6 +108,9 @@ if [ "$SDK" -ge 29 ]; then
   [ "$(mode WRITE_SMS)" = "$SMS_MODE" ] || fail "WRITE_SMS is $(mode WRITE_SMS), not $SMS_MODE again"
 fi
 MONDAYS="$(sh_phone "content query --uri content://com.android.calendar/instances/when/1773000000000/1777000000000 --projection begin:title --sort begin" | grep Weekly | sed 's/.*begin=\([0-9]*\).*/\1/' | paste -s -d ' ' -)"
-# 16 March 9:00 (UTC+1), 30 March 14:00, 6 and 13 April 9:00 (UTC+2); 23 March is cancelled.
-[ "$MONDAYS" = "1773648000000 1774872000000 1775458800000 1776063600000" ] || fail "the repeated event is on: $MONDAYS"
+# 16 March 9:00 (UTC+1), 30 March 14:00 and 6 April 9:00 (UTC+2); 23 March and 13 April are
+# cancelled.
+[ "$MONDAYS" = "1773648000000 1774872000000 1775458800000" ] || fail "the repeated event is on: $MONDAYS"
+END="$(sh_phone "content query --uri content://com.android.calendar/events --projection dtend --where \"title='No end'\"")"
+[ "$END" = "Row: 0 dtend=1780306200000" ] || fail "an event of 90 minutes ends: $END"
 echo "HELPER E2E OK (API $SDK)"

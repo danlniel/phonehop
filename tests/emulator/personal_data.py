@@ -95,14 +95,15 @@ def seed_calendar(count, _):
     def event(uid, start, columns, **more):
         line({"event": {"uid": uid, "start": start, "columns": columns, "reminders": [15], **more}})
 
-    # Every Monday over the clock change of 29 March 2026; one is cancelled, one is moved.
+    # Every Monday over the clock change of 29 March 2026; two are cancelled, one is moved.
     event("weekly", {"text": "20260316T090000", "tz": berlin},
           {"title": "Weekly", "duration": "PT3600S", "rrule": "FREQ=WEEKLY;COUNT=5",
-           "exdate": f"{berlin};20260323T090000"})
+           "exdate": f"{berlin};20260323T090000,20260413T090000"})
     event("weekly", {"text": "20260330T140000", "tz": berlin}, {"title": "Weekly, moved"},
           end={"text": "20260330T150000", "tz": berlin}, instance={"text": "20260330T090000", "tz": berlin})
     event("day", {"text": "20260501"}, {"title": "All day"}, end={"text": "20260502"})
-    for n in range(max(0, count - 3)):
+    event("no-end", {"text": "20260601T080000Z"}, {"title": "No end"}, seconds=5400)
+    for n in range(max(0, count - 4)):
         event(f"single-{n}", {"text": f"2026{n % 12 + 1:02d}{n % 28 + 1:02d}T{n % 24:02d}0000Z"},
               {"title": f"Event {n}", "description": "a, b; c\nd"},
               end={"text": f"2026{n % 12 + 1:02d}{n % 28 + 1:02d}T{n % 24:02d}3000Z"})

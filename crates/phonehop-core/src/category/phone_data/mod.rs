@@ -7,9 +7,11 @@ use crate::category::phone_data::helper::Answer;
 use crate::format::part_writer::{PartSeriesWriter, append_json_entry};
 
 mod base64;
+pub mod calendar;
 pub mod calls;
 pub mod contacts;
 pub mod helper;
+mod ical;
 mod keys;
 pub mod messages;
 mod text_files;

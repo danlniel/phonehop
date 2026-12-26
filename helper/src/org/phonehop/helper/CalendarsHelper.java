@@ -228,6 +228,9 @@ final class CalendarsHelper {
         v.put("eventTimezone", allDay(start) ? "UTC" : start.optString("tz", "UTC"));
         if (o.has("end")) {
             v.put("dtend", millis(o.getJSONObject("end")));
+        } else if (o.has("seconds")) {
+            // A single event that only had a duration: Android drops that, and with it the end.
+            v.put("dtend", v.getAsLong("dtstart") + 1000 * o.getLong("seconds"));
         }
         String uid = o.getString("uid");
         if (o.has("instance")) {

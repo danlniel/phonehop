@@ -145,19 +145,8 @@ impl Card {
         format!("item{}.", self.items)
     }
 
-    /// One property, folded into lines of 75 bytes.
     fn line(&mut self, start: &str, value: &str) {
-        let line = format!("{start}:{value}");
-        let mut room = LINE;
-        for c in line.chars() {
-            if c.len_utf8() > room {
-                self.out.push_str("\r\n ");
-                room = LINE - 1;
-            }
-            self.out.push(c);
-            room -= c.len_utf8();
-        }
-        self.out.push_str("\r\n");
+        fold(&mut self.out, start, value);
     }
 
     fn text(&mut self, start: &str, value: &str) {
@@ -307,6 +296,20 @@ pub fn write(c: &Contact) -> String {
     );
     card.line("END", "VCARD");
     card.out
+}
+
+/// Adds one property of a vCard or an iCalendar file, in lines of at most 75 bytes.
+pub fn fold(out: &mut String, start: &str, value: &str) {
+    let mut room = LINE;
+    for c in [start, ":", value].into_iter().flat_map(str::chars) {
+        if c.len_utf8() > room {
+            out.push_str("\r\n ");
+            room = LINE - 1;
+        }
+        out.push(c);
+        room -= c.len_utf8();
+    }
+    out.push_str("\r\n");
 }
 
 pub fn escape(raw: &str) -> String {
