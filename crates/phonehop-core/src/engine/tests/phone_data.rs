@@ -592,6 +592,24 @@ fn counts_are_told_while_they_move() {
     assert_eq!((&seen[3], &seen[7]), (&last, &last));
 }
 
+/// A move reads them from the old phone first. Nobody may take that for a standstill.
+#[test]
+fn a_move_tells_the_counts_while_it_reads_and_while_it_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (old, new) = (people_phone(), FakeDevice::android(34).with_serial("NEW01"));
+    let mut j = transfer(&old, &new, tmp.path());
+    j.target.only = Some(vec![CategoryId::Messages]);
+    let mut seen = Vec::new();
+    run_transfer(j, &mut |e: &Event| {
+        if let Event::Counted { item, done, total } = e {
+            assert_eq!(item, "messages");
+            seen.push((*done, *total));
+        }
+    })
+    .unwrap();
+    let once = [(1, 4), (2, 4), (3, 4), (4, 4)];
+    assert_eq!(seen, [once, once].concat());
+}
 
 /// A SIM alone is no call and no message.
 #[test]

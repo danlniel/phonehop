@@ -302,7 +302,7 @@ A job does not print. It sends **events** to an `EventSink` and returns a **repo
 |---|---|
 | `started` | The plan is ready: items and total size |
 | `item_started`, `progress`, `item_finished` | For one item |
-| `counted` | For one item without a size, such as `contacts`: how many entries are done, and of how many |
+| `counted` | For one item without a size, such as `contacts`: how many entries are done, and of how many. In a move the number runs twice: while they are read, and while they are written |
 | `waiting` | The phone is gone, starting or locked, or the user must do something on it |
 | `notice` | Something to know that is not an item, such as a lost phone that is back |
 | `finished` | The report, and the backup's folder |

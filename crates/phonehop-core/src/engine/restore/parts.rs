@@ -5,13 +5,18 @@ use crate::Result;
 use crate::category::shared_storage::Entries;
 use crate::format::part_reader::SeriesReader;
 use crate::format::{BackupDir, PartInfo};
+use crate::model::event::StepProgress;
 use crate::model::source::Source;
 
 pub(crate) trait Parts {
     /// The parts of one series, ready to read. `planned` are the plan's: a backup's own
     /// parts, or in a transfer one stand-in that says how much the old phone holds.
-    /// `progress` counts what is read from a phone to get them.
-    fn get(&self, planned: &[PartInfo], progress: &mut dyn FnMut(u64)) -> Result<Vec<PartInfo>>;
+    /// `progress` is told what is read from a phone to get them.
+    fn get(
+        &self,
+        planned: &[PartInfo],
+        progress: &mut dyn FnMut(StepProgress),
+    ) -> Result<Vec<PartInfo>>;
     /// Reads parts that `get` returned.
     fn reader<'a>(&'a self, parts: &'a [PartInfo]) -> SeriesReader<'a>;
     /// The parts that `get` returned are not needed any more.
@@ -30,7 +35,7 @@ pub(crate) trait Parts {
 
 /// A finished backup: its parts stay where they are.
 impl Parts for BackupDir {
-    fn get(&self, planned: &[PartInfo], _: &mut dyn FnMut(u64)) -> Result<Vec<PartInfo>> {
+    fn get(&self, planned: &[PartInfo], _: &mut dyn FnMut(StepProgress)) -> Result<Vec<PartInfo>> {
         Ok(planned.to_vec())
     }
     fn reader<'a>(&'a self, parts: &'a [PartInfo]) -> SeriesReader<'a> {

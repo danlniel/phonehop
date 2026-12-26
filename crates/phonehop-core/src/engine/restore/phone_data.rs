@@ -55,7 +55,7 @@ pub(crate) fn restore_phone_data(
         let total = plan.counts.get(&kind).copied().unwrap_or(0);
         let mut tries = 0;
         let result = run
-            .retry(item, || src.get(planned, &mut |_| {}))
+            .with_retry_steps(item, 0, |step| src.get(planned, step))
             .and_then(|got| {
                 let restored = run.with_retry_steps(item, 0, |step| {
                     tries += 1;

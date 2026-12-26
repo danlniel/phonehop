@@ -29,7 +29,7 @@ use crate::format::{AppRecord, BackupDir, PartInfo, Password, SeriesKind, app_ke
 use crate::journal::{Journal, phone_file_name};
 use crate::model::capability::{not_readable, transfer_states};
 use crate::model::category::{APP_MEDIA_DIR, CategoryId, not_copied};
-use crate::model::event::{Event, EventSink};
+use crate::model::event::{Event, EventSink, StepProgress};
 use crate::model::phone::DeviceInfo;
 use crate::model::report::{ItemReport, Report};
 use crate::model::source::Source;
@@ -377,8 +377,14 @@ impl<'a> Staged<'a> {
         self.warnings.borrow_mut().extend(warnings);
     }
 
-    fn read(&self, series: &str, w: &mut PartSeriesWriter, p: &mut dyn FnMut(u64)) -> Result<()> {
+    fn read(
+        &self,
+        series: &str,
+        w: &mut PartSeriesWriter,
+        told: &mut dyn FnMut(StepProgress),
+    ) -> Result<()> {
         let source = self.source;
+        let mut bytes = |n| told(StepProgress::Bytes(n));
         match SeriesKind::parse(series) {
             SeriesKind::AppApk { key } => {
                 let app = self.app(&key)?;
@@ -399,14 +405,14 @@ impl<'a> Staged<'a> {
                             .into(),
                     ));
                 }
-                let stats = apps::backup(source, &now, w, p)?;
+                let stats = apps::backup(source, &now, w, &mut bytes)?;
                 self.warn(stats.warnings);
             }
             SeriesKind::AppData { key } => {
                 let package = self.app(&key)?.package().to_string();
                 self.keep_settings();
                 self.stopped.borrow_mut().insert(package.clone());
-                let stats = app_data::backup(source, &package, w, p)?;
+                let stats = app_data::backup(source, &package, w, &mut bytes)?;
                 self.warn(stats.warnings);
             }
             SeriesKind::Wifi => {
@@ -424,7 +430,11 @@ impl<'a> Staged<'a> {
             | SeriesKind::Messages) => {
                 let kind = kind.category().expect("each of them has one");
                 w.stops_on(self.stop.clone());
-                let copied = phone_data::backup(kind, &self.helper, w, &mut |_| {})?;
+                let total = self.plan.restore.counts.get(&kind).copied().unwrap_or(0);
+                let copied = phone_data::backup(kind, &self.helper, w, &mut |done| {
+                    let total = total.max(done);
+                    told(StepProgress::Count { done, total });
+                })?;
                 self.warn(copied.warnings);
             }
             _ => return Err(Error::Format(format!("{series} is not read into parts"))),
@@ -476,7 +486,11 @@ impl Drop for Staged<'_> {
 }
 
 impl Parts for Staged<'_> {
-    fn get(&self, planned: &[PartInfo], progress: &mut dyn FnMut(u64)) -> Result<Vec<PartInfo>> {
+    fn get(
+        &self,
+        planned: &[PartInfo],
+        progress: &mut dyn FnMut(StepProgress),
+    ) -> Result<Vec<PartInfo>> {
         let Some(first) = planned.first() else {
             return Ok(Vec::new());
         };
