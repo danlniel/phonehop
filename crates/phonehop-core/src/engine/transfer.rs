@@ -251,6 +251,8 @@ pub fn plan_transfer(
         media: Vec::new(),
         wifi: Vec::new(),
         deviceid: Vec::new(),
+        phone_data: BTreeMap::new(),
+        counts: BTreeMap::new(),
         app_parts,
         unknown: Vec::new(),
         rejected,

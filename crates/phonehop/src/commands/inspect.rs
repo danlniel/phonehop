@@ -89,10 +89,15 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
         out.line("");
         out.line("This backup also has data from a newer phonehop. Update phonehop to restore it.");
     }
-    let unknown = m.unknown_to_maker().into_iter();
-    let unknown = unknown.map(|c| (c, Some(Reason::UnknownToItsMaker)));
-    let left_out = m.categories.iter().filter(|c| !c.included);
+    let unknown = m.unknown_to_maker();
+    let left_out = m
+        .categories
+        .iter()
+        .filter(|c| !c.included && !unknown.contains(&c.category));
     let left_out = left_out.map(|c| (c.category, c.why()));
+    let unknown = unknown
+        .iter()
+        .map(|c| (*c, Some(Reason::UnknownToItsMaker)));
     let missing: Vec<_> = left_out.chain(unknown).collect();
     if !missing.is_empty() {
         out.line("");

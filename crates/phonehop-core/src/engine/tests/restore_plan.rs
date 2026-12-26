@@ -7,7 +7,7 @@ use crate::category::device_id::SSAID_PATH;
 use crate::device::{Device, STORAGE_ROOT as R};
 use crate::engine::{plan_restore, run_backup, run_restore, select};
 use crate::fake_phone::{FakeApp, FakeDevice};
-use crate::format::{AppRecord, BackupDir, Manifest, Password};
+use crate::format::{AppRecord, BackupDir, CategoryRecord, Manifest, Password};
 use crate::model::capability::{Availability, CategoryState};
 use crate::model::category::CategoryId;
 use crate::model::event::Event;
@@ -105,6 +105,44 @@ fn the_plan_says_what_will_happen_and_refuses_unknown_apps() {
     let unknown = ["com.not.there".to_string()];
     let err = plan_restore(target.info(), &m, true, None, Some(&unknown[..]));
     assert!(matches!(err, Err(Error::Usage(_))));
+}
+
+/// Contacts, calls, calendar and messages go between the folders and Wi-Fi, in the order of a
+/// job, not of the backup. How many there are is known before anything is read.
+#[test]
+fn the_four_kinds_have_their_place_and_their_counts_in_the_plan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = full_backup(tmp.path());
+    let dir = BackupDir::open(&backup, Some(Password::new("pw"))).unwrap();
+    let mut m: Manifest = dir.read_json("manifest.json").unwrap();
+    let kinds = [CategoryId::Messages, CategoryId::Contacts];
+    m.categories.retain(|r| !kinds.contains(&r.category));
+    for (c, count) in kinds.into_iter().zip([4_321, 312]) {
+        m.categories
+            .push(CategoryRecord::new(c, true, None).counting(Some(count)));
+    }
+    let target = rooted_target();
+    let mut p = plan_restore(target.info(), &m, true, Some(&EVERYTHING[..]), None).unwrap();
+    let counts: Vec<_> = p.counts.iter().map(|(c, n)| (*c, *n)).collect();
+    assert_eq!(
+        counts,
+        [(CategoryId::Contacts, 312), (CategoryId::Messages, 4_321)]
+    );
+
+    let part = p.wifi[0].clone();
+    for c in kinds {
+        p.phone_data.insert(c, vec![part.clone()]);
+    }
+    let names: Vec<String> = p.items().into_iter().map(|(name, _)| name).collect();
+    let end = ["files:Download", "contacts", "messages", "wifi", "deviceid"];
+    assert_eq!(names[names.len() - 5..], end, "{names:?}");
+
+    // Nothing but messages is still something to restore.
+    let nothing = plan_restore(target.info(), &m, true, Some(&[]), None).unwrap();
+    assert!(nothing.is_empty());
+    let mut messages = nothing;
+    messages.phone_data = p.phone_data;
+    assert!(!messages.is_empty());
 }
 
 /// A plain backup of photos and one app whose manifest was then edited by hand: names

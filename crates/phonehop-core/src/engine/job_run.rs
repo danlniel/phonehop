@@ -17,6 +17,9 @@ use crate::{Error, Result};
 /// per read (`--json` prints every event).
 const PROGRESS_STEP: u64 = 1024 * 1024;
 
+/// A step that counts entries says so about this often.
+const COUNTED_EVENTS: u64 = 200;
+
 /// How often a step is tried when the phone is lost while it runs. Before each new try
 /// phonehop waits for the phone.
 pub(crate) const MAX_TRIES_PER_ITEM: u32 = 4;
@@ -498,12 +501,21 @@ impl<'a, 's> JobRun<'a, 's> {
             if let Some(why) = self.lacks_root(item) {
                 return Err(Error::Phone(why.into()));
             }
-            let (mut done, mut shown) = (0u64, 0u64);
+            let (mut done, mut shown, mut counted) = (0u64, 0u64, 0u64);
             let result = {
                 let sink = &mut *self.sink;
                 body(&mut |step| {
                     let n = match step {
                         StepProgress::Bytes(n) => n,
+                        StepProgress::Count { done, total } => {
+                            let step = (total / COUNTED_EVENTS).max(1);
+                            if done > counted && (done == total || done >= counted + step) {
+                                counted = done;
+                                let item = item.to_string();
+                                sink.emit(&Event::Counted { item, done, total });
+                            }
+                            return;
+                        }
                         StepProgress::Waiting(reason) => {
                             if !std::mem::replace(&mut said_waiting, true) {
                                 sink.emit(&Event::Waiting { reason });
@@ -632,6 +644,54 @@ mod tests {
                 "{result:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_step_that_counts_says_so_about_200_times_and_at_its_end() {
+        let dev = FakeDevice::android(34);
+        let mut seen = Vec::new();
+        let mut sink = |e: &Event| {
+            if let Event::Counted { item, done, total } = e {
+                assert_eq!((item.as_str(), *total), ("messages", 10_000));
+                seen.push(*done);
+            }
+        };
+        let mut run = JobRun::new("backup", &dev, &mut sink, Duration::ZERO);
+        run.with_retry_steps("messages", 0, |step| {
+            (1..=10_000).for_each(|done| {
+                step(StepProgress::Count {
+                    done,
+                    total: 10_000,
+                })
+            });
+            Ok(())
+        })
+        .unwrap();
+        drop(run);
+        assert!((190..=210).contains(&seen.len()), "{}", seen.len());
+        assert_eq!(seen.last(), Some(&10_000));
+    }
+
+    /// A few entries: each is said once. So is the end, also when a step says it again.
+    #[test]
+    fn a_step_that_counts_few_entries_says_each_once() {
+        let dev = FakeDevice::android(34);
+        let mut seen = Vec::new();
+        let mut sink = |e: &Event| {
+            if let Event::Counted { done, .. } = e {
+                seen.push(*done);
+            }
+        };
+        let mut run = JobRun::new("backup", &dev, &mut sink, Duration::ZERO);
+        run.with_retry_steps("contacts", 0, |step| {
+            for done in [1, 2, 3, 3] {
+                step(StepProgress::Count { done, total: 3 });
+            }
+            Ok(())
+        })
+        .unwrap();
+        drop(run);
+        assert_eq!(seen, [1, 2, 3]);
     }
 
     /// What earlier runs left open on either phone is undone before a transfer starts, and

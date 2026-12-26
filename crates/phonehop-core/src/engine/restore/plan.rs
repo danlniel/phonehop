@@ -25,6 +25,10 @@ pub struct RestorePlan {
     pub media: Vec<(String, Vec<PartInfo>)>,
     pub wifi: Vec<PartInfo>,
     pub deviceid: Vec<PartInfo>,
+    /// Contacts, calls, calendar and messages: the parts of each.
+    pub phone_data: BTreeMap<CategoryId, Vec<PartInfo>>,
+    /// How many of each the source has, as far as it is known.
+    pub counts: BTreeMap<CategoryId, u64>,
     /// Parts of the selected app series (APK and data), by series name.
     pub app_parts: BTreeMap<String, Vec<PartInfo>>,
     /// Series this phonehop does not know (made by a newer one).
@@ -80,6 +84,12 @@ impl RestorePlan {
             let c = parts[0].category;
             items.push((c.folder_item(&folder_of(series)), c));
         }
+        let phone_data = CategoryId::PHONE_DATA.into_iter();
+        items.extend(
+            phone_data
+                .filter(|c| self.phone_data.contains_key(c))
+                .map(|c| (c.id().to_string(), c)),
+        );
         for (c, parts) in [
             (CategoryId::Wifi, &self.wifi),
             (CategoryId::DeviceId, &self.deviceid),
@@ -127,6 +137,7 @@ impl RestorePlan {
             && self.installs() == 0
             && self.permission_apps() == 0
             && self.data_apps() == 0
+            && self.phone_data.is_empty()
             && self.wifi.is_empty()
             && self.deviceid.is_empty()
     }
@@ -181,6 +192,10 @@ pub fn plan_restore(
         }
         records.retain(|a| names.contains(&a.package));
     }
+    let counts = CategoryId::PHONE_DATA
+        .into_iter()
+        .filter_map(|c| Some((c, manifest.count(c)?)))
+        .collect();
     let mut plan = RestorePlan {
         states,
         selected,
@@ -190,6 +205,8 @@ pub fn plan_restore(
         media: Vec::new(),
         wifi: Vec::new(),
         deviceid: Vec::new(),
+        phone_data: BTreeMap::new(),
+        counts,
         app_parts: BTreeMap::new(),
         unknown: Vec::new(),
         rejected: Vec::new(),
@@ -227,6 +244,12 @@ pub fn plan_restore(
             }
             SeriesKind::Wifi => plan.wifi = parts,
             SeriesKind::DeviceId => plan.deviceid = parts,
+            SeriesKind::Contacts
+            | SeriesKind::Calls
+            | SeriesKind::Calendar
+            | SeriesKind::Messages => {
+                plan.phone_data.insert(category, parts);
+            }
         }
     }
     for rec in &invalid {

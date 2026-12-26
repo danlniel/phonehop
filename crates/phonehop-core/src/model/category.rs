@@ -45,6 +45,15 @@ impl CategoryId {
         CategoryId::DeviceId,
     ];
 
+    /// What Android's own content providers hold, copied with phonehop's helper, in the order of
+    /// a job: with contacts there first, calls and messages show names.
+    pub const PHONE_DATA: [CategoryId; 4] = [
+        CategoryId::Contacts,
+        CategoryId::Calls,
+        CategoryId::Calendar,
+        CategoryId::Messages,
+    ];
+
     pub fn id(self) -> &'static str {
         match self {
             CategoryId::Photos => "photos",
@@ -103,12 +112,27 @@ impl CategoryId {
         matches!(self, CategoryId::AppData | CategoryId::DeviceId)
     }
 
+    /// Lowest SDK on which adb's shell may read this (0: any).
+    pub fn backup_min_sdk(self) -> u32 {
+        match self {
+            CategoryId::Messages => 29,
+            CategoryId::Calls => 31,
+            _ => 0,
+        }
+    }
+
     /// Lowest target SDK a restore of this works on (0: any).
     pub fn restore_min_sdk(self) -> u32 {
         match self {
             CategoryId::Wifi => WIFI_RESTORE_MIN_SDK,
-            _ => 0,
+            // A restore first reads what is there.
+            c => c.backup_min_sdk(),
         }
+    }
+
+    /// Locked on an old Android with the words "Needs Android 12 or newer".
+    pub fn of_old_android(self) -> bool {
+        self.backup_min_sdk() > 0
     }
 
     /// Holds passwords or logins, so it only goes into encrypted backups.

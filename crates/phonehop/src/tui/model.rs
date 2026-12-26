@@ -1035,6 +1035,7 @@ impl App {
                 p.item_total = bytes_total;
                 p.last_data = Some(now);
             }
+            Event::Counted { .. } => p.last_data = Some(now),
             Event::Waiting { reason } => p.log.push(reason),
             Event::Notice { message } => p.log.push(message),
             Event::ItemFinished { report } => {

@@ -21,6 +21,10 @@ pub enum SeriesKind {
     },
     Wifi,
     DeviceId,
+    Contacts,
+    Calls,
+    Calendar,
+    Messages,
     /// From a newer phonehop, or damaged: skipped with a warning.
     Unknown,
 }
@@ -56,6 +60,10 @@ impl SeriesKind {
         match series {
             "wifi" => SeriesKind::Wifi,
             "deviceid" => SeriesKind::DeviceId,
+            "contacts" => SeriesKind::Contacts,
+            "calls" => SeriesKind::Calls,
+            "calendar" => SeriesKind::Calendar,
+            "messages" => SeriesKind::Messages,
             _ => SeriesKind::Unknown,
         }
     }
@@ -70,6 +78,10 @@ impl SeriesKind {
             SeriesKind::AppData { .. } => c == CategoryId::AppData,
             SeriesKind::Wifi => c == CategoryId::Wifi,
             SeriesKind::DeviceId => c == CategoryId::DeviceId,
+            SeriesKind::Contacts => c == CategoryId::Contacts,
+            SeriesKind::Calls => c == CategoryId::Calls,
+            SeriesKind::Calendar => c == CategoryId::Calendar,
+            SeriesKind::Messages => c == CategoryId::Messages,
             SeriesKind::Unknown => true,
         }
     }
@@ -83,6 +95,10 @@ impl SeriesKind {
             SeriesKind::AppData { .. } => Some(CategoryId::AppData),
             SeriesKind::Wifi => Some(CategoryId::Wifi),
             SeriesKind::DeviceId => Some(CategoryId::DeviceId),
+            SeriesKind::Contacts => Some(CategoryId::Contacts),
+            SeriesKind::Calls => Some(CategoryId::Calls),
+            SeriesKind::Calendar => Some(CategoryId::Calendar),
+            SeriesKind::Messages => Some(CategoryId::Messages),
             SeriesKind::Unknown => None,
         }
     }
@@ -95,6 +111,10 @@ impl SeriesKind {
             SeriesKind::AppData { key } => format!("apps/{key}/data"),
             SeriesKind::Wifi => "wifi".into(),
             SeriesKind::DeviceId => "deviceid".into(),
+            SeriesKind::Contacts => "contacts".into(),
+            SeriesKind::Calls => "calls".into(),
+            SeriesKind::Calendar => "calendar".into(),
+            SeriesKind::Messages => "messages".into(),
             SeriesKind::Unknown => String::new(),
         }
     }
@@ -158,6 +178,25 @@ mod tests {
             "appmedia/a\0",
         ] {
             assert_eq!(SeriesKind::parse(odd), SeriesKind::Unknown, "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn series_of_the_phone_helper() {
+        for (name, kind, category) in [
+            ("contacts", SeriesKind::Contacts, CategoryId::Contacts),
+            ("calls", SeriesKind::Calls, CategoryId::Calls),
+            ("calendar", SeriesKind::Calendar, CategoryId::Calendar),
+            ("messages", SeriesKind::Messages, CategoryId::Messages),
+        ] {
+            assert_eq!(SeriesKind::parse(name), kind);
+            assert_eq!(kind.series(), name);
+            assert_eq!(name, category.id());
+            assert_eq!(kind.category(), Some(category));
+            assert!(kind.allows(category) && !kind.allows(CategoryId::Files));
+            assert_eq!(kind.folder(), None);
+            let below = format!("{name}/x");
+            assert_eq!(SeriesKind::parse(&below), SeriesKind::Unknown, "{below}");
         }
     }
 

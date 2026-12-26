@@ -213,6 +213,12 @@ impl EventSink for TextProgress {
                     ));
                 }
             }
+            Event::Counted { done, total, .. } => {
+                if self.tty && self.last.elapsed() >= Duration::from_millis(100) {
+                    self.last = Instant::now();
+                    output::say_in_place(&format!("    {done} of {total}   "));
+                }
+            }
             Event::Notice { message } => s.line(format!("  note: {message}")),
             Event::Waiting { reason } => {
                 s.line("");
