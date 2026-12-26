@@ -82,14 +82,17 @@ final class CalendarsHelper {
         boolean allDay = row.optInt("allDay") == 1;
         String tz = row.optString("eventTimezone");
         boolean repeats = row.has("rrule") || row.has("rdate");
-        row.put("start", moment(row.optLong("dtstart"), tz, allDay, repeats));
+        JSONObject start = moment(row.optLong("dtstart"), tz, allDay, repeats);
+        row.put("start", start);
         if (row.has("dtend")) {
             String endTz = row.optString("eventEndTimezone", tz);
             row.put("end", moment(row.getLong("dtend"), endTz, allDay, repeats));
         }
         if (row.has("originalInstanceTime")) {
-            row.put("instance", moment(row.getLong("originalInstanceTime"), tz,
-                    row.optInt("originalAllDay") == 1));
+            // In the time zone that a restore gives the event, which is that of its start: only
+            // then does the new phone's own export say the same, and the date counts as there.
+            row.put("instance", moment(row.getLong("originalInstanceTime"),
+                    start.optString("tz", "UTC"), row.optInt("originalAllDay") == 1, false));
         }
         JSONArray minutes = new JSONArray();
         try (Cursor c = Rows.query(cr, Reminders.CONTENT_URI, new String[] {"minutes"},

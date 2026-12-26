@@ -114,7 +114,21 @@ contact_of() { # contact_of ACCOUNT_TYPE NAME NUMBER
   on "$S" "content insert --uri content://com.android.contacts/data --bind raw_contact_id:i:$id --bind mimetype:s:$row/phone_v2 --bind data1:s:$3"
 }
 # 25 October 2026 has 2:30 twice in Berlin: at 0:30 and at 1:30 UTC.
-twice() { on "$S" "content query --uri content://com.android.calendar/events --projection dtstart --where \"title='Twice' AND deleted=0\" --sort dtstart" | sed -n 's/.*dtstart=//p' | paste -s -d ' ' -; }
+EVENTS="content://com.android.calendar/events"
+times() { # times COLUMN WHERE: the events' times in one line
+  on "$S" "content query --uri $EVENTS --projection $1 --where \"$2 AND deleted=0\" --sort $1" | sed -n "s/.*$1=//p" | paste -s -d ' ' -
+}
+twice() { times dtstart "title='Twice'"; }
+# weekly TITLE START INSTANCE MOVED_TO: a weekly event in Berlin, and one of its dates changed
+weekly() {
+  local id new="content insert --uri $EVENTS --bind calendar_id:i:$CALENDAR --bind title:s:$1 --bind eventTimezone:s:Europe/Berlin"
+  on "$S" "$new --bind dtstart:l:$2 --bind duration:s:P3600S --bind 'rrule:s:FREQ=WEEKLY;COUNT=4'"
+  id="$(on "$S" "content query --uri $EVENTS --projection _id --where \"title='$1' AND deleted=0\"" | sed -n 's/.* _id=//p')"
+  on "$S" "$new --bind dtstart:l:$4 --bind dtend:l:$(($4 + 3600000)) --bind original_id:i:$id --bind originalInstanceTime:l:$3 --bind originalAllDay:i:0"
+}
+# The dates that were changed: 25 October, 2:30 for the first time and 9:00.
+CHANGED="1792888200000 1792915200000"
+changed() { times originalInstanceTime "original_id IS NOT NULL"; }
 start_helper "$S"
 helper "$S" export contacts no-files </dev/null | head -1 > "$OUT/about"
 stop_helper "$S"
@@ -132,6 +146,9 @@ for start in 1792888200000 1792891800000; do
   on "$S" "content insert --uri content://com.android.calendar/events --bind calendar_id:i:$CALENDAR --bind title:s:Twice --bind dtstart:l:$start --bind dtend:l:$((start + 900000)) --bind eventTimezone:s:Europe/Berlin"
 done
 [ "$(twice)" = "1792888200000 1792891800000" ] || fail "the two events are at: $(twice)"
+weekly Morning 1792306800000 1792915200000 1792888200000 # from 9:00 to 2:30, the first of the two
+weekly Night 1792283400000 1792888200000 1792918800000   # from there to 10:00
+[ "$(changed)" = "$CHANGED" ] || fail "the changed dates are: $(changed)"
 "$PH" --json check -d "$S" > "$OUT/check.json"
 python3 - "$OUT/check.json" "${ACCOUNT:+1}" <<'PY'
 import json, sys
@@ -144,8 +161,11 @@ wipe_personal "$S"
 contact_of vnd.sec.contact.sim Bob +15550000002 # the SIM has come along
 "$PH" --json restore -d "$S" --yes "$OUT/makers"/phonehop_* > "$OUT/makers.json"
 expect "$OUT/makers.json" contacts "1 contact added, 1 already on the phone$ACCOUNT"
-expect "$OUT/makers.json" calendar "2 events added"
+expect "$OUT/makers.json" calendar "6 events added"
 [ "$(twice)" = "1792888200000 1792891800000" ] || fail "after the restore the two events are at: $(twice)"
+[ "$(changed)" = "$CHANGED" ] || fail "after the restore the changed dates are: $(changed)"
+"$PH" --json restore -d "$S" --yes --only calendar "$OUT/makers"/phonehop_* > "$OUT/makers.json"
+expect "$OUT/makers.json" calendar "0 events added, 6 already on the phone"
 nothing_left "$S"
 
 # phonehop is killed while the phone writes, and the same restore runs again at once. The phone's
