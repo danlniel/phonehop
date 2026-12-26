@@ -91,8 +91,10 @@ fn contacts_go_to_an_account_only_with_their_own_flag() {
     for (flags, added, code) in [
         (&["--yes"][..], false, 0),
         (&[], false, 0),
-        // Asked for by name: a script must see that they are missing.
+        // Asked for by name, and nobody can answer: a script must see that they are missing.
+        (&["--only", named], false, 2),
         (&["--yes", "--only", named], false, 2),
+        (&["--yes", "--json", "--only", named], false, 2),
         (&["--yes", "--contacts-to-google"], true, 0),
         (&["--contacts-to-google", "--only", named], true, 0),
     ] {
@@ -118,8 +120,12 @@ fn the_question_about_an_account_is_asked_where_it_matters() {
     let phone = phone_dir();
     let google = file(tmp.path(), "google.json", GOOGLE);
     let own = file(tmp.path(), "own.json", "{}");
+    let by_name = &["--only", "contacts,calls"][..];
     for (data, answers, args, asked, added) in [
         (&google, &["y", "y"][..], &[][..], true, true),
+        (&google, &["y", "y"], by_name, true, true),
+        // Their own no is no failure, also for contacts asked for by name.
+        (&google, &["y", "n"], by_name, true, false),
         (&google, &["y", "n"], &[], true, false),
         // The safe answer is no.
         (&google, &["y", ""], &[], true, false),
@@ -136,6 +142,7 @@ fn the_question_about_an_account_is_asked_where_it_matters() {
         let out = within_time(c.arg("restore").args(args).arg(&made));
         let t = text(&out);
         assert_eq!(t.contains(TO_ACCOUNT), asked, "{answers:?} {args:?}: {t}");
+        assert_eq!(out.status.code(), Some(0), "{answers:?} {args:?}: {t}");
         let after: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&dump).unwrap()).unwrap();
         let contacts = after["contacts"].as_array().unwrap().len();
@@ -173,14 +180,17 @@ fn a_move_asks_the_same_about_the_new_phone() {
     assert_eq!(calls["count"], 1);
 
     let only = ["transfer", "--only", "contacts,messages"];
-    for (answers, flag, added) in [
-        (&["y", "y"][..], None, 1),
-        (&["y", "n"], None, 0),
-        (&["y"], Some("--yes"), 0),
-        (&["y"], Some("--contacts-to-google"), 1),
+    for (answers, flag, added, code) in [
+        (&["y", "y"][..], None, 1, 0),
+        (&["y", "n"], None, 0, 0),
+        // `--yes` leaves the question out, so nobody has answered it.
+        (&["y"], Some("--yes"), 0, 2),
+        (&["y"], Some("--contacts-to-google"), 1, 0),
     ] {
         let args: Vec<&str> = only.into_iter().chain(flag).collect();
-        let t = text(&two(answering(answers), &args));
+        let out = two(answering(answers), &args);
+        let t = text(&out);
+        assert_eq!(out.status.code(), Some(code), "{answers:?} {flag:?}: {t}");
         let asked = t.contains("New contacts on the new phone go to an account");
         assert_eq!(asked, flag.is_none(), "{answers:?} {flag:?}: {t}");
         assert!(!t.contains("0 B"), "{t}");

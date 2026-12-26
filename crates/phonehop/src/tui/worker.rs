@@ -277,7 +277,7 @@ impl<'a> Worker<'a> {
         j.pause_play_protect = s.pause_play_protect;
         j.confirm_app_data = s.replace_app_data;
         j.confirm_device_id = s.restart_for_device_id;
-        j.contacts_to_google = s.contacts_to_google;
+        j.contacts_to_google = Some(s.contacts_to_google);
         j.journal = self.journal.clone();
         j.stop = stop.clone();
         j
@@ -579,6 +579,8 @@ mod tests {
             assert_eq!(app.screen, Screen::Done, "{:?}", app.error);
             assert_eq!(done(&app, "contacts"), agrees, "{:#?}", app.reports);
             assert!(done(&app, "messages"));
+            // Leaving the consent off is a choice, not a failure.
+            all_fine(&app);
             let there = phones.0[1].phone_data();
             assert_eq!(there.contacts.len(), usize::from(agrees));
             assert_eq!(there.sms.len(), 1);

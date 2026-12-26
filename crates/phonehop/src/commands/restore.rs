@@ -1,18 +1,16 @@
-use phonehop_core::engine::{
-    Conflict, Incomplete, RestoreJob, contacts_go_to_an_account, plan_restore, run_restore,
-};
+use phonehop_core::engine::{Conflict, Incomplete, RestoreJob, plan_restore, run_restore};
 use phonehop_core::format::BackupDir;
-use phonehop_core::model::category::CategoryId;
 use phonehop_core::{Error, Result};
 
 use crate::awake::KeepAwake;
 use crate::cli::{Cli, RestoreArgs, parse_categories, parse_packages};
+use crate::commands::ask_about_contacts;
 use crate::fake_setup::save_fake_phone;
 use crate::output;
 use crate::password::{Missing, open_backup};
 use crate::phones::open_phone;
 use crate::prompt::{self, ask};
-use crate::render::{JsonEvents, TextProgress, contacts_question};
+use crate::render::{JsonEvents, TextProgress};
 
 pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
     let interactive = prompt::can_ask(cli);
@@ -75,13 +73,10 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
         ))?;
     let confirm_device_id = !plan.deviceid.is_empty()
         && confirm("Restoring device IDs restarts the phone's screen (about a minute). Continue?")?;
-    // It uploads them, so `--yes` alone does not mean it.
-    let contacts_to_google = a.contacts_to_google
-        || (plan.phone_data.contains_key(&CategoryId::Contacts)
-            && !a.yes
-            && interactive
-            && contacts_go_to_an_account(dev)?
-            && ask(&contacts_question("this phone"), false)?);
+    let contacts_to_google = match a.contacts_to_google {
+        true => Some(true),
+        false => ask_about_contacts(interactive && !a.yes, &plan, dev, "this phone")?,
+    };
     let pause = a.pause_play_protect
         || (plan.installs() > 0
             && interactive

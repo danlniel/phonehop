@@ -2,8 +2,7 @@
 
 use phonehop_core::engine::{
     BackupJob, Conflict, EventSink, RECONNECT_TIMEOUT, RestoreJob, TransferJob, TransferPlan,
-    contacts_go_to_an_account, plan_transfer, run_transfer, run_transfer_with_copy,
-    wait_for_phones,
+    plan_transfer, run_transfer, run_transfer_with_copy, wait_for_phones,
 };
 use phonehop_core::model::capability::Reason;
 use phonehop_core::model::category::{CategoryId, not_copied};
@@ -11,12 +10,13 @@ use phonehop_core::{Error, Result};
 
 use crate::awake::KeepAwake;
 use crate::cli::{Cli, TransferArgs, parse_categories, parse_packages};
+use crate::commands::ask_about_contacts;
 use crate::fake_setup::save_fake_phone;
 use crate::output;
 use crate::password;
 use crate::phones::open_pair;
 use crate::prompt::{self, ask};
-use crate::render::{JsonEvents, TextProgress, about, contacts_question};
+use crate::render::{JsonEvents, TextProgress, about};
 
 /// The worst of several exit codes: a job that failed or stopped beats one with failed items.
 fn worst(codes: impl IntoIterator<Item = i32>) -> i32 {
@@ -58,7 +58,7 @@ struct Choices {
     pause: bool,
     confirm_app_data: bool,
     confirm_device_id: bool,
-    contacts_to_google: bool,
+    contacts_to_google: Option<bool>,
 }
 
 impl Choices {
@@ -152,13 +152,13 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
         && confirm(
             "Moving device IDs restarts the new phone's screen (about a minute). Continue?",
         )?;
-    // It uploads them, so `--yes` alone does not mean it.
-    let contacts_to_google = a.contacts_to_google
-        || (plan.restore.phone_data.contains_key(&CategoryId::Contacts)
-            && !a.yes
-            && interactive
-            && contacts_go_to_an_account(target)?
-            && ask(&contacts_question("the new phone"), false)?);
+    let contacts_to_google = match a.contacts_to_google {
+        true => Some(true),
+        false => {
+            let may_ask = interactive && !a.yes;
+            ask_about_contacts(may_ask, &plan.restore, target, "the new phone")?
+        }
+    };
     let pause = a.pause_play_protect
         || (plan.restore.installs() > 0
             && interactive

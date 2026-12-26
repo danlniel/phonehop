@@ -35,12 +35,15 @@ pub(crate) fn restore_phone_data(
             continue;
         }
         run.started(item, 0);
-        if kind == CategoryId::Contacts && !job.contacts_to_google {
+        if kind == CategoryId::Contacts && job.contacts_to_google != Some(true) {
             match run.retry(item, || contacts_go_to_an_account(dev)) {
                 Ok(false) => {}
-                // Asked for by name, they fail, like a kind that is locked here: a script must
-                // see that they are missing.
-                Ok(true) if job.only.as_ref().is_some_and(|o| o.contains(&kind)) => {
+                // Named by somebody who was not asked: a script must see that they are missing.
+                // After a no they are skipped, as that person wanted.
+                Ok(true)
+                    if job.contacts_to_google.is_none()
+                        && job.only.as_ref().is_some_and(|o| o.contains(&kind)) =>
+                {
                     run.fail(item, kind, &Error::Phone(ASK_FIRST.into()));
                     continue;
                 }
@@ -66,7 +69,7 @@ pub(crate) fn restore_phone_data(
             .and_then(|got| {
                 let restored = run.with_retry_steps(item, 0, |step| {
                     tries += 1;
-                    let to_google = job.contacts_to_google;
+                    let to_google = job.contacts_to_google == Some(true);
                     phone_data::restore(kind, &helper, &src.reader(&got), to_google, &mut |done| {
                         let total = total.max(done);
                         step(StepProgress::Count { done, total });

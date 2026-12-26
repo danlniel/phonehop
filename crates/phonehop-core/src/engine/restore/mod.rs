@@ -50,9 +50,9 @@ pub struct RestoreJob<'a> {
     pub confirm_app_data: bool,
     /// The user agreed to restart the phone's screen (Android framework) for device IDs.
     pub confirm_device_id: bool,
-    /// The user agreed to put the phone's own contacts into the account that new contacts go to
-    /// (Android 16+): that uploads them.
-    pub contacts_to_google: bool,
+    /// The user's answer: put the phone's own contacts into the account that new contacts go to
+    /// (Android 16+)? That uploads them. None: nobody was asked.
+    pub contacts_to_google: Option<bool>,
     /// How long the framework may take to come back after a device ID restore.
     pub framework_timeout: Duration,
     /// How long the phone settles before a device ID restore stops its framework, so the
@@ -88,7 +88,7 @@ impl<'a> RestoreJob<'a> {
             pause_play_protect: false,
             confirm_app_data: false,
             confirm_device_id: false,
-            contacts_to_google: false,
+            contacts_to_google: None,
             framework_timeout: crate::device::framework::FRAMEWORK_TIMEOUT,
             framework_settle: crate::device::framework::SETTLE_BEFORE_STOP,
             install_notice_after: crate::category::apps::INSTALL_NOTICE_AFTER,

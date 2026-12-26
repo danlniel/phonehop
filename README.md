@@ -167,7 +167,7 @@ With more than one phone connected, choose one with `-d SERIAL`. phonehop runs o
 | `--exclude 'Download/*.iso'` | backup, transfer | Skips matching files; can be repeated. `*` stands for any characters and `?` for one; `\*` and `\?` stand for the character itself. phonehop tells you when a pattern left nothing out |
 | `--skip-folder Movies` | restore | Leaves out one folder: a top-level one, or `Android/media/APP` for one app's media; can be repeated |
 | `--overwrite` | restore, transfer | Replaces files the phone already has. Without a terminal, or with `--json`, it also needs `--yes` |
-| `--contacts-to-google` | restore, transfer | On Android 16 or newer, when new contacts go to an account such as Google: puts the phone's own contacts there too, which uploads them. phonehop asks first; `--yes` does not include it. Without a yes, no contact is added: they are skipped, or count as failed (exit code 2) when `--only` names them |
+| `--contacts-to-google` | restore, transfer | On Android 16 or newer, when new contacts go to an account such as Google: puts the phone's own contacts there too, which uploads them. phonehop asks first; `--yes` does not include it. Without a yes, the contacts are skipped. When `--only` names them and nobody could be asked, as in a script or with `--yes`, they count as failed: exit code 2 |
 | `--keep-copy FOLDER` | transfer | Also keeps a normal backup on this computer. It is made first, then restored, so the move takes longer |
 
 ### Scripts

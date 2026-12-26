@@ -362,28 +362,31 @@ fn contacts_go_to_an_account_only_after_a_yes() {
     let (dir, _) = backup(&people_phone(), tmp.path());
     let new = FakeDevice::android(36);
     new.sends_contacts_to_google();
-    let (r, _) = restore(&new, &dir);
-    let said = detail(&r, "contacts");
-    assert!(
-        said.starts_with("FAILED: new contacts on this phone go to an account"),
-        "asked for by name: a script must see that they are missing: {said}"
-    );
-    assert!(said.contains("--contacts-to-google"), "{said}");
-    assert_eq!(r.exit_code(), 2);
-    assert!(new.phone_data().contacts.is_empty());
-    assert_eq!(detail(&r, "calls"), "2 calls added", "the rest goes on");
-    let mut j = restore_job(&new, &dir, Some("pw"));
-    j.only = None;
-    let r = run_restore(j, &mut |_: &Event| {}).unwrap();
-    assert!(
-        detail(&r, "contacts").starts_with("skipped: new contacts"),
-        "{r:?}"
-    );
-    assert_eq!(r.exit_code(), 0, "nobody asked for them");
-    let mut j = restore_job(&new, &dir, Some("pw"));
-    j.only = Some(vec![CategoryId::Contacts]);
-    j.contacts_to_google = true;
-    let r = run_restore(j, &mut |_: &Event| {}).unwrap();
+    let run = |only: Option<&[CategoryId]>, answer| {
+        let mut j = restore_job(&new, &dir, Some("pw"));
+        j.only = only.map(<[CategoryId]>::to_vec);
+        j.contacts_to_google = answer;
+        run_restore(j, &mut |_: &Event| {}).unwrap()
+    };
+    let by_name = Some(&KINDS[..]);
+    for (only, answer, outcome, code) in [
+        // Nobody was asked, and they were named: a script must see that they are missing.
+        (by_name, None, "FAILED", 2),
+        (None, None, "skipped", 0),
+        // Somebody said no: that is what they wanted.
+        (by_name, Some(false), "skipped", 0),
+        (None, Some(false), "skipped", 0),
+    ] {
+        let r = run(only, answer);
+        let said = detail(&r, "contacts");
+        let starts = format!("{outcome}: new contacts on this phone go to an account");
+        assert!(said.starts_with(&starts), "{only:?} {answer:?}: {said}");
+        assert!(said.contains("--contacts-to-google"), "{said}");
+        assert_eq!(r.exit_code(), code, "{only:?} {answer:?}");
+        assert!(new.phone_data().contacts.is_empty());
+        assert_eq!(new.phone_data().calls.len(), 2, "the rest goes on");
+    }
+    let r = run(Some(&[CategoryId::Contacts]), Some(true));
     assert!(
         detail(&r, "contacts").starts_with("2 contacts added"),
         "{r:?}"
