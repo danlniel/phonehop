@@ -8,6 +8,7 @@ personal_data.py compare KIND BEFORE AFTER             do two exports hold the s
 """
 import io
 import json
+import re
 import struct
 import sys
 import zlib
@@ -141,6 +142,8 @@ def compare(kind, before, after):
         for value in frames(path):
             if kind == "contacts":
                 value.pop("checksum", None)  # Android compresses photos again
+            if "zone" in value:  # each phone names the version of its own time zone data
+                value["text"] = re.sub(r"X-TZINFO:.*\r\n", "", value["text"])
             if "sim" not in value and "about" not in value:
                 rows.append(json.dumps(plain(value), sort_keys=True, ensure_ascii=False))
         return sorted(rows)
