@@ -31,7 +31,7 @@ use crate::model::capability::{not_readable, transfer_states};
 use crate::model::category::{APP_MEDIA_DIR, CategoryId, not_copied};
 use crate::model::event::{Event, EventSink, StepProgress};
 use crate::model::phone::DeviceInfo;
-use crate::model::report::{ItemReport, Report};
+use crate::model::report::{ItemReport, Outcome, Report};
 use crate::model::source::Source;
 use crate::stop::StopFlag;
 use crate::time::now_secs;
@@ -542,6 +542,39 @@ impl Parts for Staged<'_> {
     }
 }
 
+/// The messages pass through this computer. Without room for them, they are taken out of the plan,
+/// and everything else moves.
+fn messages_without_room(
+    job: &TransferJob<'_>,
+    plan: &mut TransferPlan,
+) -> Result<Option<ItemReport>> {
+    let kind = CategoryId::Messages;
+    let parts = plan.restore.phone_data.get(&kind).into_iter().flatten();
+    let bytes: u64 = parts.map(|p| p.uncompressed_bytes).sum();
+    if bytes == 0 {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(&job.staging)?;
+    let needed = bytes.saturating_add(STAGING_RESERVE_BYTES);
+    let here = (job.free_space)(&job.staging)?;
+    if needed <= here {
+        return Ok(None);
+    }
+    plan.restore.phone_data.remove(&kind);
+    let error = format!(
+        "this computer needs {} free in {} for the messages to pass through, and has {}. Make room, then run the same move again",
+        megabytes(needed),
+        job.staging.display(),
+        megabytes(here)
+    );
+    Ok(Some(ItemReport {
+        item: kind.id().into(),
+        category: kind,
+        outcome: Outcome::Failed { error },
+        warnings: Vec::new(),
+    }))
+}
+
 pub fn run_transfer(job: TransferJob<'_>, sink: &mut dyn EventSink) -> Result<Report> {
     let (source, target) = (job.source, job.target.device);
     different_phones(source, target)?;
@@ -561,11 +594,13 @@ pub fn run_transfer(job: TransferJob<'_>, sink: &mut dyn EventSink) -> Result<Re
         std::fs::remove_dir_all(&left)?;
     }
     let (only, named) = (restore.only.as_deref(), restore.apps.as_deref());
-    let plan = run.retry("", || {
+    let mut plan = run.retry("", || {
         plan_transfer(source, target, only, named, &job.excludes)
     })?;
     let mut left_out = plan.restore.skipped.clone();
     left_out.extend(plan.restore.rejected.iter().cloned());
+    left_out.extend(messages_without_room(&job, &mut plan)?);
+    let plan = plan;
     let agreed = |c: &CategoryId| match c {
         CategoryId::AppData => restore.confirm_app_data,
         CategoryId::DeviceId => restore.confirm_device_id,
@@ -597,7 +632,7 @@ pub fn run_transfer(job: TransferJob<'_>, sink: &mut dyn EventSink) -> Result<Re
             return Err(Error::File {
                 path: job.staging.clone(),
                 problem: format!(
-                    "this computer needs {} free here for the largest app or the messages to pass through, and has {}",
+                    "this computer needs {} free here for the largest app to pass through, and has {}",
                     megabytes(needed),
                     megabytes(here)
                 ),

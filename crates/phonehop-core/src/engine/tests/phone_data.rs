@@ -450,15 +450,6 @@ fn a_move_is_planned_with_counts_and_room_for_pictures() {
     assert_eq!(plan.bytes(), 0, "an estimate is no size to show");
     let left = |l: &String| l.contains("helper.dex");
     assert!(!old.log().iter().any(left), "a plan leaves nothing there");
-
-    let tmp = tempfile::tempdir().unwrap();
-    let mut j = transfer(&old, &new, tmp.path());
-    j.free_space = |_| Ok(1024);
-    let e = run_transfer(j, &mut |_: &Event| {}).unwrap_err();
-    assert!(
-        e.to_string().contains("the messages to pass through"),
-        "{e}"
-    );
 }
 
 /// phonehop cannot take its file away from a phone that is gone: it says so, and the next run
@@ -655,6 +646,31 @@ fn a_backup_says_how_many_picture_messages_it_holds() {
         .for_each(|c| c.picture_messages = None);
     assert_eq!(plan(&m).picture_messages, 2_501);
 }
+
+/// Everything else moves. The messages come with the next run, when there is room.
+#[test]
+fn too_little_room_on_the_computer_for_the_messages_keeps_only_them_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (old, new) = (people_phone(), FakeDevice::android(34).with_serial("NEW01"));
+    let mut j = transfer(&old, &new, tmp.path());
+    j.free_space = |_| Ok(1024);
+    let r = run_transfer(j, &mut |_: &Event| {}).unwrap();
+    let said = detail(&r, "messages");
+    assert!(said.starts_with("FAILED: this computer needs "), "{said}");
+    assert_eq!(detail(&r, "calls"), "2 calls added");
+    assert_eq!((r.exit_code(), new.phone_data().sms.len()), (2, 0));
+    let mut j = transfer(&old, &new, tmp.path());
+    j.free_space = |_| Ok(1024);
+    j.target.only = Some(vec![CategoryId::Messages]);
+    let e = run_transfer(j, &mut |_: &Event| {})
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.starts_with("Nothing to move. messages: this computer needs"),
+        "{e}"
+    );
+}
+
 /// An empty phone is an empty phone, and no failure.
 #[test]
 fn a_phone_without_any_has_none() {
