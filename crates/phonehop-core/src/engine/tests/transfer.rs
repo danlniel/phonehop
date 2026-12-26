@@ -7,8 +7,10 @@ use crate::Error;
 use crate::category::device_id::SSAID_PATH;
 use crate::category::shared_storage::Conflict;
 use crate::device::{Device, STORAGE_ROOT as R};
-use crate::engine::{RestoreJob, TransferJob, run_transfer, run_transfer_with_copy};
-use crate::fake_phone::FakeDevice;
+use crate::engine::{
+    RestoreJob, TransferJob, plan_transfer, run_transfer, run_transfer_with_copy, wait_for_phones,
+};
+use crate::fake_phone::{FakeApp, FakeDevice};
 use crate::format::BackupDir;
 use crate::format::verify::verify;
 use crate::journal::Journal;
@@ -669,7 +671,7 @@ fn a_file_tar_names_now_goes_although_an_earlier_try_sent_it() {
     only_b_stayed_behind(&old, &new, &report, "the old phone could not open");
     assert_eq!(new.file(&y), None);
     match &item(&report, "photos:DCIM").outcome {
-        Outcome::Done { detail } => assert!(detail.starts_with("3 files restored"), "{detail}"),
+        Outcome::Done { detail } => assert!(detail.starts_with("3 files moved"), "{detail}"),
         o => panic!("{o:?}"),
     }
 }
@@ -1032,4 +1034,149 @@ fn the_temporary_folder_is_named_as_the_phone_lock() {
     assert_ne!(folder("a.b"), folder("a-b"));
     assert_eq!(folder("192.168.1.5:5555"), dir.join("192.168.1.5_5555"));
     assert_eq!(folder("R5CT-1_x"), dir.join("R5CT-1_x"));
+}
+
+/// Every text of a job, as `--json` shows it.
+fn texts(events: &[Event]) -> String {
+    serde_json::to_string(events).unwrap()
+}
+
+/// The restore steps that a move shares name the old phone, never a backup: there is none
+/// the user could look for or restore again.
+#[test]
+fn a_move_names_the_old_phone_and_no_backup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = old_phone();
+    old.put_file(&format!("{R}/Download/d/f.txt"), b"f", 1_600_000_003);
+    old.put_file(&format!("{R}/Download/x"), b"x", 1_600_000_004);
+    let new = rooted_target();
+    // Another signer: the install fails, and the older app stays.
+    new.install_app(FakeApp::new(CHAT, 5).signed_by("someone-else"));
+    new.put_file(&format!("{R}/Download/doc.pdf"), b"mine", 1);
+    new.put_file(&format!("{R}/Download/d"), b"mine", 1);
+    new.put_file(&format!("{R}/Download/x/mine.txt"), b"mine", 1);
+    let (report, events) = run(transfer(&old, &new, tmp.path()));
+    let all = texts(&events);
+    for wrong in [
+        "the backup",
+        "this backup",
+        "restore again",
+        "restore it again",
+    ] {
+        assert!(!all.contains(wrong), "{wrong}: {all}");
+    }
+    let warned = |item: &str, text: &str| {
+        let item = report.items.iter().find(|i| i.item == item).unwrap();
+        let mut said = item.warnings.clone();
+        said.push(match &item.outcome {
+            Outcome::Done { detail } => detail.clone(),
+            Outcome::Skipped { reason } => reason.clone(),
+            Outcome::Failed { error } => error.clone(),
+        });
+        assert!(said.iter().any(|s| s == text), "{item:#?}");
+    };
+    let not_installed = "the old phone's version of the app could not be installed";
+    warned("permissions:com.example.chat", not_installed);
+    warned(
+        "appdata:com.example.chat",
+        "the phone has an older version of this app (5) than the old phone (7); its data was left as it is",
+    );
+    warned(
+        "appmedia:com.example.chat",
+        "the old phone's version of this app was not installed: if you remove the app from the phone, Android deletes these files too, so run the move again afterwards",
+    );
+    warned("deviceid", &format!("{CHAT}: {not_installed}"));
+    warned(
+        "photos:DCIM",
+        "1 files moved (0.0 MB), 0 already there, 0 kept the phone's own version",
+    );
+    warned(
+        "files:Download",
+        "kept the phone's own Download/doc.pdf (4 bytes; the old phone's is 3000 bytes)",
+    );
+    warned(
+        "files:Download",
+        "kept the phone's own file Download/d: the old phone has a folder there; 1 file in it was not moved",
+    );
+    warned(
+        "files:Download",
+        "kept the phone's own folder Download/x: the old phone has a file there, which was not moved",
+    );
+}
+
+/// What is planned before a move, as its preview and its question are, waits for a phone that
+/// was restarted and is locked, as the move does: a locked phone shows none of its files.
+#[test]
+fn a_plan_before_the_move_waits_for_a_locked_phone() {
+    let (old, new) = (old_phone(), rooted_target());
+    old.lock();
+    let mut waiting = Vec::new();
+    let ready = wait_for_phones(
+        &old,
+        &new,
+        None,
+        Duration::from_secs(5),
+        &mut |e: &Event| {
+            if let Event::Waiting { reason } = e {
+                waiting.push(reason.clone());
+                old.unlock();
+            }
+        },
+    );
+    assert!(ready.is_ok(), "{ready:?}");
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert!(waiting[0].contains("Unlock it"), "{waiting:?}");
+    let plan = plan_transfer(&old, &new, None, None, &[]).unwrap();
+    assert!(
+        plan.restore.media.iter().any(|(s, _)| s.contains("DCIM")),
+        "{plan:?}"
+    );
+
+    // Nobody unlocks it: the same error as the move's.
+    old.lock();
+    let err = wait_for_phones(
+        &old,
+        &new,
+        None,
+        Duration::from_millis(50),
+        &mut |_: &Event| {},
+    );
+    let err = err.unwrap_err();
+    assert!(matches!(err, Error::PhoneNotReady(_)), "{err:?}");
+    assert!(err.to_string().contains("locked"), "{err}");
+}
+
+/// A phone that never says whether it is locked is given the full wait once, and then goes by
+/// its storage: the move that follows the question does not wait for it again, nor say so
+/// twice.
+#[test]
+fn a_phone_that_does_not_say_its_lock_state_is_waited_for_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (old, new) = (old_phone(), rooted_target());
+    new.put_file(&format!("{R}/Download/x"), b"x", 1);
+    new.put_file(&format!("{R}/Android/y"), b"y", 1);
+    new.is_unclear_about_its_user(u32::MAX, 0, "ODD_STATE", "");
+    let wait = Duration::from_millis(300);
+    let mut said = Vec::new();
+    let mut note = |e: &Event| {
+        if let Event::Notice { message } = e {
+            said.push(message.clone());
+        }
+    };
+    let unclear = wait_for_phones(&old, &new, None, wait, &mut note).unwrap();
+    assert_eq!(unclear, ["NEW01"]);
+    let looks = || {
+        let log = new.log().into_iter();
+        log.filter(|c| c.contains("get-started-user-state")).count()
+    };
+    let before = looks();
+    let mut j = transfer(&old, &new, tmp.path());
+    j.target.reconnect_timeout = wait;
+    j.target.lock_unclear = unclear;
+    let report = run_transfer(j, &mut note).unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:#?}");
+    // A move asks about 13 times anyway; a second full wait, about 80 times.
+    assert!(looks() - before < 30, "{} looks", looks() - before);
+    let told = said.iter().filter(|n| n.contains("lock state")).count();
+    assert_eq!(told, 1, "{said:#?}");
 }

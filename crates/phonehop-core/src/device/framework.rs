@@ -189,10 +189,12 @@ const MAX_SETBACKS: u32 = 10;
 /// Waits until the phone has started, its user has unlocked it once and, if asked for, root
 /// answers. A phone that was only unplugged is ready at once. Every stage gets `timeout`, and
 /// when the phone restarts during the wait, it gets that again. `waiting` is called at most
-/// once for each stage of a start.
+/// once for each stage of a start. `by_storage`: the phone is known not to say whether it
+/// is locked (`Usable::lock_unclear` of an earlier wait), so its storage says it at once.
 pub fn wait_until_usable(
     dev: &dyn Device,
     with_root: bool,
+    by_storage: bool,
     timeout: Duration,
     waiting: &mut dyn FnMut(String),
 ) -> Result<Usable> {
@@ -204,7 +206,7 @@ pub fn wait_until_usable(
     let mut setbacks = 0;
     // Only after the phone had its time to say it. Looked at again each time: while phonehop
     // waits for root, the phone may restart.
-    let mut by_storage = false;
+    let mut by_storage = by_storage;
     loop {
         let found = match blocker(dev, with_root, by_storage) {
             Ok(None) => {
@@ -462,7 +464,7 @@ mod tests {
 
     fn waits(dev: &FakeDevice, timeout: Duration) -> (Result<Usable>, Vec<String>) {
         let mut said = Vec::new();
-        let result = wait_until_usable(dev, false, timeout, &mut |w| said.push(w));
+        let result = wait_until_usable(dev, false, false, timeout, &mut |w| said.push(w));
         (result, said)
     }
 
@@ -526,7 +528,7 @@ mod tests {
         let dev = FakeDevice::android(34);
         dev.lock();
         let mut restarts = 0;
-        let result = wait_until_usable(&dev, false, Duration::from_millis(100), &mut |w| {
+        let result = wait_until_usable(&dev, false, false, Duration::from_millis(100), &mut |w| {
             if w.contains("Unlock") {
                 restarts += 1;
                 dev.is_starting(2);
@@ -595,7 +597,7 @@ mod tests {
         let dev = FakeDevice::android(34);
         dev.lock();
         let mut asked = 0;
-        let result = wait_until_usable(&dev, false, Duration::from_millis(500), &mut |w| {
+        let result = wait_until_usable(&dev, false, false, Duration::from_millis(500), &mut |w| {
             assert!(w.contains("Unlock"), "{w}");
             asked += 1;
             dev.is_unclear_about_its_user(1, 0, "", "");
@@ -683,7 +685,7 @@ mod tests {
         dev.put_file(&format!("{STORAGE_ROOT}/DCIM/a.jpg"), b"a", 1);
         dev.is_unclear_about_its_user(u32::MAX, 0, "", "");
         dev.end_adb_root();
-        let result = wait_until_usable(&dev, true, Duration::from_millis(100), &mut |w| {
+        let result = wait_until_usable(&dev, true, false, Duration::from_millis(100), &mut |w| {
             if w.contains("adb root") {
                 dev.lock();
                 dev.adb_root_again();

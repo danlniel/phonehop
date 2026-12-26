@@ -70,6 +70,7 @@ crates/phonehop-core/src/
     package_name.rs   what a valid app id is
     report.rs         the result of a job, item by item
     event.rs          what a running job tells its face
+    source.rs         where a restore's data comes from: a backup, or in a move the old phone
     storage_name.rs   when two names are one file in shared storage
 
   device/

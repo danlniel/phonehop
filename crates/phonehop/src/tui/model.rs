@@ -230,6 +230,17 @@ pub const QUIET_AFTER: Duration = Duration::from_secs(30);
 /// not count: a held Enter must not start the job. Its repeats look like presses, and the first
 /// one comes after the system's delay: 0.6 s on KDE, 0.66 s on X11, up to 1 s on Windows.
 pub const READ_CONFIRM: Duration = Duration::from_millis(1200);
+/// What an Enter on Confirm that did not count says.
+pub const READ_FIRST: &str = "Read this first, then press Enter again.";
+
+/// Items that move no data of their own: permissions, Wi-Fi networks, device IDs.
+fn without_data(item: &str) -> bool {
+    let category = item.split(':').next().and_then(CategoryId::from_id);
+    matches!(
+        category,
+        Some(CategoryId::Permissions | CategoryId::Wifi | CategoryId::DeviceId)
+    )
+}
 
 /// How far the running job is. The times are those of `App::tick`.
 #[derive(Debug, Default)]
@@ -245,6 +256,8 @@ pub struct Progress {
     pub item_total: u64,
     /// The job has sent `Finished`.
     pub ended: bool,
+    /// The items of the job that have not finished yet.
+    pub unfinished: Vec<String>,
     /// The last lines worth reading: notices, waits, failures.
     pub log: Vec<String>,
     since: Option<Instant>,
@@ -262,8 +275,19 @@ impl Progress {
         if self.ended {
             return 100;
         }
+        if self.data_done() {
+            return 99;
+        }
         let share = (self.done_bytes() * 100).checked_div(self.total_bytes);
         share.unwrap_or(0).min(99)
+    }
+
+    /// The job had data to move, and none is left: the items still to come move none. An
+    /// item that was skipped never brings the data it was counted with.
+    fn data_done(&self) -> bool {
+        self.total_bytes > 0
+            && (self.done_bytes() >= self.total_bytes
+                || self.unfinished.iter().all(|i| without_data(i)))
     }
 
     /// The number of the item that runs now, from 1.
@@ -291,6 +315,20 @@ impl Progress {
         let rate = self.rate(now)?;
         let left = self.total_bytes - self.done_bytes();
         Some(Duration::from_secs(left.div_ceil(rate)))
+    }
+
+    /// What the job does while the bar waits at 99 %: None before that.
+    pub fn last_steps(&self) -> Option<String> {
+        if self.ended || self.job.is_empty() || !self.data_done() {
+            return None;
+        }
+        Some(if !self.unfinished.is_empty() {
+            format!("Last steps: {}", self.unfinished.join(", "))
+        } else if self.job == "backup" {
+            "Last step: saving the list of what the backup holds".into()
+        } else {
+            "Last step: tidying up".into()
+        })
     }
 
     /// How long no data has come, from `QUIET_AFTER` on.
@@ -332,6 +370,8 @@ pub struct App {
     changed: bool,
     /// Since then no key on this screen was an Enter that did not count.
     quiet_since: Instant,
+    /// The window is smaller than the screen needs, which then only asks for a bigger one.
+    pub small: bool,
 }
 
 pub const HOME: [(&str, Option<Kind>); 4] = [
@@ -366,6 +406,7 @@ impl App {
             save_to,
             changed: false,
             quiet_since: Instant::now(),
+            small: false,
         }
     }
 
@@ -496,6 +537,9 @@ impl App {
         if key == Key::Interrupt {
             return self.interrupt();
         }
+        if self.small {
+            return self.key_in_small_window(key);
+        }
         if let Some(top) = self.help {
             match key {
                 Key::Up => self.help = Some(top.saturating_sub(1)),
@@ -545,6 +589,13 @@ impl App {
             }
         }
         None
+    }
+
+    /// The screen only asks for a bigger window: only `q` acts, where it leaves. In a field
+    /// it is a letter, and in a job it asks what nobody can read; Ctrl-C works everywhere.
+    fn key_in_small_window(&mut self, key: Key) -> Option<Command> {
+        let leaves = !matches!(self.screen, Screen::Text(_) | Screen::Running);
+        (key == Key::Char('q') && leaves).then_some(Command::Quit)
     }
 
     /// Ctrl-C: outside a job it leaves; in a job it stops after the current file, and only
@@ -666,7 +717,12 @@ impl App {
     }
 
     fn load(&mut self) -> Option<Command> {
-        self.go(Screen::Busy("Reading what is there"));
+        // A move waits for both phones first, as the move itself does.
+        self.go(Screen::Busy(if self.spec.kind == Kind::Transfer {
+            "Getting both phones ready"
+        } else {
+            "Reading what is there"
+        }));
         Some(Command::Load(Box::new(self.spec.clone())))
     }
 
@@ -876,6 +932,7 @@ impl App {
             }
             Key::Enter if self.now.saturating_duration_since(self.quiet_since) < READ_CONFIRM => {
                 self.quiet_since = self.now;
+                self.error = Some(READ_FIRST.into());
                 None
             }
             Key::Enter => {
@@ -954,6 +1011,7 @@ impl App {
                 let log = std::mem::take(&mut p.log);
                 *p = Progress {
                     items: items.len(),
+                    unfinished: items,
                     total_bytes,
                     job,
                     log,
@@ -981,6 +1039,7 @@ impl App {
             Event::Notice { message } => p.log.push(message),
             Event::ItemFinished { report } => {
                 p.finished = (p.finished + 1).min(p.items);
+                p.unfinished.retain(|i| *i != report.item);
                 if report.item == p.item {
                     p.past_bytes += p.item_total;
                     p.item_done = 0;
@@ -1524,6 +1583,58 @@ pub(super) mod tests {
         assert!(matches!(a.key(Key::Enter), Some(Command::Start(_))));
     }
 
+    /// Below the smallest window the screen only asks for a bigger one: no key but those that
+    /// leave may act on what nobody can see.
+    #[test]
+    fn a_window_too_small_takes_only_the_keys_that_leave() {
+        let mut a = app(&["A"]);
+        a.small = true;
+        for k in [Key::Down, Key::Enter, Key::Char('r'), Key::Char('?')] {
+            assert!(a.key(k).is_none(), "{k:?}");
+            assert_eq!(
+                (a.screen.clone(), a.cursor, a.help),
+                (Screen::Home, 0, None)
+            );
+        }
+        assert!(matches!(a.key(Key::Char('q')), Some(Command::Quit)));
+        assert!(matches!(a.key(Key::Interrupt), Some(Command::Quit)));
+
+        // A `q` is no letter typed into a field nobody sees.
+        a.small = false;
+        keys(&mut a, "v\n");
+        a.small = true;
+        assert!(matches!(a.screen, Screen::Text(_)), "{:?}", a.screen);
+        assert!(a.key(Key::Char('q')).is_none());
+        assert_eq!(a.input, "");
+
+        // While a job runs, Ctrl-C stops it as always; `q` would ask what nobody can read.
+        let mut a = running();
+        a.small = true;
+        assert!(a.key(Key::Char('q')).is_none());
+        assert!(!a.asking_stop);
+        assert!(matches!(a.key(Key::Interrupt), Some(Command::Stop)));
+        a.small = false;
+        assert!(a.key(Key::Char('q')).is_none());
+        assert!(!a.asking_stop, "stopping already");
+    }
+
+    /// An Enter that does not count says why, in one line; the next key takes it away.
+    #[test]
+    fn a_refused_enter_says_why() {
+        let t0 = Instant::now();
+        let mut a = choosing();
+        a.tick(t0);
+        keys(&mut a, "\npw\npw");
+        a.key(Key::Enter);
+        assert_eq!(a.screen, Screen::Confirm);
+        assert_eq!(a.error, None);
+        a.tick(t0 + Duration::from_millis(300));
+        assert!(a.key(Key::Enter).is_none());
+        assert_eq!(a.error.as_deref(), Some(READ_FIRST));
+        a.key(Key::Down);
+        assert_eq!(a.error, None);
+    }
+
     /// A held key repeats only after the system's delay: 0.6 s on KDE, 0.66 s on X11, up to
     /// 1 s on Windows. That first repeat must not count as a new Enter either.
     #[test]
@@ -1869,6 +1980,124 @@ pub(super) mod tests {
             },
         );
         assert_eq!(a.progress.percent(), 100);
+    }
+
+    /// Once all data has moved the bar waits at 99 %, and the screen says what is left: the
+    /// items that have not finished, then the job's own last step.
+    #[test]
+    fn at_99_the_screen_says_what_the_last_steps_are() {
+        let mut a = running();
+        let items = ["photos:DCIM", "wifi", "deviceid"];
+        job(
+            &mut a,
+            Event::Started {
+                job: "transfer".into(),
+                device: "d".into(),
+                items: items.iter().map(|i| i.to_string()).collect(),
+                total_bytes: 100,
+            },
+        );
+        job(
+            &mut a,
+            Event::ItemStarted {
+                item: "photos:DCIM".into(),
+                bytes_total: 100,
+            },
+        );
+        let p = |done| Event::Progress {
+            item: "photos:DCIM".into(),
+            bytes_done: done,
+            bytes_total: 100,
+        };
+        job(&mut a, p(50));
+        assert_eq!(a.progress.last_steps(), None);
+        job(&mut a, p(100));
+        let said = a.progress.last_steps();
+        assert_eq!(
+            said.as_deref(),
+            Some("Last steps: photos:DCIM, wifi, deviceid")
+        );
+        for (i, (finished, left)) in [
+            ("photos:DCIM", "Last steps: wifi, deviceid"),
+            ("media-scan", "Last steps: wifi, deviceid"),
+            ("wifi", "Last steps: deviceid"),
+            ("deviceid", "Last step: tidying up"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = item(finished, CategoryId::Photos, done());
+            job(&mut a, Event::ItemFinished { report: r });
+            assert_eq!(a.progress.last_steps().as_deref(), Some(left), "{i}");
+            assert_eq!(a.progress.percent(), 99);
+        }
+        let r = report("transfer", vec![]);
+        job(
+            &mut a,
+            Event::Finished {
+                report: r,
+                backup: None,
+            },
+        );
+        assert_eq!(a.progress.last_steps(), None);
+
+        // A backup's last step is its list of contents.
+        let mut b = running();
+        let started = Event::Started {
+            job: "backup".into(),
+            device: "d".into(),
+            items: vec!["photos:DCIM".into()],
+            total_bytes: 10,
+        };
+        job(&mut b, started);
+        let photos = Event::ItemStarted {
+            item: "photos:DCIM".into(),
+            bytes_total: 10,
+        };
+        job(&mut b, photos);
+        let r = item("photos:DCIM", CategoryId::Photos, done());
+        job(&mut b, Event::ItemFinished { report: r });
+        let said = b.progress.last_steps();
+        assert_eq!(
+            said.as_deref(),
+            Some("Last step: saving the list of what the backup holds")
+        );
+    }
+
+    /// A job that moves no data says no last steps at 0 %. When an app was skipped (the new
+    /// phone has it), its data never comes: once only items without data are left, the bar
+    /// waits at 99 % and says them.
+    #[test]
+    fn the_last_steps_come_when_only_items_without_data_are_left() {
+        let started = |items: &[&str], total_bytes| Event::Started {
+            job: "transfer".into(),
+            device: "d".into(),
+            items: items.iter().map(|i| i.to_string()).collect(),
+            total_bytes,
+        };
+        let mut a = running();
+        job(&mut a, started(&["permissions:com.a.one", "wifi"], 0));
+        assert_eq!((a.progress.percent(), a.progress.last_steps()), (0, None));
+
+        let mut a = running();
+        let items = ["apps:com.a.one", "photos:DCIM", "wifi", "deviceid"];
+        job(&mut a, started(&items, 1000));
+        let skipped = Outcome::Skipped {
+            reason: "the phone already has version 1".into(),
+        };
+        let r = item("apps:com.a.one", CategoryId::Apps, skipped);
+        job(&mut a, Event::ItemFinished { report: r });
+        let photos = Event::ItemStarted {
+            item: "photos:DCIM".into(),
+            bytes_total: 700,
+        };
+        job(&mut a, photos);
+        assert_eq!(a.progress.last_steps(), None);
+        let r = item("photos:DCIM", CategoryId::Photos, done());
+        job(&mut a, Event::ItemFinished { report: r });
+        assert_eq!(a.progress.percent(), 99);
+        let said = a.progress.last_steps();
+        assert_eq!(said.as_deref(), Some("Last steps: wifi, deviceid"));
     }
 
     #[test]

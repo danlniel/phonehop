@@ -64,6 +64,9 @@ pub struct RestoreJob<'a> {
     pub stop: StopFlag,
     /// Folders of shared storage to leave out: `DCIM`, or `Android/media/<app>`.
     pub skip_folders: Vec<String>,
+    /// Phones (serials) that do not say whether they are locked, as a wait before the job found
+    /// out (`wait_for_phones`): they go by their storage at once.
+    pub lock_unclear: Vec<String>,
 }
 
 impl<'a> RestoreJob<'a> {
@@ -87,6 +90,7 @@ impl<'a> RestoreJob<'a> {
             wifi_save_timeout: crate::category::wifi::SAVE_TIMEOUT,
             stop: StopFlag::default(),
             skip_folders: Vec::new(),
+            lock_unclear: Vec::new(),
         }
     }
 }
@@ -110,14 +114,14 @@ pub(in crate::engine) fn restore_steps(
         let mut usb_hint = false;
         failed_installs = apps::restore_apps(run, src, job, plan, &mut installed, &mut usb_hint);
         let given = (&installed, &failed_installs);
-        permissions::restore_permissions(run, plan, given, &mut usb_hint);
+        permissions::restore_permissions(run, plan, given, &mut usb_hint, src.source());
         app_data::restore_app_data(run, src, job, plan, &installed);
     }
     // App media after the apps, so that the app is there when its files come.
     if !folders.is_empty() {
         // Installs and app data took room since the phone was looked at.
         let apps_took_room = plan.installs() > 0 || (plan.data_apps() > 0 && job.confirm_app_data);
-        let media_warnings = apps::media_warnings(run, plan, &failed_installs);
+        let media_warnings = apps::media_warnings(run, plan, &failed_installs, src.source());
         folders.restore(run, src, job, apps_took_room, &media_warnings, backup_id);
     }
     wifi::restore_wifi(run, src, job, plan);
@@ -127,8 +131,9 @@ pub(in crate::engine) fn restore_steps(
 pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Report> {
     let dev = job.device;
     let info = dev.info().clone();
-    let mut run =
-        JobRun::new("restore", dev, &mut *sink, job.reconnect_timeout).with_stop(job.stop.clone());
+    let mut run = JobRun::new("restore", dev, &mut *sink, job.reconnect_timeout)
+        .with_stop(job.stop.clone())
+        .going_by_storage(&job.lock_unclear);
     let _phone = job.journal.lock_phone_for_job(&info.serial)?;
     run.recover(&job.journal)?;
     let dir = BackupDir::open(&job.backup, job.password.clone())?;

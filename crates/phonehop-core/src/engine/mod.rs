@@ -8,7 +8,7 @@ mod restore;
 mod selection;
 mod transfer;
 
-pub use crate::category::shared_storage::Conflict;
+pub use crate::category::shared_storage::{Conflict, exact_rule};
 pub use crate::model::event::{Event, EventSink};
 pub use crate::model::report::{ItemReport, Outcome, Report};
 pub use backup::{BackupJob, disk_free, run_backup};
@@ -18,7 +18,7 @@ pub use restore::{RestoreJob, run_restore};
 pub use selection::select;
 pub use transfer::{
     STAGING_RESERVE_BYTES, TransferJob, TransferPlan, plan_transfer, run_transfer,
-    run_transfer_with_copy,
+    run_transfer_with_copy, wait_for_phones,
 };
 
 pub const RECONNECT_TIMEOUT: Duration = Duration::from_secs(120);

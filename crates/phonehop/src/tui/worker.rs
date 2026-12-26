@@ -10,7 +10,8 @@ use phonehop_core::device::Device;
 use phonehop_core::device::parse::ListedDevice;
 use phonehop_core::engine::{
     BackupJob, Conflict, Event, Incomplete, Report, RestoreJob, RestorePlan, TransferJob,
-    plan_restore, plan_transfer, run_backup, run_restore, run_transfer, run_transfer_with_copy,
+    exact_rule, plan_restore, plan_transfer, run_backup, run_restore, run_transfer,
+    run_transfer_with_copy, wait_for_phones,
 };
 use phonehop_core::format::{BackupDir, Password, SeriesKind};
 use phonehop_core::journal::Journal;
@@ -34,6 +35,12 @@ pub trait Phones: Sync {
 
 pub struct Worker<'a> {
     pub phones: &'a dyn Phones,
+    /// How long a phone that is locked or still starting is waited for before a move is
+    /// planned, as the move waits.
+    pub reconnect_timeout: std::time::Duration,
+    /// Phones that the wait before the last move's offer found do not say whether they are
+    /// locked: the move goes by their storage at once.
+    lock_unclear: std::cell::RefCell<Vec<String>>,
     pub journal: Journal,
     /// Where apps pass through the computer in a move.
     pub staging: PathBuf,
@@ -49,6 +56,8 @@ impl<'a> Worker<'a> {
     pub fn new(phones: &'a dyn Phones, stop: &'a Mutex<StopFlag>) -> Self {
         Worker {
             phones,
+            reconnect_timeout: phonehop_core::engine::RECONNECT_TIMEOUT,
+            lock_unclear: Default::default(),
             journal: Journal::in_state_dir(),
             staging: phonehop_core::state_dir::state_dir().join("transfer"),
             stop,
@@ -162,6 +171,16 @@ impl<'a> Worker<'a> {
         let old = self.phones.open(&s.phone)?;
         let new = self.phones.open(&s.new_phone)?;
         let (source, target) = (old.device(), new.device());
+        // A phone that is locked or still starting shows too little. The screen says to
+        // unlock it; when the time is up, the error says why.
+        let unclear = wait_for_phones(
+            source,
+            target,
+            None,
+            self.reconnect_timeout,
+            &mut |_: &Event| {},
+        )?;
+        *self.lock_unclear.borrow_mut() = unclear;
         let plan = plan_transfer(source, target, None, None, &[])?;
         Ok(plan_offer(
             &plan.restore,
@@ -197,13 +216,20 @@ impl<'a> Worker<'a> {
                 let old = self.phones.open(&s.phone)?;
                 let new = self.phones.open(&s.new_phone)?;
                 let (source, target) = (old.device(), new.device());
+                let unclear = self.lock_unclear.borrow().clone();
                 let result = if s.keep_copy {
-                    let backup = self.backup_job(source, s, &stop);
-                    let restore = |dir| self.restore_job(target, dir, s, &stop);
+                    let mut backup = self.backup_job(source, s, &stop);
+                    backup.lock_unclear = unclear.clone();
+                    let restore = |dir| {
+                        let mut r = self.restore_job(target, dir, s, &stop);
+                        r.lock_unclear = unclear.clone();
+                        r
+                    };
                     run_transfer_with_copy(backup, target, restore, &mut sink).map(|(_, r)| r)
                 } else {
                     let mut job = TransferJob::new(source, target);
                     job.target = self.restore_job(target, self.staging.clone(), s, &stop);
+                    job.target.lock_unclear = unclear;
                     job.staging = self.staging.clone();
                     job.excludes = excludes(s);
                     run_transfer(job, &mut sink).map(|report| vec![report])
@@ -267,8 +293,10 @@ fn test_work_factor() -> Option<u8> {
 }
 
 /// Folders switched off are left out like `--exclude FOLDER`: `DCIM`, `Android/media/<app>`.
+/// A `*` or `?` in a folder's name is no wildcard.
 fn excludes(s: &Spec) -> Vec<String> {
-    s.excludes.iter().chain(&s.skip_folders).cloned().collect()
+    let off = s.skip_folders.iter().map(|f| exact_rule(f));
+    s.excludes.iter().cloned().chain(off).collect()
 }
 
 fn text(e: Error) -> String {
@@ -633,6 +661,69 @@ mod tests {
         assert!(!new.exists(&format!("{R}/Music")));
         assert!(!new.exists(&format!("{R}/{CHAT}")));
         assert_eq!(new.apps().len(), 1);
+    }
+
+    /// A folder switched off is left out by name: a `*` or `?` in it is no wildcard.
+    #[test]
+    fn a_folder_switched_off_leaves_out_itself_alone() {
+        for off in ["Mus*", "Musi?"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let phones = old_and_new();
+            let names = ["Mus*", "Musi?"];
+            for name in names {
+                phones.0[0].put_file(&format!("{R}/{name}/x.mp3"), b"mp3", 100);
+            }
+            let stop = Mutex::default();
+            let w = worker(&phones, tmp.path(), &stop);
+            let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+            drive(&mut app, &w, &["vv\n\n"]);
+            let keys = folders_off(&app, &[off]);
+            drive(&mut app, &w, &[&format!("{keys}\n\n")]);
+            all_fine(&app);
+            let new = &phones.0[1];
+            for name in names.iter().chain(&["Music"]) {
+                let there = new.exists(&format!(
+                    "{R}/{name}/{}",
+                    if *name == "Music" { "m.mp3" } else { "x.mp3" }
+                ));
+                assert_eq!(there, *name != off, "{off} off: {name}");
+            }
+        }
+    }
+
+    /// A restarted old phone that is still locked shows none of its files: the offer of a move
+    /// waits for it, as the move does, and gives up the same way.
+    #[test]
+    fn a_move_offer_waits_for_a_locked_phone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        phones.0[0].unlocks_itself_after(2);
+        let stop = Mutex::default();
+        let mut w = worker(&phones, tmp.path(), &stop);
+        w.reconnect_timeout = std::time::Duration::from_secs(5);
+        let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+        drive(&mut app, &w, &["vv\n\n"]);
+        assert_eq!(app.screen, Screen::Choose(Tab::What), "{:?}", app.error);
+        let photos = app
+            .offer
+            .rows
+            .iter()
+            .find(|r| r.state.category == CategoryId::Photos);
+        assert_eq!(photos.unwrap().note, "1.0 KB");
+
+        // Nobody unlocks it.
+        let phones = old_and_new();
+        phones.0[0].lock();
+        let mut w = worker(&phones, tmp.path(), &stop);
+        w.reconnect_timeout = std::time::Duration::from_millis(50);
+        let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+        drive(&mut app, &w, &["vv\n\n"]);
+        assert_eq!(app.screen, Screen::Home);
+        let error = app.error.unwrap_or_default();
+        assert!(
+            error.contains("locked") && error.contains("unlock it"),
+            "{error}"
+        );
     }
 
     #[test]

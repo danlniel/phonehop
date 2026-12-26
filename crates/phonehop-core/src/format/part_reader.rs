@@ -8,6 +8,7 @@ use crate::checksum::sha256_file;
 use crate::format::crypto::decrypt_reader;
 use crate::format::safe_path::part_file;
 use crate::format::{PartInfo, Password};
+use crate::model::source::Source;
 use crate::{Error, Result};
 
 /// Largest JSON entry that is read (a hand-made backup may claim anything).
@@ -19,6 +20,7 @@ pub struct SeriesReader<'a> {
     root: &'a Path,
     parts: &'a [PartInfo],
     password: Option<&'a Password>,
+    source: Source,
 }
 
 impl<'a> SeriesReader<'a> {
@@ -27,7 +29,18 @@ impl<'a> SeriesReader<'a> {
             root,
             parts,
             password,
+            source: Source::Backup,
         }
+    }
+
+    /// Parts that were just read from `source`, as in a move.
+    pub fn read_from(self, source: Source) -> Self {
+        SeriesReader { source, ..self }
+    }
+
+    /// Where the parts come from, for the texts about them.
+    pub fn source(&self) -> Source {
+        self.source
     }
 
     pub fn parts(&self) -> &'a [PartInfo] {

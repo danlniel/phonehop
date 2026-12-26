@@ -54,6 +54,9 @@ pub struct BackupJob<'a> {
     pub journal: Journal,
     /// Set by the face to stop: the folder or app being read is thrown away.
     pub stop: StopFlag,
+    /// Phones (serials) that do not say whether they are locked, as a wait before the job found
+    /// out (`wait_for_phones`): they go by their storage at once.
+    pub lock_unclear: Vec<String>,
 }
 
 impl<'a> BackupJob<'a> {
@@ -74,6 +77,7 @@ impl<'a> BackupJob<'a> {
             space_reserve: BACKUP_RESERVE_BYTES,
             journal: Journal::in_state_dir(),
             stop: StopFlag::default(),
+            lock_unclear: Vec::new(),
         }
     }
 }
@@ -120,8 +124,9 @@ fn system_items(selected: &[CategoryId]) -> Vec<String> {
 pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathBuf, Report)> {
     let dev = job.device;
     let info = dev.info().clone();
-    let mut run =
-        JobRun::new("backup", dev, &mut *sink, job.reconnect_timeout).with_stop(job.stop.clone());
+    let mut run = JobRun::new("backup", dev, &mut *sink, job.reconnect_timeout)
+        .with_stop(job.stop.clone())
+        .going_by_storage(&job.lock_unclear);
     let _phone = job.journal.lock_phone_for_job(&info.serial)?;
     run.recover(&job.journal)?;
     let (encrypted, only) = (job.password.is_some(), job.only.as_deref());

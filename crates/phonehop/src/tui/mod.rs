@@ -113,6 +113,59 @@ impl Drop for Leaving<'_> {
     }
 }
 
+/// What the worker is doing, as far as leaving goes.
+#[derive(Debug, Default)]
+struct Work {
+    /// Commands sent whose answer has not come: the list of phones may still be on its way
+    /// when a load is asked for.
+    unanswered: usize,
+    /// One of them is a job, which changes phones. Listing phones and reading what they
+    /// offer change nothing.
+    job: bool,
+}
+
+/// How the screen ends when the user leaves.
+#[derive(Debug, PartialEq, Eq)]
+enum Leave {
+    /// As usual.
+    Now,
+    /// At once, without waiting for the worker: it only reads.
+    WithoutWaiting,
+    /// At once, in the middle of a job: the next run cleans up.
+    Hard,
+}
+
+impl Work {
+    fn sent(&mut self, c: &Command) {
+        self.unanswered += 1;
+        self.job |= matches!(c, Command::Start(_));
+    }
+
+    /// Each command gets one answer; a job's events come before its own.
+    fn got(&mut self, m: &Message) {
+        match m {
+            Message::Job(_) => {}
+            Message::Ended(_) => {
+                self.unanswered = self.unanswered.saturating_sub(1);
+                self.job = false;
+            }
+            Message::Phones(_) | Message::Loaded(_) => {
+                self.unanswered = self.unanswered.saturating_sub(1);
+            }
+        }
+    }
+
+    fn leave(&self) -> Leave {
+        if self.job {
+            Leave::Hard
+        } else if self.unanswered > 0 {
+            Leave::WithoutWaiting
+        } else {
+            Leave::Now
+        }
+    }
+}
+
 /// Draw now: after every change; while a job runs, also once a second for its progress.
 fn redraw_due(running: bool, changed: bool, since_drawn: Duration) -> bool {
     changed || (running && since_drawn >= RUNNING_FRAME)
@@ -136,7 +189,7 @@ pub fn run(cli: &Cli) -> Result<i32> {
         scope.spawn(move || worker.run(inbox, outbox));
         // Dropped before `scope` waits for the worker.
         let mut leaving = Leaving::new(&stop, &ratatui::restore);
-        let mut busy = false;
+        let mut work = Work::default();
         let mut changed = true;
         let mut drawn = Instant::now();
         loop {
@@ -154,23 +207,34 @@ pub fn run(cli: &Cli) -> Result<i32> {
                             continue;
                         };
                         app.tick(Instant::now());
+                        let size = terminal.size()?;
+                        app.small = view::too_small(size.width, size.height);
                         match app.key(k) {
-                            Some(Command::Quit) if busy => {
-                                // The worker is in the middle of something. What it changed on
-                                // a phone is in the cleanup journal: the next run undoes it.
+                            Some(Command::Quit) => match work.leave() {
+                                Leave::Now => return Ok(()),
                                 // Leaving at once runs no `Drop`: the old phone's adb would
                                 // read its folder on.
-                                phonehop_core::device::adb::end_streams();
-                                ratatui::restore();
-                                output::say("Stopped. Run phonehop again to finish or clean up.");
-                                std::process::exit(1);
-                            }
-                            Some(Command::Quit) => return Ok(()),
+                                Leave::WithoutWaiting => {
+                                    phonehop_core::device::adb::end_streams();
+                                    ratatui::restore();
+                                    std::process::exit(0);
+                                }
+                                // What the job changed on a phone is in the cleanup journal:
+                                // the next run undoes it.
+                                Leave::Hard => {
+                                    phonehop_core::device::adb::end_streams();
+                                    ratatui::restore();
+                                    output::say(
+                                        "Stopped. Run phonehop again to finish or clean up.",
+                                    );
+                                    std::process::exit(1);
+                                }
+                            },
                             Some(Command::Stop) => {
                                 stop.lock().unwrap_or_else(|e| e.into_inner()).stop();
                             }
                             Some(c) => {
-                                busy = true;
+                                work.sent(&c);
                                 let _ = commands.send(c);
                             }
                             None => {}
@@ -184,7 +248,7 @@ pub fn run(cli: &Cli) -> Result<i32> {
             loop {
                 match messages.try_recv() {
                     Ok(m) => {
-                        busy = matches!(m, Message::Job(_));
+                        work.got(&m);
                         changed |= app.screen != Screen::Running;
                         app.message(m);
                     }
@@ -287,6 +351,55 @@ mod tests {
         assert!(broke.is_err());
         assert!(job.is_set());
         assert_eq!(put_back.get(), 2);
+    }
+
+    /// Only a job changes phones. While the screen only reads, `q` leaves at once, as on a
+    /// screen that waits for nothing, and says nothing about cleaning up.
+    #[test]
+    fn only_a_running_job_is_left_the_hard_way() {
+        use super::model::tests::{app, keys, offer};
+        let mut w = Work::default();
+        assert_eq!(w.leave(), Leave::Now);
+        let mut a = app(&["A", "B"]);
+        let load = keys(&mut a, "vv\n\n").unwrap();
+        assert!(matches!(load, Command::Load(_)));
+        w.sent(&load);
+        assert_eq!(w.leave(), Leave::WithoutWaiting);
+        w.got(&Message::Loaded(Ok(offer())));
+        assert_eq!(w.leave(), Leave::Now);
+        w.sent(&Command::ListPhones);
+        assert_eq!(w.leave(), Leave::WithoutWaiting);
+        w.got(&Message::Phones(Ok(Vec::new())));
+        a.message(Message::Loaded(Ok(offer())));
+        let start = keys(&mut a, "\n\n").unwrap();
+        assert!(matches!(start, Command::Start(_)));
+        w.sent(&start);
+        assert_eq!(w.leave(), Leave::Hard);
+        w.got(&Message::Job(phonehop_core::engine::Event::Notice {
+            message: "x".into(),
+        }));
+        assert_eq!(w.leave(), Leave::Hard);
+        w.got(&Message::Ended(Ok(Vec::new())));
+        assert_eq!(w.leave(), Leave::Now);
+    }
+
+    /// `r` asks for the phones, and a move is picked before the list came: the list's answer
+    /// leaves the load running, and `q` must not wait for it.
+    #[test]
+    fn q_does_not_wait_for_a_load_that_follows_a_list() {
+        use super::model::tests::{app, keys, offer};
+        let mut a = app(&["A", "B"]);
+        let mut w = Work::default();
+        let list = a.key(Key::Char('r')).unwrap();
+        assert!(matches!(list, Command::ListPhones));
+        w.sent(&list);
+        let load = keys(&mut a, "vv\n\n").unwrap();
+        assert!(matches!(load, Command::Load(_)));
+        w.sent(&load);
+        w.got(&Message::Phones(Ok(Vec::new())));
+        assert_eq!(w.leave(), Leave::WithoutWaiting);
+        w.got(&Message::Loaded(Ok(offer())));
+        assert_eq!(w.leave(), Leave::Now);
     }
 
     #[test]

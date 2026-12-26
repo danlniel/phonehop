@@ -122,7 +122,7 @@ app_moved
 echo "== again: nothing is sent twice"
 move --json > "$OUT/again.json" || { cat "$OUT/again.json"; fail "the second run"; }
 tail -1 "$OUT/again.json" | grep -q '"event":"finished"' || fail "the second run did not finish"
-grep -q '"0 files restored (0.0 MB), 2 already there' "$OUT/again.json" || { cat "$OUT/again.json"; fail "the second run sent photos again"; }
+grep -q '"0 files moved (0.0 MB), 2 already there' "$OUT/again.json" || { cat "$OUT/again.json"; fail "the second run sent photos again"; }
 
 echo "== only what is missing: the old phone's tar is given those files by name"
 on "$NEW" "rm '$R/DCIM/Camera/e2e photo.jpg' '$R/Download/ph e2e/it'\\''s [1].bin'"

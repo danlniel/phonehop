@@ -17,6 +17,7 @@ use crate::format::PartInfo;
 use crate::journal::{self, Change, Journal, LoggedFile, LoggedStream, RestoreLog};
 use crate::model::category::{CategoryId, item_folder};
 use crate::model::report::{ItemReport, Outcome};
+use crate::model::source::Source;
 use crate::time::now_secs;
 use crate::{Error, Result};
 
@@ -30,10 +31,22 @@ fn count_files(n: u64) -> String {
 
 /// One warning per file a broken stream may have left cut short on the phone. Pipe and adb
 /// buffers mean the cut can also be in a file written just before.
-fn cut_short_warnings(files: &BTreeSet<String>) -> impl Iterator<Item = String> + '_ {
-    files
-        .iter()
-        .map(|p| format!("{p} may be cut short on the phone: run the restore again to finish it"))
+fn cut_short_warnings(
+    files: &BTreeSet<String>,
+    source: Source,
+) -> impl Iterator<Item = String> + '_ {
+    let job = source.job();
+    files.iter().map(move |p| {
+        format!("{p} may be cut short on the phone: run the {job} again to finish it")
+    })
+}
+
+/// The run that uses this one's notes.
+fn next_one(source: Source) -> &'static str {
+    match source {
+        Source::Backup => "the next restore of this backup",
+        Source::OldPhone => "the next move between these phones",
+    }
 }
 
 /// The phone's clock now, asked again: it may have jumped since the restore began.
@@ -51,11 +64,12 @@ fn named(paths: &[String]) -> String {
 }
 
 /// The error about `broken` files, at least one.
-fn not_whole(broken: &[BrokenFile]) -> String {
+fn not_whole(broken: &[BrokenFile], source: Source) -> String {
     format!(
-        "{} not whole on the phone: {}. Run the restore again to replace what is broken.",
+        "{} not whole on the phone: {}. Run the {} again to replace what is broken.",
         count_files(broken.len() as u64),
-        name_broken(broken)
+        name_broken(broken),
+        source.job()
     )
 }
 
@@ -145,10 +159,11 @@ impl Folders {
         src: &dyn Parts,
         job: &RestoreJob<'_>,
         after_apps: bool,
-        media_warnings: &BTreeMap<String, &'static str>,
+        media_warnings: &BTreeMap<String, String>,
         backup_id: String,
     ) {
         let dev = run.dev;
+        let source = src.source();
         if !self.earlier.cut_paths.is_empty() {
             run.notice(format!(
                 "An earlier run was cut short; it was writing {}: replaced if it differs from the original.",
@@ -226,7 +241,7 @@ impl Folders {
             taken.insert(top.clone(), others);
             unfinished |= !sent.is_empty() && (result.is_err() || stats.full);
             for f in &stats.broken {
-                remember_broken(run, &mut written, &f.path, &self.clock);
+                remember_broken(run, &mut written, &f.path, &self.clock, source);
                 broken.push(f.path.clone());
             }
             if result.is_ok() && !stats.full {
@@ -235,14 +250,14 @@ impl Folders {
             // Whatever an attempt wrote takes space, even when the folder then failed.
             space_left = space_left.saturating_sub(space_used);
             let mut warnings = stats.warnings;
-            warnings.extend(media_warnings.get(item).map(|w| w.to_string()));
+            warnings.extend(media_warnings.get(item).cloned());
             match result {
                 Ok(()) => {
-                    warnings.extend(cut_short_warnings(sent.cut_short()));
+                    warnings.extend(cut_short_warnings(sent.cut_short(), source));
                     restored.extend(stats.restored);
                     if stats.full {
                         if !stats.broken.is_empty() {
-                            warnings.push(not_whole(&stats.broken));
+                            warnings.push(not_whole(&stats.broken, source));
                         }
                         run.stop("the phone is full".into());
                         run.finish(ItemReport {
@@ -250,9 +265,11 @@ impl Folders {
                             category,
                             outcome: Outcome::Failed {
                                 error: format!(
-                                    "the phone is full: {} restored, {} not restored. Free up space and run the restore again; files already there are skipped.",
+                                    "the phone is full: {} {done}, {} not {done}. Free up space and run the {} again; files already there are skipped.",
                                     count_files(stats.files),
-                                    count_files(stats.not_restored)
+                                    count_files(stats.not_restored),
+                                    source.job(),
+                                    done = source.done(),
                                 ),
                             },
                             warnings,
@@ -262,15 +279,16 @@ impl Folders {
                             item: item.clone(),
                             category,
                             outcome: Outcome::Failed {
-                                error: not_whole(&stats.broken),
+                                error: not_whole(&stats.broken, source),
                             },
                             warnings,
                         });
                     } else {
                         whole_folders.push(sent);
                         let detail = format!(
-                            "{} files restored ({}), {} already there, {} kept the phone's own version",
+                            "{} files {} ({}), {} already there, {} kept the phone's own version",
                             stats.files,
+                            source.done(),
                             megabytes(stats.bytes),
                             stats.identical,
                             stats.conflicts
@@ -283,7 +301,7 @@ impl Folders {
                     // know.
                     restored.extend(stats.restored);
                     phone_gone |= matches!(e, Error::DeviceGone(_) | Error::PhoneNotReady(_));
-                    let cut_short = cut_short_warnings(sent.cut_short()).collect();
+                    let cut_short = cut_short_warnings(sent.cut_short(), source).collect();
                     run.fail_with(item, category, &e, cut_short);
                 }
             }
@@ -293,8 +311,8 @@ impl Folders {
         // was sent. A phone lost from here on changes nothing about those files.
         let finished = !run.has_stopped() && !phone_gone && !unfinished;
         if !restored.is_empty() && !phone_gone {
-            for path in refresh_gallery(run, &restored, &whole_folders) {
-                remember_broken(run, &mut written, &path, &self.clock);
+            for path in refresh_gallery(run, &restored, &whole_folders, source) {
+                remember_broken(run, &mut written, &path, &self.clock, source);
                 broken.push(path);
             }
         }
@@ -318,7 +336,10 @@ impl Folders {
             let entries = self.earlier.entries.iter().cloned();
             if let Err(e) = written.forget_all_but(entries, &left) {
                 run.notice(format!(
-                    "phonehop could not tidy up its own notes about this restore ({e}); the next restore of this backup may keep files it restored now as the phone's own"
+                    "phonehop could not tidy up its own notes about this {} ({e}); {} may keep files it {} now as the phone's own",
+                    source.job(),
+                    next_one(source),
+                    source.done()
                 ));
             }
         }
@@ -327,10 +348,17 @@ impl Folders {
 
 /// A file found not whole on the phone goes into this run's log at once, as a stream of its
 /// own: whether this run ends well or not, the next one replaces it (spec §8.5).
-fn remember_broken(run: &mut JobRun, written: &mut ThisRun, path: &str, clock: &PhoneClock) {
+fn remember_broken(
+    run: &mut JobRun,
+    written: &mut ThisRun,
+    path: &str,
+    clock: &PhoneClock,
+    source: Source,
+) {
     if let Err(e) = written.broken(path, phone_now(run.dev, clock)) {
         run.notice(format!(
-            "phonehop could not note that {path} is not whole ({e}); delete it on the phone before the next restore of this backup"
+            "phonehop could not note that {path} is not whole ({e}); delete it on the phone before {}",
+            next_one(source)
         ));
     }
 }
@@ -342,7 +370,12 @@ fn size_of(parts: &[PartInfo]) -> u64 {
 /// Shows the restored files in the gallery, then looks once more whether the files of these
 /// folders are whole: an emulator had an empty file after this step once. Returns those that
 /// are not.
-fn refresh_gallery(run: &mut JobRun, restored: &[String], folders: &[SentFiles]) -> Vec<String> {
+fn refresh_gallery(
+    run: &mut JobRun,
+    restored: &[String],
+    folders: &[SentFiles],
+    source: Source,
+) -> Vec<String> {
     let dev = run.dev;
     let mut broken: Vec<BrokenFile> = Vec::new();
     let scanned = run.retry("media-scan", || {
@@ -356,7 +389,7 @@ fn refresh_gallery(run: &mut JobRun, restored: &[String], folders: &[SentFiles])
             });
             match checked {
                 _ if !broken.is_empty() => Outcome::Failed {
-                    error: not_whole(&broken),
+                    error: not_whole(&broken, source),
                 },
                 Ok(()) => Outcome::Done {
                     detail: "gallery and file apps will show the restored files".into(),

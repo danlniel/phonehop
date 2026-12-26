@@ -21,6 +21,7 @@ use crate::format::part_reader::SeriesReader;
 use crate::format::safe_path::safe_rel_path;
 use crate::format::tar_entry::{EntryKind, EntryMeta};
 use crate::model::category::{classify, may_be_android};
+use crate::model::source::Source;
 use crate::stop::StopFlag;
 use crate::{Error, Result};
 
@@ -71,10 +72,10 @@ impl Taken {
     }
 
     /// Why this entry cannot go where another series put a name already.
-    fn refuses(&self, key: &str, path: &str, is_folder: bool) -> Option<String> {
+    fn refuses(&self, key: &str, path: &str, is_folder: bool, source: Source) -> Option<String> {
         let above = key.match_indices('/').map(|(i, _)| &key[..i]);
         if let Some((other, _)) = above.filter_map(|k| self.0.get(k)).find(|(_, f)| !f) {
-            return Some(format!("the backup has {other} as a file"));
+            return Some(format!("{} has {other} as a file", source.the()));
         }
         match self.0.get(key) {
             Some((_, true)) if is_folder => None,
@@ -199,14 +200,15 @@ impl BlockedFolders {
         true
     }
 
-    fn warnings(self) -> impl Iterator<Item = String> {
-        self.0.into_iter().map(|(folder, files)| {
+    fn warnings(self, source: Source) -> impl Iterator<Item = String> {
+        let (from, done) = (source.the(), source.done());
+        self.0.into_iter().map(move |(folder, files)| {
             let lost = match files {
                 0 => String::new(),
-                1 => "; 1 file in it was not restored".into(),
-                n => format!("; {n} files in it were not restored"),
+                1 => format!("; 1 file in it was not {done}"),
+                n => format!("; {n} files in it were not {done}"),
             };
-            format!("kept the phone's own file {folder}: the backup has a folder there{lost}")
+            format!("kept the phone's own file {folder}: {from} has a folder there{lost}")
         })
     }
 }
@@ -231,6 +233,14 @@ pub struct PhoneFolder<'a> {
 }
 
 impl Entries<'_> {
+    /// Where they come from.
+    fn source(&self) -> Source {
+        match self {
+            Entries::Backup(series) => series.source(),
+            Entries::Phone(_) => Source::OldPhone,
+        }
+    }
+
     /// The folder of the phone that they go to; None for a series without parts.
     fn folder(&self) -> Result<Option<String>> {
         match self {
@@ -392,7 +402,8 @@ impl Stream<'_, '_> {
         let is_file = kind != EntryKind::Dir;
         let key = self.sender.key(&rel);
         // First: what another series of this job put there is not the phone's own.
-        let refused = rules.taken.refuses(&key, &rel, !is_file);
+        let source = self.sender.source();
+        let refused = rules.taken.refuses(&key, &rel, !is_file, source);
         if refused.is_none() && self.blocked.block(rules.on_phone, &key, &rel, is_file) {
             stats.conflicts += u64::from(is_file);
             return Ok(());
@@ -413,7 +424,9 @@ impl Stream<'_, '_> {
             if rules.on_phone.folders.contains(&key) {
                 stats.conflicts += 1;
                 stats.warnings.push(format!(
-                    "kept the phone's own folder {rel}: the backup has a file there, which was not restored"
+                    "kept the phone's own folder {rel}: {} has a file there, which was not {}",
+                    source.the(),
+                    source.done()
                 ));
                 return Ok(());
             }
@@ -436,7 +449,8 @@ impl Stream<'_, '_> {
                     stats.conflicts += 1;
                     // A file an interrupted restore cut short looks like this, too.
                     stats.warnings.push(format!(
-                        "kept the phone's own {rel} ({have_size} bytes; the backup's is {size} bytes)"
+                        "kept the phone's own {rel} ({have_size} bytes; {} is {size} bytes)",
+                        source.its()
                     ));
                     return Ok(());
                 }
@@ -891,7 +905,7 @@ pub fn restore(
     if let Some(folder) = &folder {
         log.stream(folder, from)?;
     }
-    let mut sender = Sender::new(dev, STORAGE_ROOT, Target::SharedStorage);
+    let mut sender = Sender::new(dev, STORAGE_ROOT, Target::SharedStorage, entries.source());
     // When data last went out: adb may notice a lost phone only much later, and a change
     // made in between is the user's.
     let mut moved = SystemTime::now();
@@ -916,7 +930,7 @@ pub fn restore(
         };
         (sending, stream.blocked)
     };
-    stats.warnings.extend(blocked.warnings());
+    stats.warnings.extend(blocked.warnings(sender.source()));
     let ended = sending.map(|()| sender.finish());
     let until = clock.at(moved);
     sent.ended(until);
@@ -1400,10 +1414,12 @@ mod tests {
     fn a_name_below_a_file_of_another_folder_is_refused() {
         let mut taken = Taken::default();
         taken.add(&[("ä/x".into(), "Ä/x".into(), false)]);
-        let why = taken.refuses("ä/x/y", "ä/x/y", false).unwrap();
+        let why = taken
+            .refuses("ä/x/y", "ä/x/y", false, Source::Backup)
+            .unwrap();
         assert_eq!(why, "the backup has Ä/x as a file");
-        assert_eq!(taken.refuses("ä", "ä", true), None);
-        assert!(taken.refuses("ä/x", "ä/x", true).is_some());
+        assert_eq!(taken.refuses("ä", "ä", true, Source::Backup), None);
+        assert!(taken.refuses("ä/x", "ä/x", true, Source::Backup).is_some());
     }
 
     /// adb took every file, but only the first one arrived.

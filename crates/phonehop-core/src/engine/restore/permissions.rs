@@ -9,14 +9,16 @@ use crate::engine::RestorePlan;
 use crate::engine::job_run::JobRun;
 use crate::model::category::CategoryId;
 use crate::model::report::{ItemReport, Outcome};
+use crate::model::source::Source;
 
 /// `installed`: the apps on the phone, and those whose install failed. `usb_hint`: the
-/// reason a phone refuses every grant was told already.
+/// reason a phone refuses every grant was told already. `source`: where the apps came from.
 pub(crate) fn restore_permissions(
     run: &mut JobRun,
     plan: &RestorePlan,
     (installed, failed_installs): (&BTreeMap<String, u64>, &BTreeSet<String>),
     usb_hint: &mut bool,
+    source: Source,
 ) {
     if !plan.wants(CategoryId::Permissions) {
         return;
@@ -39,7 +41,7 @@ pub(crate) fn restore_permissions(
             run.skipped(
                 &item,
                 CategoryId::Permissions,
-                "the backup's version of the app could not be installed".into(),
+                format!("{} version of the app could not be installed", source.its()),
             );
             continue;
         }
@@ -60,7 +62,7 @@ pub(crate) fn restore_permissions(
                     *usb_hint = true;
                     run.notice(format!(
                         "The phone refused to grant permissions over USB. {}",
-                        permissions::USB_SECURITY_HINT
+                        permissions::usb_security_hint(source)
                     ));
                 }
                 run.finish(ItemReport {

@@ -164,6 +164,7 @@ With the feature `fake`, the program takes a phone from environment variables:
 | `PHONEHOP_FAKE_FILES` | A JSON file with files outside the shared storage: `{"/data/data/com.a.b/files/x": "text"}` |
 | `PHONEHOP_FAKE_BROKEN_APP` | An installed app whose APK files cannot be read |
 | `PHONEHOP_FAKE_LOCKED=1` | The phone was restarted and nobody has entered the PIN |
+| `PHONEHOP_FAKE_UNLOCKS_AFTER=N` | The phone was restarted, and its user unlocks it after phonehop looked N times; `_2` for the second phone |
 | `PHONEHOP_FAKE_STAYS_GONE=1` | The cable is pulled at the first copy, for good |
 | `PHONEHOP_FAKE_ANSWERS` | A text file with one answer per line. phonehop then asks as in a terminal |
 | `PHONEHOP_FAKE_DUMP`, `PHONEHOP_FAKE_DUMP_APPS`, `PHONEHOP_FAKE_DUMP_COMMANDS` | A folder and two files for what the phone holds afterwards, and which commands it was sent. The last file is there as soon as a command opens the phone |

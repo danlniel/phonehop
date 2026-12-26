@@ -9,17 +9,79 @@ use crate::device::cmd::Cmd;
 use crate::device::parse::parse_stat_listing;
 use crate::device::{Device, STORAGE_ROOT};
 
-/// `*` matches any run of characters (including `/`), `?` matches one character.
+/// One piece of a rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Piece {
+    /// `*`: any run of characters.
+    Any,
+    /// `?`: one character.
+    One,
+    Plain(char),
+}
+
+/// The pieces of a rule. `\*`, `\?` and `\\` stand for the plain character; a backslash
+/// before anything else is a backslash, as it always was.
+fn pieces(rule: &str) -> Vec<Piece> {
+    let mut v = Vec::new();
+    let mut chars = rule.chars().peekable();
+    while let Some(c) = chars.next() {
+        v.push(match c {
+            '\\' => match chars.next_if(|n| matches!(n, '*' | '?' | '\\')) {
+                Some(plain) => Piece::Plain(plain),
+                None => Piece::Plain('\\'),
+            },
+            '*' => Piece::Any,
+            '?' => Piece::One,
+            c => Piece::Plain(c),
+        });
+    }
+    v
+}
+
+/// The rule as a path, with its wildcards as they are written.
+fn as_path(rule: &str) -> String {
+    let piece = |p: &Piece| match p {
+        Piece::Any => '*',
+        Piece::One => '?',
+        Piece::Plain(c) => *c,
+    };
+    pieces(rule).iter().map(piece).collect()
+}
+
+/// The rule ends in a `*` that is a wildcard.
+fn ends_in_any(rule: &str) -> bool {
+    pieces(rule).last() == Some(&Piece::Any)
+}
+
+/// The rule that leaves out exactly `path` and what is below it, whatever its name holds.
+pub fn exact_rule(path: &str) -> String {
+    let mut rule = String::with_capacity(path.len());
+    for c in path.chars() {
+        if matches!(c, '*' | '?' | '\\') {
+            rule.push('\\');
+        }
+        rule.push(c);
+    }
+    rule
+}
+
+/// `*` matches any run of characters (including `/`), `?` matches one character; see
+/// `pieces` for the backslash.
 pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
+    let p = pieces(pattern);
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        let fits = |piece: &Piece| match piece {
+            Piece::One => true,
+            Piece::Plain(c) => *c == t[ti],
+            Piece::Any => false,
+        };
+        if pi < p.len() && fits(&p[pi]) {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if pi < p.len() && p[pi] == Piece::Any {
             star = Some((pi, ti));
             pi += 1;
         } else if let Some((sp, st)) = star {
@@ -30,7 +92,7 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == Piece::Any {
         pi += 1;
     }
     pi == p.len()
@@ -46,7 +108,7 @@ pub fn default_excluded(rel: &str) -> bool {
 /// This rule of the user leaves out `rel`.
 fn rule_matches(rule: &str, rel: &str) -> bool {
     let g = rule.trim_end_matches('/');
-    glob_match(g, rel) || rel.starts_with(&format!("{g}/"))
+    glob_match(g, rel) || rel.starts_with(&format!("{}/", as_path(g)))
 }
 
 pub fn is_excluded(rel: &str, user: &[String]) -> bool {
@@ -75,7 +137,8 @@ pub fn excludes_all_below(rel: &str, user: &[String]) -> bool {
 /// The same for one rule of the user alone.
 pub fn rule_covers_all_below(rule: &str, rel: &str) -> bool {
     let g = rule.trim_end_matches('/');
-    g == rel || rel.starts_with(&format!("{g}/")) || (g.ends_with('*') && glob_match(g, rel))
+    let path = as_path(g);
+    path == rel || rel.starts_with(&format!("{path}/")) || (ends_in_any(g) && glob_match(g, rel))
 }
 
 /// True when a rule like `DCIM/Camera/*` leaves out everything below `dir`, whatever its
@@ -83,7 +146,7 @@ pub fn rule_covers_all_below(rule: &str, rel: &str) -> bool {
 fn excludes_all_inside(dir: &str, user: &[String]) -> bool {
     let inside = format!("{dir}/");
     user.iter()
-        .any(|g| g.ends_with('*') && glob_match(g, &inside))
+        .any(|g| ends_in_any(g) && glob_match(g, &inside))
 }
 
 /// Works out what the exclude rules leave of `top`: its size without the excluded files,
@@ -178,6 +241,84 @@ pub fn plan_excludes(
 mod tests {
     use super::*;
     use crate::category::shared_storage::tests::{R, back_up, with_files};
+
+    /// `\*`, `\?` and `\\` stand for the plain character.
+    #[test]
+    fn a_backslash_makes_a_wildcard_plain() {
+        let out = |rel: &str, rule: &str| is_excluded(rel, &[rule.to_string()]);
+        assert!(out("Music/a*b", r"Music/a\*b"));
+        assert!(!out("Music/axb", r"Music/a\*b"));
+        assert!(out("Music/a?b", r"Music/a\?b"));
+        assert!(!out("Music/axb", r"Music/a\?b"));
+        assert!(out(r"Music/a\b", r"Music/a\\b"));
+        assert!(!out("Music/ab", r"Music/a\\b"));
+        // Below the folder, too; and a plain star with a wildcard after it.
+        assert!(out("Mus*/x.mp3", r"Mus\*"));
+        assert!(!out("Music/x.mp3", r"Mus\*"));
+        assert!(out("Download/*old*.iso", r"Download/\**"));
+        assert!(!out("Download/old.iso", r"Download/\**"));
+        // A plain star at the end leaves out the folder, and not more.
+        let rule = [r"Mus\*".to_string()];
+        assert!(excludes_all_below("Mus*", &rule));
+        assert!(!excludes_all_below("Music", &rule));
+        assert!(!excludes_all_inside("Mus", &rule));
+    }
+
+    /// A rule that ends in a plain `*` leaves out what ends in one, and nothing below it: the
+    /// phone must not skip such a folder whole.
+    #[test]
+    fn a_plain_star_at_the_end_covers_nothing_below() {
+        let rule = [r"*\*".to_string()];
+        assert!(is_excluded("Mus*", &rule));
+        assert!(!is_excluded("Mus*/x.mp3", &rule));
+        assert!(!excludes_all_below("Mus*", &rule));
+        assert!(!rule_covers_all_below(&rule[0], "Mus*"));
+    }
+
+    /// A backslash before anything else is a backslash: Windows' `Download\big` matches
+    /// nothing, as before.
+    #[test]
+    fn a_windows_path_still_matches_nothing() {
+        let rule = [r"Download\big".to_string()];
+        for rel in [
+            "Download/big",
+            "Download/big/a.iso",
+            "Downloadbig",
+            "Download",
+        ] {
+            assert!(!is_excluded(rel, &rule), "{rel}");
+            assert!(!excludes_all_below(rel, &rule), "{rel}");
+        }
+    }
+
+    /// `[` is no wildcard in a rule; the phone's tar gets it escaped.
+    #[test]
+    fn a_bracket_is_plain() {
+        let rule = ["DCIM/a[1]".to_string()];
+        assert!(is_excluded("DCIM/a[1]/x.jpg", &rule));
+        assert!(!is_excluded("DCIM/a1/x.jpg", &rule));
+        assert!(excludes_all_below("DCIM/a[1]", &rule));
+        assert_eq!(tar_pattern("DCIM/a[1]").as_deref(), Some(r"./DCIM/a\[1\]"));
+        assert_eq!(exact_rule("DCIM/a[1]"), "DCIM/a[1]");
+    }
+
+    /// The rule for a folder that is switched off leaves out that folder alone.
+    #[test]
+    fn an_exact_rule_names_one_folder() {
+        let names = ["Music", "Mus*", "Musi?", r"Mu\sic", "Mu*?"];
+        for name in names {
+            let rule = [exact_rule(name)];
+            for other in names {
+                let rel = format!("{other}/x.mp3");
+                assert_eq!(is_excluded(&rel, &rule), other == name, "{name}: {other}");
+                assert_eq!(
+                    excludes_all_below(other, &rule),
+                    other == name,
+                    "{name}: {other}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn globs_and_excludes() {

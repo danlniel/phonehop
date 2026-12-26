@@ -39,9 +39,14 @@ impl Theme {
     }
 }
 
+/// The screen then only asks for a bigger window.
+pub fn too_small(width: u16, height: u16) -> bool {
+    width < MIN_WIDTH || height < MIN_HEIGHT
+}
+
 pub fn draw(f: &mut Frame, app: &App, theme: &Theme) {
     let area = f.area();
-    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+    if too_small(area.width, area.height) {
         let text = format!("Make this window at least {MIN_WIDTH} x {MIN_HEIGHT}.");
         let width = usize::from(area.width);
         let lines: Vec<Line> = wrap(&text, width, width)
@@ -84,6 +89,9 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme) {
     let y = line.saturating_sub(top).min(height - 1) as u16;
     f.set_cursor_position((body.x + x, body.y + y));
 }
+
+/// While a move waits for both phones: it cannot say which one, nor whether it waits.
+const RESTARTED: &str = "If a phone was restarted, unlock it.";
 
 fn verb(kind: Kind) -> &'static str {
     match kind {
@@ -344,6 +352,11 @@ fn page(app: &App, width: usize, height: usize, theme: &Theme) -> Page {
             page.lines.push(Line::raw(format!("> {shown}")));
             page.keep = 0..1;
         }
+        Screen::Busy(_) if app.spec.kind == Kind::Transfer => {
+            for line in wrap(RESTARTED, width, width) {
+                page.plain(&line, width, plain);
+            }
+        }
         Screen::Busy(_) => {}
         Screen::Choose(Tab::What) => {
             for (i, r) in app.offer.rows.iter().enumerate() {
@@ -436,6 +449,7 @@ fn running(app: &App, page: &mut Page, width: usize, height: usize) {
             format!("No data for {} min", s / 60)
         }
     });
+    let last_steps = p.last_steps();
     if !p.job.is_empty() {
         let mut parts = vec![format!(
             "{} of {}",
@@ -446,7 +460,8 @@ fn running(app: &App, page: &mut Page, width: usize, height: usize) {
             Some(q) => parts.push(q),
             None => {
                 parts.extend(p.rate(app.now).map(|r| format!("{}/s", human_bytes(r))));
-                parts.extend(p.left(app.now).map(left));
+                // The last steps move no data: no time to guess from it.
+                parts.extend(p.left(app.now).filter(|_| last_steps.is_none()).map(left));
             }
         }
         page.cursor = (page.lines.len(), 0);
@@ -456,6 +471,9 @@ fn running(app: &App, page: &mut Page, width: usize, height: usize) {
         if !p.item.is_empty() {
             let text = format!("Item {} of {}: {}", p.current(), p.items, p.item);
             page.plain(&text, width, plain);
+        }
+        if let Some(steps) = &last_steps {
+            page.plain(steps, width, plain);
         }
     } else if let Some(q) = quiet {
         page.plain(&q, width, plain);
@@ -538,25 +556,44 @@ fn tail(text: &str, width: usize) -> String {
 }
 
 /// `text` broken at spaces: the first line `first` columns wide, the others `rest`. A word
-/// too long for a line is cut.
+/// too long for a line, such as a path, starts a line and is broken inside, so that all of it
+/// shows.
 fn wrap(text: &str, first: usize, rest: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut line = String::new();
-    for word in text.split(' ') {
-        let room = if lines.is_empty() { first } else { rest };
-        if line.is_empty() {
-            line = word.to_string();
-        } else if cols(&line) + 1 + cols(word) <= room {
+    let room = |lines: &Vec<String>| if lines.is_empty() { first } else { rest };
+    for (i, word) in text.split(' ').enumerate() {
+        if i > 0 && cols(&line) + 1 + cols(word) <= room(&lines) {
             line.push(' ');
             line.push_str(word);
-        } else {
-            lines.push(fit(&line, room));
-            line = word.to_string();
+            continue;
         }
+        if i > 0 {
+            lines.push(std::mem::take(&mut line));
+        }
+        let mut word = word;
+        while cols(word) > room(&lines) {
+            let (head, tail) = split_at_cols(word, room(&lines));
+            lines.push(head.to_string());
+            word = tail;
+        }
+        line = word.to_string();
     }
-    let room = if lines.is_empty() { first } else { rest };
-    lines.push(fit(&line, room));
+    lines.push(line);
     lines
+}
+
+/// The start of `word` that fits in `width` columns, at least one character, and the rest.
+fn split_at_cols(word: &str, width: usize) -> (&str, &str) {
+    let mut used = 0;
+    for (at, c) in word.char_indices() {
+        let w = cols(c.encode_utf8(&mut [0; 4]));
+        if at > 0 && used + w > width {
+            return word.split_at(at);
+        }
+        used += w;
+    }
+    (word, "")
 }
 
 /// Parts joined with " · " into lines that fit.
@@ -701,6 +738,41 @@ mod tests {
         a
     }
 
+    /// A word too long for a line, such as a path, is broken inside so that all of it shows.
+    #[test]
+    fn a_word_too_long_for_a_line_is_broken_not_cut() {
+        let text = "Backup in: /media/backups/phonehop-2026-12-25-115959";
+        assert_eq!(
+            wrap(text, 20, 16),
+            [
+                "Backup in:",
+                "/media/backups/p",
+                "honehop-2026-12-",
+                "25-115959"
+            ]
+        );
+        assert_eq!(wrap("a  b", 10, 10), ["a  b"]);
+        assert_eq!(wrap("", 10, 10), [""]);
+        // A character two columns wide is never split.
+        assert_eq!(wrap("ééé日本", 4, 4), ["ééé", "日本"]);
+    }
+
+    /// Done shows the whole folder of the backup, also in a narrow window.
+    #[test]
+    fn done_shows_the_whole_folder_of_the_backup() {
+        let mut a = finished();
+        let folder = "/media/backups/phonehop-2026-12-25-115959-with-a-long-name";
+        a.saved_in = Some(folder.into());
+        let f = frame(&a, 40, 40);
+        let at = f.iter().position(|l| l.contains("Backup in:")).unwrap();
+        let shown: String = f[at..]
+            .iter()
+            .take_while(|l| !l.trim().is_empty())
+            .map(|l| l.trim().trim_start_matches("> "))
+            .collect();
+        assert_eq!(shown, format!("Backup in:{folder}"), "{f:#?}");
+    }
+
     #[test]
     fn home_screen_with_the_cursor_on_the_first_row() {
         let (f, cursor) = draw_at(&app(&["A"]), 50, 11);
@@ -775,6 +847,35 @@ mod tests {
                 "Space on/off · Enter start · ? keys",
             ]
         );
+    }
+
+    /// Before a move, both phones are waited for: the screen says to unlock one that was
+    /// restarted.
+    #[test]
+    fn a_move_says_to_unlock_a_restarted_phone_while_it_waits() {
+        let mut a = app(&["A", "B"]);
+        keys(&mut a, "vv\n\n");
+        assert_eq!(
+            frame(&a, 40, 10)[..3],
+            [
+                "Getting both phones ready…",
+                "",
+                "If a phone was restarted, unlock it."
+            ]
+        );
+    }
+
+    /// An Enter that came too soon says so above the keys, also at 40 × 10.
+    #[test]
+    fn a_refused_enter_is_in_sight() {
+        let mut a = app(&["A", "B"]);
+        keys(&mut a, "vv\n\n");
+        a.message(Message::Loaded(Ok(super::super::model::tests::offer())));
+        keys(&mut a, "\n");
+        assert_eq!(a.screen, super::super::model::Screen::Confirm);
+        a.key(Key::Enter);
+        let f = frame(&a, 40, 10);
+        assert_eq!(f[8], "Read this first, then press Enter again.", "{f:#?}");
     }
 
     /// What to keep in mind during a move comes first, so that it is in sight at 40 × 10.
@@ -909,6 +1010,32 @@ mod tests {
                 "The connection to phone NEW was lost. If",
                 "the phone is restarting, leave the cabl…",
                 "q stop · ? keys",
+            ]
+        );
+    }
+
+    /// All data has moved: the bar waits at 99 %, says what is left, and guesses no time.
+    #[test]
+    fn running_at_99_says_the_last_steps() {
+        let (mut a, t0) = moving();
+        a.tick(t0 + Duration::from_secs(60));
+        job(
+            &mut a,
+            Event::Progress {
+                item: "photos:DCIM".into(),
+                bytes_done: 950 * MB,
+                bytes_total: 950 * MB,
+            },
+        );
+        assert_eq!(
+            frame(&a, 60, 12)[..6],
+            [
+                "Move: 99% done",
+                "",
+                "[#########################################################-]",
+                "1000.0 MB of 1000.0 MB · 16.7 MB/s",
+                "Item 2 of 2: photos:DCIM",
+                "Last steps: photos:DCIM",
             ]
         );
     }

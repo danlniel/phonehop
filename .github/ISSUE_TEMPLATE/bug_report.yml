@@ -45,7 +45,7 @@ body:
     attributes:
       label: phonehop version
       description: What `phonehop --version` prints.
-      placeholder: phonehop 0.2.1
+      placeholder: phonehop 0.3.1
     validations:
       required: true
   - type: input

@@ -39,6 +39,10 @@ fn fake_phone_number(n: &str) -> Option<Phone> {
     if std::env::var(var("ROOT")).as_deref() == Ok("adbd") {
         d = d.with_root(RootMode::Adbd);
     }
+    // Restarted and locked, and unlocked by its user after so many looks.
+    if let Ok(looks) = std::env::var(var("UNLOCKS_AFTER")) {
+        d.unlocks_itself_after(looks.parse().expect("a number of looks"));
+    }
     if let Some(f) = std::env::var_os(var("APPS")) {
         let apps: Vec<FakeApp> = serde_json::from_slice(&std::fs::read(f).expect("fake apps file"))
             .expect("fake apps json");

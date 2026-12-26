@@ -13,6 +13,7 @@ use crate::model::capability::{Reason, app_restore_state};
 use crate::model::category::CategoryId;
 use crate::model::event::StepProgress;
 use crate::model::package_name::valid_package;
+use crate::model::source::Source;
 
 /// The apps on the phone, by version code. None when no app, permission or app data is to be
 /// restored, or when the phone does not say: then each of those items has failed.
@@ -44,7 +45,8 @@ pub(crate) fn media_warnings(
     run: &mut JobRun,
     plan: &RestorePlan,
     failed_installs: &BTreeSet<String>,
-) -> BTreeMap<String, &'static str> {
+    source: Source,
+) -> BTreeMap<String, String> {
     let items = plan.items().into_iter();
     // Something else in the folder belongs to no app.
     let apps: Vec<(String, String)> = items
@@ -62,11 +64,13 @@ pub(crate) fn media_warnings(
     let installed = run.retry("", || packages::installed_versions(dev)).ok();
     let warning = |app: &String| {
         if installed.as_ref().is_some_and(|i| !i.contains_key(app)) {
-            Some("the app is not on this phone: install it before you open its media")
+            Some("the app is not on this phone: install it before you open its media".into())
         } else if failed_installs.contains(app) {
-            Some(
-                "the backup's version of this app was not installed: if you remove the app from the phone, Android deletes these files too, so run the restore again afterwards",
-            )
+            Some(format!(
+                "{} version of this app was not installed: if you remove the app from the phone, Android deletes these files too, so run the {} again afterwards",
+                source.its(),
+                source.job()
+            ))
         } else {
             None
         }
@@ -139,7 +143,7 @@ pub(crate) fn restore_apps(
             let mut notice = format!("Play Protect could not be paused: {e}");
             if !*usb_hint && permissions::refused_over_usb(&e.to_string()) {
                 *usb_hint = true;
-                notice = format!("{notice}. {}", permissions::USB_SECURITY_HINT);
+                notice = format!("{notice}. {}", permissions::usb_security_hint(src.source()));
             }
             run.notice(notice);
         }
@@ -197,7 +201,8 @@ pub(crate) fn restore_apps(
                         let mut warnings = src.warnings();
                         match (store, usable) {
                             (Some(i), None) => warnings.push(format!(
-                                "installed without a store: the backup names \"{}\" as its store, which is no app",
+                                "installed without a store: {} names \"{}\" as its store, which is no app",
+                                src.source().the(),
                                 i.escape_debug()
                             )),
                             (_, Some(i)) if !with_installer => warnings.push(format!(

@@ -1,8 +1,8 @@
 //! `phonehop transfer`: from an old phone straight to a new one (spec §8.3).
 
 use phonehop_core::engine::{
-    BackupJob, Conflict, EventSink, RestoreJob, TransferJob, TransferPlan, plan_transfer,
-    run_transfer, run_transfer_with_copy,
+    BackupJob, Conflict, EventSink, RECONNECT_TIMEOUT, RestoreJob, TransferJob, TransferPlan,
+    plan_transfer, run_transfer, run_transfer_with_copy, wait_for_phones,
 };
 use phonehop_core::model::capability::Reason;
 use phonehop_core::model::category::not_copied;
@@ -85,6 +85,22 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
     let apps = a.apps.as_deref().map(parse_packages).transpose()?;
     let (old, new) = open_pair(cli, "transfer", a.from.as_deref(), a.to.as_deref())?;
     let (source, target) = (old.device(), new.device());
+    // The question names the size: a phone that is locked or still starting would show too
+    // little. The move waits the same way, and says it the same way.
+    let mut early: Box<dyn EventSink> = if cli.json {
+        Box::new(JsonEvents::default())
+    } else {
+        Box::new(TextProgress::new(""))
+    };
+    // A phone that does not say whether it is locked got its full wait here: the jobs go by
+    // its storage at once.
+    let unclear = wait_for_phones(
+        source,
+        target,
+        only.as_deref(),
+        RECONNECT_TIMEOUT,
+        &mut *early,
+    )?;
     let plan = plan_transfer(source, target, only.as_deref(), apps.as_deref(), &a.exclude)?;
     let unencrypted_copy = a.keep_copy.is_some() && a.no_encrypt;
     // Before the start, also when nobody is asked (spec §8.3).
@@ -160,6 +176,7 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
             let mut job = TransferJob::new(source, target);
             job.excludes = a.exclude.clone();
             job.target = choices.apply(job.target);
+            job.target.lock_unclear = unclear;
             run_transfer(job, &mut *sink).map(|r| r.exit_code())
         }
         Some(folder) => {
@@ -170,6 +187,7 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
             backup.excludes = a.exclude.clone();
             backup.level = a.level;
             backup.password = pw.clone();
+            backup.lock_unclear = unclear.clone();
             #[cfg(feature = "fake")]
             if let Ok(wf) = std::env::var("PHONEHOP_TEST_WORK_FACTOR") {
                 backup.work_factor = wf.parse().ok();
@@ -177,6 +195,7 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
             let restore = |dir| {
                 let mut r = choices.apply(RestoreJob::new(target, dir));
                 r.password = pw;
+                r.lock_unclear = unclear;
                 r
             };
             run_transfer_with_copy(backup, target, restore, &mut *sink)

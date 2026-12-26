@@ -5,6 +5,7 @@ use crate::Result;
 use crate::category::shared_storage::Entries;
 use crate::format::part_reader::SeriesReader;
 use crate::format::{BackupDir, PartInfo};
+use crate::model::source::Source;
 
 pub(crate) trait Parts {
     /// The parts of one series, ready to read. `planned` are the plan's: a backup's own
@@ -23,6 +24,8 @@ pub(crate) trait Parts {
     /// The entries of a folder of shared storage: from the backup's parts, or straight from
     /// the old phone. Nothing passes through the computer's disk then.
     fn entries<'a>(&'a self, planned: &'a [PartInfo]) -> Entries<'a>;
+    /// Where the parts come from, for the texts of the restore steps.
+    fn source(&self) -> Source;
 }
 
 /// A finished backup: its parts stay where they are.
@@ -42,5 +45,8 @@ impl Parts for BackupDir {
     }
     fn entries<'a>(&'a self, planned: &'a [PartInfo]) -> Entries<'a> {
         Entries::Backup(self.series(planned))
+    }
+    fn source(&self) -> Source {
+        Source::Backup
     }
 }

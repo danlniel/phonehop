@@ -1,6 +1,8 @@
 use phonehop_core::Result;
 use phonehop_core::device::framework::{LOCK_UNCLEAR, LockState};
-use phonehop_core::engine::{TransferPlan, plan_transfer};
+use phonehop_core::engine::{
+    Event, RECONNECT_TIMEOUT, TransferPlan, plan_transfer, wait_for_phones,
+};
 use phonehop_core::journal::{self, Journal};
 use phonehop_core::model::capability::{Availability, CategoryState, Reason};
 use phonehop_core::model::category::CategoryId;
@@ -206,6 +208,20 @@ fn move_size(plan: &TransferPlan, category: CategoryId) -> Option<u64> {
 pub fn preview(cli: &Cli, from: Option<&str>, to: Option<&str>) -> Result<i32> {
     let (old, new) = open_pair(cli, "check", from, to)?;
     let (source, target) = (old.device(), new.device());
+    // As the move does: a phone that is locked or still starting shows too little. Why it
+    // waits goes to stderr, also with --json.
+    let mut notices = Vec::new();
+    wait_for_phones(
+        source,
+        target,
+        None,
+        RECONNECT_TIMEOUT,
+        &mut |e: &Event| match e {
+            Event::Waiting { reason } => output::say(reason),
+            Event::Notice { message } => notices.push(message.clone()),
+            _ => {}
+        },
+    )?;
     let plan = plan_transfer(source, target, None, None, &[])?;
     let wanted = |c: CategoryId| plan.restore.wants(c);
     if cli.json {
@@ -230,6 +246,7 @@ pub fn preview(cli: &Cli, from: Option<&str>, to: Option<&str>) -> Result<i32> {
                 "to": target.info(),
                 "categories": cats,
                 "apps": plan.restore.apps.len(),
+                "notices": notices,
             })
             .to_string(),
         )?;
@@ -237,6 +254,9 @@ pub fn preview(cli: &Cli, from: Option<&str>, to: Option<&str>) -> Result<i32> {
         let name = |d: &dyn phonehop_core::device::Device| {
             format!("{} ({})", d.info().display_name(), d.info().serial)
         };
+        for n in &notices {
+            output::say(format!("note: {n}"));
+        }
         let mut out = Text::default();
         out.line(format!("Move from {} to {}:", name(source), name(target)));
         out.line("");

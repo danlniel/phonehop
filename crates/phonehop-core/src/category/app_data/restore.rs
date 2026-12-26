@@ -15,6 +15,7 @@ use crate::format::part_reader::SeriesReader;
 use crate::format::safe_path::safe_rel_path;
 use crate::format::tar_entry::{EntryKind, EntryMeta};
 use crate::journal::{Change, Journal};
+use crate::model::source::Source;
 use crate::{Error, Result};
 
 /// Lower uids belong to Android itself (settings, phone, SMS database). Apps, also those a
@@ -58,6 +59,7 @@ fn start_location<'a>(
     pkg: &str,
     app_uid: u32,
     loc: DataFolder,
+    source: Source,
 ) -> Result<OpenFolder<'a>> {
     if let Some(view) = loc.view(pkg) {
         run_ok(dev, &root_cmd("mkdir", &["-p", &view]))?;
@@ -86,7 +88,7 @@ fn start_location<'a>(
     };
     Ok(OpenFolder {
         loc,
-        sender: Sender::new(dev, &folder, target),
+        sender: Sender::new(dev, &folder, target, source),
         folder,
         owner,
         files: Vec::new(),
@@ -198,7 +200,7 @@ fn send_entries<'a>(
                         "{pkg}: app data entries are out of order"
                     )));
                 }
-                *open = Some(start_location(dev, pkg, app_uid, loc)?);
+                *open = Some(start_location(dev, pkg, app_uid, loc, series.source())?);
             }
             let t = open.as_mut().expect("opened above");
             let own = loc.targets_of_links(pkg);

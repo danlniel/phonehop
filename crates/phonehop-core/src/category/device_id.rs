@@ -17,6 +17,7 @@ use crate::format::part_reader::SeriesReader;
 use crate::format::part_writer::{PartSeriesWriter, append_json_entry};
 use crate::journal::{Change, Journal};
 use crate::model::package_name::valid_package;
+use crate::model::source::Source;
 use crate::xml::{self, Element, Node};
 use crate::{Error, Result};
 
@@ -198,7 +199,8 @@ pub fn write_new_file(
 /// Second step: puts the new file in place while Android is stopped, because the settings
 /// provider would write over it. `wait` bounds Android's return, `reconnect` the wait for a
 /// phone that was lost meanwhile; `tell` is called before and after that wait. Returns a
-/// warning when the IDs are in place and only the phone was lost afterwards.
+/// warning when the IDs are in place and only the phone was lost afterwards. `source` is
+/// where the IDs came from, for the errors.
 pub fn put_in_place(
     dev: &dyn Device,
     journal: &Journal,
@@ -206,6 +208,7 @@ pub fn put_in_place(
     wait: Duration,
     reconnect: Duration,
     tell: &mut dyn FnMut(Connection),
+    source: Source,
 ) -> Result<Option<String>> {
     underway.android_may_be_stopped = true;
     let moved = match swap_while_stopped(dev, SSAID_NEW, SSAID_PATH) {
@@ -216,10 +219,11 @@ pub fn put_in_place(
         Swap::Unknown => {
             start_after_a_lost_swap(dev, wait, reconnect, tell)?;
             underway.android_may_be_stopped = false;
-            has_ids(dev, &underway.ids).and_then(|in_place| {
-                in_place.then_some(()).ok_or_else(|| Error::Phone(
-                    "the phone was disconnected while its device IDs were written, and they are not there: run the restore again".into(),
-                ))
+            has_ids(dev, &underway.ids, source).and_then(|in_place| {
+                in_place.then_some(()).ok_or_else(|| Error::Phone(format!(
+                    "the phone was disconnected while its device IDs were written, and they are not there: run the {} again",
+                    source.job()
+                )))
             })
         }
     };
@@ -261,14 +265,15 @@ fn start_after_a_lost_swap(
 }
 
 /// An error when nobody can look: `adb root` ends when the phone restarts.
-fn has_ids(dev: &dyn Device, ids: &[Ssaid]) -> Result<bool> {
+fn has_ids(dev: &dyn Device, ids: &[Ssaid], source: Source) -> Result<bool> {
     let packages: Vec<String> = ids.iter().map(|i| i.package.clone()).collect();
     let on_phone = root_shell::read_phone_xml(dev, SSAID_PATH)
         .and_then(|(text, _)| parse_ssaids(&text, &packages))
         .map_err(|e| match e {
             Error::DeviceGone(_) => e,
             e => Error::Phone(format!(
-                "the phone was disconnected while its device IDs were written, and phonehop could not check whether they are in place ({e}): make sure that the phone gives root access, then run the restore again"
+                "the phone was disconnected while its device IDs were written, and phonehop could not check whether they are in place ({e}): make sure that the phone gives root access, then run the {} again",
+                source.job()
             )),
         })?;
     Ok(ids.iter().all(|i| on_phone.contains(i)))
@@ -342,6 +347,7 @@ mod tests {
                     wait,
                     Duration::ZERO,
                     &mut |_| {},
+                    Source::Backup,
                 )
                 .map(|_| s)
             }
@@ -549,7 +555,7 @@ mod tests {
             let result = restore(&dev, &journal, &ids);
             // What it says is what is on the phone.
             assert_eq!(result.is_ok(), switched, "{result:?}");
-            assert_eq!(has_ids(&dev, &ids).unwrap(), switched);
+            assert_eq!(has_ids(&dev, &ids, Source::Backup).unwrap(), switched);
             assert!(dev.framework_running());
             assert!(!dev.exists(SSAID_NEW));
             assert!(journal.pending(&dev.info().serial).unwrap().is_empty());
@@ -567,7 +573,11 @@ mod tests {
             let result = restore(&dev, &journal, &ids);
             assert!(dev.framework_running(), "{how:?}");
             assert_eq!(result.is_ok(), switched, "{how:?}: {result:?}");
-            assert_eq!(has_ids(&dev, &ids).unwrap(), switched, "{how:?}");
+            assert_eq!(
+                has_ids(&dev, &ids, Source::Backup).unwrap(),
+                switched,
+                "{how:?}"
+            );
             assert!(!dev.exists(SSAID_NEW), "{how:?}");
             assert!(journal.pending(&dev.info().serial).unwrap().is_empty());
         }
@@ -586,13 +596,13 @@ mod tests {
         dev.cut_next_answer_to("sh -c", 0, 0);
         let journal = Journal::new(tmp.path());
         restore(&dev, &journal, &ids).unwrap();
-        assert!(has_ids(&dev, &ids).unwrap() && dev.framework_running());
+        assert!(has_ids(&dev, &ids, Source::Backup).unwrap() && dev.framework_running());
         // A newer one ends with 255, without a word, also when the phone is back at once. A
         // phone that refuses root says so.
         let (dev, ids) = phone_without_the_id();
         dev.cut_next_answer_to("sh -c", 0, 255);
         restore(&dev, &journal, &ids).unwrap();
-        assert!(has_ids(&dev, &ids).unwrap() && dev.framework_running());
+        assert!(has_ids(&dev, &ids, Source::Backup).unwrap() && dev.framework_running());
     }
 
     #[test]
@@ -662,6 +672,7 @@ mod tests {
             wait,
             Duration::ZERO,
             &mut |_| {},
+            Source::Backup,
         )
         .unwrap();
         assert!(warning.unwrap().contains("are in place"));

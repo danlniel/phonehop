@@ -13,10 +13,10 @@ use crate::category::{apps, device_id, wifi};
 use crate::device::Device;
 use crate::device::packages::{self, PhoneApp};
 use crate::engine::backup::{FolderPlan, media_left_out, plan_backup, plan_folders};
-use crate::engine::job_run::{JobRun, megabytes};
+use crate::engine::job_run::{JobRun, ROOT_ONLY_NOW, megabytes, root_only_now};
 use crate::engine::restore::parts::Parts;
 use crate::engine::restore::{Folders, restore_steps};
-use crate::engine::selection::{nothing_to_do, select};
+use crate::engine::selection::{nothing_to_do, root_helps, select};
 use crate::engine::{BackupJob, RestoreJob, RestorePlan, disk_free, run_backup, run_restore};
 use crate::format::part_reader::SeriesReader;
 use crate::format::part_writer::{DEFAULT_SPLIT_BYTES, PartSeriesWriter};
@@ -25,7 +25,9 @@ use crate::journal::{Journal, phone_file_name};
 use crate::model::capability::{not_readable, transfer_states};
 use crate::model::category::{APP_MEDIA_DIR, CategoryId, not_copied};
 use crate::model::event::{Event, EventSink};
+use crate::model::phone::DeviceInfo;
 use crate::model::report::{ItemReport, Report};
+use crate::model::source::Source;
 use crate::time::now_secs;
 use crate::{Error, Result, private};
 
@@ -122,6 +124,44 @@ fn different_phones(source: &dyn Device, target: &dyn Device) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Waits until both phones can be read, as a move does before it plans: a phone that is
+/// locked, or still starting after a restart, would show too little. For what is planned
+/// before the move (the preview, the question); it says the same and gives up the same way.
+pub fn wait_for_phones(
+    source: &dyn Device,
+    target: &dyn Device,
+    only: Option<&[CategoryId]>,
+    timeout: std::time::Duration,
+    sink: &mut dyn EventSink,
+) -> Result<Vec<String>> {
+    different_phones(source, target)?;
+    let mut run = JobRun::new("transfer", target, sink, timeout).with_peer(source);
+    run.wait_for_ready_phone(false)?;
+    if !run.waited() {
+        return Ok(run.lock_unclear());
+    }
+    // The phones were looked at for root before the wait, and a root app answers only after
+    // the unlock. What root on them now would add to `only` is not planned: the next run
+    // sees it.
+    let (old, new) = (source.info(), target.info());
+    let now = |dev: &dyn Device| -> Result<DeviceInfo> {
+        let info = dev.info();
+        Ok(if root_only_now(dev)? {
+            info.with_root()
+        } else {
+            info.clone()
+        })
+    };
+    let (selected, _) = select(&transfer_states(old, new), only);
+    let with_root = transfer_states(&now(source)?, &now(target)?);
+    if root_helps(&with_root, only, &selected) {
+        return Err(Error::PhoneNotReady(format!(
+            "{ROOT_ONLY_NOW}. Nothing was copied."
+        )));
+    }
+    Ok(run.lock_unclear())
 }
 
 /// Reads what the old phone has and what the new one takes; changes nothing on either.
@@ -408,7 +448,7 @@ impl Parts for Staged<'_> {
         }
     }
     fn reader<'b>(&'b self, parts: &'b [PartInfo]) -> SeriesReader<'b> {
-        self.dir.series(parts)
+        self.dir.series(parts).read_from(Source::OldPhone)
     }
     fn done_with(&self, parts: &[PartInfo]) {
         for p in parts {
@@ -436,6 +476,9 @@ impl Parts for Staged<'_> {
             skips,
         })
     }
+    fn source(&self) -> Source {
+        Source::OldPhone
+    }
 }
 
 pub fn run_transfer(job: TransferJob<'_>, sink: &mut dyn EventSink) -> Result<Report> {
@@ -445,7 +488,8 @@ pub fn run_transfer(job: TransferJob<'_>, sink: &mut dyn EventSink) -> Result<Re
     let journal = &restore.journal;
     let mut run = JobRun::new("transfer", target, &mut *sink, restore.reconnect_timeout)
         .with_peer(source)
-        .with_stop(restore.stop.clone());
+        .with_stop(restore.stop.clone())
+        .going_by_storage(&restore.lock_unclear);
     let _old = journal.lock_phone_for_job(&source.info().serial)?;
     let _new = journal.lock_phone_for_job(&target.info().serial)?;
     run.recover(journal)?;
@@ -554,4 +598,25 @@ pub fn run_transfer_with_copy<'a>(
     }
     let second = run_restore(restore(dir.clone()), sink)?;
     Ok((dir, vec![first, second]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{app_phone, rooted_target};
+
+    /// What passes through the computer was read from the old phone: the restore steps that
+    /// read it as parts (app data, the APKs of an app) name the old phone, not a backup.
+    #[test]
+    fn what_passes_through_is_named_as_the_old_phones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (old, new) = (app_phone().with_serial("OLD01"), rooted_target());
+        let mut job = TransferJob::new(&old, &new);
+        job.staging = tmp.path().join("staging");
+        job.target.journal = Journal::new(tmp.path().join(".state"));
+        let plan = plan_transfer(&old, &new, None, None, &[]).unwrap();
+        let staged = Staged::create(&job, &plan).unwrap();
+        assert_eq!(staged.source(), Source::OldPhone);
+        assert_eq!(staged.reader(&[]).source(), Source::OldPhone);
+    }
 }
