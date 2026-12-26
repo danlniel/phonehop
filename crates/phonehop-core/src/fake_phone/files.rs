@@ -6,6 +6,7 @@ use super::tree::{Last, NOT_FOUND, Node};
 use super::{FakeDevice, packages};
 use crate::category::app_data::READ_LINKS_SCRIPT;
 use crate::category::phone_tar::{CAN_OPEN_SCRIPT, READ_SIZES_SCRIPT};
+use crate::checksum::sha256;
 use crate::device::{CmdOutput, STORAGE_ROOT};
 
 impl FakeDevice {
@@ -203,6 +204,10 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
             "Filesystem 1K-blocks Used Available Use% Mounted on\ntmpfs 2004252 0 2004252 0% /storage\n",
             "",
         ),
+        ["sha256sum", path] => match dev.file(path) {
+            Some((data, _)) => FakeDevice::out(0, format!("{}  {path}\n", sha256(&data)), ""),
+            None => missing("sha256sum", path, NOT_FOUND),
+        },
         ["mkdir", "-p", dir] if dev.is_locked() && dir.starts_with(STORAGE_ROOT) => {
             missing("mkdir", dir, "Permission denied")
         }

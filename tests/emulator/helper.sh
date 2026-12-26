@@ -11,7 +11,10 @@ DEX=/data/local/tmp/phonehop/helper.dex
 OUT="$(mktemp -d)"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 sh_phone() { "$ADB" -s "$S" shell "$1" </dev/null | tr -d '\r'; }
-helper() { "$ADB" -s "$S" shell -T "CLASSPATH=$DEX app_process /system/bin org.phonehop.helper.Main $*"; }
+# The same line as in phonehop (category/phone_data/helper.rs).
+# shellcheck disable=SC2016  # for the phone's shell
+START='export CLASSPATH="$1"; shift; exec app_process /system/bin org.phonehop.helper.Main "$@"'
+helper() { "$ADB" -s "$S" shell -T "sh -c '$START' sh $DEX $*"; }
 data() { python3 "$HERE/personal_data.py" "$@"; }
 op() { sh_phone "appops set com.android.shell $1 $2"; }
 # The mode as `appops get` gives it: "WRITE_SMS: allow; time=…", or "No operations." and

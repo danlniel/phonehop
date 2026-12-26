@@ -1,18 +1,38 @@
-//! The fake phone's side of phonehop's helper.
+//! The fake phone's side of phonehop's helper: the wire format of `helper/`, in memory.
 
 use std::collections::BTreeMap;
+use std::io::{BufRead, Cursor, Read, Write};
+
+use serde_json::{Value, json};
 
 use super::FakeDevice;
-use crate::device::CmdOutput;
+use crate::category::phone_data::helper::START;
+use crate::device::{CmdOutput, SinkStream, SourceStream};
+use crate::{Error, Result};
 
-/// What the content providers hold.
+/// What the content providers hold. Each `Value` is a line of an export, or its content.
 #[derive(Debug, Clone, Default)]
 pub struct PhoneData {
+    /// A contact, and its photo.
+    pub contacts: Vec<(Value, Vec<u8>)>,
+    /// The `row`s.
+    pub calls: Vec<Value>,
+    pub sms: Vec<Value>,
+    /// A message, and the files of its parts.
+    pub mms: Vec<(Value, BTreeMap<usize, Vec<u8>>)>,
+    /// A calendar and its events.
+    pub calendars: Vec<(Value, Vec<Value>)>,
+    pub sims: Vec<Value>,
     /// The app ops of adb's shell that somebody has set.
     pub ops: BTreeMap<String, String>,
     // How the phone behaves. Use the methods of `FakeDevice`. (`pub`, so that a test can write
     // `..PhoneData::default()`.)
     pub refuses_ops: bool,
+    pub google_is_default: bool,
+    pub lost_after: Option<u64>,
+    pub pipe_breaks_after: Option<usize>,
+    pub cut_export: bool,
+    pub dies: Option<String>,
 }
 
 /// Only Android 17 has it, and there adb's shell may do it from the start.
@@ -27,6 +47,14 @@ impl PhoneData {
         };
         self.ops.get(op).map_or(untouched, String::as_str)
     }
+
+    /// From Android 12 on, adb's shell holds the permission, and `default` goes by that.
+    fn may_write_messages(&self, sdk: u32) -> bool {
+        match self.op("WRITE_SMS") {
+            "allow" => true,
+            mode => mode == "default" && sdk >= 31,
+        }
+    }
 }
 
 impl FakeDevice {
@@ -34,9 +62,39 @@ impl FakeDevice {
         self.state.lock().unwrap().data.clone()
     }
 
+    pub fn set_phone_data(&self, data: PhoneData) {
+        self.state.lock().unwrap().data = data;
+    }
+
     /// A Xiaomi phone with "USB debugging (Security settings)" off.
     pub fn refuses_app_ops(&self) {
         self.state.lock().unwrap().data.refuses_ops = true;
+    }
+
+    /// Android 16 with a Google account as the default for new contacts.
+    pub fn sends_contacts_to_google(&self) {
+        self.state.lock().unwrap().data.google_is_default = true;
+    }
+
+    /// The phone is lost in the next import, after so many entries.
+    pub fn lose_import_after(&self, entries: u64) {
+        self.state.lock().unwrap().data.lost_after = Some(entries);
+    }
+
+    /// The pipe to the next import breaks after so many lines; the helper answers as if they
+    /// were all.
+    pub fn break_next_import_after(&self, lines: usize) {
+        self.state.lock().unwrap().data.pipe_breaks_after = Some(lines);
+    }
+
+    /// The next export ends before its last line, as when old adb loses the phone.
+    pub fn cut_next_export(&self) {
+        self.state.lock().unwrap().data.cut_export = true;
+    }
+
+    /// The next start of the helper fails, and says this.
+    pub fn helper_dies(&self, stderr: &str) {
+        self.state.lock().unwrap().data.dies = Some(stderr.into());
     }
 }
 
@@ -69,5 +127,303 @@ pub(super) fn app_ops(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
             FakeDevice::out(0, "", "")
         }
         _ => return None,
+    })
+}
+
+/// What the helper is asked to do; None for another command.
+struct Job {
+    kind: String,
+    files: bool,
+    /// It ends at once, and says this.
+    dies: Option<String>,
+}
+
+fn job(dev: &FakeDevice, a: &[&str], what: &str) -> Option<Job> {
+    let ["sh", "-c", script, "sh", dex, asked, kind, rest @ ..] = a else {
+        return None;
+    };
+    if *script != START || *asked != what {
+        return None;
+    }
+    let there = dev.exists(dex);
+    let mut st = dev.state.lock().unwrap();
+    let dies = if !there {
+        Some("java.lang.ClassNotFoundException: org.phonehop.helper.Main\n".into())
+    } else if st.fs.locked {
+        Some(format!(
+            "IllegalStateException: no access to provider {kind}\n"
+        ))
+    } else {
+        st.data.dies.take()
+    };
+    Some(Job {
+        kind: kind.to_string(),
+        files: !rest.contains(&"no-files"),
+        dies,
+    })
+}
+
+struct Exported {
+    data: Cursor<Vec<u8>>,
+    end: CmdOutput,
+}
+
+impl Read for Exported {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.data.read(buf)
+    }
+}
+
+impl SourceStream for Exported {
+    fn finish(self: Box<Self>) -> Result<CmdOutput> {
+        Ok(self.end)
+    }
+    fn abandon(self: Box<Self>) -> Result<CmdOutput> {
+        self.finish()
+    }
+}
+
+/// The lines of an export.
+#[derive(Default)]
+struct Out(Vec<u8>);
+
+impl Out {
+    fn line(&mut self, v: &Value) {
+        self.0.extend(serde_json::to_vec(v).unwrap());
+        self.0.push(b'\n');
+    }
+
+    fn line_with(&mut self, v: &Value, bytes: &[u8]) {
+        let mut v = v.clone();
+        v["bytes"] = bytes.len().into();
+        self.line(&v);
+        self.0.extend_from_slice(bytes);
+    }
+}
+
+pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Option<Box<dyn SourceStream>> {
+    let Job { kind, files, dies } = job(dev, a, "export")?;
+    if let Some(why) = dies {
+        return Some(Box::new(Exported {
+            data: Cursor::default(),
+            end: FakeDevice::out(1, "", &why),
+        }));
+    }
+    let data = &mut dev.state.lock().unwrap().data;
+    let mut out = Out::default();
+    match kind.as_str() {
+        "contacts" => {
+            out.line(&json!({"about": {"local_type": null, "copies": ["com.whatsapp"]}}));
+            for (contact, photo) in &data.contacts {
+                match files && !photo.is_empty() {
+                    true => out.line_with(contact, photo),
+                    false => out.line(contact),
+                }
+            }
+        }
+        "calls" => {
+            for row in &data.calls {
+                out.line(&json!({"row": row}));
+            }
+        }
+        "messages" => {
+            for sim in &data.sims {
+                out.line(&json!({"sim": sim}));
+            }
+            for row in &data.sms {
+                out.line(&json!({"sms": row}));
+            }
+            for (message, parts) in &data.mms {
+                let mut message = message.clone();
+                message["files"] = if files { parts.len() } else { 0 }.into();
+                out.line(&message);
+                for (i, file) in parts.iter().filter(|_| files) {
+                    out.line_with(&json!({"part": i}), file);
+                }
+            }
+        }
+        _ => {
+            for (calendar, events) in &data.calendars {
+                out.line(&json!({"calendar": calendar}));
+                for event in events {
+                    out.line(&json!({"event": event}));
+                }
+            }
+        }
+    }
+    if !std::mem::take(&mut data.cut_export) {
+        out.line(&json!({"end": {"count": 0}}));
+    }
+    Some(Box::new(Exported {
+        data: Cursor::new(out.0),
+        end: FakeDevice::out(0, "", ""),
+    }))
+}
+
+struct Imported {
+    dev: FakeDevice,
+    job: Job,
+    buf: Vec<u8>,
+    /// See `FakeDevice::break_next_import_after`.
+    breaks_after: Option<usize>,
+}
+
+impl Write for Imported {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let lines = self.buf.iter().filter(|b| **b == b'\n').count();
+        if self.job.dies.is_some() || self.breaks_after == Some(lines) {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        self.buf.extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn write_stream(dev: &FakeDevice, a: &[&str]) -> Option<Box<dyn SinkStream>> {
+    Some(Box::new(Imported {
+        dev: dev.clone(),
+        job: job(dev, a, "import")?,
+        buf: Vec::new(),
+        breaks_after: dev.state.lock().unwrap().data.pipe_breaks_after.take(),
+    }))
+}
+
+impl SinkStream for Imported {
+    fn finish(self: Box<Self>) -> Result<CmdOutput> {
+        let Imported { dev, job, buf, .. } = *self;
+        if let Some(why) = job.dies {
+            return Ok(FakeDevice::out(1, "", &why));
+        }
+        let data = &mut dev.state.lock().unwrap().data;
+        let mut from = Cursor::new(buf);
+        let (mut written, mut failed) = (0u64, 0u64);
+        let mut why = Vec::new();
+        let mut account = Value::Null;
+        let mut calendar = 0;
+        while let Some(line) = next_line(&mut from) {
+            if let Some(name) = line.get("account") {
+                account = match name == "phone" {
+                    true => Value::Null,
+                    false => json!("com.google"),
+                };
+                continue;
+            }
+            if let Some(c) = line.get("calendar") {
+                calendar = local_calendar(data, c);
+                continue;
+            }
+            if data.lost_after.take_if(|n| *n == written).is_some() {
+                return Err(Error::DeviceGone(dev.info.serial.clone()));
+            }
+            let result = match job.kind.as_str() {
+                "contacts" => add_contact(data, &mut from, &line, &account),
+                "calls" => {
+                    data.calls.push(line["row"].clone());
+                    Ok(())
+                }
+                "messages" if line.get("sms").is_some() => {
+                    if !data.may_write_messages(dev.info.sdk) {
+                        continue; // Android says "done" and writes nothing
+                    }
+                    data.sms.push(line["sms"].clone());
+                    Ok(())
+                }
+                "messages" => add_mms(data, &mut from, line, dev.info.sdk),
+                _ => {
+                    data.calendars[calendar].1.push(event_row(&line["event"]));
+                    Ok(())
+                }
+            };
+            match result {
+                Ok(()) => written += 1,
+                Err(reason) => {
+                    failed += 1;
+                    why.push(reason);
+                }
+            }
+        }
+        why.truncate(5);
+        let end = json!({"end": {"written": written, "failed": failed, "why": why}});
+        Ok(FakeDevice::out(0, format!("{end}\n"), ""))
+    }
+}
+
+type Added = std::result::Result<(), &'static str>;
+
+fn add_contact(
+    data: &mut PhoneData,
+    from: &mut Cursor<Vec<u8>>,
+    line: &Value,
+    account: &Value,
+) -> Added {
+    let photo = bytes_of(from, line);
+    // Android 16 refuses local contacts when Google is the default.
+    if data.google_is_default && account.is_null() {
+        return Err("refused");
+    }
+    let contact = json!({
+        "account_type": account,
+        "starred": line["starred"],
+        "groups": line["groups"],
+        "data": line["data"],
+    });
+    data.contacts.push((contact, photo));
+    Ok(())
+}
+
+fn add_mms(data: &mut PhoneData, from: &mut Cursor<Vec<u8>>, line: Value, sdk: u32) -> Added {
+    let mut files = BTreeMap::new();
+    for _ in 0..line["files"].as_u64().unwrap_or(0) {
+        let part = next_line(from).expect("a part");
+        let index = part["part"].as_u64().unwrap() as usize;
+        files.insert(index, bytes_of(from, &part));
+    }
+    if !data.may_write_messages(sdk) {
+        return Err("FileNotFoundException: App op not allowed");
+    }
+    data.mms.push((line, files));
+    Ok(())
+}
+
+/// An event as an export gives it.
+fn event_row(event: &Value) -> Value {
+    let mut row = event["columns"].clone();
+    row["uid2445"] = event["uid"].clone();
+    row["guests"] = json!([]);
+    for key in ["start", "end", "instance", "reminders"] {
+        if let Some(value) = event.get(key) {
+            row[key] = value.clone();
+        }
+    }
+    row
+}
+
+/// None at the end of the input, also when the last line was cut.
+fn next_line(from: &mut Cursor<Vec<u8>>) -> Option<Value> {
+    let mut line = Vec::new();
+    from.read_until(b'\n', &mut line).unwrap();
+    line.ends_with(b"\n")
+        .then(|| serde_json::from_slice(&line).unwrap())
+}
+
+fn bytes_of(from: &mut Cursor<Vec<u8>>, line: &Value) -> Vec<u8> {
+    let mut bytes = vec![0; line["bytes"].as_u64().unwrap_or(0) as usize];
+    from.read_exact(&mut bytes).unwrap();
+    bytes
+}
+
+/// The phone's own calendar with this name, or a new one.
+fn local_calendar(data: &mut PhoneData, c: &Value) -> usize {
+    let same = |(k, _): &(Value, Vec<Value>)| {
+        k["account_type"] == "LOCAL" && k["calendar_displayName"] == c["calendar_displayName"]
+    };
+    data.calendars.iter().position(same).unwrap_or_else(|| {
+        let mut c = c.clone();
+        c["account_type"] = json!("LOCAL");
+        data.calendars.push((c, Vec::new()));
+        data.calendars.len() - 1
     })
 }

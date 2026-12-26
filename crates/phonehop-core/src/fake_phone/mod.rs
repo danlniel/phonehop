@@ -253,7 +253,7 @@ impl Device for FakeDevice {
         }
         let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
         Ok(Box::new(Watched {
-            inner: tar::read_stream(self, &a),
+            inner: helper::read_stream(self, &a).unwrap_or_else(|| tar::read_stream(self, &a)),
             dev: self.clone(),
             line: cmd.render_for(self.info.root),
         }))
@@ -275,6 +275,7 @@ impl Device for FakeDevice {
         let confirmed = cmd.wants_confirmation();
         if let Some(sink) = system::write_stream(self, &a, confirmed)
             .or_else(|| packages::write_stream(self, &a, confirmed))
+            .or_else(|| helper::write_stream(self, &a))
         {
             return Ok(sink);
         }
@@ -307,7 +308,7 @@ impl Device for FakeDevice {
     }
 }
 
-/// A `tar -c` stream of the fake phone that notes when phonehop gives up on it.
+/// A stream of the fake phone that notes when phonehop gives up on it.
 struct Watched {
     inner: Box<dyn SourceStream>,
     dev: FakeDevice,
