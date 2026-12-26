@@ -602,6 +602,50 @@ fn a_move_tells_the_counts_while_it_reads_and_while_it_writes() {
     assert_eq!(seen, [once, once].concat());
 }
 
+/// The phone is lost for the last time, and is back at once: its helper still writes. The job
+/// may not take the note away by which the next run knows that it has to wait.
+#[test]
+fn after_the_last_lost_try_the_helper_is_waited_for_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = people_phone();
+    let mut data = old.phone_data();
+    let one = data.contacts[0].clone();
+    let named = |n: usize| {
+        let mut c = one.clone();
+        c.0["data"][0]["data1"] = json!(format!("C{n}"));
+        c
+    };
+    data.contacts = (0..6).map(named).collect();
+    old.set_phone_data(data);
+    let (dir, _) = backup(&old, tmp.path());
+    let new = FakeDevice::android(34).with_serial("NEW01");
+    let only_contacts = || {
+        let mut j = restore_job(&new, &dir, Some("pw"));
+        j.only = Some(vec![CategoryId::Contacts]);
+        j.reconnect_timeout = Duration::from_millis(20);
+        j
+    };
+    new.lose_import_after(1);
+    let (mut losses, mut waited) = (1, 0);
+    let r = run_restore(only_contacts(), &mut |e: &Event| match e {
+        Event::Notice { message } if message.contains("goes on with try") => {
+            losses += 1;
+            new.lose_import_after(1);
+            if losses == 4 {
+                new.helper_goes_on(u32::MAX);
+            }
+        }
+        Event::Waiting { reason } if reason.contains("still writing") => waited += 1,
+        _ => {}
+    })
+    .unwrap();
+    assert!(r.stopped.is_some());
+    assert_eq!(waited, 1);
+    run_restore(only_contacts(), &mut |_: &Event| {}).unwrap();
+    assert_eq!(new.phone_data().contacts.len(), 6, "each once");
+    nothing_left(&new, tmp.path());
+}
+
 /// A SIM alone is no call and no message.
 #[test]
 fn a_phone_with_a_sim_and_nothing_else_has_no_part() {

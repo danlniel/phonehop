@@ -11,7 +11,7 @@ use crate::checksum::sha256;
 use crate::device::cmd::Cmd;
 use crate::device::framework::is_usable;
 use crate::device::{CmdOutput, Device, SourceStream, app_ops, root_shell};
-use crate::journal::{Change, Journal, PHONE_TEMP_ROOT, undo_now};
+use crate::journal::{Change, Entry, Journal, PHONE_TEMP_ROOT, undo_now};
 use crate::model::category::CategoryId;
 use crate::stop::StopFlag;
 use crate::{Error, Result};
@@ -231,14 +231,25 @@ impl<'a> Helper<'a> {
         Ok(app_ops::get(dev, package, op)? == "allow")
     }
 
-    /// Takes everything back: the app ops, then the helper's folder. Can run again.
-    pub fn clean_up(&self) -> Result<()> {
+    /// What there is to take back on this phone.
+    fn open(&self) -> Result<Vec<Entry>> {
         let mut open = self.journal.pending(&self.dev.info().serial)?;
         open.retain(|e| match &e.change {
             Change::AppOp { .. } => true,
             Change::PhoneTemp { path } => path == PHONE_TEMP_ROOT,
             _ => false,
         });
+        Ok(open)
+    }
+
+    /// Whether `clean_up` has something to do.
+    pub fn has_open(&self) -> Result<bool> {
+        Ok(!self.open()?.is_empty())
+    }
+
+    /// Takes everything back: the app ops, then the helper's folder. Can run again.
+    pub fn clean_up(&self) -> Result<()> {
+        let mut open = self.open()?;
         open.sort_by_key(|e| matches!(e.change, Change::PhoneTemp { .. }));
         for e in open {
             undo_now(self.dev, self.journal, e.id)?;

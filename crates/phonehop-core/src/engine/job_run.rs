@@ -446,7 +446,7 @@ impl<'a, 's> JobRun<'a, 's> {
     }
 
     /// How long a helper of an earlier run or try gets to end by itself.
-    fn helper_limit(&self) -> Duration {
+    pub fn helper_limit(&self) -> Duration {
         helper_process::LIMIT.min(self.reconnect_timeout)
     }
 

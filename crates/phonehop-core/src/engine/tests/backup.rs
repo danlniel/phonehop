@@ -60,7 +60,8 @@ fn backup_writes_everything_and_reports_done() {
             ..
         }
     )));
-    // The helper is a temporary file: it comes, runs and goes (spec §8.1).
+    // The helper is a temporary file: it comes, runs and goes (spec §8.1). It goes only after a
+    // look whether it has ended.
     const DEX: &str = "/data/local/tmp/phonehop/helper.dex";
     let of_the_helper = |cmd: &str| {
         cmd == format!("sha256sum {DEX}")
@@ -69,6 +70,8 @@ fn backup_writes_everything_and_reports_done() {
             || (cmd.starts_with("sh -c ")
                 && cmd.contains("org.phonehop.helper.Main \"$@\"' sh")
                 && cmd.contains(&format!("{DEX} export ")))
+            || cmd
+                == r"pgrep -f '^app_process /system/bin org\.phonehop\.helper\.Main '; echo @end $?"
             || cmd == "rm -rf /data/local/tmp/phonehop"
     };
     for cmd in dev.log() {
