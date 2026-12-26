@@ -121,7 +121,7 @@ final class Phone extends ContextWrapper {
                             .invoke(am, name, 0, token);
                 }
                 if (holder == null) {
-                    throw new IllegalStateException("this phone has no provider " + name);
+                    throw new IllegalStateException("no access to provider " + name);
                 }
                 Field provider = holder.getClass().getDeclaredField("provider");
                 provider.setAccessible(true);
