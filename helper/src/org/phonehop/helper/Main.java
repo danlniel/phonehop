@@ -1,12 +1,24 @@
 package org.phonehop.helper;
 
+import android.os.TransactionTooLargeException;
 import java.io.FileDescriptor;
 import java.io.FileInputStream;
+import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
+import java.util.Arrays;
+import java.util.List;
 
 /** phonehop's helper. adb's shell runs it with app_process; it is never installed. */
 public final class Main {
     private static final int LONGEST_REASON = 200;
+    /**
+     * What Android and this program say with these is about the call, not about what is in a row.
+     * Others, such as SQLite's, JSON's and those about numbers and dates, quote what they could not
+     * use: of them only the name is told.
+     */
+    private static final List<Class<?>> SAFE = Arrays.asList(FileNotFoundException.class,
+            IllegalStateException.class, SecurityException.class,
+            TransactionTooLargeException.class, UnsupportedOperationException.class);
 
     private Main() {}
 
@@ -47,9 +59,12 @@ public final class Main {
             cause = cause.getCause();
         }
         String text = cause.getClass().getSimpleName();
-        // SQLite's messages quote the statement, and with it what somebody wrote.
-        if (cause.getMessage() != null && !(cause instanceof android.database.SQLException)) {
-            text += ": " + cause.getMessage().replace('\n', ' ');
+        String said = cause.getMessage();
+        if (cause.getClass() == IllegalArgumentException.class && said != null) {
+            // "Unable to find or allocate a thread ID.", but also "Invalid rule: …".
+            text += ": " + said.split("[:\"'\n]", 2)[0];
+        } else if (SAFE.contains(cause.getClass()) && said != null) {
+            text += ": " + said.replace('\n', ' ');
         }
         return text.length() > LONGEST_REASON ? text.substring(0, LONGEST_REASON) : text;
     }

@@ -60,6 +60,19 @@ if [ "$SDK" -ge 29 ]; then
   op "$S" WRITE_SMS ignore
   [ "$(mode "$S" WRITE_SMS)" = ignore ] || fail "WRITE_SMS is $(mode "$S" WRITE_SMS), not ignore again"
 fi
+echo "== a reason never quotes what somebody wrote"
+{
+  echo '{"account":"phone"}'
+  echo '{"starred":0,"groups":[],"data":"private words"}'
+} | helper "$S" import contacts > "$OUT/answer"
+{
+  echo '{"calendar":{"calendar_displayName":"phonehop e2e"}}'
+  echo '{"event":{"uid":"x","start":{"text":"private words T"},"columns":{"title":"x"},"reminders":[]}}'
+  echo '{"event":{"uid":"y","start":{"text":"20260601T080000Z"},"columns":{"rrule":"private words"},"reminders":[],"seconds":60}}'
+} | helper "$S" import calendar >> "$OUT/answer"
+sed 's/^/   /' "$OUT/answer"
+[ "$(grep -c '"failed":[1-9]' "$OUT/answer")" = 2 ] || fail "a broken contact and event were taken"
+if grep -q private "$OUT/answer"; then fail "a reason quotes a row"; fi
 MONDAYS="$(on "$S" "content query --uri content://com.android.calendar/instances/when/1773000000000/1777000000000 --projection begin:title --sort begin" | grep Weekly | sed 's/.*begin=\([0-9]*\).*/\1/' | paste -s -d ' ' -)"
 # 16 March 9:00 (UTC+1), 30 March 14:00 and 6 April 9:00 (UTC+2); 23 March and 13 April are
 # cancelled.
