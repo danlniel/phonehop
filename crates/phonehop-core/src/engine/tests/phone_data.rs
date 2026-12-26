@@ -1,0 +1,436 @@
+//! Contacts, calls, calendar and messages through whole jobs (spec §9, §12).
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::json;
+
+use crate::device::Device;
+use crate::engine::{TransferJob, plan_transfer, run_backup, run_restore, run_transfer};
+use crate::fake_phone::{FakeDevice, PhoneData};
+use crate::format::verify::verify;
+use crate::format::{BackupDir, Password};
+use crate::journal::Journal;
+use crate::model::capability::Reason;
+use crate::model::category::CategoryId;
+use crate::model::event::Event;
+use crate::model::report::{Outcome, Report};
+use crate::test_support::{job, people_phone, restore_job, source_phone};
+
+const KINDS: [CategoryId; 4] = CategoryId::PHONE_DATA;
+const DEX: &str = "/data/local/tmp/phonehop/helper.dex";
+
+fn detail(r: &Report, item: &str) -> String {
+    let found = r.items.iter().find(|i| i.item == item);
+    match &found.unwrap_or_else(|| panic!("{item}: {r:?}")).outcome {
+        Outcome::Done { detail } => detail.clone(),
+        Outcome::Skipped { reason } => format!("skipped: {reason}"),
+        Outcome::Failed { error } => format!("FAILED: {error}"),
+    }
+}
+
+fn warnings(r: &Report, item: &str) -> Vec<String> {
+    let found = r.items.iter().find(|i| i.item == item);
+    found.map(|i| i.warnings.clone()).unwrap_or_default()
+}
+
+fn names(r: &Report) -> Vec<&str> {
+    r.items.iter().map(|i| i.item.as_str()).collect()
+}
+
+fn pw() -> Option<Password> {
+    Some(Password::new("pw"))
+}
+
+fn backup(dev: &FakeDevice, dir: &Path) -> (PathBuf, Report) {
+    let mut j = job(dev, dir);
+    j.only = Some(KINDS.to_vec());
+    j.password = pw();
+    j.work_factor = Some(10);
+    run_backup(j, &mut |_: &Event| {}).unwrap()
+}
+
+fn restore(dev: &FakeDevice, backup: &Path) -> (Report, Vec<String>) {
+    let mut j = restore_job(dev, backup, Some("pw"));
+    j.only = Some(KINDS.to_vec());
+    let mut notices = Vec::new();
+    let report = run_restore(j, &mut |e: &Event| {
+        if let Event::Notice { message } = e {
+            notices.push(message.clone());
+        }
+    });
+    (report.unwrap(), notices)
+}
+
+fn transfer<'a>(old: &'a FakeDevice, new: &'a FakeDevice, dir: &Path) -> TransferJob<'a> {
+    let mut j = TransferJob::new(old, new);
+    j.staging = dir.join("staging");
+    j.free_space = |_| Ok(u64::MAX);
+    j.target.journal = Journal::new(dir.join(".state"));
+    j.target.reconnect_timeout = Duration::from_millis(10);
+    j.target.only = Some(KINDS.to_vec());
+    j
+}
+
+/// No file, no permission, no open entry.
+fn nothing_left(dev: &FakeDevice, dir: &Path) {
+    assert!(!dev.exists(DEX));
+    assert_eq!(dev.phone_data().op("WRITE_SMS"), "ignore");
+    let open = Journal::new(dir.join(".state")).pending(&dev.info().serial);
+    assert!(open.unwrap().is_empty());
+}
+
+#[test]
+fn the_four_kinds_come_back_and_a_second_restore_adds_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = people_phone();
+    let (dir, r) = backup(&old, tmp.path());
+    assert_eq!(
+        detail(&r, "contacts"),
+        "3 contacts, 1 of them of an account"
+    );
+    assert_eq!(detail(&r, "calls"), "2 calls");
+    assert_eq!(detail(&r, "calendar"), "1 event");
+    assert_eq!(detail(&r, "messages"), "4 messages");
+    nothing_left(&old, tmp.path());
+    let opened = BackupDir::open(&dir, pw()).unwrap();
+    let m = opened.manifest().unwrap();
+    assert_eq!(m.count(CategoryId::Contacts), Some(3));
+    assert_eq!(m.count(CategoryId::Photos), None);
+    let text = serde_json::to_string(&m).unwrap() + &serde_json::to_string(&r).unwrap();
+    assert!(
+        !text.contains("5551234") && !text.contains("Ada") && !text.contains("hello"),
+        "no names, no numbers, no words: {text}"
+    );
+    assert!(verify(&opened).unwrap().ok());
+
+    let new = FakeDevice::android(34).with_serial("NEW01");
+    let (r, notices) = restore(&new, &dir);
+    assert_eq!(
+        detail(&r, "contacts"),
+        "2 contacts added; 1 of an account comes back when you sign in to it"
+    );
+    assert_eq!(detail(&r, "messages"), "4 messages added");
+    assert_eq!(names(&r), ["contacts", "calls", "calendar", "messages"]);
+    let open_it = |n: &String| n.starts_with("Open your messaging app.");
+    assert!(notices.iter().any(open_it), "{notices:?}");
+    nothing_left(&new, tmp.path());
+
+    let before = new.phone_data();
+    let (r, notices) = restore(&new, &dir);
+    assert_eq!(detail(&r, "calls"), "0 calls added, 2 already on the phone");
+    assert!(!notices.iter().any(open_it), "{notices:?}");
+    let after = new.phone_data();
+    assert_eq!(after.sms.len(), before.sms.len());
+    assert_eq!(after.mms.len(), before.mms.len());
+    assert_eq!(after.contacts.len(), before.contacts.len());
+    assert_eq!(after.calendars[0].1.len(), 1);
+}
+
+/// They are small, and nobody wants to lose them to a cable that is pulled during the photos.
+/// A restore writes them after the files, when nobody needs to look at the phone any more.
+#[test]
+fn a_backup_starts_with_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = source_phone();
+    dev.set_phone_data(people_phone().phone_data());
+    let mut announced = Vec::new();
+    let (dir, r) = run_backup(job(&dev, tmp.path()), &mut |e: &Event| {
+        if let Event::Started { items, .. } = e {
+            announced = items.clone();
+        }
+    })
+    .unwrap();
+    let order = [
+        "contacts",
+        "calls",
+        "calendar",
+        "messages",
+        "photos:DCIM",
+        "files:Download",
+    ];
+    assert_eq!(announced, order);
+    let mut ran = names(&r);
+    ran.retain(|i| order.contains(i));
+    assert_eq!(ran, order);
+    // The helper is gone before the photos, which take the longest.
+    let log = dev.log();
+    let at = |what: &str| log.iter().position(|l| l.starts_with(what)).unwrap();
+    assert!(at(&format!("rm -rf {DEX}")) < at("tar -c"), "{log:#?}");
+
+    let new = FakeDevice::android(34);
+    let r = run_restore(restore_job(&new, &dir, None), &mut |_: &Event| {}).unwrap();
+    let mut ran = names(&r);
+    ran.retain(|i| order.contains(i));
+    assert_eq!(ran[..2], ["photos:DCIM", "files:Download"]);
+    assert_eq!(ran[2..], order[..4]);
+}
+
+#[test]
+fn a_phone_lost_in_the_middle_gets_each_entry_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, _) = backup(&people_phone(), tmp.path());
+    let new = FakeDevice::android(34);
+    new.lose_import_after(1); // the first import, of the contacts
+    let (r, _) = restore(&new, &dir);
+    assert_eq!(new.phone_data().contacts.len(), 2);
+    assert_eq!(new.phone_data().sms.len(), 3);
+    assert!(r.stopped.is_none());
+    let said = warnings(&r, "contacts");
+    assert!(said[0].contains("some of those"), "{said:?}");
+    assert_eq!(warnings(&r, "calls"), Vec::<String>::new());
+    nothing_left(&new, tmp.path());
+}
+
+/// The old phone is lost while it is read: each kind is in the backup once.
+#[test]
+fn a_backup_reads_a_kind_again_when_the_phone_was_lost() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = people_phone();
+    old.cut_next_export();
+    let (dir, r) = backup(&old, tmp.path());
+    assert_eq!(r.exit_code(), 0, "{r:?}");
+    assert_eq!(
+        detail(&r, "contacts"),
+        "3 contacts, 1 of them of an account"
+    );
+    let new = FakeDevice::android(34);
+    restore(&new, &dir);
+    assert_eq!(new.phone_data().contacts.len(), 2);
+}
+
+#[test]
+fn a_phone_that_refuses_messages_gets_the_rest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, _) = backup(&people_phone(), tmp.path());
+    let new = FakeDevice::android(34);
+    new.refuses_app_ops();
+    let (r, _) = restore(&new, &dir);
+    let said = detail(&r, "messages");
+    assert!(
+        said.starts_with("FAILED: This phone doesn't let phonehop write messages"),
+        "{said}"
+    );
+    assert_eq!(detail(&r, "calls"), "2 calls added");
+    assert!(r.stopped.is_none());
+    nothing_left(&new, tmp.path());
+}
+
+/// Android says why it did not take a contact. What it did take is counted.
+#[test]
+fn entries_that_android_does_not_take_are_counted_and_explained() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, _) = backup(&people_phone(), tmp.path());
+    let new = FakeDevice::android(34);
+    new.sends_contacts_to_google(); // and phonehop does not ask such an old Android
+    let (r, _) = restore(&new, &dir);
+    assert_eq!(
+        detail(&r, "contacts"),
+        "FAILED: 2 contacts could not be added (refused; refused); 0 contacts added; 1 of an account comes back when you sign in to it"
+    );
+    assert_eq!(r.exit_code(), 2);
+}
+
+#[test]
+fn contacts_go_to_an_account_only_after_a_yes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, _) = backup(&people_phone(), tmp.path());
+    let new = FakeDevice::android(36);
+    new.sends_contacts_to_google();
+    let (r, _) = restore(&new, &dir);
+    let said = detail(&r, "contacts");
+    assert!(
+        said.starts_with("skipped: new contacts on this phone go to an account"),
+        "{said}"
+    );
+    assert!(said.contains("--contacts-to-google"), "{said}");
+    assert!(new.phone_data().contacts.is_empty());
+    assert_eq!(detail(&r, "calls"), "2 calls added", "the rest goes on");
+    let mut j = restore_job(&new, &dir, Some("pw"));
+    j.only = Some(vec![CategoryId::Contacts]);
+    j.contacts_to_google = true;
+    let r = run_restore(j, &mut |_: &Event| {}).unwrap();
+    assert!(
+        detail(&r, "contacts").starts_with("2 contacts added"),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn an_old_android_says_what_it_needs_and_gives_the_rest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = FakeDevice::android(28);
+    old.set_phone_data(people_phone().phone_data());
+    let (dir, r) = backup(&old, tmp.path());
+    assert_eq!(
+        detail(&r, "contacts"),
+        "3 contacts, 1 of them of an account"
+    );
+    for item in ["calls", "messages"] {
+        // Asked for by name, so a script must see that they are missing.
+        let why = Reason::NeedsAndroid12.message();
+        assert_eq!(detail(&r, item), format!("FAILED: {why}"));
+    }
+    let asked = |l: &String| l.contains("sms") || l.contains("mms") || l.contains("call_log");
+    assert!(!old.log().iter().any(asked), "{:#?}", old.log());
+    let (r, _) = restore(&FakeDevice::android(34), &dir);
+    let why = Reason::OldPhoneNeedsAndroid12.message();
+    assert_eq!(detail(&r, "calls"), format!("skipped: {why}"));
+    // Not asked for by name, they are only left out.
+    let r = run_backup(job(&old, tmp.path()), &mut |_: &Event| {});
+    assert_eq!(r.unwrap().1.exit_code(), 0);
+}
+
+#[test]
+fn a_move_brings_them_and_cleans_up_both_phones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = people_phone();
+    let new = FakeDevice::android(36).with_serial("NEW01");
+    let go = || run_transfer(transfer(&old, &new, tmp.path()), &mut |_: &Event| {}).unwrap();
+    let r = go();
+    assert_eq!(names(&r), ["contacts", "calls", "calendar", "messages"]);
+    assert_eq!(detail(&r, "messages"), "4 messages added");
+    assert_eq!(
+        detail(&go(), "messages"),
+        "0 messages added, 4 already on the phone"
+    );
+    assert_eq!(new.phone_data().mms[0].1[&1], b"jpeg-1");
+    for dev in [&old, &new] {
+        nothing_left(dev, tmp.path());
+    }
+    assert_eq!(old.phone_data().sms.len(), 3, "the old phone is only read");
+    let set = |l: &String| l.starts_with("appops set");
+    assert!(!old.log().iter().any(set), "{:#?}", old.log());
+}
+
+/// The plan of a move knows how many there are, and that picture messages need room here.
+#[test]
+fn a_move_is_planned_with_counts_and_room_for_pictures() {
+    let old = people_phone();
+    let new = FakeDevice::android(36).with_serial("NEW01");
+    let plan = plan_transfer(&old, &new, Some(&KINDS), None, &[]).unwrap();
+    let counts: Vec<_> = plan.restore.counts.into_iter().collect();
+    assert_eq!(
+        counts,
+        [
+            (CategoryId::Contacts, 3),
+            (CategoryId::Messages, 4),
+            (CategoryId::Calls, 2),
+            (CategoryId::Calendar, 1),
+        ]
+    );
+    let plan = plan_transfer(&old, &new, Some(&KINDS), None, &[]).unwrap();
+    assert_eq!(plan.restore.picture_messages, 1);
+    assert_eq!(plan.largest_series(), 300 * 1024);
+    assert_eq!(plan.bytes(), 0, "an estimate is no size to show");
+    let left = |l: &String| l.contains("helper.dex");
+    assert!(!old.log().iter().any(left), "a plan leaves nothing there");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut j = transfer(&old, &new, tmp.path());
+    j.free_space = |_| Ok(1024);
+    let e = run_transfer(j, &mut |_: &Event| {}).unwrap_err();
+    assert!(
+        e.to_string().contains("the messages to pass through"),
+        "{e}"
+    );
+}
+
+/// phonehop cannot take its file away from a phone that is gone: it says so, and the next run
+/// does it.
+#[test]
+fn what_stays_on_a_lost_phone_is_said_and_taken_away_by_the_next_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = people_phone();
+    let mut notices = Vec::new();
+    let mut j = job(&old, tmp.path());
+    j.only = Some(vec![CategoryId::Contacts]);
+    let phone = old.clone();
+    let r = run_backup(j, &mut |e: &Event| match e {
+        Event::ItemStarted { .. } => phone.disconnect_on(&format!("rm -rf {DEX}"), u32::MAX),
+        Event::Notice { message } => notices.push(message.clone()),
+        _ => {}
+    });
+    let (_, r) = r.unwrap();
+    assert!(detail(&r, "contacts").starts_with("3 contacts"), "{r:?}");
+    let said = notices.iter().find(|n| n.contains("still on the phone"));
+    let said = said.unwrap_or_else(|| panic!("{notices:?}"));
+    assert!(said.contains("the next phonehop run"), "{said}");
+    assert!(old.exists(DEX));
+    old.disconnect_on("nothing", 0);
+    backup(&old, tmp.path());
+    nothing_left(&old, tmp.path());
+}
+
+/// Android takes about 15 picture messages a second, so 5,000 of them are worth a word.
+#[test]
+fn many_picture_messages_are_said_to_take_a_while() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (pictures, said) in [(5_000, false), (5_001, true)] {
+        let old = people_phone();
+        let data = old.phone_data();
+        let picture = |n: usize| {
+            let mut one = data.mms[0].clone();
+            one.0["mms"]["m_id"] = json!(format!("id-{n}"));
+            one
+        };
+        old.set_phone_data(PhoneData {
+            mms: (0..pictures).map(picture).collect(),
+            ..PhoneData::default()
+        });
+        let new = FakeDevice::android(34).with_serial("NEW01");
+        let mut j = transfer(&old, &new, tmp.path());
+        j.target.only = Some(vec![CategoryId::Messages]);
+        let mut notices = Vec::new();
+        run_transfer(j, &mut |e: &Event| {
+            if let Event::Notice { message } = e {
+                notices.push(message.clone());
+            }
+        })
+        .unwrap();
+        let slow = notices.iter().find(|n| n.contains("picture messages"));
+        assert_eq!(slow.is_some(), said, "{pictures}: {notices:?}");
+        if let Some(slow) = slow {
+            assert!(
+                slow.contains("5001") && slow.contains("6 minutes"),
+                "{slow}"
+            );
+        }
+    }
+}
+
+#[test]
+fn counts_are_told_while_they_move() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut seen = Vec::new();
+    let old = people_phone();
+    let mut told = |e: &Event| {
+        if let Event::Counted { item, done, total } = e {
+            seen.push((item.clone(), *done, *total));
+        }
+    };
+    let mut j = job(&old, tmp.path());
+    j.only = Some(vec![CategoryId::Messages]);
+    let (dir, _) = run_backup(j, &mut told).unwrap();
+    let new = FakeDevice::android(34);
+    run_restore(restore_job(&new, &dir, None), &mut told).unwrap();
+    let last = ("messages".to_string(), 4, 4);
+    assert_eq!(seen.len(), 8, "{seen:?}");
+    assert_eq!((&seen[3], &seen[7]), (&last, &last));
+}
+
+/// An empty phone is an empty phone, and no failure.
+#[test]
+fn a_phone_without_any_has_none() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, r) = backup(&FakeDevice::android(34), tmp.path());
+    assert_eq!(detail(&r, "contacts"), "0 contacts");
+    assert_eq!(r.exit_code(), 0);
+    let m = BackupDir::open(&dir, pw()).unwrap().manifest().unwrap();
+    assert_eq!(m.count(CategoryId::Messages), Some(0));
+    let new = people_phone();
+    let mut j = restore_job(&new, &dir, Some("pw"));
+    j.only = Some(KINDS.to_vec());
+    let e = run_restore(j, &mut |_: &Event| {}).unwrap_err();
+    assert!(e.to_string().starts_with("Nothing to restore"), "{e}");
+}

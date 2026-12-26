@@ -821,7 +821,7 @@ mod tests {
         a.message(Message::Loaded(Ok(super::super::model::tests::offer())));
         keys(&mut a, "\n");
         assert_eq!(
-            frame(&a, 60, 22),
+            frame(&a, 60, 25),
             [
                 "Move: Google Pixel 7 (Android 14)",
                 "",
@@ -839,14 +839,36 @@ mod tests {
                 "",
                 "  Not moved:",
                 "  App data (logins, chats, game saves): Needs a rooted phone",
-                "  This version of phonehop does not copy contacts, messages,",
-                "    call history, calendar, an SD card, a work profile,",
-                "    Samsung's Secure Folder, or apps that came with the",
-                "    phone (only their app media).",
+                "  This version of phonehop does not copy RCS chats (the",
+                "    messaging app keeps them for itself), message drafts and",
+                "    messages that were not sent, voicemail, or blocked",
+                "    numbers.",
+                "  Nor does it copy an SD card, a work profile, Samsung's",
+                "    Secure Folder, or apps that came with the phone (only",
+                "    their app media).",
                 "",
                 "Space on/off · Enter start · ? keys",
             ]
         );
+    }
+
+    /// The window scrolls by whole texts: the end of one that is taller could never be read.
+    #[test]
+    fn every_text_of_confirm_fits_in_the_smallest_window() {
+        let height = usize::from(MIN_HEIGHT) - 3;
+        for kind in ["\n", "v\nv\n/b\n", "vv\n\n"] {
+            let mut a = app(&["A", "B"]);
+            keys(&mut a, kind);
+            a.message(Message::Loaded(Ok(super::super::model::tests::offer())));
+            a.spec.encrypt = false;
+            keys(&mut a, "\n");
+            assert_eq!(a.screen, Screen::Confirm, "{kind:?}");
+            for text in a.confirm_lines() {
+                let width = usize::from(MIN_WIDTH);
+                let lines = wrap(&text, width - 2, width - 4).len();
+                assert!(lines <= height, "{lines} lines: {text}");
+            }
+        }
     }
 
     /// Before a move, both phones are waited for: the screen says to unlock one that was
@@ -1067,7 +1089,7 @@ mod tests {
     #[test]
     fn done_with_failures_and_what_to_do_now() {
         assert_eq!(
-            frame(&finished(), 60, 21),
+            frame(&finished(), 60, 24),
             [
                 "Finished, but some items failed",
                 "",
@@ -1078,10 +1100,13 @@ mod tests {
                 "",
                 "  Not moved:",
                 "  App data (logins, chats, game saves): Needs a rooted phone",
-                "  This version of phonehop does not copy contacts, messages,",
-                "    call history, calendar, an SD card, a work profile,",
-                "    Samsung's Secure Folder, or apps that came with the",
-                "    phone (only their app media).",
+                "  This version of phonehop does not copy RCS chats (the",
+                "    messaging app keeps them for itself), message drafts and",
+                "    messages that were not sent, voicemail, or blocked",
+                "    numbers.",
+                "  Nor does it copy an SD card, a work profile, Samsung's",
+                "    Secure Folder, or apps that came with the phone (only",
+                "    their app media).",
                 "",
                 "  What to do now:",
                 "  Sign in to your apps.",
@@ -1319,13 +1344,13 @@ mod tests {
             [
                 "Back up: Google Pixel 7 (Android 14)",
                 "",
+                "  App data (logins, chats, game saves):",
                 "    Needs a rooted phone",
                 "> This version of phonehop does not copy",
-                "    contacts, messages, call history,",
-                "    calendar, an SD card, a work",
-                "    profile, Samsung's Secure Folder, or",
-                "    apps that came with the phone (only",
-                "    their app media).",
+                "    RCS chats (the messaging app keeps",
+                "    them for itself), message drafts and",
+                "    messages that were not sent,",
+                "    voicemail, or blocked numbers.",
                 "Enter start · Esc back · ? keys",
             ]
         );

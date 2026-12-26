@@ -258,9 +258,8 @@ fn a_stopped_backup_is_not_called_saved() {
 /// "Backup is OK" must not be read as "everything is in it".
 #[test]
 fn a_backup_and_verify_say_what_is_not_copied() {
-    // Not "never": `check` says of contacts that they come in a later version.
-    const NOT_COPIED: &str = "This version of phonehop does not copy contacts, messages, call history, calendar, \
-        an SD card, a work profile, Samsung's Secure Folder, or apps that came with the phone \
+    const NOT_COPIED: &str = "This version of phonehop does not copy RCS chats (the messaging app keeps them \
+        for itself), message drafts and messages that were not sent, voicemail, blocked numbers, an SD card, a work profile, Samsung's Secure Folder, or apps that came with the phone \
         (only their app media).";
     let phone = phone_dir();
     let dest = tempfile::tempdir().unwrap();

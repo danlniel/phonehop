@@ -14,7 +14,8 @@ use crate::format::part_writer::PartSeriesWriter;
 use crate::model::category::CategoryId;
 
 /// What makers call the phone's own account. Android itself has no name for it.
-const OWN_ACCOUNTS: [&str; 2] = ["vnd.sec.contact.phone", "com.android.contacts.default"];
+pub(super) const OWN_ACCOUNTS: [&str; 2] =
+    ["vnd.sec.contact.phone", "com.android.contacts.default"];
 
 /// Which contacts are the phone's own, and which are an app's copies of them.
 struct Accounts {

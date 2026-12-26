@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::category::app_data;
+use crate::category::phone_data::count::{Counted, count};
 use crate::category::shared_storage::{self, TopFolder};
 use crate::device::Device;
 use crate::device::framework::{LockState, lock_state};
@@ -20,6 +21,8 @@ pub struct Survey {
     pub app_data: BTreeMap<String, u64>,
     /// Bytes per folder of `Android/media`, most of them named after an app.
     pub app_media: BTreeMap<String, u64>,
+    /// How many contacts, calls, events and messages. Without those that the phone did not tell.
+    pub counts: BTreeMap<CategoryId, Counted>,
     /// What the phone could not show of `Android/media`: the size leaves it out.
     pub media_gap: Option<String>,
     /// Nobody can read the user's files while it is locked: their sizes are not known.
@@ -56,6 +59,7 @@ pub fn survey(dev: &dyn Device) -> Result<Survey> {
         apps: Vec::new(),
         app_data: BTreeMap::new(),
         app_media,
+        counts: BTreeMap::new(),
         media_gap,
         lock,
         folders,
@@ -72,6 +76,13 @@ pub fn survey(dev: &dyn Device) -> Result<Survey> {
         let apps = survey.apps.iter();
         let packages: Vec<String> = apps.map(|a| a.package().to_string()).collect();
         survey.app_data = app_data::sizes(dev, &packages)?;
+    }
+    for kind in CategoryId::PHONE_DATA {
+        if survey.available(kind) && !locked {
+            if let Some(n) = count(dev, kind)? {
+                survey.counts.insert(kind, n);
+            }
+        }
     }
     Ok(survey)
 }
@@ -127,7 +138,7 @@ mod tests {
     use crate::fake_phone::{FakeApp, FakeDevice};
     use crate::model::capability::Reason;
     use crate::model::phone::RootMode;
-    use crate::test_support::without_android;
+    use crate::test_support::{people_phone, without_android};
 
     fn phone() -> FakeDevice {
         let dev = FakeDevice::android(34).with_root(RootMode::Su);
@@ -156,6 +167,26 @@ mod tests {
             assert_eq!(locked.bytes(c), None, "{c:?}");
         }
         assert_eq!(locked.apps.len(), 1, "apps can still be listed");
+    }
+
+    /// Without the helper: a look at a phone leaves nothing on it.
+    #[test]
+    fn contacts_messages_calls_and_events_are_counted() {
+        let dev = people_phone();
+        let found = survey(&dev).unwrap();
+        let of = |c| found.counts.get(&c).map(|n| (n.own, n.in_accounts));
+        assert_eq!(of(CategoryId::Contacts), Some((2, 1)));
+        assert_eq!(of(CategoryId::Messages), Some((4, 0)));
+        assert_eq!(found.counts.len(), 4);
+        assert!(!dev.log().iter().any(|l| l.contains("helper")));
+        dev.lock();
+        assert!(survey(&dev).unwrap().counts.is_empty(), "nobody can see");
+
+        let old = FakeDevice::android(29);
+        old.set_phone_data(people_phone().phone_data());
+        let found = survey(&old).unwrap();
+        assert!(!found.counts.contains_key(&CategoryId::Calls));
+        assert_eq!(found.counts.len(), 3);
     }
 
     #[test]

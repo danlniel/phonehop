@@ -14,7 +14,7 @@ use crate::model::category::CategoryId;
 use crate::time::{now_secs, utc_iso};
 
 /// The account of calendars that belong to the phone alone.
-const LOCAL: &str = "LOCAL";
+pub(super) const LOCAL: &str = "LOCAL";
 
 /// One calendar of the phone: its columns, the time zones, the events.
 type OnPhone = (Value, Vec<String>, Vec<Value>);

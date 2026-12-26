@@ -64,7 +64,8 @@ pub fn answering(lines: &[&str]) -> Command {
     c
 }
 
-/// A backup of the fake phone made in-process, so a test can unplug the phone part-way.
+/// A backup of the fake phone made in-process, so a test can unplug the phone part-way: in its
+/// photos, the first of what that backup is asked for.
 pub fn make_backup(dest: &Path, password: Option<&str>, unplug: bool) -> PathBuf {
     use phonehop_core::engine::{BackupJob, Event, run_backup};
     let p = phone_dir();
@@ -79,6 +80,10 @@ pub fn make_backup(dest: &Path, password: Option<&str>, unplug: bool) -> PathBuf
     job.password = password.map(phonehop_core::format::Password::new);
     job.work_factor = Some(1);
     job.journal = phonehop_core::journal::Journal::new(dest.join(".state"));
+    if unplug {
+        use phonehop_core::model::category::CategoryId;
+        job.only = Some(vec![CategoryId::Photos, CategoryId::Files]);
+    }
     let (backup, report) = run_backup(job, &mut |_: &Event| {}).unwrap();
     assert_eq!(report.stopped.is_some(), unplug, "{report:?}");
     backup

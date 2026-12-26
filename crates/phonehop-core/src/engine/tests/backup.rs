@@ -36,7 +36,9 @@ fn backup_writes_everything_and_reports_done() {
         .filter(|i| matches!(i.outcome, Outcome::Done { .. }))
         .map(|i| i.item.as_str())
         .collect();
-    assert_eq!(done, vec!["photos:DCIM", "files:Download"]);
+    let of_people = ["contacts", "calls", "calendar", "messages"];
+    assert_eq!(done[..4], of_people);
+    assert_eq!(done[4..], ["photos:DCIM", "files:Download"]);
     let skipped: Vec<&str> = report
         .items
         .iter()
@@ -58,9 +60,22 @@ fn backup_writes_everything_and_reports_done() {
             ..
         }
     )));
+    // The helper is a temporary file: it comes, runs and goes (spec §8.1).
+    const DEX: &str = "/data/local/tmp/phonehop/helper.dex";
+    let of_the_helper = |cmd: &str| {
+        cmd == format!("sha256sum {DEX}")
+            || cmd == "mkdir -p /data/local/tmp/phonehop"
+            || (cmd.starts_with("sh -c ") && cmd.contains("cat >") && cmd.contains(DEX))
+            || (cmd.starts_with("sh -c ")
+                && cmd.contains("org.phonehop.helper.Main \"$@\"' sh")
+                && cmd.contains(&format!("{DEX} export ")))
+            || cmd == format!("rm -rf {DEX}")
+    };
     for cmd in dev.log() {
         assert!(
-            cmd.starts_with("ls ")
+            of_the_helper(&cmd)
+                || cmd.starts_with("content query ")
+                || cmd.starts_with("ls ")
                 || cmd.starts_with("du ")
                 || cmd.starts_with("tar -c")
                 || cmd.starts_with("pm list packages")
@@ -74,11 +89,11 @@ fn backup_writes_everything_and_reports_done() {
 #[test]
 fn nothing_selectable_is_a_usage_error() {
     let tmp = tempfile::tempdir().unwrap();
-    let dev = source_phone();
+    let dev = FakeDevice::android(28);
     let mut j = job(&dev, tmp.path());
-    j.only = Some(vec![CategoryId::Contacts]);
+    j.only = Some(vec![CategoryId::Calls]);
     let err = run_backup(j, &mut |_: &Event| {}).unwrap_err().to_string();
-    assert!(err.contains("Coming in a later version"), "{err}");
+    assert!(err.contains("Needs Android 12 or newer"), "{err}");
 }
 
 #[test]

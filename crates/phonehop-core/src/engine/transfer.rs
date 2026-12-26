@@ -1,18 +1,23 @@
 //! Phone → phone (spec §8.3). Photos, files and app media stream straight from the old phone
-//! into the new one. Apps, app data, Wi-Fi and device IDs pass through a small temporary
-//! folder, one series at a time, encrypted with a key that is never written down, so that
-//! they go through exactly the restore code that a backup goes through.
+//! into the new one. Apps, app data, contacts, calls, calendar, messages, Wi-Fi and device IDs
+//! pass through a small temporary folder, one series at a time, encrypted with a key that is
+//! never written down, so that they go through exactly the restore code that a backup goes
+//! through.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::category::app_data::{self, KeptSettings};
+use crate::category::phone_data::count::picture_messages;
+use crate::category::phone_data::{self, helper::Helper};
 use crate::category::shared_storage::{AppMedia, Entries, PhoneFolder, PhoneSkips, list_app_media};
 use crate::category::{apps, device_id, wifi};
 use crate::device::Device;
 use crate::device::packages::{self, PhoneApp};
-use crate::engine::backup::{FolderPlan, media_left_out, plan_backup, plan_folders};
+use crate::engine::backup::{
+    FolderPlan, clean_up, expected, media_left_out, plan_backup, plan_folders,
+};
 use crate::engine::job_run::{JobRun, ROOT_ONLY_NOW, megabytes, root_only_now};
 use crate::engine::restore::parts::Parts;
 use crate::engine::restore::{Folders, restore_steps};
@@ -31,8 +36,11 @@ use crate::model::source::Source;
 use crate::time::now_secs;
 use crate::{Error, Result, private};
 
-/// Free space kept on the computer beside the largest app that passes through it.
+/// Free space kept on the computer beside the largest series that passes through it.
 pub const STAGING_RESERVE_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Room for one picture message on the computer. Android does not say their size beforehand.
+const PICTURE_MESSAGE_BYTES: u64 = 300 * 1024;
 
 pub struct TransferJob<'a> {
     pub source: &'a dyn Device,
@@ -77,14 +85,17 @@ impl TransferPlan {
         self.restore.is_empty()
     }
 
-    /// The most that one series of an app needs on the computer while it passes through.
-    pub fn largest_app(&self) -> u64 {
-        let parts = self.restore.app_parts.values().flatten();
+    /// The most that one series needs on the computer while it passes through: an app's, or the
+    /// messages.
+    pub fn largest_series(&self) -> u64 {
+        let apps = self.restore.app_parts.values().flatten();
+        let parts = apps.chain(self.restore.phone_data.values().flatten());
         parts.map(|p| p.uncompressed_bytes).max().unwrap_or(0)
     }
 
-    /// Bytes that go to the new phone: photos, files and app media once, the rest twice
-    /// (old phone → computer → new phone).
+    /// Bytes that go to the new phone: photos, files and app media once, apps and their data
+    /// twice (old phone → computer → new phone). Contacts, calls, events and messages are
+    /// counted, not measured.
     pub fn bytes(&self) -> u64 {
         let media: u64 = self
             .restore
@@ -242,6 +253,22 @@ pub fn plan_transfer(
         apps.insert(rec.key.clone(), app.clone());
         records.push(rec);
     }
+    let counts = expected(source, &selected)?;
+    let mut pictures = 0;
+    let mut phone_data = BTreeMap::new();
+    for kind in CategoryId::PHONE_DATA {
+        if !selected.contains(&kind) {
+            continue;
+        }
+        if kind == CategoryId::Messages {
+            pictures = picture_messages(source)?;
+        }
+        let bytes = match kind {
+            CategoryId::Messages => pictures.saturating_mul(PICTURE_MESSAGE_BYTES),
+            _ => 0,
+        };
+        phone_data.insert(kind, from_phone(kind.id(), kind, bytes));
+    }
     // Device IDs alone need the packages only.
     let packages: Vec<String> = found.apps.iter().map(|a| a.package().to_string()).collect();
     let mut restore = RestorePlan {
@@ -251,8 +278,9 @@ pub fn plan_transfer(
         media: Vec::new(),
         wifi: Vec::new(),
         deviceid: Vec::new(),
-        phone_data: BTreeMap::new(),
-        counts: BTreeMap::new(),
+        phone_data,
+        counts,
+        picture_messages: pictures,
         app_parts,
         unknown: Vec::new(),
         rejected,
@@ -302,6 +330,8 @@ struct Staged<'a> {
     plan: &'a TransferPlan,
     excludes: &'a [String],
     warnings: RefCell<Vec<String>>,
+    /// Reads the old phone's contacts, calls, calendar and messages.
+    helper: Helper<'a>,
     /// The old phone's keyboard and accessibility settings, noted before its first app is
     /// stopped to copy its data.
     kept: RefCell<Option<KeptSettings>>,
@@ -329,6 +359,7 @@ impl<'a> Staged<'a> {
             plan,
             excludes: &job.excludes,
             warnings: RefCell::default(),
+            helper: Helper::new(source, &job.target.journal),
             kept: RefCell::default(),
             stopped: RefCell::default(),
         })
@@ -384,6 +415,14 @@ impl<'a> Staged<'a> {
                 let packages: Vec<String> = apps.map(|a| a.package().to_string()).collect();
                 device_id::backup(source, &packages, w)?;
             }
+            kind @ (SeriesKind::Contacts
+            | SeriesKind::Calls
+            | SeriesKind::Calendar
+            | SeriesKind::Messages) => {
+                let kind = kind.category().expect("each of them has one");
+                let copied = phone_data::backup(kind, &self.helper, w, &mut |_| {})?;
+                self.warn(copied.warnings);
+            }
             _ => return Err(Error::Format(format!("{series} is not read into parts"))),
         }
         Ok(())
@@ -403,8 +442,10 @@ impl<'a> Staged<'a> {
         *self.kept.borrow_mut() = Some(kept);
     }
 
-    /// Puts the old phone's settings back, and says which of its apps were stopped.
+    /// Takes phonehop's helper off the old phone, puts its settings back, and says which of its
+    /// apps were stopped.
     fn finish(&self, run: &mut JobRun) {
+        clean_up(run, &self.helper);
         if let Some(kept) = self.kept.borrow().as_ref() {
             let put = run.retry("", || app_data::put_back(self.source, self.journal, kept));
             if let Err(e) = put {
@@ -529,7 +570,7 @@ pub fn run_transfer(job: TransferJob<'_>, sink: &mut dyn EventSink) -> Result<Re
             &backup_id,
         )
     })?;
-    let largest = plan.largest_app();
+    let largest = plan.largest_series();
     if largest > 0 {
         std::fs::create_dir_all(&job.staging)?;
         let needed = largest.saturating_add(STAGING_RESERVE_BYTES);
@@ -538,7 +579,7 @@ pub fn run_transfer(job: TransferJob<'_>, sink: &mut dyn EventSink) -> Result<Re
             return Err(Error::File {
                 path: job.staging.clone(),
                 problem: format!(
-                    "this computer needs {} free here for the largest app to pass through, and has {}",
+                    "this computer needs {} free here for the largest app or the messages to pass through, and has {}",
                     megabytes(needed),
                     megabytes(here)
                 ),

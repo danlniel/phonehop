@@ -13,7 +13,9 @@ The short version:
 1. Read the summary at the end of the backup. Every folder and app that phonehop can copy is done, skipped with a reason, or failed with an error. Look at the `skipped` lines and the warnings, too. The sizes there are the bytes in the files. `phonehop check` shows the space used on the phone, which is usually a little more for the same files.
 2. Run `phonehop verify` on the backup, with its password. "Backup is OK" means that the backup finished and is undamaged. It also says so when app data was skipped because the phone is not rooted.
 3. Save by other means what this version of phonehop does not copy. The summary and "Backup is OK" name these, whether your phone has them or not:
-   - contacts, messages, call history, calendar;
+   - RCS chats (the messaging app keeps them for itself);
+   - message drafts and messages that were not sent;
+   - voicemail and blocked numbers;
    - an SD card;
    - everything in a work profile or in Samsung's Secure Folder;
    - apps that came with the phone (only their app media): not the apps, and not their data.

@@ -8,7 +8,7 @@ use phonehop_core::device::parse::ListedDevice;
 use phonehop_core::engine::{Event, ItemReport, Outcome, Report};
 use phonehop_core::format::Password;
 use phonehop_core::model::capability::{Availability, CategoryState, Reason};
-use phonehop_core::model::category::{CategoryId, not_copied};
+use phonehop_core::model::category::{CategoryId, not_copied_in_two};
 
 /// A key that was pressed. The key loop passes presses only: no releases, no repeats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1170,7 +1170,7 @@ impl App {
             };
             v.push(format!("{}: {why}", r.state.category.label()));
         }
-        v.push(not_copied());
+        v.extend(not_copied_in_two());
         v
     }
 
@@ -2189,7 +2189,7 @@ pub(super) mod tests {
             "Not moved:",
             "App data (logins, chats, game saves): Needs a rooted phone",
             "Device ID: left out",
-            &not_copied(),
+            &not_copied_in_two()[1],
             "Apps come without their logins: sign in again on the new phone.",
             "Don't open the moved apps until phonehop is done.",
             "Leave the computer on and plugged in until phonehop is done.",
@@ -2202,7 +2202,7 @@ pub(super) mod tests {
         let mut a = choosing();
         keys(&mut a, "\npw\npw\n");
         let lines = a.confirm_lines();
-        assert!(has(&lines, "Not in this backup:") && has(&lines, &not_copied()));
+        assert!(has(&lines, "Not in this backup:") && has(&lines, &not_copied_in_two()[1]));
         assert!(
             !lines.iter().any(|l| l.contains("plugged in")),
             "{lines:#?}"
@@ -2283,7 +2283,7 @@ pub(super) mod tests {
             "FAILED appmedia:com.a.one: gone",
             "Not moved:",
             "App data (logins, chats, game saves): Needs a rooted phone",
-            &not_copied(),
+            &not_copied_in_two()[1],
             "What to do now:",
             "Sign in to your apps.",
             "If an app asks for Google Play, install it from there.",

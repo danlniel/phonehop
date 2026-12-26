@@ -6,6 +6,7 @@ use std::io::{BufRead, Cursor, Read, Write};
 use serde_json::{Value, json};
 
 use super::FakeDevice;
+use crate::category::phone_data::count::{CALLS, CONTACTS, DEFAULT_ACCOUNT, EVENTS, MMS, SMS};
 use crate::category::phone_data::helper::START;
 use crate::device::{CmdOutput, SinkStream, SourceStream};
 use crate::{Error, Result};
@@ -149,6 +150,94 @@ pub(super) fn app_ops(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
             FakeDevice::out(0, "", "")
         }
         _ => return None,
+    })
+}
+
+/// `content query` for one column of the rows that `where` picks, as `phone_data::count` asks.
+pub(super) fn query(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
+    let [
+        "content",
+        "query",
+        "--uri",
+        uri,
+        "--projection",
+        column,
+        "--where",
+        only,
+    ] = a
+    else {
+        return None;
+    };
+    let st = dev.state.lock().unwrap();
+    let data = &st.data;
+    let mut rows = Vec::new();
+    match *uri {
+        CONTACTS => rows.extend(data.contacts.iter().map(|(c, _)| c.clone())),
+        CALLS => rows.extend(data.calls.iter().cloned()),
+        SMS => rows.extend(data.sms.iter().filter(|m| data.shows(m, "type")).cloned()),
+        MMS => {
+            let shown = data.mms.iter().map(|(m, _)| &m["mms"]);
+            rows.extend(shown.filter(|m| data.shows(m, "msg_box")).cloned());
+        }
+        EVENTS => {
+            for (calendar, events) in &data.calendars {
+                rows.extend(events.iter().cloned().map(|mut e| {
+                    e["account_type"] = calendar["account_type"].clone();
+                    e
+                }));
+            }
+        }
+        _ => return None,
+    }
+    if st.fs.locked {
+        let why = format!("Error while accessing provider:{uri}\nCould not find provider\n");
+        return Some(FakeDevice::out(0, "", &why));
+    }
+    rows.retain(|row| picks(only, row));
+    let text: String = (0..)
+        .zip(&rows)
+        .map(|(i, row): (u64, _)| match &row[*column] {
+            Value::Null if *column == "_id" => format!("Row: {i} _id={}\n", i + 1),
+            Value::Null => format!("Row: {i} {column}=NULL\n"),
+            Value::String(s) => format!("Row: {i} {column}={s}\n"),
+            v => format!("Row: {i} {column}={v}\n"),
+        })
+        .collect();
+    let none = "No result found.\n".to_string();
+    Some(FakeDevice::out(
+        0,
+        if text.is_empty() { none } else { text },
+        "",
+    ))
+}
+
+/// The few conditions that phonehop sends. A column that a test's row does not have fits.
+fn picks(only: &str, row: &Value) -> bool {
+    let is = |column: &str, wanted: &[u64]| {
+        let value = row[column].as_u64();
+        value.is_none_or(|v| wanted.contains(&v))
+    };
+    let is_not = |column: &str, not: u64| row[column] != not;
+    match only {
+        "deleted=0" => true,
+        "type!=4" => is_not("type", 4),
+        "type IN (1,2)" => is("type", &[1, 2]),
+        "msg_box IN (1,2) AND m_type!=130" => is("msg_box", &[1, 2]) && is_not("m_type", 130),
+        "deleted=0 AND (original_id IS NULL OR eventStatus IS NULL OR eventStatus!=2)" => {
+            row["original_id"].is_null() || is_not("eventStatus", 2)
+        }
+        other => panic!("the fake phone does not know this condition: {other}"),
+    }
+}
+
+/// Where new contacts go. An Android 17 emulator without an account answers 1 (not set); 3 is an
+/// account.
+pub(super) fn default_account(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
+    a.contains(&DEFAULT_ACCOUNT).then(|| {
+        let to_google = dev.state.lock().unwrap().data.google_is_default;
+        let state = if to_google { 3 } else { 1 };
+        let answer = format!("Result: Bundle[{{key_default_account_state={state}}}]\n");
+        FakeDevice::out(0, answer, "")
     })
 }
 
@@ -297,17 +386,19 @@ struct Imported {
     dev: FakeDevice,
     job: Job,
     buf: Vec<u8>,
+    /// How many lines `buf` has.
+    lines: usize,
     /// See `FakeDevice::break_next_import_after`.
     breaks_after: Option<usize>,
 }
 
 impl Write for Imported {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        let lines = self.buf.iter().filter(|b| **b == b'\n').count();
-        if self.job.dies.is_some() || self.breaks_after == Some(lines) {
+        if self.job.dies.is_some() || self.breaks_after == Some(self.lines) {
             return Err(std::io::ErrorKind::BrokenPipe.into());
         }
         self.buf.extend_from_slice(b);
+        self.lines += b.iter().filter(|b| **b == b'\n').count();
         Ok(b.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -320,6 +411,7 @@ pub(super) fn write_stream(dev: &FakeDevice, a: &[&str]) -> Option<Box<dyn SinkS
         dev: dev.clone(),
         job: job(dev, a, "import")?,
         buf: Vec::new(),
+        lines: 0,
         breaks_after: dev.state.lock().unwrap().data.pipe_breaks_after.take(),
     }))
 }

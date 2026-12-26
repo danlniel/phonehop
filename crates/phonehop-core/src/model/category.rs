@@ -159,17 +159,20 @@ impl CategoryId {
 
     /// This build can back it up.
     pub fn backup_ready(self) -> bool {
-        matches!(
-            self,
-            CategoryId::Photos
-                | CategoryId::Files
-                | CategoryId::AppMedia
-                | CategoryId::Apps
-                | CategoryId::Permissions
-                | CategoryId::AppData
-                | CategoryId::Wifi
-                | CategoryId::DeviceId
-        )
+        self != CategoryId::Other
+    }
+
+    /// "1 contact", "312 contacts".
+    pub fn entries(self, n: u64) -> String {
+        let one = match self {
+            CategoryId::Contacts => "contact",
+            CategoryId::Calls => "call",
+            CategoryId::Calendar => "event",
+            CategoryId::Messages => "message",
+            _ if n == 1 => return "1 entry".into(),
+            _ => return format!("{n} entries"),
+        };
+        format!("{n} {one}{}", if n == 1 { "" } else { "s" })
     }
 
     /// This build can restore it.
@@ -189,26 +192,39 @@ impl CategoryId {
     }
 }
 
-/// What no backup of this phonehop contains; some of it comes in a later version. The README and
-/// docs/how-phonehop-keeps-data-safe.md use the same words.
+/// What no backup of this phonehop contains. The README and docs/how-phonehop-keeps-data-safe.md
+/// use the same words.
 pub const NOT_COPIED: &[&str] = &[
-    "contacts",
-    "messages",
-    "call history",
-    "calendar",
+    "RCS chats (the messaging app keeps them for itself)",
+    "message drafts and messages that were not sent",
+    "voicemail",
+    "blocked numbers",
     "an SD card",
     "a work profile",
     "Samsung's Secure Folder",
     "apps that came with the phone (only their app media)",
 ];
 
+/// "a, b, or c".
+fn or_list(things: &[&str]) -> String {
+    let (last, others) = things.split_last().unwrap_or((&"", &[]));
+    format!("{}, or {last}", others.join(", "))
+}
+
 /// `NOT_COPIED` for the user, where "Backup is OK" could be read as "everything is in it".
 pub fn not_copied() -> String {
-    let (last, others) = NOT_COPIED.split_last().unwrap_or((&"", &[]));
-    format!(
-        "This version of phonehop does not copy {}, or {last}.",
-        others.join(", ")
-    )
+    let list = or_list(NOT_COPIED);
+    format!("This version of phonehop does not copy {list}.")
+}
+
+/// The same in two sentences, for a small window: each fits in it.
+pub fn not_copied_in_two() -> [String; 2] {
+    let (first, rest) = NOT_COPIED.split_at(NOT_COPIED.len() / 2);
+    let (first, rest) = (or_list(first), or_list(rest));
+    [
+        format!("This version of phonehop does not copy {first}."),
+        format!("Nor does it copy {rest}."),
+    ]
 }
 
 pub const PHOTO_DIRS: [&str; 3] = ["DCIM", "Pictures", "Movies"];
@@ -306,11 +322,42 @@ mod tests {
     }
 
     #[test]
+    fn two_sentences_name_all_that_is_not_copied() {
+        let two = not_copied_in_two().join(" ");
+        for (says, times) in NOT_COPIED.iter().map(|n| (*n, 1)).chain([(" or ", 2)]) {
+            assert_eq!(two.matches(says).count(), times, "{says}: {two}");
+            assert!(not_copied().contains(says), "{says}");
+        }
+    }
+
+    #[test]
+    fn entries_are_named_in_words() {
+        let of = |c: CategoryId| [c.entries(0), c.entries(1), c.entries(312)];
+        assert_eq!(
+            of(CategoryId::Contacts),
+            ["0 contacts", "1 contact", "312 contacts"]
+        );
+        assert_eq!(of(CategoryId::Calls), ["0 calls", "1 call", "312 calls"]);
+        assert_eq!(
+            of(CategoryId::Calendar),
+            ["0 events", "1 event", "312 events"]
+        );
+        assert_eq!(
+            of(CategoryId::Messages),
+            ["0 messages", "1 message", "312 messages"]
+        );
+        assert_eq!(
+            of(CategoryId::Wifi),
+            ["0 entries", "1 entry", "312 entries"]
+        );
+    }
+
+    #[test]
     fn the_docs_say_the_same_about_what_is_not_copied() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
         let sentence = not_copied();
-        assert!(sentence.starts_with("This version of phonehop does not copy contacts, "));
+        assert!(sentence.starts_with("This version of phonehop does not copy RCS chats "));
         assert!(read("README.md").contains(&sentence), "{sentence}");
         let page = read("docs/how-phonehop-keeps-data-safe.md");
         for what in NOT_COPIED {

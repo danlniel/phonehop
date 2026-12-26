@@ -626,12 +626,13 @@ mod with_fake_phone {
         assert_eq!(lines.last().unwrap()["event"], "finished");
 
         let out = fake(&mut bin(), phone.path())
-            .args(["backup", "--no-encrypt", "--only", "contacts", "--to"])
+            .env("PHONEHOP_FAKE_SDK", "28")
+            .args(["backup", "--no-encrypt", "--only", "calls", "--to"])
             .arg(dest.path())
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(64));
-        assert!(text(&out).contains("Coming in a later version"));
+        assert!(text(&out).contains("Needs Android 12 or newer"));
 
         let out = bin().args(["backup", "--level", "30"]).output().unwrap();
         assert_eq!(out.status.code(), Some(64));

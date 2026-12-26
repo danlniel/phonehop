@@ -2,14 +2,17 @@
 
 use serde_json::Value;
 
-use crate::Result;
-use crate::category::phone_data::helper::Answer;
+use crate::category::phone_data::helper::{Answer, Helper};
+use crate::format::part_reader::SeriesReader;
 use crate::format::part_writer::{PartSeriesWriter, append_json_entry};
+use crate::model::category::CategoryId;
+use crate::{Error, Result};
 
 mod base64;
 pub mod calendar;
 pub mod calls;
 pub mod contacts;
+pub mod count;
 pub mod helper;
 mod ical;
 mod keys;
@@ -54,6 +57,43 @@ impl Restored {
         self.why = answer.why;
         self
     }
+}
+
+/// Puts everything of one kind into its series.
+pub fn backup(
+    kind: CategoryId,
+    helper: &Helper,
+    w: &mut PartSeriesWriter,
+    count: &mut Count,
+) -> Result<Copied> {
+    match kind {
+        CategoryId::Contacts => contacts::backup(helper, w, count),
+        CategoryId::Calls => calls::backup(helper, w, count),
+        CategoryId::Calendar => calendar::backup(helper, w, count),
+        CategoryId::Messages => messages::backup(helper, w, count),
+        other => Err(not_ours(other)),
+    }
+}
+
+/// Adds what the phone does not have yet. `to_google`: see `contacts::restore`.
+pub fn restore(
+    kind: CategoryId,
+    helper: &Helper,
+    series: &SeriesReader,
+    to_google: bool,
+    count: &mut Count,
+) -> Result<Restored> {
+    match kind {
+        CategoryId::Contacts => contacts::restore(helper, series, to_google, count),
+        CategoryId::Calls => calls::restore(helper, series, count),
+        CategoryId::Calendar => calendar::restore(helper, series, count),
+        CategoryId::Messages => messages::restore(helper, series, count),
+        other => Err(not_ours(other)),
+    }
+}
+
+fn not_ours(kind: CategoryId) -> Error {
+    Error::Usage(format!("{} does not go through the helper", kind.id()))
 }
 
 /// A column as text; empty when it is not there.
@@ -124,13 +164,10 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::category::phone_data::helper::Helper;
     use crate::device::Device;
     use crate::fake_phone::FakeDevice;
     use crate::format::PartInfo;
-    use crate::format::part_reader::SeriesReader;
     use crate::journal::Journal;
-    use crate::model::category::CategoryId;
     use crate::test_support::part_spec;
 
     /// Runs `job` as the engine does: phonehop leaves nothing on the phone.

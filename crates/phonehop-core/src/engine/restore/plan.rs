@@ -11,6 +11,11 @@ use crate::model::phone::DeviceInfo;
 use crate::model::report::{ItemReport, Outcome};
 use crate::{Error, Result};
 
+/// From so many picture messages on, phonehop says how long they take: Android wrote about 15 a
+/// second on an emulator.
+const MANY_PICTURES: u64 = 5000;
+const PICTURES_A_MINUTE: u64 = 15 * 60;
+
 /// What a restore will do, worked out before anything changes; the CLI shows it and asks.
 #[derive(Debug, Clone)]
 pub struct RestorePlan {
@@ -29,6 +34,8 @@ pub struct RestorePlan {
     pub phone_data: BTreeMap<CategoryId, Vec<PartInfo>>,
     /// How many of each the source has, as far as it is known.
     pub counts: BTreeMap<CategoryId, u64>,
+    /// About how many of the messages have pictures: those take their time.
+    pub picture_messages: u64,
     /// Parts of the selected app series (APK and data), by series name.
     pub app_parts: BTreeMap<String, Vec<PartInfo>>,
     /// Series this phonehop does not know (made by a newer one).
@@ -42,6 +49,15 @@ pub struct RestorePlan {
 impl RestorePlan {
     pub fn wants(&self, c: CategoryId) -> bool {
         self.selected.contains(&c)
+    }
+
+    /// A word for the user when the messages will take a while.
+    pub fn slow_messages(&self) -> Option<String> {
+        let n = self.picture_messages;
+        (n > MANY_PICTURES).then(|| {
+            let minutes = n.div_ceil(PICTURES_A_MINUTE);
+            format!("About {n} picture messages: writing them takes about {minutes} minutes, or longer on a slow phone. Its screen may be off.")
+        })
     }
 
     pub fn installs(&self) -> usize {
@@ -207,6 +223,7 @@ pub fn plan_restore(
         deviceid: Vec::new(),
         phone_data: BTreeMap::new(),
         counts,
+        picture_messages: 0,
         app_parts: BTreeMap::new(),
         unknown: Vec::new(),
         rejected: Vec::new(),
@@ -248,6 +265,10 @@ pub fn plan_restore(
             | SeriesKind::Calls
             | SeriesKind::Calendar
             | SeriesKind::Messages => {
+                if category == CategoryId::Messages {
+                    // Each has a `message.json` and at least one file. The texts are few files.
+                    plan.picture_messages = parts.iter().map(|p| p.entries).sum::<u64>() / 2;
+                }
                 plan.phone_data.insert(category, parts);
             }
         }

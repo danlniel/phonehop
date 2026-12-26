@@ -11,6 +11,7 @@ mod interrupted;
 mod newer_backup;
 mod other_users;
 mod permissions;
+mod phone_data;
 mod phone_not_ready;
 #[cfg(unix)]
 mod private_files;

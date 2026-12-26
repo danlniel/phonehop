@@ -255,7 +255,15 @@ impl Manifest {
             made_with_root: self.made_with_root(),
             encrypted,
             unknown_to_maker: self.unknown_to_maker(),
+            phone_too_old: self.phone_too_old(),
         }
+    }
+
+    /// Categories that the old phone's Android did not show.
+    fn phone_too_old(&self) -> Vec<CategoryId> {
+        let too_old = |r: &&CategoryRecord| !r.included && r.why() == Some(Reason::NeedsAndroid12);
+        let records = self.categories.iter().filter(too_old);
+        records.map(|r| r.category).collect()
     }
 
     /// How many entries of this kind it holds, if it says so.

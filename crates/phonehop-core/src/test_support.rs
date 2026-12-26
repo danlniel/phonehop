@@ -1,14 +1,17 @@
 //! Test data and builders for unit tests.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use serde_json::{Value, json};
 
 use crate::category::device_id::SSAID_PATH;
 use crate::category::wifi::STORE_NEW;
 use crate::device::cmd::Cmd;
 use crate::device::{Device, STORAGE_ROOT as R};
 use crate::engine::{BackupJob, RestoreJob, run_backup};
-use crate::fake_phone::{FakeApp, FakeDevice};
+use crate::fake_phone::{FakeApp, FakeDevice, PhoneData};
 use crate::format::Password;
 use crate::format::part_writer::{DEFAULT_SPLIT_BYTES, PartSpec};
 use crate::model::category::CategoryId;
@@ -21,6 +24,12 @@ pub fn fixture(name: &str) -> String {
         .join("tests/fixtures/api37")
         .join(name);
     std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+/// What an Android 17 emulator answered to phonehop's commands for contacts, messages, calls and
+/// calendar.
+pub fn helper_fixture(name: &str) -> String {
+    fixture(&format!("../helper/api37/{name}"))
 }
 
 /// The storage of a phone that has lost its `Android` folder, or has not made it yet.
@@ -189,4 +198,51 @@ pub fn apps_restore<'a>(dir: &Path, target: &'a FakeDevice) -> RestoreJob<'a> {
     let mut j = restore_job(target, &backup, None);
     j.only = Some(vec![CategoryId::Apps]);
     j
+}
+
+/// An Android 14 phone with two contacts of its own and one of Google's, two calls, a calendar,
+/// three SMS and a picture message.
+pub fn people_phone() -> FakeDevice {
+    let contact = |name: &str, number: &str, account: Value| {
+        let kind = |k: &str| format!("vnd.android.cursor.item/{k}");
+        let rows = json!([
+            {"mimetype": kind("name"), "data1": name, "data2": name},
+            {"mimetype": kind("phone_v2"), "data1": number, "data2": 2},
+        ]);
+        let line = json!({"account_type": account, "starred": 0, "groups": [], "data": rows});
+        (line, b"jpeg".to_vec())
+    };
+    let call = |date: u64, kind: u64| json!({"number": "+491705551234", "date": date, "duration": 60, "type": kind});
+    let sms = |date: u64, kind: u64, body: &str| json!({"address": "+491705551234", "date": date, "type": kind, "read": 1, "body": body});
+    let picture = json!({
+        "mms": {"date": 20, "msg_box": 1, "m_type": 132, "m_id": "id-1"},
+        "thread": ["+491705551234"],
+        "addrs": [{"address": "+491705551234", "type": 137, "charset": 106}],
+        "parts": [
+            {"seq": 0, "ct": "text/plain", "text": "look"},
+            {"seq": 1, "ct": "image/jpeg", "_data": "/data/x/p"},
+        ],
+    });
+    let calendar = json!({
+        "account_type": "LOCAL", "calendar_displayName": "Home",
+        "calendar_color": -16744448, "calendar_timezone": "Europe/Berlin",
+    });
+    let day = json!({
+        "_id": 1, "title": "All day", "start": {"text": "20260501"},
+        "end": {"text": "20260502"}, "reminders": [15], "guests": [],
+    });
+    let phone = FakeDevice::android(34).with_serial("OLD01");
+    phone.set_phone_data(PhoneData {
+        contacts: vec![
+            contact("Ada", "+491705551234", Value::Null),
+            contact("Bob", "+491715559999", Value::Null),
+            contact("Cem", "112", json!("com.google")),
+        ],
+        calls: vec![call(1000, 1), call(2000, 3)],
+        sms: vec![sms(10, 1, "hello"), sms(11, 2, "hi"), sms(12, 2, "see you")],
+        mms: vec![(picture, BTreeMap::from([(1, b"jpeg-1".to_vec())]))],
+        calendars: vec![(calendar, vec![day])],
+        ..PhoneData::default()
+    });
+    phone
 }

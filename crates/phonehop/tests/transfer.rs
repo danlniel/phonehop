@@ -109,7 +109,7 @@ fn the_question_says_what_stays_behind() {
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     let t = text(&o);
     assert!(t.contains("Move from"), "{t}");
-    assert!(t.contains("does not copy contacts"), "{t}");
+    assert!(t.contains("does not copy RCS chats"), "{t}");
     assert!(
         t.contains("App data") && t.contains("neither is rooted"),
         "{t}"
@@ -135,7 +135,7 @@ fn yes_still_says_first_what_stays_behind() {
     for said in [
         "Not moved:",
         "neither is rooted",
-        "does not copy contacts",
+        "does not copy RCS chats",
         "Apps come without their logins",
         "Don't open the moved apps until phonehop is done",
         "Keep the old phone",

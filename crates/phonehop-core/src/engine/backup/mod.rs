@@ -14,7 +14,7 @@ use crate::format::{BackupDir, BackupOptions, CategoryRecord, Manifest, PartInfo
 use crate::journal::Journal;
 use crate::model::capability::{backup_states, not_readable};
 use crate::model::category::{APP_MEDIA_DIR, CategoryId};
-use crate::model::event::{Event, EventSink};
+use crate::model::event::{Event, EventSink, StepProgress};
 use crate::model::report::Report;
 use crate::stop::StopFlag;
 use crate::time::{now_secs, utc_iso};
@@ -22,10 +22,12 @@ use crate::{Error, Result};
 
 mod apps;
 mod device_id;
+mod phone_data;
 mod shared_storage;
 mod wifi;
 
 pub(in crate::engine) use apps::plan_backup;
+pub(in crate::engine) use phone_data::{clean_up, expected};
 pub(in crate::engine) use shared_storage::{FolderPlan, media_left_out, plan_folders};
 
 /// Room kept on the computer's disk for the manifest, the checksums and the report. An app
@@ -100,12 +102,26 @@ impl BackupRun<'_, '_> {
         bytes_total: u64,
         mut body: impl FnMut(&mut PartSeriesWriter, &mut dyn FnMut(u64)) -> Result<T>,
     ) -> Result<T> {
+        self.write_series_steps(item, series, category, bytes_total, |w, step| {
+            body(w, &mut |n| step(StepProgress::Bytes(n)))
+        })
+    }
+
+    /// `write_series` for a step that counts entries instead of bytes.
+    fn write_series_steps<T>(
+        &mut self,
+        item: &str,
+        series: &str,
+        category: CategoryId,
+        bytes_total: u64,
+        mut body: impl FnMut(&mut PartSeriesWriter, &mut dyn FnMut(StepProgress)) -> Result<T>,
+    ) -> Result<T> {
         let (dir, job) = (self.dir, self.job);
-        let (value, parts) = self.run.with_retry(item, bytes_total, |progress| {
+        let (value, parts) = self.run.with_retry_steps(item, bytes_total, |step| {
             let spec = dir.part_spec(series, category, job.level, job.split_bytes);
             let mut w = PartSeriesWriter::new(spec);
             w.stops_on(job.stop.clone());
-            let value = body(&mut w, progress)?;
+            let value = body(&mut w, step)?;
             Ok((value, w.finish()?))
         })?;
         self.parts.extend(parts);
@@ -113,9 +129,9 @@ impl BackupRun<'_, '_> {
     }
 }
 
-fn system_items(selected: &[CategoryId]) -> Vec<String> {
-    [CategoryId::Wifi, CategoryId::DeviceId]
-        .into_iter()
+/// The items of those that have only one.
+fn single_items(all: &[CategoryId], selected: &[CategoryId]) -> Vec<String> {
+    all.iter()
         .filter(|c| selected.contains(c))
         .map(|c| c.id().to_string())
         .collect()
@@ -158,6 +174,7 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
     let app_plan = run.retry("", || {
         apps::plan_backup(dev, &selected, named, &app_media.folders, unclear)
     })?;
+    let expected = run.retry("", || phone_data::expected(dev, &selected))?;
     if selected.contains(&CategoryId::AppMedia) {
         left_out.extend(shared_storage::media_left_out(only, named, &app_media));
     }
@@ -188,24 +205,28 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
         dir = dir.with_work_factor(wf);
     }
     let reserve = dir.reserve_space(job.space_reserve)?;
-    let items = folders
-        .iter()
-        .map(|(t, _)| t.category.folder_item(&t.name))
+    let folder_items = folders.iter();
+    let system = [CategoryId::Wifi, CategoryId::DeviceId];
+    let items = single_items(&CategoryId::PHONE_DATA, &selected)
+        .into_iter()
+        .chain(folder_items.map(|(t, _)| t.category.folder_item(&t.name)))
         .chain(app_plan.items().into_iter().map(|(item, _)| item))
-        .chain(system_items(&selected))
+        .chain(single_items(&system, &selected))
         .collect();
     run.announce(items, total, left_out);
     for rule in idle_rules {
         run.notice(format!("the exclude rule `{rule}` left nothing out"));
     }
 
-    // Photos, files and app media, then apps, Wi-Fi and device IDs (spec §8.1).
+    // Contacts, calls, calendar and messages, then photos, files and app media, then apps, Wi-Fi
+    // and device IDs (spec §8.1).
     let mut backup = BackupRun {
         run,
         job: &job,
         dir: &dir,
         parts: Vec::new(),
     };
+    let copied = phone_data::backup_phone_data(&mut backup, &selected, &expected);
     shared_storage::backup_folders(&mut backup, &folders);
     let records = apps::backup_apps(&mut backup, &app_plan);
     if selected.contains(&CategoryId::Wifi) {
@@ -224,6 +245,7 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
                 selected.contains(&s.category),
                 s.availability.reason(),
             )
+            .counting(copied.get(&s.category).copied())
         })
         .collect();
     let manifest = Manifest {

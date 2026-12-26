@@ -28,6 +28,7 @@ mod device_id;
 pub(super) mod incomplete;
 pub(super) mod parts;
 mod permissions;
+mod phone_data;
 pub(super) mod plan;
 mod shared_storage;
 mod wifi;
@@ -49,6 +50,9 @@ pub struct RestoreJob<'a> {
     pub confirm_app_data: bool,
     /// The user agreed to restart the phone's screen (Android framework) for device IDs.
     pub confirm_device_id: bool,
+    /// The user agreed to put the phone's own contacts into the account that new contacts go to
+    /// (Android 16+): that uploads them.
+    pub contacts_to_google: bool,
     /// How long the framework may take to come back after a device ID restore.
     pub framework_timeout: Duration,
     /// How long the phone settles before a device ID restore stops its framework, so the
@@ -84,6 +88,7 @@ impl<'a> RestoreJob<'a> {
             pause_play_protect: false,
             confirm_app_data: false,
             confirm_device_id: false,
+            contacts_to_google: false,
             framework_timeout: crate::device::framework::FRAMEWORK_TIMEOUT,
             framework_settle: crate::device::framework::SETTLE_BEFORE_STOP,
             install_notice_after: crate::category::apps::INSTALL_NOTICE_AFTER,
@@ -124,6 +129,7 @@ pub(in crate::engine) fn restore_steps(
         let media_warnings = apps::media_warnings(run, plan, &failed_installs, src.source());
         folders.restore(run, src, job, apps_took_room, &media_warnings, backup_id);
     }
+    phone_data::restore_phone_data(run, src, job, plan);
     wifi::restore_wifi(run, src, job, plan);
     device_id::restore_device_ids(run, src, job, plan, &failed_installs);
 }

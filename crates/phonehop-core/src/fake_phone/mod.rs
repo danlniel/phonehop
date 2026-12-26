@@ -199,7 +199,9 @@ impl Device for FakeDevice {
         if a.starts_with(&["pm", "install-commit"]) {
             self.commit_wait()?;
         }
+        let of_people = helper::query(self, &a).or_else(|| helper::default_account(self, &a));
         let mut out = match a.as_slice() {
+            _ if of_people.is_some() => of_people.expect("just seen"),
             ["getprop"] => Self::out(0, self.getprop(), ""),
             ["id"] if self.adb_is_root() || (cmd.is_root() && self.info.root == RootMode::Su) => {
                 Self::out(0, "uid=0(root) gid=0(root)\n", "")

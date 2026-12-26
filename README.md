@@ -109,7 +109,7 @@ This computer stays awake until phonehop is done. Keep it plugged in, and a lapt
   files:Download (about 2.9 MB)
   done     files:Download               1 files, 2.9 MB
   …
-This version of phonehop does not copy contacts, messages, call history, calendar, an SD card, …
+This version of phonehop does not copy RCS chats (the messaging app keeps them for itself), …
 Backup saved in: backups/phonehop_20261222-105936Z_sdk-gphone64-x86-64
 ```
 
@@ -131,7 +131,7 @@ App data, Wi-Fi passwords and device IDs hold logins and secrets, so phonehop pu
 
 `phonehop check` shows the exact list for your phone. A size "used on the phone" is the space that the files take there; the summary of a backup counts the bytes in the files, which is usually a little less.
 
-This version of phonehop does not copy contacts, messages, call history, calendar, an SD card, a work profile, Samsung's Secure Folder, or apps that came with the phone (only their app media). `backup`, `transfer` and `verify` say so at the end.
+This version of phonehop does not copy RCS chats (the messaging app keeps them for itself), message drafts and messages that were not sent, voicemail, blocked numbers, an SD card, a work profile, Samsung's Secure Folder, or apps that came with the phone (only their app media). `backup`, `transfer` and `verify` say so at the end.
 
 ## Commands
 

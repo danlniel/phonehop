@@ -32,7 +32,8 @@ pub enum Reason {
     /// adb's shell cannot read this on an older Android. Never written: a manifest says
     /// `NeedsNewerAndroid`.
     NeedsAndroid12,
-    /// A transfer: the same about the old phone. Never written.
+    /// The same about the old phone: of a transfer, or the one that a backup was made of. Never
+    /// written.
     OldPhoneNeedsAndroid12,
     /// A transfer: the same about the new phone. Never written.
     NewPhoneNeedsAndroid12,
@@ -198,6 +199,8 @@ pub struct BackupFacts {
     pub encrypted: bool,
     /// Categories that the phonehop that made it did not have yet.
     pub unknown_to_maker: Vec<CategoryId>,
+    /// Categories that the Android of the phone it was made of does not show.
+    pub phone_too_old: Vec<CategoryId>,
 }
 
 pub fn restore_states(facts: &BackupFacts, target: &DeviceInfo) -> Vec<CategoryState> {
@@ -217,6 +220,8 @@ pub fn restore_states_with(
             } else if !facts.contents.contains(&c) {
                 if facts.unknown_to_maker.contains(&c) {
                     Availability::NotInBackup(Reason::UnknownToItsMaker)
+                } else if facts.phone_too_old.contains(&c) {
+                    Availability::NotInBackup(Reason::OldPhoneNeedsAndroid12)
                 } else if c.needs_root() && !facts.made_with_root {
                     Availability::NotInBackup(Reason::MadeWithoutRoot)
                 } else if c.holds_secrets() && !facts.encrypted {
@@ -335,6 +340,7 @@ mod tests {
             made_with_root: root,
             encrypted,
             unknown_to_maker: Vec::new(),
+            phone_too_old: Vec::new(),
         }
     }
 
@@ -361,10 +367,9 @@ mod tests {
             state(&s, CategoryId::AppData),
             Availability::Locked(Reason::NeitherPhoneRooted)
         );
-        assert_eq!(
-            state(&s, CategoryId::Contacts),
-            Availability::Locked(Reason::NotYetSupported)
-        );
+        for c in CategoryId::PHONE_DATA {
+            assert_eq!(state(&s, c), Availability::Available, "{c:?}");
+        }
         let s = transfer_states(&plain, &rooted);
         assert_eq!(
             state(&s, CategoryId::AppData),
@@ -539,20 +544,42 @@ mod tests {
 
     #[test]
     fn categories_this_build_cannot_handle_say_so() {
-        let s = backup_states(&p14(RootMode::Su), true);
+        let photos_only = |c| c == CategoryId::Photos;
+        let phone = p14(RootMode::Su);
+        let later = Availability::Locked(Reason::NotYetSupported);
+        let s = backup_states_with(&phone, true, photos_only);
         assert_eq!(state(&s, CategoryId::Photos), Availability::Available);
-        assert_eq!(
-            state(&s, CategoryId::Contacts),
-            Availability::Locked(Reason::NotYetSupported)
-        );
-        let s = restore_states(
-            &facts(&[CategoryId::Contacts], true, true),
-            &p14(RootMode::Su),
-        );
-        assert_eq!(
-            state(&s, CategoryId::Contacts),
-            Availability::Locked(Reason::NotYetSupported)
-        );
+        assert_eq!(state(&s, CategoryId::Contacts), later);
+        let contacts = facts(&[CategoryId::Contacts], true, true);
+        let s = restore_states_with(&contacts, &phone, photos_only);
+        assert_eq!(state(&s, CategoryId::Contacts), later);
+        let s = transfer_states_with(&phone, &phone, photos_only);
+        assert_eq!(state(&s, CategoryId::Contacts), later);
+    }
+
+    /// Everything that has a name here can be copied, so nothing says "in a later version".
+    #[test]
+    fn this_build_can_handle_every_category() {
+        let phone = p14(RootMode::Su);
+        let all = facts(&CategoryId::ALL, true, true);
+        for states in [
+            backup_states(&phone, true),
+            restore_states(&all, &phone),
+            transfer_states(&phone, &phone),
+        ] {
+            assert!(states.iter().all(|s| s.availability.is_available()));
+        }
+    }
+
+    /// The backup knows why it has no calls, and says so on the new phone.
+    #[test]
+    fn a_backup_of_an_old_android_says_what_it_lacks() {
+        let mut f = facts(&[CategoryId::Contacts], false, true);
+        f.phone_too_old = vec![CategoryId::Calls];
+        let s = restore_states(&f, &p14(RootMode::None));
+        let why = |c| state(&s, c).reason();
+        assert_eq!(why(CategoryId::Calls), Some(Reason::OldPhoneNeedsAndroid12));
+        assert_eq!(why(CategoryId::Messages), Some(Reason::NotSelectedAtBackup));
     }
 
     #[test]

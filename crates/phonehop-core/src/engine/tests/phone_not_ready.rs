@@ -371,7 +371,9 @@ fn a_phone_may_be_lost_three_times_during_an_item() {
         let dev = source_phone();
         dev.disconnect_next_stream(losses);
         let mut said = Said::default();
-        let (_, report) = run_backup(job(&dev, tmp.path()), &mut |e: &Event| said.note(e)).unwrap();
+        let mut j = job(&dev, tmp.path());
+        j.only = Some(vec![CategoryId::Photos, CategoryId::Files]);
+        let (_, report) = run_backup(j, &mut |e: &Event| said.note(e)).unwrap();
         assert_eq!(report.exit_code(), exit, "{losses}: {report:?}");
         let tries: Vec<bool> = (2..=4)
             .map(|n| said.waiting[n - 2].contains(&format!("try {n} of 4")))
