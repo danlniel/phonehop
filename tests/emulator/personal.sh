@@ -102,6 +102,52 @@ done
 export_personal "$S" "$OUT/again" "${KINDS[@]}"
 same_personal "$OUT/after" "$OUT/again" "${KINDS[@]}"
 
+# Makers keep the phone's own contacts under account names of their own, and a SIM has one, too. No
+# sign-in brings those back. Contacts of an account that something on the phone syncs do come back.
+echo "== contacts under a maker's name, of a SIM and of an account; a time that comes twice a year"
+contact_of() { # contact_of ACCOUNT_TYPE NAME NUMBER
+  local raw="content://com.android.contacts/raw_contacts" id row="vnd.android.cursor.item"
+  on "$S" "content insert --uri '$raw?caller_is_syncadapter=true' --bind account_type:s:$1 --bind account_name:s:e2e"
+  id="$(on "$S" "content query --uri $raw --projection _id --where \"account_type='$1' AND deleted=0\"" | sed -n 's/.* _id=//p' | tail -1)"
+  [ -n "$id" ] || fail "no contact of $1 was made"
+  on "$S" "content insert --uri content://com.android.contacts/data --bind raw_contact_id:i:$id --bind mimetype:s:$row/name --bind data1:s:$2"
+  on "$S" "content insert --uri content://com.android.contacts/data --bind raw_contact_id:i:$id --bind mimetype:s:$row/phone_v2 --bind data1:s:$3"
+}
+# 25 October 2026 has 2:30 twice in Berlin: at 0:30 and at 1:30 UTC.
+twice() { on "$S" "content query --uri content://com.android.calendar/events --projection dtstart --where \"title='Twice' AND deleted=0\" --sort dtstart" | sed -n 's/.*dtstart=//p' | paste -s -d ' ' -; }
+start_helper "$S"
+helper "$S" export contacts no-files </dev/null | head -1 > "$OUT/about"
+stop_helper "$S"
+echo "   $(cat "$OUT/about")"
+CALENDAR="$(on "$S" "content query --uri content://com.android.calendar/calendars --projection _id --where \"calendar_displayName='phonehop e2e'\"" | sed -n 's/.* _id=//p' | head -1)"
+wipe_personal "$S"
+contact_of com.android.huawei.phone Ada +15550000001
+contact_of com.android.huawei.sim Bob +15550000002
+ACCOUNT=""
+if grep -q '"synced":\[[^]]*"com.google"' "$OUT/about"; then
+  contact_of com.google Cem +15550000003
+  ACCOUNT="; 1 of an account comes back when you sign in to it"
+fi
+for start in 1792888200000 1792891800000; do
+  on "$S" "content insert --uri content://com.android.calendar/events --bind calendar_id:i:$CALENDAR --bind title:s:Twice --bind dtstart:l:$start --bind dtend:l:$((start + 900000)) --bind eventTimezone:s:Europe/Berlin"
+done
+[ "$(twice)" = "1792888200000 1792891800000" ] || fail "the two events are at: $(twice)"
+"$PH" --json check -d "$S" > "$OUT/check.json"
+python3 - "$OUT/check.json" "${ACCOUNT:+1}" <<'PY'
+import json, sys
+state = next(c for c in json.load(open(sys.argv[1]))["categories"] if c["category"] == "contacts")
+if (got := (state["count"], state["count_in_accounts"])) != (2, int(sys.argv[2] or 0)):
+    sys.exit(f"check counted {got}")
+PY
+"$PH" --json backup -d "$S" --to "$OUT/makers" --only contacts,calendar --no-encrypt > /dev/null
+wipe_personal "$S"
+contact_of vnd.sec.contact.sim Bob +15550000002 # the SIM has come along
+"$PH" --json restore -d "$S" --yes "$OUT/makers"/phonehop_* > "$OUT/makers.json"
+expect "$OUT/makers.json" contacts "1 contact added, 1 already on the phone$ACCOUNT"
+expect "$OUT/makers.json" calendar "2 events added"
+[ "$(twice)" = "1792888200000 1792891800000" ] || fail "after the restore the two events are at: $(twice)"
+nothing_left "$S"
+
 # phonehop is killed while the phone writes, and the same restore runs again at once. The phone's
 # side of the first run still has entries that arrived, and goes on: they must not come twice.
 killed_and_again() { # killed_and_again KIND URI COUNT PICTURES

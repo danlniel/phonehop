@@ -77,13 +77,15 @@ final class CalendarsHelper {
         }
     }
 
-    private static JSONObject event(ContentResolver cr, JSONObject row) throws JSONException {
+    private static JSONObject event(ContentResolver cr, JSONObject row) throws Exception {
         long id = row.getLong("_id");
         boolean allDay = row.optInt("allDay") == 1;
         String tz = row.optString("eventTimezone");
-        row.put("start", moment(row.optLong("dtstart"), tz, allDay));
+        boolean repeats = row.has("rrule") || row.has("rdate");
+        row.put("start", moment(row.optLong("dtstart"), tz, allDay, repeats));
         if (row.has("dtend")) {
-            row.put("end", moment(row.getLong("dtend"), row.optString("eventEndTimezone", tz), allDay));
+            String endTz = row.optString("eventEndTimezone", tz);
+            row.put("end", moment(row.getLong("dtend"), endTz, allDay, repeats));
         }
         if (row.has("originalInstanceTime")) {
             row.put("instance", moment(row.getLong("originalInstanceTime"), tz,
@@ -121,6 +123,17 @@ final class CalendarsHelper {
         }
         return utc(tz) ? new JSONObject().put("text", text + "Z")
                 : new JSONObject().put("text", text).put("tz", tz);
+    }
+
+    /**
+     * One hour comes twice when summer time ends, and only UTC says which of the two is meant. A
+     * repeated event keeps its time zone: its other dates go by that.
+     */
+    private static JSONObject moment(long ms, String tz, boolean allDay, boolean repeats)
+            throws JSONException, ParseException {
+        JSONObject local = moment(ms, tz, allDay);
+        boolean clear = allDay || repeats || Math.abs(millis(local) - ms) < 1000;
+        return clear ? local : moment(ms, "UTC", false);
     }
 
     static boolean allDay(JSONObject moment) throws JSONException {
