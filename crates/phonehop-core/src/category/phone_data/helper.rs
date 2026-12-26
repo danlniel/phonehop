@@ -605,10 +605,10 @@ mod tests {
         });
     }
 
-    /// `tests/emulator/helper.sh` proves this line on every Android version.
+    /// `tests/emulator/helper.sh` proves this line of its library on every Android version.
     #[test]
     fn the_emulator_test_starts_the_helper_in_the_same_way() {
-        let script = include_str!("../../../../../tests/emulator/helper.sh");
+        let script = include_str!("../../../../../tests/emulator/personal_lib.sh");
         assert!(script.contains(&format!("START='{START}'")));
     }
 
