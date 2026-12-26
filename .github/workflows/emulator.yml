@@ -62,6 +62,7 @@ jobs:
           script: |
             tests/emulator/run.sh emulator-5554 e2e/phonehop
             tests/emulator/apps.sh emulator-5554 e2e/phonehop
+            tests/emulator/helper.sh emulator-5554
   transfer:
     needs: build
     runs-on: ubuntu-latest
