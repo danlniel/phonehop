@@ -6,10 +6,12 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::device::Device;
-use crate::engine::{TransferJob, plan_transfer, run_backup, run_restore, run_transfer};
+use crate::engine::{
+    TransferJob, plan_restore, plan_transfer, run_backup, run_restore, run_transfer,
+};
 use crate::fake_phone::{FakeDevice, PhoneData};
 use crate::format::verify::verify;
-use crate::format::{BackupDir, Password};
+use crate::format::{BackupDir, Manifest, Password};
 use crate::journal::Journal;
 use crate::model::capability::Reason;
 use crate::model::category::CategoryId;
@@ -590,6 +592,51 @@ fn counts_are_told_while_they_move() {
     assert_eq!((&seen[3], &seen[7]), (&last, &last));
 }
 
+
+/// A SIM alone is no call and no message.
+#[test]
+fn a_phone_with_a_sim_and_nothing_else_has_no_part() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = FakeDevice::android(34);
+    old.set_phone_data(PhoneData {
+        sims: vec![json!({"_id": 1, "icc_id": "8900000000000000001", "sim_id": 0})],
+        ..PhoneData::default()
+    });
+    let (dir, _) = backup(&old, tmp.path());
+    let m = BackupDir::open(&dir, pw()).unwrap().manifest().unwrap();
+    assert_eq!(m.count(CategoryId::Calls), Some(0));
+    assert!(m.parts.is_empty(), "{:?}", m.parts);
+}
+
+/// A text to a group is a picture message for Android, and takes as long to write.
+#[test]
+fn a_backup_says_how_many_picture_messages_it_holds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = people_phone();
+    let mut data = old.phone_data();
+    let group = |n: usize| {
+        let line = json!({
+            "mms": {"date": 20 + n, "msg_box": 1, "m_type": 132, "m_id": format!("group-{n}")},
+            "thread": ["+491705551234", "+491705551235"],
+            "addrs": [{"address": "+491705551234", "type": 137, "charset": 106}],
+            "parts": [{"seq": 0, "ct": "text/plain", "text": "hi all"}],
+        });
+        (line, Default::default())
+    };
+    data.mms.extend((0..5_000).map(group));
+    old.set_phone_data(data);
+    let (dir, _) = backup(&old, tmp.path());
+    let mut m = BackupDir::open(&dir, pw()).unwrap().manifest().unwrap();
+    let new = FakeDevice::android(34).with_serial("NEW01");
+    let plan = |m: &Manifest| plan_restore(new.info(), m, true, None, None).unwrap();
+    assert_eq!(plan(&m).picture_messages, 5_001);
+    assert!(plan(&m).slow_messages().unwrap().contains("6 minutes"));
+    // A backup that does not say it: most have one file.
+    m.categories
+        .iter_mut()
+        .for_each(|c| c.picture_messages = None);
+    assert_eq!(plan(&m).picture_messages, 2_501);
+}
 /// An empty phone is an empty phone, and no failure.
 #[test]
 fn a_phone_without_any_has_none() {

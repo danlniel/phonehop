@@ -240,12 +240,13 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
     let categories = states
         .iter()
         .map(|s| {
-            CategoryRecord::new(
-                s.category,
-                selected.contains(&s.category),
-                s.availability.reason(),
-            )
-            .counting(copied.get(&s.category).copied())
+            let included = selected.contains(&s.category);
+            let copied = copied.get(&s.category);
+            CategoryRecord {
+                picture_messages: copied.and_then(|c| c.picture_messages),
+                ..CategoryRecord::new(s.category, included, s.availability.reason())
+                    .counting(copied.map(|c| c.count))
+            }
         })
         .collect();
     let manifest = Manifest {

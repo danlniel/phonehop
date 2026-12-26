@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::Result;
 use crate::category::phone_data::count::count;
-use crate::category::phone_data::{self, helper::Helper};
+use crate::category::phone_data::{self, Copied, helper::Helper};
 use crate::device::Device;
 use crate::engine::backup::BackupRun;
 use crate::engine::job_run::JobRun;
@@ -29,12 +29,12 @@ pub(in crate::engine) fn expected(
     Ok(all)
 }
 
-/// Returns how many of each are in the backup.
+/// Returns what of each is in the backup.
 pub(crate) fn backup_phone_data(
     backup: &mut BackupRun,
     selected: &[CategoryId],
     expected: &BTreeMap<CategoryId, u64>,
-) -> BTreeMap<CategoryId, u64> {
+) -> BTreeMap<CategoryId, Copied> {
     let mut copied = BTreeMap::new();
     let job = backup.job; // not a borrow of `backup`
     let helper = Helper::new(backup.run.dev, &job.journal);
@@ -53,12 +53,12 @@ pub(crate) fn backup_phone_data(
         });
         match result {
             Ok(c) => {
-                copied.insert(kind, c.count);
                 let mut detail = kind.entries(c.count);
                 if c.in_accounts > 0 {
                     detail.push_str(&format!(", {} of them of an account", c.in_accounts));
                 }
-                backup.run.done(item, kind, detail, c.warnings);
+                backup.run.done(item, kind, detail, c.warnings.clone());
+                copied.insert(kind, c);
             }
             Err(e) => backup.run.fail(item, kind, &e),
         }

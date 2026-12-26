@@ -65,7 +65,9 @@ pub fn backup(helper: &Helper, w: &mut PartSeriesWriter, count: &mut Count) -> R
         Ok(())
     })?;
     files.finish(w)?;
-    sims.write(w)?;
+    if copied.count > 0 {
+        sims.write(w)?;
+    }
     Ok(copied)
 }
 

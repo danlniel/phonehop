@@ -95,6 +95,9 @@ pub struct CategoryRecord {
     /// them: `inspect --json` prints the manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u64>,
+    /// How many of the messages are MMS, with a picture or without: those take long to write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_messages: Option<u64>,
 }
 
 impl CategoryRecord {
@@ -114,6 +117,7 @@ impl CategoryRecord {
             reason,
             newer_reason,
             count: None,
+            picture_messages: None,
         }
     }
 
@@ -270,6 +274,11 @@ impl Manifest {
     pub fn count(&self, category: CategoryId) -> Option<u64> {
         let record = self.categories.iter().find(|r| r.category == category);
         record.and_then(|r| r.count)
+    }
+
+    /// How many of its messages are MMS, if it says so.
+    pub fn picture_messages(&self) -> Option<u64> {
+        self.categories.iter().find_map(|r| r.picture_messages)
     }
 
     /// Categories that this phonehop can copy, and the one that made this backup could not yet:
@@ -668,7 +677,7 @@ mod tests {
         assert_eq!(m.unknown_to_maker(), [CategoryId::AppMedia]);
     }
 
-    /// Both ignore a count, and skip a series whose category they call "coming later".
+    /// Both ignore the counts, and skip a series whose category they call "coming later".
     #[test]
     fn older_versions_read_a_manifest_with_contacts() {
         let mut m = sample();
@@ -679,6 +688,10 @@ mod tests {
             false,
             Some(Reason::NeedsAndroid12),
         ));
+        m.categories.push(CategoryRecord {
+            picture_messages: Some(40),
+            ..CategoryRecord::new(CategoryId::Messages, true, None).counting(Some(900))
+        });
         m.parts.push(PartInfo {
             path: "contacts.0001.tar.zst".into(),
             series: "contacts".into(),
@@ -689,11 +702,14 @@ mod tests {
         let v010: v010::Manifest = serde_json::from_str(&text).unwrap();
         let v020: v020::Manifest = serde_json::from_str(&text).unwrap();
         assert_eq!(v010.parts[3].category, v010::CategoryId::Contacts);
-        assert_eq!(v020.categories.len(), 4);
+        assert_eq!(v020.categories.len(), 5);
         let again: Manifest = serde_json::from_str(&text).unwrap();
         assert_eq!(again, m);
         assert_eq!(again.count(CategoryId::Contacts), Some(312));
         assert_eq!(again.count(CategoryId::Photos), None);
+        assert_eq!(again.picture_messages(), Some(40));
+        assert_eq!(sample().picture_messages(), None);
+        assert_eq!(text.matches("picture_messages").count(), 1, "{text}");
     }
 
     #[test]

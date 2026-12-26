@@ -166,7 +166,7 @@ Dates are milliseconds since 1970, except in an MMS: its `date` and `date_sent` 
 [{ "_id": 1, "icc_id": "8900000000000000001", "sim_id": 0, "display_name": "Example", "carrier_name": "Example", "number": "", "mcc": "001", "mnc": "01" }]
 ```
 
-`null` instead of a list: the phone did not say. No file: the phone has no SIM. No version uses it for a restore yet.
+`null` instead of a list: the phone did not say. No file: the phone has no SIM, or there is no call or message. No version uses it for a restore yet.
 
 ### Calendars
 
@@ -216,7 +216,7 @@ Wi-Fi passwords and device IDs are only in these parts, never in the manifest or
 | `created_at` | When the backup started, UTC |
 | `tool_version` | The phonehop version that made it |
 | `source` | The phone: `serial`, `model`, `manufacturer`, `android_release`, `sdk`, `abi`, `root` (`None`, `Adbd` or `Su`) |
-| `categories` | One entry per category: `category`, `included`, and why it could not be backed up: `reason` or `newer_reason`. For contacts, calls, calendar and messages also `count`, how many there are in the backup (from 0.4.0 on) |
+| `categories` | One entry per category: `category`, `included`, and why it could not be backed up: `reason` or `newer_reason`. For contacts, calls, calendar and messages also `count`, how many there are in the backup, and for messages `picture_messages`, how many of them are MMS (both from 0.4.0 on) |
 | `newer_categories` | The same for categories that 0.2.0 and older do not know: `appmedia`. Absent in their backups |
 | `parts` | One entry per part, in the order they were written |
 | `options` | `compression_level` and `excludes` |

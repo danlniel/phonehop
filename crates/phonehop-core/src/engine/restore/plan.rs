@@ -266,8 +266,11 @@ pub fn plan_restore(
             | SeriesKind::Calendar
             | SeriesKind::Messages => {
                 if category == CategoryId::Messages {
-                    // Each has a `message.json` and at least one file. The texts are few files.
-                    plan.picture_messages = parts.iter().map(|p| p.entries).sum::<u64>() / 2;
+                    // Without the number: each has a `message.json`, and most have one file.
+                    // The texts are few files.
+                    let entries = || parts.iter().map(|p| p.entries).sum::<u64>();
+                    let said = manifest.picture_messages();
+                    plan.picture_messages = said.unwrap_or_else(|| entries() / 2);
                 }
                 plan.phone_data.insert(category, parts);
             }

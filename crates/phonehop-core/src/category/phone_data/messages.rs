@@ -218,7 +218,10 @@ pub fn backup(helper: &Helper, w: &mut PartSeriesWriter, count: &mut Count) -> R
         Ok(())
     })?;
     files.finish(w)?;
-    sims.write(w)?;
+    if copied.count > 0 {
+        sims.write(w)?;
+    }
+    copied.picture_messages = Some(folders);
     copied.warnings.extend(never_sent(unsent));
     if not_loaded > 0 {
         copied.warnings.push(format!("{not_loaded} picture message(s) were never downloaded by the old phone, so they are left out"));

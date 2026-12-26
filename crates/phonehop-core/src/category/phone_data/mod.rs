@@ -32,6 +32,8 @@ pub struct Copied {
     pub count: u64,
     /// Contacts or events of an account, such as Google's.
     pub in_accounts: u64,
+    /// How many of the messages are MMS.
+    pub picture_messages: Option<u64>,
     pub warnings: Vec<String>,
 }
 
