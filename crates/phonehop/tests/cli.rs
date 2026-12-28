@@ -12,6 +12,24 @@ fn version_flag_prints_name_and_version() {
     );
 }
 
+/// `--exclude` says how to name a `*`, a `?` or a backslash itself.
+#[test]
+fn the_help_of_exclude_names_its_escapes() {
+    for command in ["backup", "transfer"] {
+        let out = bin().args([command, "--help"]).output().unwrap();
+        assert!(out.status.success());
+        let help = String::from_utf8_lossy(&out.stdout);
+        let line = help
+            .lines()
+            .find(|l| l.contains("--exclude"))
+            .unwrap_or_default();
+        assert!(
+            help.contains(r"\*, \? and \\ stand for the character itself"),
+            "{command}: {line}"
+        );
+    }
+}
+
 #[test]
 fn usage_errors_exit_64() {
     let out = bin().arg("frobnicate").output().unwrap();

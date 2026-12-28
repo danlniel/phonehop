@@ -502,7 +502,7 @@ impl Parts for Staged<'_> {
         let spec = self
             .dir
             .part_spec(&first.series, first.category, 1, DEFAULT_SPLIT_BYTES);
-        let mut w = PartSeriesWriter::new(spec);
+        let mut w = PartSeriesWriter::new(spec).written_from(Source::OldPhone);
         match self.read(&first.series, &mut w, progress) {
             Ok(()) => w.finish(),
             Err(e) => {

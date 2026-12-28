@@ -9,6 +9,7 @@ use crate::checksum::HashWriter;
 use crate::format::SeriesKind;
 use crate::format::tar_entry::{EntryKind, EntryMeta, append_entry};
 use crate::model::category::CategoryId;
+use crate::model::source::Source;
 use crate::stop::StopFlag;
 use crate::{Error, Result, private};
 
@@ -124,6 +125,8 @@ pub struct PartSeriesWriter {
     next_index: u32,
     open: Option<OpenPart>,
     done: Vec<PartInfo>,
+    /// What the parts are for: a backup, or a move that reads the old phone into them.
+    source: Source,
 }
 
 impl PartSeriesWriter {
@@ -135,7 +138,19 @@ impl PartSeriesWriter {
             next_index: 1,
             open: None,
             done: Vec::new(),
+            source: Source::Backup,
         }
+    }
+
+    /// Parts that a move reads the old phone into: what is said while they are written names
+    /// the move, not a backup.
+    pub fn written_from(mut self, source: Source) -> Self {
+        self.source = source;
+        self
+    }
+
+    pub fn source(&self) -> Source {
+        self.source
     }
 
     fn open_next(&mut self, first: &str) -> Result<()> {

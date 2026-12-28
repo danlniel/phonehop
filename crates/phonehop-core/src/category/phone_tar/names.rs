@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::device::storage::storage_key;
+use crate::model::source::Source;
 
 /// Bytes that are no text are shown as `\xe4`.
 pub(super) fn escaped(name: &[u8]) -> String {
@@ -45,6 +46,8 @@ pub fn same_name_as(path: &str, other: &str) -> String {
 pub struct StoredNames {
     /// What a warning shows before each path.
     prefix: String,
+    /// What the names are stored for: a backup, or a move.
+    source: Source,
     /// `A` and `a` are the same name there.
     ignores_case: bool,
     folders: HashMap<Vec<u8>, String>,
@@ -52,9 +55,10 @@ pub struct StoredNames {
 }
 
 impl StoredNames {
-    pub fn new(prefix: &str, ignores_case: bool) -> Self {
+    pub fn new(prefix: &str, ignores_case: bool, source: Source) -> Self {
         StoredNames {
             prefix: prefix.into(),
+            source,
             ignores_case,
             folders: HashMap::new(),
             taken: HashSet::new(),
@@ -111,14 +115,21 @@ impl StoredNames {
                 number += 1;
                 stored = format!("{above}{}", fitted(&as_text, &format!(" ({number})")));
             }
+            let (taken, writes) = match self.source {
+                Source::Backup => (
+                    "its name is taken in this backup",
+                    "a restore will write it",
+                ),
+                Source::OldPhone => ("its name is taken in this move", "the move writes it"),
+            };
             let why = match (is_text, number) {
                 (false, _) => Some("its name is not valid text"),
                 (true, 1) => None,
-                (true, _) => Some("its name is taken in this backup"),
+                (true, _) => Some(taken),
             };
             warnings.extend(why.map(|why| {
                 format!(
-                    "{0}{1}: {why}, so a restore will write it as {0}{stored}",
+                    "{0}{1}: {why}, so {writes} as {0}{stored}",
                     self.prefix,
                     escaped(path)
                 )
@@ -168,7 +179,7 @@ mod tests {
 
     /// Stores the paths in this order; a slash at the end marks a folder.
     fn stored(ignores_case: bool, paths: &[&[u8]]) -> (Vec<String>, Vec<String>) {
-        let mut names = StoredNames::new("ce/", ignores_case);
+        let mut names = StoredNames::new("ce/", ignores_case, Source::Backup);
         let mut warnings = Vec::new();
         let all = paths.iter().map(|path| {
             let rel = String::from_utf8_lossy(path);
@@ -206,6 +217,32 @@ mod tests {
         assert_eq!(
             warnings[1],
             "ce/f/\\xca\\xfd.jpg: its name is not valid text, so a restore will write it as ce/f/�� (2).jpg"
+        );
+    }
+
+    /// While a move reads the old phone, the same names are said for the move.
+    #[test]
+    fn in_a_move_a_changed_name_is_said_for_the_move() {
+        let mut names = StoredNames::new("ce/", false, Source::OldPhone);
+        let mut warnings = Vec::new();
+        for path in [&b"f/\xc4.jpg"[..], b"f/\xc5.jpg"] {
+            let rel = String::from_utf8_lossy(path).to_string();
+            names.store(path, &rel, false, &mut warnings);
+        }
+        assert_eq!(
+            warnings,
+            [
+                "ce/f/\\xc4.jpg: its name is not valid text, so the move writes it as ce/f/\u{fffd}.jpg",
+                "ce/f/\\xc5.jpg: its name is not valid text, so the move writes it as ce/f/\u{fffd} (2).jpg"
+            ]
+        );
+        let mut names = StoredNames::new("", false, Source::OldPhone);
+        let mut warnings = Vec::new();
+        names.store("x\u{fffd}".as_bytes(), "x\u{fffd}", false, &mut warnings);
+        names.store("x\u{fffd}".as_bytes(), "x\u{fffd}", false, &mut warnings);
+        assert_eq!(
+            warnings,
+            ["x\u{fffd}: its name is taken in this move, so the move writes it as x\u{fffd} (2)"]
         );
     }
 

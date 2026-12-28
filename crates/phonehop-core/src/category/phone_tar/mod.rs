@@ -7,6 +7,7 @@ use std::io::Read;
 use crate::Result;
 use crate::format::safe_path::check_link_target;
 use crate::format::tar_entry::EntryKind;
+use crate::model::source::Source;
 
 use names::escaped;
 
@@ -34,6 +35,7 @@ pub fn link_kind(
     target: &[u8],
     own_folders: &[String],
     warnings: &mut Vec<String>,
+    source: Source,
 ) -> Option<EntryKind> {
     let shown = String::from_utf8_lossy(target).to_string();
     if check_link_target(rel, &shown, own_folders).is_err() {
@@ -43,8 +45,12 @@ pub fn link_kind(
         return None;
     }
     if std::str::from_utf8(target).is_err() {
+        let lets = match source {
+            Source::Backup => "a restore will let it point",
+            Source::OldPhone => "the move lets it point",
+        };
         warnings.push(format!(
-            "{rel} points to {}, which is not valid text, so a restore will let it point to {shown}",
+            "{rel} points to {}, which is not valid text, so {lets} to {shown}",
             escaped(target)
         ));
     }
@@ -58,6 +64,7 @@ pub fn entry_kind<R: Read>(
     rel: &str,
     own_folders: &[String],
     warnings: &mut Vec<String>,
+    source: Source,
 ) -> Result<Option<EntryKind>> {
     Ok(match e.header().entry_type() {
         tar::EntryType::Directory => Some(EntryKind::Dir),
@@ -66,7 +73,7 @@ pub fn entry_kind<R: Read>(
         }
         tar::EntryType::Symlink => {
             let target = e.link_name_bytes().unwrap_or_default();
-            link_kind(rel, &target, own_folders, warnings)
+            link_kind(rel, &target, own_folders, warnings, source)
         }
         other => {
             warnings.push(format!("skipped special file {rel} ({other:?})"));
@@ -93,13 +100,28 @@ mod tests {
         let mut archive = tar::Archive::new(archive.as_slice());
         let entry = archive.entries().unwrap().next().unwrap().unwrap();
         let mut warnings = Vec::new();
-        let kind = entry_kind(&entry, "files/link", &[], &mut warnings).unwrap();
+        let kind = entry_kind(&entry, "files/link", &[], &mut warnings, Source::Backup).unwrap();
         let target = "b\u{fffd}d".to_string();
         assert_eq!(kind, Some(EntryKind::Symlink { target }));
         assert_eq!(
             warnings,
             [
                 "files/link points to b\\xe4d, which is not valid text, so a restore will let it point to b\u{fffd}d"
+            ]
+        );
+        // While a move reads the old phone.
+        let mut warnings = Vec::new();
+        link_kind(
+            "files/link",
+            b"b\xe4d",
+            &[],
+            &mut warnings,
+            Source::OldPhone,
+        );
+        assert_eq!(
+            warnings,
+            [
+                "files/link points to b\\xe4d, which is not valid text, so the move lets it point to b\u{fffd}d"
             ]
         );
     }

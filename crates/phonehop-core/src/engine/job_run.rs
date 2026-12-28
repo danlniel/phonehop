@@ -50,12 +50,13 @@ pub(crate) fn root_only_now(dev: &dyn Device) -> Result<bool> {
 /// gone, and whether phonehop went by the storage.
 fn usable(
     dev: &dyn Device,
+    phone: &str,
     with_root: bool,
     by_storage: bool,
     timeout: Duration,
     sink: &mut dyn EventSink,
 ) -> Result<crate::device::framework::Usable> {
-    wait_until_usable(dev, with_root, by_storage, timeout, &mut |reason| {
+    wait_until_usable(dev, phone, with_root, by_storage, timeout, &mut |reason| {
         sink.emit(&Event::Waiting { reason })
     })
 }
@@ -219,7 +220,8 @@ impl<'a, 's> JobRun<'a, 's> {
                 self.wait_for_ready_phone(false)?;
             } else {
                 let (timeout, by_storage) = (self.reconnect_timeout, self.goes_by_storage(dev));
-                let usable = usable(dev, false, by_storage, timeout, &mut *self.sink)?;
+                let sink = &mut *self.sink;
+                let usable = usable(dev, "old phone", false, by_storage, timeout, sink)?;
                 self.note_lock_unclear(dev, usable.lock_unclear);
             }
         }
@@ -227,7 +229,7 @@ impl<'a, 's> JobRun<'a, 's> {
         let limit = self.helper_limit();
         let open = self.with_retry_steps("", 0, |step| {
             journal::undo_pending(dev, journal, limit, &mut undone, &mut |why| {
-                step(StepProgress::Waiting(why));
+                step(StepProgress::Waiting(format!("{which}{why}")));
             })
         });
         // Also when the phone was lost meanwhile: no later run says it.
@@ -378,19 +380,20 @@ impl<'a, 's> JobRun<'a, 's> {
     /// Ok(true): the phone was not ready at once.
     fn wait_until_usable(&mut self) -> Result<bool> {
         let by_storage = self.goes_by_storage(self.dev);
-        let sink = &mut *self.sink;
-        let usable = wait_until_usable(
-            self.dev,
-            self.root == Root::Needed,
-            by_storage,
-            self.reconnect_timeout,
-            &mut |reason| sink.emit(&Event::Waiting { reason }),
-        )?;
         let phone = if self.peer.is_some() {
             "new phone"
         } else {
             "phone"
         };
+        let sink = &mut *self.sink;
+        let usable = wait_until_usable(
+            self.dev,
+            phone,
+            self.root == Root::Needed,
+            by_storage,
+            self.reconnect_timeout,
+            &mut |reason| sink.emit(&Event::Waiting { reason }),
+        )?;
         if self.note_lock_unclear(self.dev, usable.lock_unclear) {
             self.notice(format!("{}.", lock_unclear(&format!("the {phone}"))));
         }
@@ -413,6 +416,7 @@ impl<'a, 's> JobRun<'a, 's> {
         let by_storage = self.goes_by_storage(peer);
         let usable = usable(
             peer,
+            "old phone",
             with_root,
             by_storage,
             self.reconnect_timeout,
@@ -457,9 +461,13 @@ impl<'a, 's> JobRun<'a, 's> {
     /// Before a step runs again: a phone that was lost may still write what it got.
     fn helpers_ended(&mut self) -> Result<()> {
         let limit = self.helper_limit();
-        for dev in [Some(self.dev), self.peer].into_iter().flatten() {
+        let phones = match self.peer {
+            None => vec![(self.dev, "phone")],
+            Some(peer) => vec![(self.dev, "new phone"), (peer, "old phone")],
+        };
+        for (dev, phone) in phones {
             let sink = &mut *self.sink;
-            let ended = helper_process::wait_for_end(dev, limit, &mut |reason| {
+            let ended = helper_process::wait_for_end(dev, phone, limit, &mut |reason| {
                 sink.emit(&Event::Waiting { reason });
             })?;
             if let Some(message) = ended {

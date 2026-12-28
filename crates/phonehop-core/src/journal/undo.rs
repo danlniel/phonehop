@@ -98,7 +98,7 @@ fn still_open(change: &Change) -> String {
                 .into()
         }
         Change::AppDataRestore { package } => format!(
-            "the app data of {package} was being replaced when phonehop stopped; restore it again or clear the app's data"
+            "the app data of {package} was being replaced when phonehop stopped; restore or move it again, or clear the app's data"
         ),
         other => format!("an earlier change is still open ({})", other.kind()),
     }
@@ -151,7 +151,8 @@ pub fn undo_pending(
     entries.sort_by_key(|e| !matches!(e.change, Change::FrameworkStopped));
     let of_helper = |c: &Change| matches!(c, Change::AppOp { .. } | Change::PhoneTemp { .. });
     if entries.iter().any(|e| of_helper(&e.change)) {
-        undone.extend(helper_process::wait_for_end(dev, limit, waiting)?);
+        // Who calls this names the phone, as in its notices.
+        undone.extend(helper_process::wait_for_end(dev, "phone", limit, waiting)?);
     }
     let mut open = Vec::new();
     for e in &entries {
@@ -465,7 +466,10 @@ mod tests {
         .unwrap();
         let notices = recover(&dev, &j).unwrap();
         assert!(notices[0].contains("cut short"), "{notices:?}");
-        assert!(notices[1].contains("com.example.chat"), "{notices:?}");
+        assert_eq!(
+            notices[1],
+            "the app data of com.example.chat was being replaced when phonehop stopped; restore or move it again, or clear the app's data"
+        );
         assert_eq!(j.pending(&s).unwrap().len(), 2);
     }
 

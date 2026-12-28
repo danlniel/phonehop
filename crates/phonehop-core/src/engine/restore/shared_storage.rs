@@ -412,15 +412,18 @@ fn refresh_gallery(
                     }
                 }
                 Ok(()) => Outcome::Done {
-                    detail: "gallery and file apps will show the restored files".into(),
+                    detail: format!("gallery and file apps will show the {done} files"),
                 },
                 Err(e) => Outcome::Failed {
-                    error: format!("{e}; the restored files could not be checked again"),
+                    error: format!("{e}; the {done} files could not be checked again"),
                 },
             }
         }
         Err(e) => Outcome::Failed {
-            error: format!("{e}; restart the phone to make restored photos appear"),
+            error: format!(
+                "{e}; restart {} to make {done} photos appear",
+                source.phone()
+            ),
         },
     };
     run.finish(ItemReport {
