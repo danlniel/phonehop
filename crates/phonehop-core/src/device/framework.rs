@@ -53,7 +53,13 @@ pub struct Usable {
 }
 
 /// What to tell the user about such a phone.
-pub const LOCK_UNCLEAR: &str = "phonehop could not read the phone's lock state, so it goes by the phone's storage: the user's folders are there, so the phone is unlocked";
+/// What phonehop says about `phone` ("the phone", "the old phone") when the phone does not say
+/// whether it is locked, and phonehop goes by its storage.
+pub fn lock_unclear(phone: &str) -> String {
+    format!(
+        "phonehop could not read {phone}'s lock state, so it goes by {phone}'s storage: the user's folders are there, so {phone} is unlocked"
+    )
+}
 
 /// What to do about a phone that adb has lost. phonehop cannot tell a restart from a pulled
 /// cable, so this fits both. With Android's USB Protection a locked phone makes no new USB
@@ -266,7 +272,7 @@ pub enum LockState {
     Unlocked,
     /// Locked since its restart, or its storage is as empty as if it was.
     Locked,
-    /// The phone does not say it. Its storage shows the user's folders (`LOCK_UNCLEAR`).
+    /// The phone does not say it. Its storage shows the user's folders (`lock_unclear`).
     Unclear,
 }
 

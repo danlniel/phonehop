@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use crate::device::Device;
-use crate::device::framework::{LOCK_UNCLEAR, LOST_PHONE, wait_until_usable};
+use crate::device::framework::{LOST_PHONE, lock_unclear, wait_until_usable};
 use crate::device::helper_process;
 use crate::journal::{self, Journal};
 use crate::model::category::CategoryId;
@@ -33,7 +33,6 @@ fn device_label(info: &DeviceInfo) -> String {
     format!("{} ({})", info.display_name(), info.serial)
 }
 
-/// Waits until `dev` can be used. Ok(true): it was not ready at once.
 /// Why a job stops when root answers only once the phone is ready: what it planned without
 /// root would leave out what root can do.
 pub(crate) const ROOT_ONLY_NOW: &str =
@@ -46,6 +45,9 @@ pub(crate) fn root_only_now(dev: &dyn Device) -> Result<bool> {
         && (dev.root_answers(RootMode::Adbd)? || dev.root_answers(RootMode::Su)?))
 }
 
+/// Waits until `dev` can be used, and says why it waits to `sink`. `by_storage`: the phone is
+/// known not to say whether it is locked. The answer says whether it waited, whether root is
+/// gone, and whether phonehop went by the storage.
 fn usable(
     dev: &dyn Device,
     with_root: bool,
@@ -384,16 +386,16 @@ impl<'a, 's> JobRun<'a, 's> {
             self.reconnect_timeout,
             &mut |reason| sink.emit(&Event::Waiting { reason }),
         )?;
+        let phone = if self.peer.is_some() {
+            "new phone"
+        } else {
+            "phone"
+        };
         if self.note_lock_unclear(self.dev, usable.lock_unclear) {
-            self.notice(format!("{LOCK_UNCLEAR}."));
+            self.notice(format!("{}.", lock_unclear(&format!("the {phone}"))));
         }
         if usable.lacks_root {
             self.root = Root::Gone;
-            let phone = if self.peer.is_some() {
-                "new phone"
-            } else {
-                "phone"
-            };
             self.notice(format!(
                 "The {phone} gives no root access any more. What needs it fails; the rest goes on."
             ));
@@ -416,7 +418,9 @@ impl<'a, 's> JobRun<'a, 's> {
             self.reconnect_timeout,
             &mut *self.sink,
         )?;
-        self.note_lock_unclear(peer, usable.lock_unclear);
+        if self.note_lock_unclear(peer, usable.lock_unclear) {
+            self.notice(format!("{}.", lock_unclear("the old phone")));
+        }
         if usable.lacks_root {
             self.peer_root = Root::Gone;
             self.notice(

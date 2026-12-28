@@ -44,6 +44,11 @@ fn fake_phone_number(n: &str) -> Option<Phone> {
     if let Ok(looks) = std::env::var(var("UNLOCKS_AFTER")) {
         d.unlocks_itself_after(looks.parse().expect("a number of looks"));
     }
+    // It never says whether it is locked (a maker changed that answer); its storage shows the
+    // user's folders.
+    if std::env::var_os(var("LOCK_UNCLEAR")).is_some() {
+        d.is_unclear_about_its_user(u32::MAX, 0, "ODD_STATE", "");
+    }
     // Android's media scan never answers (an Android 11 emulator in CI, once).
     if std::env::var_os(var("SCAN_HANGS")).is_some() {
         d.media_scan_never_answers();
@@ -101,6 +106,19 @@ pub fn fake_phone() -> Option<Phone> {
 #[cfg(not(feature = "fake"))]
 pub fn second_fake_phone() -> Option<Phone> {
     None
+}
+
+/// `PHONEHOP_TEST_WAIT_MS`: how long a move waits for a phone that is not ready, for the tests
+/// (feature `fake`); otherwise `RECONNECT_TIMEOUT`.
+pub fn wait_for_a_phone() -> std::time::Duration {
+    #[cfg(feature = "fake")]
+    if let Some(ms) = std::env::var("PHONEHOP_TEST_WAIT_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    phonehop_core::engine::RECONNECT_TIMEOUT
 }
 
 /// The next line of the file `PHONEHOP_FAKE_ANSWERS`: what somebody types in a terminal.

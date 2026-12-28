@@ -1,8 +1,8 @@
 //! `phonehop transfer`: from an old phone straight to a new one (spec §8.3).
 
 use phonehop_core::engine::{
-    BackupJob, Conflict, EventSink, RECONNECT_TIMEOUT, RestoreJob, TransferJob, TransferPlan,
-    plan_transfer, run_transfer, run_transfer_with_copy, wait_for_phones,
+    BackupJob, Conflict, EventSink, RestoreJob, TransferJob, TransferPlan, plan_transfer,
+    run_transfer, run_transfer_with_copy, wait_for_phones,
 };
 use phonehop_core::model::capability::Reason;
 use phonehop_core::model::category::{CategoryId, not_copied};
@@ -11,7 +11,7 @@ use phonehop_core::{Error, Result};
 use crate::awake::KeepAwake;
 use crate::cli::{Cli, TransferArgs, parse_categories, parse_packages};
 use crate::commands::{ask_about_contacts, confirm};
-use crate::fake_setup::save_fake_phone;
+use crate::fake_setup::{save_fake_phone, wait_for_a_phone};
 use crate::output;
 use crate::password;
 use crate::phones::open_pair;
@@ -97,13 +97,8 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
     };
     // A phone that does not say whether it is locked got its full wait here: the jobs go by
     // its storage at once.
-    let unclear = wait_for_phones(
-        source,
-        target,
-        only.as_deref(),
-        RECONNECT_TIMEOUT,
-        &mut *early,
-    )?;
+    let wait = wait_for_a_phone();
+    let unclear = wait_for_phones(source, target, only.as_deref(), wait, &mut *early)?;
     let plan = plan_transfer(source, target, only.as_deref(), apps.as_deref(), &a.exclude)?;
     let unencrypted_copy = a.keep_copy.is_some() && a.no_encrypt;
     // Before the start, also when nobody is asked (spec §8.3).
@@ -196,6 +191,7 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
             let mut job = TransferJob::new(source, target);
             job.excludes = a.exclude.clone();
             job.target = choices.apply(job.target);
+            job.target.reconnect_timeout = wait;
             job.target.lock_unclear = unclear;
             run_transfer(job, &mut *sink).map(|r| r.exit_code())
         }
@@ -207,6 +203,7 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
             backup.excludes = a.exclude.clone();
             backup.level = a.level;
             backup.password = pw.clone();
+            backup.reconnect_timeout = wait;
             backup.lock_unclear = unclear.clone();
             #[cfg(feature = "fake")]
             if let Ok(wf) = std::env::var("PHONEHOP_TEST_WORK_FACTOR") {
@@ -215,6 +212,7 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
             let restore = |dir| {
                 let mut r = choices.apply(RestoreJob::new(target, dir));
                 r.password = pw;
+                r.reconnect_timeout = wait;
                 r.lock_unclear = unclear;
                 r
             };

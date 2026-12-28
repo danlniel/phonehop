@@ -123,6 +123,40 @@ fn app_data_and_device_ids_named_without_yes_fail() {
     }
 }
 
+/// A phone that never says whether it is locked gets its time once, before the question. The
+/// move, or the kept copy's backup and restore, then go by its storage at once: no second
+/// wait, and the note that says so comes once, naming the phone.
+#[test]
+fn a_phone_that_does_not_say_its_lock_state_is_waited_for_once() {
+    for (n, phone) in [("", "old phone"), ("_2", "new phone")] {
+        for keep_copy in [false, true] {
+            let (old, new) = (phone_dir(), phone_dir());
+            let copy = tempfile::tempdir().unwrap();
+            let mut c = transfer(old.path(), new.path());
+            c.env(format!("PHONEHOP_FAKE_LOCK_UNCLEAR{n}"), "1")
+                .env("PHONEHOP_TEST_WAIT_MS", "300")
+                .env("PHONEHOP_TEST_WORK_FACTOR", "1")
+                .args(["--from", "FAKE01", "--to", "FAKE02", "--yes", "--json"])
+                .args(["--only", "photos"]);
+            if keep_copy {
+                c.arg("--keep-copy").arg(copy.path()).arg("--no-encrypt");
+            }
+            let out = within_time(&mut c);
+            let case = format!("{phone}, keep_copy {keep_copy}");
+            assert_eq!(out.status.code(), Some(0), "{case}: {}", text(&out));
+            let notes: Vec<String> = events(&out)
+                .into_iter()
+                .filter(|e| e["event"] == "notice")
+                .filter_map(|e| e["message"].as_str().map(str::to_string))
+                .filter(|m| m.contains("lock state"))
+                .collect();
+            let want = format!("phonehop could not read the {phone}'s lock state");
+            assert_eq!(notes.len(), 1, "{case}: {notes:#?}");
+            assert!(notes[0].starts_with(&want), "{case}: {notes:#?}");
+        }
+    }
+}
+
 #[test]
 fn overwrite_in_a_script_needs_yes() {
     let (old, new) = (phone_dir(), tempfile::tempdir().unwrap());

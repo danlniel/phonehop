@@ -173,18 +173,25 @@ impl<'a> Worker<'a> {
         let new = self.phones.open(&s.new_phone)?;
         let (source, target) = (old.device(), new.device());
         // A phone that is locked or still starting shows too little. The screen says to
-        // unlock it; when the time is up, the error says why.
+        // unlock it; when the time is up, the error says why. What the wait found out (a phone
+        // that does not say its lock state) the jobs take as known, so Confirm says it.
+        let mut notes = Vec::new();
         let unclear = wait_for_phones(
             source,
             target,
             None,
             self.reconnect_timeout,
-            &mut |_: &Event| {},
+            &mut |e: &Event| {
+                if let Event::Notice { message } = e {
+                    notes.push(message.clone());
+                }
+            },
         )?;
         *self.lock_unclear.borrow_mut() = unclear;
         let plan = plan_transfer(source, target, None, None, &[])?;
         let mut offer = plan_offer(&plan.restore, pair(source.info(), target.info()));
         offer.contacts_to_account = to_account(&plan.restore, target)?;
+        offer.warnings.extend(notes);
         Ok(offer)
     }
 
@@ -820,6 +827,50 @@ mod tests {
             error.contains("locked") && error.contains("unlock it"),
             "{error}"
         );
+    }
+
+    /// A phone that does not say whether it is locked: the offer's wait gives it its time
+    /// once, and Confirm says that phonehop goes by its storage. The move, or the kept copy's
+    /// backup and restore, take that as known: no second wait, no second note.
+    #[test]
+    fn a_phone_that_does_not_say_its_lock_state_is_waited_for_once() {
+        for (odd, phone) in [(0, "old phone"), (1, "new phone")] {
+            for keep_copy in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let phones = old_and_new();
+                let dev = &phones.0[odd];
+                dev.put_file(&format!("{R}/Download/x"), b"x", 1); // the user's folders
+                dev.is_unclear_about_its_user(u32::MAX, 0, "ODD_STATE", "");
+                let stop = Mutex::default();
+                let mut w = worker(&phones, tmp.path(), &stop);
+                w.reconnect_timeout = std::time::Duration::from_millis(300);
+                let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+                drive(&mut app, &w, &["vv\n\n"]);
+                assert_eq!(app.screen, Screen::Choose(Tab::What), "{:?}", app.error);
+                let note = format!("phonehop could not read the {phone}'s lock state");
+                let warned = app.offer.warnings.iter().filter(|w| w.starts_with(&note));
+                assert_eq!(warned.count(), 1, "{:?}", app.offer.warnings);
+                let looks = || {
+                    let log = dev.log().into_iter();
+                    log.filter(|c| c.contains("get-started-user-state")).count()
+                };
+                let before = looks();
+                let keys = if keep_copy {
+                    "a\t\t\t \npw\npw\n\n"
+                } else {
+                    "\n\n"
+                };
+                drive(&mut app, &w, &[keys]);
+                all_fine(&app);
+                assert_eq!(app.reports.len(), 1 + usize::from(keep_copy));
+                // A full wait asks about 80 times.
+                let case = format!("{phone}, keep_copy {keep_copy}");
+                assert!(looks() - before < 30, "{case}: {} looks", looks() - before);
+                let log = &app.progress.log;
+                let again = log.iter().filter(|l| l.contains("lock state"));
+                assert_eq!(again.count(), 0, "{case}: {log:#?}");
+            }
+        }
     }
 
     #[test]

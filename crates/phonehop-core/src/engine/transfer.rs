@@ -141,6 +141,9 @@ fn different_phones(source: &dyn Device, target: &dyn Device) -> Result<()> {
 /// Waits until both phones can be read, as a move does before it plans: a phone that is
 /// locked, or still starting after a restart, would show too little. For what is planned
 /// before the move (the preview, the question); it says the same and gives up the same way.
+/// Gives the serials of the phones that do not say whether they are locked, so that phonehop
+/// went by their storage: hand them to the jobs that follow (`lock_unclear`), which then go by
+/// the storage at once instead of waiting the full time again.
 pub fn wait_for_phones(
     source: &dyn Device,
     target: &dyn Device,
