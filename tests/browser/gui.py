@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Drives the page of `phonehop gui` in a real browser, through WebDriver.
+
+Usage: gui.py PHONEHOP chrome|firefox   (PHONEHOP built with --features fake)
+It needs chromedriver or geckodriver: on PATH, or in the folder that CHROMEWEBDRIVER or
+GECKOWEBDRIVER names, as on GitHub's runners. Only a fake phone is used.
+"""
+import json
+import os
+import pathlib
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+ELEMENT = "element-6066-11e4-a52e-4f735466cecf"  # the name that the WebDriver standard gives it
+ENTER = "\ue007"
+# The width of a small phone, in CSS pixels: the page works from there on.
+NARROW = 320
+BROWSERS = {
+    "chrome": ("chromedriver", "CHROMEWEBDRIVER", {
+        "browserName": "chrome",
+        "goog:chromeOptions": {"args": ["--headless=new", "--no-sandbox"]},
+    }),
+    "firefox": ("geckodriver", "GECKOWEBDRIVER", {
+        "browserName": "firefox",
+        "moz:firefoxOptions": {"args": ["-headless"]},
+    }),
+}
+
+
+class Browser:
+    def __init__(self, port, capabilities):
+        self.base = f"http://127.0.0.1:{port}"
+        self.path = ""
+        wanted = {"capabilities": {"alwaysMatch": capabilities}}
+        until = time.monotonic() + 30
+        while True:
+            try:
+                self.path = "/session/" + self.call("POST", "/session", wanted)["sessionId"]
+                return
+            except (ConnectionError, urllib.error.URLError):
+                if time.monotonic() > until:
+                    raise
+                time.sleep(0.2)
+
+    def call(self, method, path, body=None):
+        data = None if body is None else json.dumps(body).encode()
+        request = urllib.request.Request(self.base + self.path + path, data, method=method)
+        request.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(request, timeout=60) as answer:
+                return json.load(answer)["value"]
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"{method} {path}: {e.read().decode()}") from None
+
+    def run(self, script):
+        return self.call("POST", "/execute/sync", {"script": script, "args": []})
+
+    def find(self, element_id):
+        found = self.call("POST", "/element", {"using": "css selector", "value": f"#{element_id}"})
+        return "/element/" + found[ELEMENT]
+
+    def click(self, element_id):
+        self.call("POST", self.find(element_id) + "/click", {})
+
+    def type(self, element_id, text):
+        self.call("POST", self.find(element_id) + "/value", {"text": text})
+
+    def wait(self, script, what):
+        until = time.monotonic() + 60
+        while not self.run(f"return Boolean({script})"):
+            if time.monotonic() > until:
+                raise SystemExit(f"FAIL: {what}\n{self.run('return document.body.innerText')}")
+            time.sleep(0.1)
+
+    def wait_title(self, begins):
+        text = "document.getElementById('title')?.textContent"
+        self.wait(f"{text}?.startsWith({json.dumps(begins)})", f"no title {begins!r}")
+
+    def settle(self):
+        """A press that stays on its screen has no title to wait for: give its answer time."""
+        time.sleep(0.5)
+
+    def go(self, url):
+        """A new page, also when only the part after `#` differs."""
+        self.call("POST", "/url", {"url": "about:blank"})
+        self.call("POST", "/url", {"url": url})
+
+    def narrow(self, name):
+        """The page as narrow as a small phone. A window of Chrome or Firefox is at least 500
+        pixels wide. Chrome narrows the page inside it, through a command of its own driver;
+        Firefox has none, so its page is as narrow as its window."""
+        if name == "chrome":
+            metrics = {"width": NARROW, "height": 640, "deviceScaleFactor": 1, "mobile": False}
+            self.call("POST", "/goog/cdp/execute",
+                      {"cmd": "Emulation.setDeviceMetricsOverride", "params": metrics})
+        else:
+            self.call("POST", "/window/rect", {"width": NARROW, "height": 640})
+        return self.run("return window.innerWidth")
+
+
+def check(ok, what):
+    if not ok:
+        raise SystemExit(f"FAIL: {what}")
+    print(f"ok: {what}")
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def job(b, password=None):
+    """From Choose to Done."""
+    b.click("next")
+    if password:
+        b.wait("document.getElementById('repeat')", "no field for a password")
+        b.type("password", password)
+        b.type("repeat", password + ENTER)
+    b.wait("document.getElementById('start')", "no Confirm")
+    check(b.run("return document.activeElement.id") == "title", "the focus is on the new title")
+    # Start counts 1.2 s after Confirm appeared, as Enter does in the terminal UI.
+    time.sleep(1.4)
+    b.click("start")
+    b.wait_title("Done")
+
+
+def drive(b, name, link, work):
+    b.go(link)
+    b.wait("document.getElementById('begin-backup')", "Home does not appear")
+    check("#" not in b.call("GET", "/url"), "the code is out of the address")
+    check(b.run("return document.cookie") == "", "there is no cookie")
+    b.call("POST", "/refresh", {})
+    b.wait("document.getElementById('begin-backup')", "a reload loses the page")
+
+    b.click("begin-backup")
+    b.wait_title("Back up: ")
+    # With the keyboard: a click does not give a box the focus on every system.
+    b.type("more", " ")
+    b.wait("document.getElementById('excludes')", "no more choices")
+    check(b.run("return document.activeElement.id") == "more", "the focus stays where it was")
+    b.type("excludes", "*.iso")
+    b.click("row-0")
+    b.settle()
+    b.wait("!document.getElementById('row-0').checked", "a row is not unticked")
+    b.click("row-0")
+    b.settle()
+    b.wait("document.getElementById('row-0').checked", "a row is not ticked")
+    value = b.run("return document.getElementById('excludes').value")
+    check(value == "*.iso", "typed text survives another press")
+    width = b.narrow(name)
+    if name == "chrome":
+        check(width == NARROW, f"the page is {NARROW} pixels wide")
+    fits = "document.documentElement.scrollWidth <= document.documentElement.clientWidth"
+    check(b.run(f"return {fits}"), f"nothing is wider than the page ({width} pixels)")
+    job(b, "pw-from-the-page")
+    backups = [p for p in work.iterdir() if (p / "header.json").is_file()]
+    check(len(backups) == 1, "a backup is there")
+
+    b.click("back")
+    b.wait("document.getElementById('begin-export')", "no way back to Home")
+    b.click("begin-export")
+    b.wait("document.getElementById('path')", "no field for a folder")
+    b.type("path", str(backups[0]) + ENTER)
+    b.wait_title("Password of this backup")
+    b.type("password", "pw-from-the-page" + ENTER)
+    b.wait_title("Export: ")
+    job(b)
+    export = work / (backups[0].name + "_export")
+    check((export / "README.txt").is_file(), "an export is there")
+
+    # A tab without a code, and one with a wrong code: neither gets in.
+    page = link.split("#")[0]
+    b.run("sessionStorage.clear()")
+    b.go(page)
+    b.wait_title("This page is closed")
+    b.go(page + "#" + "0" * 64)
+    b.wait_title("This page is closed")
+    # The terminal's link opens the page again, where it was.
+    b.go(link)
+    b.wait_title("Done")
+    b.click("quit")
+    b.wait_title("phonehop has ended")
+
+
+def main():
+    phonehop, name = os.path.abspath(sys.argv[1]), sys.argv[2]
+    program, folder, capabilities = BROWSERS[name]
+    path = os.pathsep.join(filter(None, [os.environ.get(folder), os.environ["PATH"]]))
+    driver_path = shutil.which(program, path=path)
+    if not driver_path:
+        raise SystemExit(f"{program} is missing")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = pathlib.Path(tmp).resolve()
+        work = tmp / "work"
+        work.mkdir()
+        (tmp / "phone/DCIM/Camera").mkdir(parents=True)
+        (tmp / "phone/DCIM/Camera/a.jpg").write_bytes(os.urandom(200_000))
+        env = dict(os.environ, PHONEHOP_STATE_DIR=str(tmp / "state"),
+                   PHONEHOP_FAKE_DEVICE=str(tmp / "phone"), PHONEHOP_TEST_WORK_FACTOR="1")
+        env.pop("PHONEHOP_PASSWORD", None)
+        port = free_port()
+        driver = subprocess.Popen([driver_path, f"--port={port}"], stdout=subprocess.DEVNULL)
+        gui = subprocess.Popen([phonehop, "gui", "--no-browser"], cwd=work, env=env,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+        try:
+            link = gui.stdout.readline().strip()
+            check(link.startswith("http://127.0.0.1:"), "phonehop prints a link")
+            browser = Browser(port, capabilities)
+            try:
+                drive(browser, name, link, work)
+            finally:
+                browser.call("DELETE", "")
+            check(gui.wait(timeout=20) == 0, "phonehop has ended")
+        finally:
+            for process in (gui, driver):
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+
+
+main()
