@@ -95,6 +95,8 @@ jobs:
             if [ "$RUNNER_OS" = Windows ]; then bin="$bin.exe"; fi
             mkdir -p "dist/$name"
             cp "$bin" README.md LICENSE "dist/$name/"
+            # A double click on it opens the page.
+            if [ "$RUNNER_OS" = Windows ]; then cp "scripts/phonehop page.cmd" "dist/$name/"; fi
             python3 scripts/third-party-notices.py "$target" "dist/$name/THIRD-PARTY-NOTICES.txt"
             if [ "$RUNNER_OS" = Windows ]; then
               (cd dist && 7z a "$name.zip" "$name")
