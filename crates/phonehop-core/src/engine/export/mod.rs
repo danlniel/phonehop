@@ -100,6 +100,13 @@ fn report(planned: &Planned, done: Exported) -> ItemReport {
             list(&done.failed)
         ));
     }
+    if !done.refused.is_empty() {
+        wrong.push(format!(
+            "{} file(s) have a name or a path that this drive does not take ({})",
+            done.refused.len(),
+            list(&done.refused)
+        ));
+    }
     ItemReport {
         item: planned.item.clone(),
         category: planned.category,

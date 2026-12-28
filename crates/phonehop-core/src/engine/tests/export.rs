@@ -202,6 +202,41 @@ fn a_file_too_large_for_the_drive_costs_only_itself() {
     }
 }
 
+/// Nobody can give a file in a backup another name.
+#[test]
+fn a_name_that_the_drive_refuses_costs_only_that_file() {
+    let dev = FakeDevice::android(34);
+    for name in ["a", "b", "c", "d"] {
+        dev.put_file(&format!("{R}/DCIM/Camera/{name}.jpg"), b"x", 1);
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&dev, tmp.path(), None);
+    let to = tmp.path().join("out");
+    std::fs::create_dir(&to).unwrap();
+    let disk = SmallDisk::with_refused_name(&to, "b.jpg");
+    let (dir, report) = export(&backup, &to, None);
+    drop(disk);
+    assert_eq!(report.exit_code(), 2, "{report:?}");
+    let says = says(&report, "photos:DCIM");
+    assert!(
+        says.contains("1 file(s) have a name or a path that this drive does not take")
+            && says.contains("(DCIM/Camera/b.jpg)")
+            && says.contains("the rest was exported: 3 file(s)"),
+        "{says}"
+    );
+    assert_eq!(
+        tree(&dir),
+        [
+            "Photos/DCIM/Camera/1970-01/a.jpg",
+            "Photos/DCIM/Camera/1970-01/c.jpg",
+            "Photos/DCIM/Camera/1970-01/d.jpg",
+            "README.txt"
+        ]
+    );
+    let readme = std::fs::read_to_string(dir.join("README.txt")).unwrap();
+    assert!(readme.contains("DCIM/Camera/b.jpg"), "{readme}");
+}
+
 /// The old phone may be gone: what is whole is worth having.
 #[test]
 fn a_damaged_part_costs_only_itself() {

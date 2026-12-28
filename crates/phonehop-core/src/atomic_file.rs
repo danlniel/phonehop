@@ -36,6 +36,8 @@ pub struct AtomicFile {
 
 impl AtomicFile {
     pub fn create(path: &Path) -> Result<AtomicFile> {
+        #[cfg(test)]
+        small_disk::takes_name(path)?;
         Ok(AtomicFile {
             path: path.into(),
             file: Some(
@@ -186,6 +188,8 @@ pub(crate) mod small_disk {
         bytes: u64,
         largest_file: u64,
         too_large: io::ErrorKind,
+        /// It takes no file with this name.
+        refused: Option<String>,
     }
 
     /// While this lives, the files below `folder` have room for `bytes` in all, as on a disk
@@ -208,6 +212,17 @@ pub(crate) mod small_disk {
             SmallDisk::with_both(folder, u64::MAX, largest_file, too_large)
         }
 
+        /// A drive like APFS, which refuses names with a character that it does not know.
+        pub fn with_refused_name(folder: &Path, name: &str) -> SmallDisk {
+            let disk = SmallDisk::new(folder, u64::MAX);
+            DISK.with_borrow_mut(|d| {
+                if let Some(d) = d {
+                    d.refused = Some(name.into());
+                }
+            });
+            disk
+        }
+
         pub fn with_both(
             folder: &Path,
             bytes: u64,
@@ -219,6 +234,7 @@ pub(crate) mod small_disk {
                 bytes,
                 largest_file,
                 too_large,
+                refused: None,
             }));
             SmallDisk
         }
@@ -228,6 +244,18 @@ pub(crate) mod small_disk {
         fn drop(&mut self) {
             DISK.set(None);
         }
+    }
+
+    pub(super) fn takes_name(file: &Path) -> io::Result<()> {
+        DISK.with_borrow(|disk| match disk {
+            Some(d) if file.starts_with(&d.folder) => {
+                match d.refused.as_ref().is_some_and(|name| file.ends_with(name)) {
+                    true => Err(io::ErrorKind::InvalidFilename.into()),
+                    false => Ok(()),
+                }
+            }
+            _ => Ok(()),
+        })
     }
 
     /// How many of `wanted` bytes still fit; the error of such a disk when none do.

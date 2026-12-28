@@ -26,6 +26,8 @@ pub struct Exported {
     pub damaged: Vec<String>,
     /// Files that this drive does not take, because they are too large.
     pub failed: Vec<String>,
+    /// Files with a name or a path that this drive does not take.
+    pub refused: Vec<String>,
     pub warnings: Vec<String>,
 }
 

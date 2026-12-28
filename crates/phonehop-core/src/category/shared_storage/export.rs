@@ -73,11 +73,18 @@ pub fn export(
                 inner: &mut entry,
                 progress: &mut *progress,
             };
-            match out.put(
-                &place(&path, category, date, zone),
-                Some(date),
-                &mut content,
-            ) {
+            let mut file = match out.begin(&place(&path, category, date, zone)) {
+                Ok(file) => file,
+                // Nobody can give a file in a backup another name. But a drive that is gone
+                // takes no name at all.
+                Err(e @ Error::Io(_)) if !e.ends_job() && out.root().is_dir() => {
+                    done.refused.push(path);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let copied = io::copy(&mut content, &mut file).map_err(Error::from);
+            match copied.and_then(|_| out.finish(file, Some(date))) {
                 Ok(_) => {
                     done.count += 1;
                     done.bytes += size;
@@ -104,6 +111,8 @@ pub fn export(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use crate::format::part_writer::PartSeriesWriter;
     use crate::format::tar_entry::{EntryKind, EntryMeta};
@@ -111,6 +120,14 @@ mod tests {
 
     /// Exports a part of `DCIM` that holds these entries. A text that begins with `->` is a link.
     fn export_of(entries: &[(&str, &str)]) -> (tempfile::TempDir, Result<Exported>) {
+        export_after(entries, |_| {})
+    }
+
+    /// The same, after something happened to the folder of the export.
+    fn export_after(
+        entries: &[(&str, &str)],
+        happens: impl FnOnce(&Path),
+    ) -> (tempfile::TempDir, Result<Exported>) {
         let tmp = tempfile::tempdir().unwrap();
         let spec = part_spec(tmp.path(), "media/DCIM", CategoryId::Photos);
         let mut w = PartSeriesWriter::new(spec);
@@ -135,6 +152,7 @@ mod tests {
         let parts = w.finish().unwrap();
         let series = SeriesReader::new(tmp.path(), &parts, None);
         let mut out = ExportDir::create(tmp.path(), "x_export").unwrap();
+        happens(out.root());
         let zone = Zone::from_rule("UTC0");
         let done = export(
             &series,
@@ -168,6 +186,15 @@ mod tests {
         assert!(done.warnings[0].starts_with("1 link(s)"), "{done:?}");
         let folder = tmp.path().join("x_export/Photos/DCIM/2020-09");
         assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
+    }
+
+    /// Its names are not what is wrong then.
+    #[test]
+    fn a_drive_that_is_gone_refuses_no_names() {
+        let (_tmp, done) = export_after(&[("DCIM/a.jpg", "x")], |out| {
+            std::fs::remove_dir(out).unwrap();
+        });
+        assert!(matches!(done, Err(Error::Io(_))), "{done:?}");
     }
 
     /// A phone can have a file where most have the folder `DCIM`.
