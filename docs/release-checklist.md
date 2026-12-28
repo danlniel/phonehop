@@ -60,3 +60,10 @@ Run on at least one non-rooted and one rooted phone, on macOS and Windows.
 - [ ] The pages of that export in Safari, Chrome, Firefox and Edge, opened from the folder: pictures show, links open, times match the phone, light and dark; the longest conversation scrolls well
 - [ ] The photos of that export in the viewer of macOS, Windows and Linux: sorted by date they are in the right order
 - [ ] An export onto a USB stick with FAT32 or exFAT: names with umlauts and emoji are there, and a video over 4 GB is named as too large
+- [ ] The page (`phonehop gui`) on macOS in Safari, also with "Warn before connecting to a website over HTTP" on, in Chrome and in Firefox: a backup and its restore. Pick a folder in Documents and one on a USB drive, and answer the system's question once with no
+- [ ] The page on Windows in Edge, Chrome and Firefox: it opens by itself, with its code; note whether the firewall or other security software asks. A double click on `phonehop page.cmd` in the unpacked download opens it
+- [ ] The page on Linux in Firefox as a snap (Ubuntu) and in Chrome. On a computer without a display, phonehop only prints the link, and the link works through `ssh -L`
+- [ ] The page with a real phone: a backup with a password, its restore, and once the cable pulled in the middle
+- [ ] The page with the keyboard alone, for a whole backup. With VoiceOver (macOS) or NVDA (Windows): each new title, each error and new notices are read, but not the numbers while a job runs
+- [ ] The page in dark mode, at 200 % zoom and in a narrow window: everything is readable, and nothing needs scrolling sideways
+- [ ] Close the page's tab during a job and open the terminal's link again: the job goes on, and the page is where it was. Let the computer sleep for a minute during a job: the page goes on afterwards

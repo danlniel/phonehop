@@ -23,6 +23,7 @@ Reports about these are especially useful:
 - a crafted backup that writes outside the folders it should restore to, on the phone or on the computer;
 - file or app names that make phonehop run commands on the phone or the computer;
 - a phone setting, such as Play Protect, that phonehop changes and does not put back;
-- the download of Google's platform-tools accepting a changed file.
+- the download of Google's platform-tools accepting a changed file;
+- a way for a website, or for another user of the computer, to use the page of `phonehop gui` or to read from it.
 
 A backup made with `--no-encrypt` can be read by anyone who has the folder. That is what the option does, not a vulnerability.

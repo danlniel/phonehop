@@ -12,16 +12,16 @@ What must hold for the user when a cable is pulled or a disk is full, and the kn
 | Crate | What it is |
 |---|---|
 | `crates/phonehop-core` | A library that does all the work: phone, backup format, backup, restore, export |
-| `crates/phonehop` | The command line. It reads options, asks questions and prints. It makes no decision about your data |
+| `crates/phonehop` | The program: commands, a terminal UI and a page in the browser. It reads options, asks questions and prints. It makes no decision about your data |
 
-A **face** is a program on top of the library. The command line is the only one so far. Everything a second face would need belongs in the library.
+A **face** is a way to use the library. There are three: the commands, the terminal UI, the page. Everything that more than one of them needs belongs in the library, or for the two UIs in `flow`.
 
 ## The layers
 
 A module uses only modules below it.
 
 ```
-   crates/phonehop            commands, questions, output
+   crates/phonehop            commands, the two UIs, questions, output
           |
    engine, survey             whole jobs: plan, run the steps, report
           |
@@ -63,6 +63,8 @@ crates/phonehop-core/src/
   checksum.rs         SHA-256
   counting_reader.rs  a reader that reports progress
   private.rs          files and folders only their owner can open
+  secret.rs           random keys
+  html.rs             text for a page
   xml.rs              a small XML reader and writer
   export_dir.rs       the folder of an export: names that every system takes, no file over another
 
@@ -106,7 +108,7 @@ crates/phonehop-core/src/
 
   journal/
     mod.rs            the journal: changes on a phone that must be undone
-    phone_lock.rs     one job per phone at a time
+    phone_lock.rs     one job per phone, and one page, at a time
     restore_log.rs    the files a restore was writing
     undo.rs           undo entries, now or at the next start
 
@@ -157,17 +159,36 @@ crates/phonehop/src/
   awake.rs        keeps the computer awake during a backup, a restore or a move, with the
                   system's own tool
   commands/       one file per command
-  tui/            `phonehop` alone in a terminal: model (state: keys in, commands out),
-                  view (drawing), worker (the phones and the jobs, in a thread)
+  flow/           what the terminal UI and the page share: mod (the screens, what is picked and
+                  agreed to), progress, words, worker (the phones and the jobs, in a thread),
+                  work (what the worker is doing), samples (for the tests of both)
+  tui/            `phonehop` alone in a terminal: model (keys), view (drawing)
+  web/            `phonehop gui`: mod (threads, connections), http (the server), door (who may
+                  use it), actions (what a press does), html (the screens), folders, browser
 ```
 
-The terminal UI holds no engine logic: it builds the same jobs as the commands and shows the same events. What it can do, a command can do.
+`web/` at the top of the repository has the page's fixed files. They are built into the program.
 
-Three rules hold for everything it prints and asks:
+Neither UI holds engine logic: both turn what somebody does into actions of `flow`, which builds the same jobs as the commands and shows the same events. What they can do, a command can do.
+
+Four rules hold for everything phonehop prints and asks:
 
 - **Names are not trusted.** An app, a file or a backup can carry characters that a terminal acts on. `output.rs` shows control characters as text, such as `\u{1b}`. A lint refuses `println!` and `eprintln!` elsewhere.
 - **Nobody has to read the output.** When its reader has gone, a job goes on to its end: stopping there would leave a broken backup or a changed phone. A command that only prints ends quietly. Both keep their normal exit code.
 - **Only a clear yes is a yes.** `prompt.rs` takes `y`, `yes`, `n`, `no` or an empty line, which means the default. It asks again after anything else. The end of the input (Ctrl-D) means no. With `--json`, or without a terminal, nothing is asked.
+- **A page shows names only through `escape`, or as text.** A name can be written like HTML or a script. `web/html.rs` sends every text through `phonehop_core::html::escape`, and the page's script sets the texts of a running job as text, never as HTML.
+
+## The page
+
+`phonehop gui` serves one page to the browser of this computer, from a small HTTP server of phonehop's own on the standard library. Any website in that browser, and any program on the computer, can send requests to it, so `web/http.rs` and `web/door.rs` are security code: a change there needs a test that sends the bad request.
+
+- **One request per connection,** at most 32 connections at a time. What follows a request on its connection is never read as a second one.
+- **The order is fixed:** the head of the request, then the door (`Host`, `Origin`, `Content-Type` and the key), then the body, then the action. Nothing of a request that the door refuses is read further or done.
+- **`step`:** each screen of `flow` has a number, and a press names the screen it was meant for. A press for an earlier screen is not done: the answer is the screen of now. That covers a double click and a second tab.
+- **`draw`:** the server writes each screen as HTML and counts its changes. The page says which one it has, and gets the HTML only when it has another. While a job runs, only its texts change (`live`), so the focus stays where it is.
+- **The script decides nothing.** `web/app.js` sends what was pressed and shows the answer, and asks again from time to time. Every rule is in `flow` or in `web/actions.rs`.
+
+A new screen goes into `flow` first, then into a match arm in `tui/view.rs` and one in `web/html.rs`, then into a golden file in `crates/phonehop/tests/fixtures/gui/` ([development.md](development.md#the-page)).
 
 ## Words used in the code
 
@@ -390,6 +411,7 @@ Every item ends as **done**, **skipped** (with a reason) or **failed** (with an 
 | `crates/phonehop/tests/` | The real program with a fake phone: options, texts, JSON, exit codes |
 | `crates/phonehop-core/tests/compat.rs` | Backups made by older versions still open |
 | `crates/phonehop-core/tests/layers.rs` | The layer rules on this page |
+| `tests/browser/` | The page in Chrome and Firefox |
 | `tests/emulator/` | The real program with a real Android |
 
 How to run them is in [development.md](development.md).

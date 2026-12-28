@@ -45,14 +45,14 @@ body:
     attributes:
       label: phonehop version
       description: What `phonehop --version` prints.
-      placeholder: phonehop 0.4.2
+      placeholder: phonehop 0.5.0
     validations:
       required: true
   - type: input
     id: command
     attributes:
-      label: Command
-      description: The command you ran, without personal paths.
+      label: What did you run?
+      description: The page (which browser), the terminal UI or a command. Leave out personal paths.
       placeholder: phonehop backup --to BACKUPS --only apps
     validations:
       required: true
