@@ -1,6 +1,7 @@
 //! Stopping a job on the user's word (spec §6.6). A face sets the flag; the job looks at it
 //! between two items, in photos, files and app media between two files, and in contacts, calls,
-//! events and messages between two entries.
+//! events and messages between two entries. An export looks at it between two files and between
+//! two kinds of data.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

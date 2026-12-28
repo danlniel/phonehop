@@ -9,7 +9,7 @@ use crate::Error;
 use crate::atomic_file::noise;
 use crate::atomic_file::small_disk::SmallDisk;
 use crate::device::STORAGE_ROOT as R;
-use crate::engine::{ExportJob, run_backup, run_export};
+use crate::engine::{ExportJob, Incomplete, offer_export, run_backup, run_export};
 use crate::fake_phone::{FakeDevice, PhoneData};
 use crate::format::{BackupDir, Password};
 use crate::local_time::Zone;
@@ -313,6 +313,73 @@ fn a_name_that_the_drive_refuses_costs_only_that_file() {
     );
     let readme = std::fs::read_to_string(dir.join("README.txt")).unwrap();
     assert!(readme.contains("DCIM/Camera/b.jpg"), "{readme}");
+}
+
+/// A face shows this before the start: what can go, how much it is, and what stays.
+#[test]
+fn an_export_can_be_offered_before_it_starts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let offer = |backup: &Path| {
+        let dir = BackupDir::open(backup, Some(Password::new("pw"))).unwrap();
+        offer_export(&dir.manifest().unwrap(), &Incomplete::default()).unwrap()
+    };
+    let files = offer(&backup_of(
+        &source_phone(),
+        &tmp.path().join("files"),
+        Some("pw"),
+    ));
+    let kinds: Vec<CategoryId> = files.kinds.iter().map(|k| k.category).collect();
+    assert_eq!(kinds, [CategoryId::Photos, CategoryId::Files]);
+    assert!(files.kinds.iter().all(|k| k.bytes > 0), "{files:?}");
+
+    let people = offer(&people_backup(&tmp.path().join("people")));
+    let contacts = people
+        .kinds
+        .iter()
+        .find(|k| k.category == CategoryId::Contacts);
+    assert!(contacts.unwrap().entries > 0, "{people:?}");
+
+    let full = offer(&full_backup(&tmp.path().join("full")));
+    let wifi = full.stays.iter().find(|(c, _)| *c == CategoryId::Wifi);
+    assert!(wifi.unwrap().1.contains("passwords"), "{full:?}");
+}
+
+/// The file that is being written is finished; the next one is not begun. Without README.txt
+/// nobody takes the folder for a whole export.
+#[test]
+fn an_export_stops_between_two_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let phone = source_phone();
+    // Large enough for one event of its progress.
+    phone.put_file(
+        &format!("{R}/DCIM/Camera/b.jpg"),
+        &[1; 2 << 20],
+        1_600_000_000,
+    );
+    phone.put_file(&format!("{R}/DCIM/Camera/c.jpg"), b"jpeg-c", 1_600_000_000);
+    let backup = backup_of(&phone, tmp.path(), None);
+    let job = export_job(&backup, &tmp.path().join("out"), None);
+    let stop = job.stop.clone();
+    let mut sink = |e: &Event| {
+        if matches!(e, Event::Progress { .. }) {
+            stop.stop();
+        }
+    };
+    let (dir, report) = run_export(job, &mut sink).unwrap();
+    assert_eq!(
+        tree(&dir),
+        [
+            "Photos/DCIM/Camera/2020-09/a.jpg",
+            "Photos/DCIM/Camera/2020-09/b.jpg"
+        ]
+    );
+    assert_eq!(report.stopped.as_deref(), Some("stopped by you"));
+    assert_eq!(report.exit_code(), 1);
+    assert_eq!(
+        report.items.len(),
+        2,
+        "the files are named, too: {report:?}"
+    );
 }
 
 /// The old phone may be gone: what is whole is worth having.
