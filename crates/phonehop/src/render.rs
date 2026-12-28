@@ -258,7 +258,7 @@ impl EventSink for TextProgress {
                 }
                 item_lines(&mut s, [report]);
             }
-            Event::Finished { report, backup } => {
+            Event::Finished { report, backup, .. } => {
                 s.line("");
                 s.line("Summary:");
                 s.add(final_summary(report));

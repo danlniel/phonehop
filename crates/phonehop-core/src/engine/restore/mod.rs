@@ -275,6 +275,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     sink.emit(&Event::Finished {
         report: report.clone(),
         backup: None,
+        export: None,
     });
     Ok(report)
 }

@@ -41,6 +41,9 @@ pub enum Event {
     Finished {
         report: Report,
         backup: Option<String>,
+        /// The folder that an export made.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        export: Option<String>,
     },
 }
 

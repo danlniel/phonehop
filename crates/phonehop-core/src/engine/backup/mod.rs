@@ -268,6 +268,7 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
     sink.emit(&Event::Finished {
         report: report.clone(),
         backup: Some(dir.root().display().to_string()),
+        export: None,
     });
     Ok((dir.root().to_path_buf(), report))
 }
