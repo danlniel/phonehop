@@ -463,6 +463,8 @@ fn messages_are_pages_with_their_pictures() {
         index.contains("<a href=\"Ada.html\"><bdi>Ada</bdi></a></td><td>4</td><td>1970-01-01</td>"),
         "{index}"
     );
+    // Its days are those of a time zone.
+    assert!(index.contains("Times: this computer"), "{index}");
 }
 
 /// A long conversation is cut into pages that name each other. A person called "index" or "Ada"

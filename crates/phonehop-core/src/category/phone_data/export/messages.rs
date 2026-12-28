@@ -325,7 +325,8 @@ pub fn export(
     rows.sort_by_key(|(last, _)| Reverse(*last));
     let rows: String = rows.into_iter().map(|(_, row)| row).collect();
     let body = format!(
-        "<h1>Messages</h1>\n<table>\n<tr><th>With</th><th>Messages</th><th>Days</th></tr>\n{rows}</table>\n"
+        "<h1>Messages</h1>\n<p class=\"note\">Times: {}.</p>\n<table>\n<tr><th>With</th><th>Messages</th><th>Days</th></tr>\n{rows}</table>\n",
+        escape(pages.zone.name())
     );
     index.write_all(page("Messages", &body).as_bytes())?;
     out.finish(index, None)?;
