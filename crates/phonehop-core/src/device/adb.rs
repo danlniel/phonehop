@@ -247,6 +247,15 @@ impl AdbDevice {
     }
 
     fn run_with_timeout(&self, cmd: &Cmd, timeout: Duration) -> Result<CmdOutput> {
+        Ok(self.run_until(cmd, timeout)?.unwrap_or_else(|| CmdOutput {
+            code: -1,
+            stdout: Vec::new(),
+            stderr: "timed out".into(),
+        }))
+    }
+
+    /// The command's answer, or `None` when it took longer than `timeout` and was ended.
+    fn run_until(&self, cmd: &Cmd, timeout: Duration) -> Result<Option<CmdOutput>> {
         let run = self.spawn(cmd, Stdio::null())?;
         let out = drain(run.child().stdout.take().unwrap());
         let deadline = Instant::now() + timeout;
@@ -254,15 +263,12 @@ impl AdbDevice {
             if Instant::now() >= deadline {
                 let _ = run.child().kill();
                 let _ = run.child().wait();
-                return Ok(CmdOutput {
-                    code: -1,
-                    stdout: Vec::new(),
-                    stderr: "timed out".into(),
-                });
+                return Ok(None);
             }
             std::thread::sleep(Duration::from_millis(100));
         }
         run.finish(Kind::Short, out.join().unwrap_or_default())
+            .map(Some)
     }
 
     fn root_answers_within(&self, how: RootMode, limit: Duration) -> Result<bool> {
@@ -289,6 +295,16 @@ impl Device for AdbDevice {
 
     fn run(&self, cmd: &Cmd) -> Result<CmdOutput> {
         self.run_with_timeout(cmd, Duration::from_secs(600))
+    }
+
+    fn run_within(&self, cmd: &Cmd, limit: Duration) -> Result<Option<CmdOutput>> {
+        match self.run_until(cmd, limit)? {
+            // adb may wait without a word for a phone that has gone.
+            None if !self.adb.lists(&self.info.serial) => {
+                Err(Error::DeviceGone(self.info.serial.clone()))
+            }
+            out => Ok(out),
+        }
     }
 
     fn read_stream(&self, cmd: &Cmd) -> Result<Box<dyn SourceStream>> {

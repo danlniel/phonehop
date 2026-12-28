@@ -195,6 +195,44 @@ fn restore_uses_only_and_apps() {
     assert_eq!(restore(&["--only", "apps", "--apps", CHAT]), [chat]);
 }
 
+/// Android's media scan once sat silent for 10 minutes: now a person reads what the phone is
+/// doing, and a scan that does not answer in time is a note, not a failure.
+#[test]
+fn a_media_scan_that_never_answers_is_said_and_ends_well() {
+    let phone = phone_dir();
+    let dest = backup(fake(&mut bin(), phone.path()), &["--no-encrypt"], 0);
+    let restore = |json: bool| {
+        let empty = tempfile::tempdir().unwrap();
+        let mut cmd = bin();
+        fake(&mut cmd, empty.path()).env("PHONEHOP_FAKE_SCAN_HANGS", "1");
+        cmd.arg("restore");
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.arg(only_entry(dest.path())).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        out
+    };
+    let t = text(&restore(false));
+    let said = t.find("The phone is adding the restored files to its gallery.");
+    let ended = t.find("done     media-scan");
+    assert!(said.is_some() && said < ended, "{t}");
+    assert!(
+        t.contains("or a restart of the phone, to show the restored files"),
+        "{t}"
+    );
+    let out = restore(true);
+    assert_eq!(outcomes(&out)["media-scan"], "done", "{}", text(&out));
+    let warned = events(&out).into_iter().any(|e| {
+        e["report"]["item"] == "media-scan"
+            && e["report"]["warnings"][0]
+                .as_str()
+                .unwrap_or("")
+                .contains("restart of the phone")
+    });
+    assert!(warned, "{}", text(&out));
+}
+
 /// Scripts take exit code 2 for "some items failed".
 #[test]
 fn a_job_with_a_failed_item_exits_2() {

@@ -134,6 +134,10 @@ pub(super) struct Faults {
     pub(super) file_write_lost_after: Option<usize>,
     /// See `FakeDevice::saves_wifi_after`.
     pub(super) wifi_saved_after: Option<u32>,
+    /// See `FakeDevice::media_scan_never_answers`.
+    scan_hangs: bool,
+    /// See `FakeDevice::media_scan_waits`.
+    scan_waits: Vec<Option<Duration>>,
 }
 
 impl FakeDevice {
@@ -494,6 +498,31 @@ impl FakeDevice {
             }
             _ => true,
         });
+    }
+
+    /// Android's media scan never answers, as on an Android 11 emulator in CI once
+    /// (2026-12-26): the command ends only when adb or phonehop gives up waiting. The scan goes
+    /// on on the phone, and does what a gallery refresh does.
+    pub fn media_scan_never_answers(&self) {
+        self.state.lock().unwrap().faults.scan_hangs = true;
+    }
+
+    /// How long phonehop waited for each media scan that never answered: its own limit, or
+    /// `None` for the 600 s of a short command.
+    pub fn media_scan_waits(&self) -> Vec<Option<Duration>> {
+        self.state.lock().unwrap().faults.scan_waits.clone()
+    }
+
+    /// `media_scan_never_answers`, and this command is the scan.
+    pub(super) fn scan_hangs(&self, a: &[&str]) -> bool {
+        let is_scan = a.starts_with(&["content", "call"]) && a.contains(&"scan_volume");
+        is_scan && self.state.lock().unwrap().faults.scan_hangs
+    }
+
+    /// phonehop gave up on a scan that never answered after `limit`.
+    pub(super) fn scan_given_up(&self, limit: Option<Duration>) {
+        self.state.lock().unwrap().faults.scan_waits.push(limit);
+        self.empty_files(|faults| &mut faults.emptied_by_refresh);
     }
 
     /// The next gallery refresh leaves this file empty, with the right date.

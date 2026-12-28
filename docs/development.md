@@ -185,6 +185,7 @@ With the feature `fake`, the program takes a phone from environment variables:
 | `PHONEHOP_FAKE_LOCKED=1` | The phone was restarted and nobody has entered the PIN |
 | `PHONEHOP_FAKE_UNLOCKS_AFTER=N` | The phone was restarted, and its user unlocks it after phonehop looked N times; `_2` for the second phone |
 | `PHONEHOP_FAKE_STAYS_GONE=1` | The cable is pulled at the first copy, for good |
+| `PHONEHOP_FAKE_SCAN_HANGS=1` | Android's media scan after a restore or a move never answers: phonehop stops waiting at once, as if its limit had passed; `_2` for the second phone |
 | `PHONEHOP_FAKE_ANSWERS` | A text file with one answer per line. phonehop then asks as in a terminal |
 | `PHONEHOP_FAKE_DUMP`, `PHONEHOP_FAKE_DUMP_APPS`, `PHONEHOP_FAKE_DUMP_COMMANDS` | A folder and two files for what the phone holds afterwards, and which commands it was sent. The last file is there as soon as a command opens the phone |
 | `PHONEHOP_TEST_WORK_FACTOR=1` | Makes encryption fast, and weak. For tests only |

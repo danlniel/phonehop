@@ -75,6 +75,10 @@ impl<F: FnMut(&str) + Send> Device for Hooked<'_, F> {
         self.before(&cmd.render());
         self.dev.run(cmd)
     }
+    fn run_within(&self, cmd: &Cmd, limit: Duration) -> Result<Option<CmdOutput>> {
+        self.before(&cmd.render());
+        self.dev.run_within(cmd, limit)
+    }
     fn read_stream(&self, cmd: &Cmd) -> Result<Box<dyn SourceStream>> {
         self.before(&cmd.render());
         self.dev.read_stream(cmd)

@@ -44,6 +44,10 @@ fn fake_phone_number(n: &str) -> Option<Phone> {
     if let Ok(looks) = std::env::var(var("UNLOCKS_AFTER")) {
         d.unlocks_itself_after(looks.parse().expect("a number of looks"));
     }
+    // Android's media scan never answers (an Android 11 emulator in CI, once).
+    if std::env::var_os(var("SCAN_HANGS")).is_some() {
+        d.media_scan_never_answers();
+    }
     if let Some(f) = std::env::var_os(var("APPS")) {
         let apps: Vec<FakeApp> = serde_json::from_slice(&std::fs::read(f).expect("fake apps file"))
             .expect("fake apps json");

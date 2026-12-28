@@ -196,6 +196,11 @@ impl Device for FakeDevice {
         if let Some(out) = self.still_locked(&a) {
             return Ok(with_end_mark(cmd, out));
         }
+        if self.scan_hangs(&a) {
+            // What the limit of a short command leaves (`AdbDevice::run`).
+            self.scan_given_up(None);
+            return Ok(Self::out(-1, "", "timed out"));
+        }
         if a.starts_with(&["pm", "install-commit"]) {
             self.commit_wait()?;
         }
@@ -247,6 +252,16 @@ impl Device for FakeDevice {
                 .extend_from_slice(format!("{CONFIRMATION}\n").as_bytes());
         }
         self.cut_answer(&line, with_end_mark(cmd, out))
+    }
+
+    fn run_within(&self, cmd: &Cmd, limit: Duration) -> Result<Option<CmdOutput>> {
+        let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
+        if self.scan_hangs(&a) {
+            self.enter(cmd)?;
+            self.scan_given_up(Some(limit));
+            return Ok(None);
+        }
+        self.run(cmd).map(Some)
     }
 
     fn read_stream(&self, cmd: &Cmd) -> Result<Box<dyn SourceStream>> {

@@ -711,6 +711,31 @@ mod tests {
         assert_eq!(new.apps().len(), 1);
     }
 
+    /// The running screen says what the new phone does at the end, and a gallery that is
+    /// still busy after the limit is a note on the Done screen, not a failure.
+    #[test]
+    fn a_move_says_that_the_new_phone_adds_the_files_to_its_gallery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        phones.0[1].media_scan_never_answers();
+        let stop = Mutex::default();
+        let w = worker(&phones, tmp.path(), &stop);
+        let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+        drive(&mut app, &w, &["vv\n\n"]);
+        drive(&mut app, &w, &["\n\n"]);
+        all_fine(&app);
+        let log = &app.progress.log;
+        let said = "The new phone is adding the moved files to its gallery.";
+        assert!(log.iter().any(|l| l.starts_with(said)), "{log:#?}");
+        let scan = app.reports.iter().flat_map(|r| &r.items);
+        let scan: Vec<_> = scan.filter(|i| i.item == "media-scan").collect();
+        assert!(matches!(scan[0].outcome, Outcome::Done { .. }), "{scan:?}");
+        assert!(
+            scan[0].warnings[0].contains("restart of the new phone"),
+            "{scan:?}"
+        );
+    }
+
     /// A folder switched off is left out by name: a `*` or `?` in it is no wildcard.
     #[test]
     fn a_folder_switched_off_leaves_out_itself_alone() {

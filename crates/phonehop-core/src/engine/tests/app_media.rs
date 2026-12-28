@@ -446,6 +446,7 @@ fn a_backup_of_an_older_phonehop_says_that_app_media_is_missing() {
         }
     })
     .unwrap();
+    notices.retain(|n| !n.contains("to its gallery"));
     assert_eq!(notices, [want]);
     let mut j = restore_job(&target, &backup, None);
     j.only = Some(vec![CategoryId::AppMedia]);
@@ -486,6 +487,7 @@ fn a_backup_of_a_phone_that_refused_says_so_later() {
         }
     })
     .unwrap();
+    notices.retain(|n| !n.contains("to its gallery"));
     assert_eq!(notices, [want]);
 }
 

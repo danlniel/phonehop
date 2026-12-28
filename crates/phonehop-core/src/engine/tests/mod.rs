@@ -8,6 +8,7 @@ mod disk_full;
 mod installs;
 mod integrity;
 mod interrupted;
+mod media_scan;
 mod newer_backup;
 mod other_users;
 mod permissions;
