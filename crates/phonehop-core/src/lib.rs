@@ -11,6 +11,7 @@ pub mod error;
 pub mod fake_phone;
 pub mod format;
 pub mod journal;
+pub mod local_time;
 pub mod model;
 pub mod private;
 pub mod state_dir;
