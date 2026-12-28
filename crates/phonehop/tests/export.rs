@@ -26,10 +26,15 @@ fn an_encrypted_backup_becomes_files_and_the_program_says_so() {
     let t = text(&out);
     assert_eq!(out.status.code(), Some(0), "{t}");
     assert!(t.contains("Starting export of "), "{t}");
-    assert!(t.contains("not encrypted"), "{t}");
+    // At the start, where it can still be stopped, and again at the end.
+    let said = |what: &str| t.find(what).unwrap_or_else(|| panic!("{what}: {t}"));
+    assert!(
+        said("The export is not encrypted") < said("Summary:"),
+        "{t}"
+    );
     let dir = only_entry(&to);
     assert!(
-        t.contains(&format!("Exported to: {}", dir.display())),
+        t.contains(&format!("Exported to: {} (not encrypted)", dir.display())),
         "{t}"
     );
     assert_eq!(
