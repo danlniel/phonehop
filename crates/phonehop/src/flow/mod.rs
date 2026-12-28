@@ -25,6 +25,8 @@ pub enum Kind {
     Backup,
     Restore,
     Transfer,
+    /// From a backup to files on this computer: no phone.
+    Export,
 }
 
 /// What the user can pick from, read by the worker.
@@ -47,6 +49,8 @@ pub struct Offer {
     pub contacts_to_account: bool,
     /// Said when there are so many picture messages that they take a while.
     pub slow_messages: Option<String>,
+    /// For an export: what stays in the backup, and why.
+    pub stays: Vec<String>,
     /// The reading of the typed password that opened the backup (`Spec::open_with`).
     pub password: Option<Password>,
 }
@@ -76,13 +80,13 @@ pub struct Spec {
     pub phone: String,
     /// The new phone of a move.
     pub new_phone: String,
-    /// The backup to restore.
+    /// The backup to restore or to export.
     pub backup: PathBuf,
-    /// Where a backup, or the copy a move keeps, is saved.
+    /// Where a backup, the copy a move keeps, or an export is saved.
     pub save_to: PathBuf,
     pub keep_copy: bool,
     pub encrypt: bool,
-    /// The password of a new backup; for a restore, the one that opened the backup.
+    /// The password of a new backup; otherwise the one that opened the backup.
     pub password: Option<Password>,
     /// The readings of the password typed for an existing backup, the most likely first: those
     /// that `phonehop restore` tries.
@@ -133,7 +137,7 @@ impl Spec {
 
     /// Writes to a phone.
     pub fn writes(&self) -> bool {
-        self.kind != Kind::Backup
+        matches!(self.kind, Kind::Restore | Kind::Transfer)
     }
 }
 
@@ -231,10 +235,11 @@ pub const READ_CONFIRM: Duration = Duration::from_millis(1200);
 /// What an Enter on Confirm that did not count says.
 pub const READ_FIRST: &str = "Read this first, then press Enter again.";
 
-pub const HOME: [(&str, Option<Kind>); 4] = [
+pub const HOME: [(&str, Option<Kind>); 5] = [
     ("Back up a phone", Some(Kind::Backup)),
     ("Restore a backup to a phone", Some(Kind::Restore)),
     ("Move to a new phone", Some(Kind::Transfer)),
+    ("Export a backup to files", Some(Kind::Export)),
     ("Quit", None),
 ];
 
@@ -268,6 +273,8 @@ pub struct Flow {
     pub failed: bool,
     /// The backup folder the job wrote, as its `Finished` says.
     pub saved_in: Option<String>,
+    /// The folder of an export, as its `Finished` says.
+    pub exported_to: Option<String>,
     /// The time of the last `tick`.
     pub now: Instant,
     save_to: PathBuf,
@@ -295,6 +302,7 @@ impl Flow {
             reports: Vec::new(),
             failed: false,
             saved_in: None,
+            exported_to: None,
             now,
             save_to,
             step: 0,
@@ -342,7 +350,11 @@ impl Flow {
     pub fn begin(&mut self, kind: Kind) -> Option<Command> {
         let ready = self.ready_phones();
         let ready: Vec<String> = ready.iter().map(|p| p.serial.clone()).collect();
-        let needed = if kind == Kind::Transfer { 2 } else { 1 };
+        let needed = match kind {
+            Kind::Export => 0,
+            Kind::Backup | Kind::Restore => 1,
+            Kind::Transfer => 2,
+        };
         if ready.len() < needed {
             let error = if self.phones.iter().any(|p| p.state == "unauthorized") {
                 self.says(
@@ -365,6 +377,9 @@ impl Flow {
         }
         self.spec = Spec::new(kind, self.save_to.clone());
         self.advanced = false;
+        if kind == Kind::Export {
+            return self.after_phones();
+        }
         if let [only] = ready.as_slice() {
             self.spec.phone = only.clone();
             return self.after_phones();
@@ -400,7 +415,7 @@ impl Flow {
     }
 
     fn after_phones(&mut self) -> Option<Command> {
-        if self.spec.kind == Kind::Restore {
+        if matches!(self.spec.kind, Kind::Restore | Kind::Export) {
             self.go(Screen::Text(Ask::BackupPath));
             return None;
         }
@@ -616,6 +631,7 @@ impl Flow {
         self.reports.clear();
         self.failed = false;
         self.saved_in = None;
+        self.exported_to = None;
         self.stopping = false;
         self.go(Screen::Running);
         Some(Command::Start(Box::new(self.spec.clone())))
@@ -665,11 +681,18 @@ impl Flow {
                 self.go(Screen::Home);
                 self.error = Some(e);
             }
-            Message::Job(Event::Finished { report, backup, .. }) => {
+            Message::Job(Event::Finished {
+                report,
+                backup,
+                export,
+            }) => {
                 self.progress.ended = true;
                 self.reports.push(report);
                 if backup.is_some() {
                     self.saved_in = backup;
+                }
+                if export.is_some() {
+                    self.exported_to = export;
                 }
             }
             Message::Job(e) => self.progress.event(e, self.now),
@@ -713,6 +736,9 @@ impl Flow {
 
     pub fn options(&self) -> Vec<Opt> {
         let s = &self.spec;
+        if s.kind == Kind::Export {
+            return vec![Opt::SaveTo];
+        }
         let mut v = Vec::new();
         if s.kind == Kind::Transfer {
             v.push(Opt::KeepCopy);
@@ -786,6 +812,7 @@ impl Flow {
             Kind::Backup => "Stop after this file? What is saved so far stays.",
             Kind::Restore => "Stop after this file? What is restored so far stays.",
             Kind::Transfer => "Stop after this file? What has been moved stays.",
+            Kind::Export => "Stop after this file? The export is then unfinished.",
         }
     }
 
@@ -796,6 +823,7 @@ impl Flow {
             Kind::Backup => "Not in this backup:",
             Kind::Restore => "Not restored:",
             Kind::Transfer => "Not moved:",
+            Kind::Export => "Not exported:",
         };
         let mut v = vec![head.to_string()];
         for r in &self.offer.rows {
@@ -808,7 +836,11 @@ impl Flow {
             };
             v.push(format!("{}: {why}", r.state.category.label()));
         }
-        v.extend(not_copied_in_two());
+        if self.spec.kind == Kind::Export {
+            v.extend(self.offer.stays.iter().cloned());
+        } else {
+            v.extend(not_copied_in_two());
+        }
         v
     }
 
@@ -870,6 +902,10 @@ impl Flow {
             };
             v.push(format!("Saved in {}, {how}", s.save_to.display()));
         }
+        if s.kind == Kind::Export {
+            v.push(format!("A new folder in {}", s.save_to.display()));
+            v.push(crate::render::NOT_ENCRYPTED.into());
+        }
         if s.writes() {
             v.push(if s.overwrite {
                 "Files the phone already has will be REPLACED".into()
@@ -928,11 +964,18 @@ impl Flow {
                 v.push(format!("Not reached: {} items", not_reached.len()));
             }
             if let Some(why) = &r.stopped {
-                v.push(format!("Stopped early: {why}. Run it again to go on."));
+                v.push(match self.spec.kind {
+                    Kind::Export => format!("Stopped early: {why}."),
+                    _ => format!("Stopped early: {why}. Run it again to go on."),
+                });
             }
         }
         if let Some(folder) = &self.saved_in {
             v.push(format!("Backup in: {folder}"));
+        }
+        if let Some(folder) = &self.exported_to {
+            let stopped = self.reports.iter().any(|r| r.stopped.is_some());
+            v.push(crate::render::export_line(folder, stopped));
         }
         v.push(String::new());
         v.extend(self.staying_behind());
@@ -947,8 +990,10 @@ impl Flow {
 
     fn what_to_do_now(&self) -> Vec<String> {
         let mut v = Vec::new();
-        // Not when only the backup of a kept copy ran: nothing came to the new phone.
-        let mut wrote = self.reports.iter().filter(|r| r.job != "backup").peekable();
+        // Not when only the backup of a kept copy ran, nor after an export: nothing came to a
+        // phone.
+        let to_phone = |r: &&Report| r.job != "backup" && r.job != "export";
+        let mut wrote = self.reports.iter().filter(to_phone).peekable();
         if wrote.peek().is_none() {
             return v;
         }

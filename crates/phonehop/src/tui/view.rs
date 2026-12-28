@@ -263,7 +263,10 @@ fn page(app: &App, width: usize, height: usize, theme: &Theme) -> Page {
             for (i, (name, _)) in HOME.iter().enumerate() {
                 page.row(here(i), name, width, plain, theme);
             }
-            page.plain("", width, plain);
+            // In the smallest window two phones need its line.
+            if page.lines.len() + app.phones.len() < height {
+                page.plain("", width, plain);
+            }
             if app.phones.is_empty() {
                 page.plain("No phone connected", width, theme.dim());
             }
@@ -679,10 +682,10 @@ mod tests {
                 "> Back up a phone",
                 "  Restore a backup to a phone",
                 "  Move to a new phone",
+                "  Export a backup to files",
                 "  Quit",
                 "",
                 "Phone: Model A (A) ready",
-                "",
                 "",
                 "Enter pick · r refresh · q quit · ? keys",
             ]
@@ -1122,7 +1125,7 @@ mod tests {
             model: Some("X\u{1b}[2J\nY".into()),
         };
         let a = App::new(vec![phone], PathBuf::from("b"));
-        assert_eq!(frame(&a, 50, 10)[7], r"Phone: X\u{1b}[2J\nY (A) ready");
+        assert_eq!(frame(&a, 50, 10)[8], r"Phone: X\u{1b}[2J\nY (A) ready");
     }
 
     #[test]
@@ -1147,6 +1150,20 @@ mod tests {
         );
     }
 
+    /// A move needs both phones: both are in sight, also where the empty line has no room.
+    #[test]
+    fn home_shows_two_phones_in_the_smallest_window() {
+        let f = frame(&app(&["A", "B"]), 40, 10);
+        assert_eq!(
+            f[6..9],
+            [
+                "  Quit",
+                "Phone: Model A (A) ready",
+                "Phone: Model B (B) ready"
+            ]
+        );
+    }
+
     /// Every screen in the smallest window.
     #[test]
     fn every_screen_fits_in_40_by_10() {
@@ -1159,10 +1176,10 @@ mod tests {
                 "> Back up a phone",
                 "  Restore a backup to a phone",
                 "  Move to a new phone",
+                "  Export a backup to files",
                 "  Quit",
                 "",
                 "Phone: Model A (A) ready",
-                "",
                 "Enter pick · r refresh · q quit · ? keys",
             ]
         );

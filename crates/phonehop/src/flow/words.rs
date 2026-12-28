@@ -13,6 +13,7 @@ fn verb(kind: Kind) -> &'static str {
         Kind::Backup => "Back up",
         Kind::Restore => "Restore",
         Kind::Transfer => "Move",
+        Kind::Export => "Export",
     }
 }
 
@@ -26,8 +27,14 @@ pub fn title(f: &Flow) -> String {
             "Which one is the OLD phone?".into()
         }
         Screen::Phone { .. } => "Which phone?".into(),
+        Screen::Text(Ask::BackupPath) if f.spec.kind == Kind::Export => {
+            "Folder of the backup to export".into()
+        }
         Screen::Text(Ask::BackupPath) => "Folder of the backup to restore".into(),
         Screen::Text(Ask::OpenPassword) => "Password of this backup".into(),
+        Screen::Text(Ask::SaveTo) if f.spec.kind == Kind::Export => {
+            "Folder to put the export in".into()
+        }
         Screen::Text(Ask::SaveTo) => "Folder to save backups in".into(),
         Screen::Text(Ask::Excludes) => "Skip these paths (comma between them)".into(),
         Screen::Text(Ask::NewPassword) => "Password to protect the backup".into(),

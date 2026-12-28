@@ -9,12 +9,13 @@ use std::sync::mpsc::{Receiver, Sender};
 use phonehop_core::device::Device;
 use phonehop_core::device::parse::ListedDevice;
 use phonehop_core::engine::{
-    BackupJob, Conflict, Event, Incomplete, Report, RestoreJob, RestorePlan, TransferJob,
-    contacts_go_to_an_account, exact_rule, plan_restore, plan_transfer, run_backup, run_restore,
-    run_transfer, run_transfer_with_copy, wait_for_phones,
+    BackupJob, Conflict, Event, ExportJob, ExportKind, Incomplete, Report, RestoreJob, RestorePlan,
+    TransferJob, contacts_go_to_an_account, exact_rule, offer_export, plan_restore, plan_transfer,
+    run_backup, run_export, run_restore, run_transfer, run_transfer_with_copy, wait_for_phones,
 };
-use phonehop_core::format::{BackupDir, Password, SeriesKind};
+use phonehop_core::format::{BackupDir, Manifest, Password, SeriesKind};
 use phonehop_core::journal::Journal;
+use phonehop_core::model::capability::{Availability, CategoryState};
 use phonehop_core::model::category::{APP_MEDIA_DIR, CategoryId};
 use phonehop_core::model::phone::DeviceInfo;
 use phonehop_core::stop::StopFlag;
@@ -115,6 +116,7 @@ impl<'a> Worker<'a> {
             Kind::Backup => self.offer_backup(s).map_err(other),
             Kind::Restore => self.offer_restore(s),
             Kind::Transfer => self.offer_move(s).map_err(other),
+            Kind::Export => self.offer_export(s),
         }
     }
 
@@ -150,27 +152,8 @@ impl<'a> Worker<'a> {
     }
 
     fn offer_restore(&self, s: &Spec) -> std::result::Result<Offer, LoadError> {
-        let plain = BackupDir::open(&s.backup, None).map_err(other)?;
-        let encrypted = plain.header().encrypted;
-        let (dir, manifest, password) = if encrypted {
-            // As `password::open_backup`: each reading of the typed password in turn.
-            let read = |p: &Password| -> Result<_> {
-                let dir = BackupDir::open(&s.backup, Some(p.clone()))?;
-                let manifest = dir.manifest()?;
-                Ok((dir, manifest))
-            };
-            let mut tried = s.open_with.iter().map(|p| (p, read(p)));
-            let Some((p, opened)) = tried.find(|(_, r)| !matches!(r, Err(Error::WrongPassword)))
-            else {
-                let wrong = !s.open_with.is_empty();
-                return Err(LoadError::NeedsPassword { wrong });
-            };
-            let (dir, manifest) = opened.map_err(other)?;
-            (dir, manifest, Some(p.clone()))
-        } else {
-            let manifest = plain.manifest().map_err(other)?;
-            (plain, manifest, None)
-        };
+        let (dir, manifest, password) = open_backup(s)?;
+        let encrypted = dir.header().encrypted;
         let lacks = Incomplete::of(&dir).map_err(other)?.sentence();
         let phone = self.phones.open(&s.phone).map_err(other)?;
         let dev = phone.device();
@@ -212,6 +195,38 @@ impl<'a> Worker<'a> {
         offer.contacts_to_account = to_account(&plan.restore, target)?;
         offer.notes = notes;
         Ok(offer)
+    }
+
+    fn offer_export(&self, s: &Spec) -> std::result::Result<Offer, LoadError> {
+        let (dir, manifest, password) = open_backup(s)?;
+        let lacks = Incomplete::of(&dir).map_err(other)?;
+        let found = offer_export(&manifest, &lacks).map_err(other)?;
+        if found.kinds.is_empty() {
+            let why = "This backup holds nothing that other programs can open.";
+            return Err(LoadError::Other(why.into()));
+        }
+        let row = |k: &ExportKind| Row {
+            state: CategoryState {
+                category: k.category,
+                availability: Availability::Available,
+            },
+            note: match k.entries {
+                0 => human_bytes(k.bytes),
+                n => k.category.entries(n),
+            },
+            on: false,
+        };
+        let stays = found.stays.iter();
+        Ok(Offer {
+            title: format!("backup of {}", manifest.source.display_name()),
+            rows: found.kinds.iter().map(row).collect(),
+            stays: stays
+                .map(|(c, why)| format!("{}: {why}", c.label()))
+                .collect(),
+            warnings: lacks.sentence().into_iter().collect(),
+            password,
+            ..Offer::default()
+        })
     }
 
     /// Runs the job of `s`, as its command would.
@@ -264,6 +279,13 @@ impl<'a> Worker<'a> {
                 save_fake_phone(&new)?;
                 result
             }
+            Kind::Export => {
+                let mut job = ExportJob::new(s.backup.clone(), s.save_to.clone());
+                job.password = s.password.clone();
+                job.only = Some(s.only.clone());
+                job.stop = stop.clone();
+                run_export(job, &mut sink).map(|(_, report)| vec![report])
+            }
         }
     }
 
@@ -307,6 +329,30 @@ impl<'a> Worker<'a> {
         j.journal = self.journal.clone();
         j.stop = stop.clone();
         j
+    }
+}
+
+type Opened = (BackupDir, Manifest, Option<Password>);
+
+/// Opens the backup of `s`. As `password::open_backup`: each reading of the typed password in
+/// turn.
+fn open_backup(s: &Spec) -> std::result::Result<Opened, LoadError> {
+    let plain = BackupDir::open(&s.backup, None).map_err(other)?;
+    if !plain.header().encrypted {
+        let manifest = plain.manifest().map_err(other)?;
+        return Ok((plain, manifest, None));
+    }
+    let read = |p: &Password| -> Result<Opened> {
+        let dir = BackupDir::open(&s.backup, Some(p.clone()))?;
+        let manifest = dir.manifest()?;
+        Ok((dir, manifest, Some(p.clone())))
+    };
+    let mut tried = s.open_with.iter().map(read);
+    match tried.find(|r| !matches!(r, Err(Error::WrongPassword))) {
+        Some(opened) => opened.map_err(other),
+        None => Err(LoadError::NeedsPassword {
+            wrong: !s.open_with.is_empty(),
+        }),
     }
 }
 
@@ -981,5 +1027,51 @@ mod tests {
             .unwrap();
         assert_eq!(reports[0].stopped.as_deref(), Some("stopped by you"));
         assert!(!phones.0[1].exists(&format!("{R}/DCIM/a.jpg")));
+    }
+
+    #[test]
+    fn exports_a_backup_with_its_password() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (phones, stop) = (old_and_new(), Mutex::new(StopFlag::default()));
+        let w = worker(&phones, tmp.path(), &stop);
+        let backup = back_up(&phones, &w, tmp.path());
+        let mut app = App::new(Vec::new(), tmp.path().join("exports"));
+        keys(&mut app, "vvv\n");
+        type_in(&mut app, backup.to_str().unwrap());
+        drive(&mut app, &w, &["\n"]);
+        assert_eq!(app.screen, Screen::Text(Ask::OpenPassword));
+        drive(&mut app, &w, &["no\n"]);
+        assert_eq!(app.error.as_deref(), Some("Wrong password. Try again."));
+        drive(&mut app, &w, &["pw\n"]);
+        assert_eq!(app.screen, Screen::Choose(Tab::What), "{:?}", app.error);
+        assert!(
+            app.offer.stays.iter().any(|s| s.starts_with("Apps")),
+            "{:?}",
+            app.offer
+        );
+        drive(&mut app, &w, &["\n\n"]);
+        all_fine(&app);
+        let folder = app.exported_to.clone().unwrap();
+        assert!(Path::new(&folder).join("README.txt").is_file(), "{folder}");
+    }
+
+    /// Without the word the job would go on to the last file.
+    #[test]
+    fn stop_reaches_a_running_export() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (phones, stop) = (old_and_new(), Mutex::default());
+        let w = worker(&phones, tmp.path(), &stop);
+        let mut s = Spec::new(Kind::Export, tmp.path().join("exports"));
+        s.backup = back_up(&phones, &w, tmp.path());
+        s.password = Some(Password::new("pw"));
+        s.only = vec![CategoryId::Photos, CategoryId::AppMedia];
+        let reports = w.start(&s, &mut |e: &Event| {
+            if matches!(e, Event::ItemFinished { .. }) {
+                w.stop.lock().unwrap().stop();
+            }
+        });
+        let report = &reports.unwrap()[0];
+        assert_eq!(report.stopped.as_deref(), Some("stopped by you"));
+        assert_eq!(report.not_done().count(), 1, "{report:#?}");
     }
 }

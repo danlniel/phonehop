@@ -55,6 +55,7 @@ pub fn offer() -> Offer {
         notes: vec![],
         contacts_to_account: false,
         slow_messages: None,
+        stays: vec![],
         password: None,
     }
 }

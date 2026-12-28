@@ -4,10 +4,7 @@ use phonehop_core::format::BackupDir;
 
 use crate::cli::{Cli, ExportArgs, parse_categories};
 use crate::password::{Missing, open_backup};
-use crate::render::{JsonEvents, TextProgress};
-
-const NOT_ENCRYPTED: &str =
-    "The export is not encrypted: anyone who can open its folder can read everything in it.";
+use crate::render::{JsonEvents, NOT_ENCRYPTED, TextProgress};
 
 pub fn run(cli: &Cli, a: &ExportArgs) -> Result<i32> {
     let only = a.only.as_deref().map(parse_categories).transpose()?;

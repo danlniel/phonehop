@@ -184,9 +184,13 @@ pub fn final_summary(report: &Report) -> Text {
     s
 }
 
+/// Said before an export starts.
+pub const NOT_ENCRYPTED: &str =
+    "The export is not encrypted: anyone who can open its folder can read everything in it.";
+
 /// Where an export is. What is there of one that stopped is whole, but nobody can see from the
 /// folder what is missing.
-fn export_line(folder: &str, stopped: bool) -> String {
+pub fn export_line(folder: &str, stopped: bool) -> String {
     match stopped {
         false => format!("Exported to: {folder} (not encrypted)"),
         true => format!("Unfinished export in: {folder}. Delete it before you try again."),

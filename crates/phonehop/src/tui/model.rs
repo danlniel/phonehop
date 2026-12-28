@@ -1419,4 +1419,75 @@ pub(crate) mod tests {
         let lines = a.summary();
         assert!(has(&lines, "Not in this backup:") && !has(&lines, "What to do now:"));
     }
+
+    /// It reads a backup and writes files: no phone, no password for what it makes.
+    #[test]
+    fn an_export_needs_no_phone_and_says_that_it_is_not_encrypted() {
+        let mut a = app(&[]);
+        assert!(keys(&mut a, "vvv\n").is_none());
+        assert_eq!(a.screen, Screen::Text(Ask::BackupPath));
+        let load = keys(&mut a, "b\n");
+        assert!(
+            matches!(&load, Some(Command::Load(s)) if s.kind == Kind::Export),
+            "{load:?}"
+        );
+        let mut o = offer();
+        o.apps.clear();
+        o.folders.clear();
+        o.rows.truncate(2);
+        o.stays = vec!["Wi-Fi networks: these are passwords".into()];
+        a.message(Message::Loaded(Ok(o)));
+        assert_eq!(a.options(), [Opt::SaveTo]);
+        keys(&mut a, " \n");
+        assert_eq!(a.screen, Screen::Confirm, "no password is asked for");
+        assert!(a.consents().is_empty());
+        let lines = a.confirm_lines();
+        assert!(has(&lines, crate::render::NOT_ENCRYPTED), "{lines:#?}");
+        assert!(
+            has(&lines, "Wi-Fi networks: these are passwords"),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.ends_with(": left out")),
+            "{lines:#?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("does not copy")),
+            "{lines:#?}"
+        );
+        let s = started(keys(&mut a, "\n"));
+        assert_eq!((s.kind, s.only), (Kind::Export, vec![CategoryId::AppMedia]));
+    }
+
+    /// After an export nobody is sent to the messaging app: nothing came to a phone.
+    #[test]
+    fn a_finished_export_names_its_folder() {
+        for (stopped, says) in [
+            (false, "Exported to: out/x"),
+            (true, "Unfinished export in: out/x"),
+        ] {
+            let mut a = app(&[]);
+            a.flow.spec.kind = Kind::Export;
+            let mut r = report(
+                "export",
+                vec![item("messages", CategoryId::Messages, done())],
+            );
+            r.stopped = stopped.then(|| "stopped by you".to_string());
+            job(
+                &mut a,
+                Event::Finished {
+                    report: r.clone(),
+                    backup: None,
+                    export: Some("out/x".into()),
+                },
+            );
+            a.message(Message::Ended(Ok(vec![r])));
+            let s = a.summary();
+            assert!(s.iter().any(|l| l.starts_with(says)), "{s:#?}");
+            assert!(
+                !s.iter()
+                    .any(|l| l.contains("What to do now") || l.contains("Run it again"))
+            );
+        }
+    }
 }
