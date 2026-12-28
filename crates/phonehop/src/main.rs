@@ -8,6 +8,7 @@ mod awake;
 mod cli;
 mod commands;
 mod fake_setup;
+mod flow;
 mod output;
 mod password;
 mod phones;

@@ -1,8 +1,7 @@
 //! The terminal UI: `phonehop` without a command, in a terminal.
 
-mod model;
+pub mod model;
 mod view;
-mod worker;
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -10,17 +9,16 @@ use std::sync::Mutex;
 use std::sync::mpsc::{TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use phonehop_core::device::parse::ListedDevice;
+use phonehop_core::Result;
 use phonehop_core::stop::StopFlag;
-use phonehop_core::{Error, Result};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::cli::Cli;
-use crate::fake_setup::{fake_phone, has_fake_phone, second_fake_phone};
+use crate::flow::work::{Leave, Work};
+use crate::flow::worker::{CliPhones, Worker};
 use crate::output;
-use crate::phones::{Phone, list_phones, open_phone};
-use model::{App, Command, Key, Message, Screen};
-use worker::{Phones, Worker};
+use crate::phones::list_phones;
+use model::{App, Command, Key, Screen};
 
 /// While a job runs, the screen is drawn at most this often: a screen reader reads every
 /// change.
@@ -31,24 +29,6 @@ pub fn usable() -> bool {
     std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal()
         && std::env::var_os("TERM").is_none_or(|t| t != "dumb")
-}
-
-/// The phones of the command line: adb's, or the tests' fake ones.
-struct CliPhones<'a>(&'a Cli);
-
-impl Phones for CliPhones<'_> {
-    fn list(&self) -> Result<Vec<ListedDevice>> {
-        list_phones(self.0)
-    }
-
-    fn open(&self, serial: &str) -> Result<Phone> {
-        if has_fake_phone() {
-            let mut fakes = [fake_phone(), second_fake_phone()].into_iter().flatten();
-            let found = fakes.find(|p| p.device().info().serial == serial);
-            return found.ok_or_else(|| Error::Usage(format!("phone {serial} is not connected")));
-        }
-        open_phone(self.0, Some(serial))
-    }
 }
 
 /// Presses, and for the arrows also repeats: a held arrow goes on through a list. Windows also
@@ -109,59 +89,6 @@ impl Drop for Leaving<'_> {
         (self.put_back)();
         if self.job {
             output::say("The screen ended: the job stops after the current file.");
-        }
-    }
-}
-
-/// What the worker is doing, as far as leaving goes.
-#[derive(Debug, Default)]
-struct Work {
-    /// Commands sent whose answer has not come: the list of phones may still be on its way
-    /// when a load is asked for.
-    unanswered: usize,
-    /// One of them is a job, which changes phones. Listing phones and reading what they
-    /// offer change nothing.
-    job: bool,
-}
-
-/// How the screen ends when the user leaves.
-#[derive(Debug, PartialEq, Eq)]
-enum Leave {
-    /// As usual.
-    Now,
-    /// At once, without waiting for the worker: it only reads.
-    WithoutWaiting,
-    /// At once, in the middle of a job: the next run cleans up.
-    Hard,
-}
-
-impl Work {
-    fn sent(&mut self, c: &Command) {
-        self.unanswered += 1;
-        self.job |= matches!(c, Command::Start(_));
-    }
-
-    /// Each command gets one answer; a job's events come before its own.
-    fn got(&mut self, m: &Message) {
-        match m {
-            Message::Job(_) => {}
-            Message::Ended(_) => {
-                self.unanswered = self.unanswered.saturating_sub(1);
-                self.job = false;
-            }
-            Message::Phones(_) | Message::Loaded(_) => {
-                self.unanswered = self.unanswered.saturating_sub(1);
-            }
-        }
-    }
-
-    fn leave(&self) -> Leave {
-        if self.job {
-            Leave::Hard
-        } else if self.unanswered > 0 {
-            Leave::WithoutWaiting
-        } else {
-            Leave::Now
         }
     }
 }
@@ -277,7 +204,7 @@ mod tests {
 
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-    use super::model::Key;
+    use super::model::{Key, Message};
     use super::*;
 
     #[test]

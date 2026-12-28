@@ -3,7 +3,6 @@
 //! and magnifiers, and nothing moves by itself: no spinner.
 
 use std::ops::Range;
-use std::time::Duration;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
@@ -11,9 +10,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::model::{App, Ask, Consent, HOME, Kind, Opt, Pick, Screen, Tab};
+use super::model::{App, Ask, HOME, Kind, Opt, Pick, Screen, Tab};
+use crate::flow::words;
 use crate::output::clean;
-use crate::render::{human_bytes, thousands};
 
 pub const MIN_WIDTH: u16 = 40;
 pub const MIN_HEIGHT: u16 = 10;
@@ -67,7 +66,7 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme) {
         Constraint::Length(1),
     ])
     .areas(area);
-    let title = fit(&clean(&title(app)), width);
+    let title = fit(&clean(&words::title(app)), width);
     f.render_widget(Line::styled(title, theme.accent()), head);
     if let Some(tabs) = tab_line(app, theme) {
         f.render_widget(tabs, second);
@@ -88,51 +87,6 @@ pub fn draw(f: &mut Frame, app: &App, theme: &Theme) {
     let (line, x) = page.cursor;
     let y = line.saturating_sub(top).min(height - 1) as u16;
     f.set_cursor_position((body.x + x, body.y + y));
-}
-
-/// While a move waits for both phones: it cannot say which one, nor whether it waits.
-const RESTARTED: &str = "If a phone was restarted, unlock it.";
-
-fn verb(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Backup => "Back up",
-        Kind::Restore => "Restore",
-        Kind::Transfer => "Move",
-    }
-}
-
-fn title(app: &App) -> String {
-    let verb = verb(app.spec.kind);
-    let p = &app.progress;
-    match app.screen {
-        Screen::Home => "phonehop".into(),
-        Screen::Phone { new: true } => "Which one is the NEW phone?".into(),
-        Screen::Phone { new: false } if app.spec.kind == Kind::Transfer => {
-            "Which one is the OLD phone?".into()
-        }
-        Screen::Phone { .. } => "Which phone?".into(),
-        Screen::Text(Ask::BackupPath) => "Folder of the backup to restore".into(),
-        Screen::Text(Ask::OpenPassword) => "Password of this backup".into(),
-        Screen::Text(Ask::SaveTo) => "Folder to save backups in".into(),
-        Screen::Text(Ask::Excludes) => "Skip these paths (comma between them)".into(),
-        Screen::Text(Ask::NewPassword) => "Password to protect the backup".into(),
-        Screen::Text(Ask::RepeatPassword) => "Type the password again".into(),
-        Screen::Busy(what) => format!("{what}…"),
-        Screen::Choose(_) | Screen::Confirm => format!("{verb}: {}", app.offer.title),
-        Screen::Running if p.job.is_empty() => format!("{verb}: getting ready…"),
-        // A move that keeps a copy runs a backup, then a restore.
-        Screen::Running if app.spec.keep_copy => {
-            format!("{verb} ({}): {}% done", p.job, p.percent())
-        }
-        Screen::Running => format!("{verb}: {}% done", p.percent()),
-        Screen::Done if app.reports.is_empty() => "It did not start".into(),
-        Screen::Done if app.failed => "It did not finish".into(),
-        Screen::Done => match app.reports.iter().map(|r| r.exit_code()).max() {
-            Some(0) => "Done".into(),
-            _ if app.reports.iter().any(|r| r.stopped.is_some()) => "Stopped early".into(),
-            _ => "Finished, but some items failed".into(),
-        },
-    }
 }
 
 /// The keys that matter most; `?` shows them all.
@@ -353,7 +307,7 @@ fn page(app: &App, width: usize, height: usize, theme: &Theme) -> Page {
             page.keep = 0..1;
         }
         Screen::Busy(_) if app.spec.kind == Kind::Transfer => {
-            for line in wrap(RESTARTED, width, width) {
+            for line in wrap(words::RESTARTED, width, width) {
                 page.plain(&line, width, plain);
             }
         }
@@ -378,48 +332,22 @@ fn page(app: &App, width: usize, height: usize, theme: &Theme) -> Page {
         Screen::Choose(Tab::Options) => {
             let s = &app.spec;
             for (i, o) in app.options().into_iter().enumerate() {
-                let text = match o {
-                    Opt::SaveTo => format!("Save in: {}", s.save_to.display()),
-                    Opt::KeepCopy => {
-                        format!("{} Also keep a backup on this computer", mark(s.keep_copy))
-                    }
-                    Opt::Encrypt => {
-                        format!("{} Protect the backup with a password", mark(s.encrypt))
-                    }
-                    Opt::Level => format!("Compression: {} (← → 1 fast, 19 small)", s.level),
-                    Opt::Excludes if s.excludes.is_empty() => "Skip paths: none".into(),
-                    Opt::Excludes => format!("Skip paths: {}", s.excludes.join(", ")),
-                    Opt::Overwrite => {
-                        format!("{} Replace files the phone already has", mark(s.overwrite))
-                    }
+                let label = words::option(o);
+                let text = match (app.option_on(o), o) {
+                    (Some(on), _) => format!("{} {label}", mark(on)),
+                    (None, Opt::SaveTo) => format!("{label}: {}", s.save_to.display()),
+                    (None, Opt::Level) => format!("{label}: {} (← → 1 fast, 19 small)", s.level),
+                    (None, _) if s.excludes.is_empty() => format!("{label}: none"),
+                    (None, _) => format!("{label}: {}", s.excludes.join(", ")),
                 };
                 page.row(here(i), &text, width, plain, theme);
             }
         }
         Screen::Confirm => {
             let consents = app.consents();
-            let s = &app.spec;
             for (i, c) in consents.iter().enumerate() {
-                let (on, text) = match c {
-                    Consent::PlayProtect => {
-                        (s.pause_play_protect, "Pause Play Protect while installing")
-                    }
-                    Consent::AppData => (s.replace_app_data, "Replace the apps' data"),
-                    Consent::DeviceId => {
-                        (s.restart_for_device_id, "Restart the screen for device IDs")
-                    }
-                    // Whole in the smallest window: a cut one would hide what it does.
-                    Consent::ContactsToGoogle => {
-                        (s.contacts_to_google, "Upload contacts to the account")
-                    }
-                };
-                page.row(
-                    here(i),
-                    &format!("{} {text}", mark(on)),
-                    width,
-                    plain,
-                    theme,
-                );
+                let text = format!("{} {}", mark(app.agreed(*c)), words::consent(*c));
+                page.row(here(i), &text, width, plain, theme);
             }
             // The text starts with the offer's warnings; they stand out like errors.
             let warnings = app.offer.warnings.len();
@@ -445,47 +373,14 @@ fn running(app: &App, page: &mut Page, width: usize, height: usize) {
     let full = inner * p.percent() as usize / 100;
     let bar = format!("[{}{}]", "#".repeat(full), "-".repeat(inner - full));
     page.plain(&bar, width, plain);
-    let quiet = p.quiet(app.now).map(|d| {
-        let s = d.as_secs();
-        if s < 120 {
-            format!("No data for {s} s")
-        } else {
-            format!("No data for {} min", s / 60)
-        }
-    });
-    let last_steps = p.last_steps();
     if !p.job.is_empty() {
-        let mut parts = Vec::new();
-        if p.total_bytes > 0 {
-            let (done, total) = (human_bytes(p.done_bytes()), human_bytes(p.total_bytes));
-            parts.push(format!("{done} of {total}"));
-        }
-        match quiet {
-            Some(q) => parts.push(q),
-            None => {
-                parts.extend(p.rate(app.now).map(|r| format!("{}/s", human_bytes(r))));
-                // The last steps move no data: no time to guess from it.
-                parts.extend(p.left(app.now).filter(|_| last_steps.is_none()).map(left));
-            }
-        }
         page.cursor = (page.lines.len(), 0);
-        if !parts.is_empty() {
-            for line in join(&parts, width) {
-                page.plain(&line, width, plain);
-            }
-        }
-        if !p.item.is_empty() {
-            let mut text = format!("Item {} of {}: {}", p.current(), p.items, p.item);
-            if let Some((done, total)) = p.counted {
-                text.push_str(&format!(", {} of {}", thousands(done), thousands(total)));
-            }
-            page.plain(&text, width, plain);
-        }
-        if let Some(steps) = &last_steps {
-            page.plain(steps, width, plain);
-        }
-    } else if let Some(q) = quiet {
-        page.plain(&q, width, plain);
+    }
+    for line in join(&words::numbers(app), width) {
+        page.plain(&line, width, plain);
+    }
+    for line in words::item(app).into_iter().chain(p.last_steps()) {
+        page.plain(&line, width, plain);
     }
     if app.stopping {
         page.plain("Stopping after this file…", width, plain);
@@ -510,15 +405,6 @@ fn running(app: &App, page: &mut Page, width: usize, height: usize) {
         for n in notes {
             page.lines.push(Line::raw(n));
         }
-    }
-}
-
-fn left(d: Duration) -> String {
-    let min = d.as_secs().div_ceil(60);
-    match d.as_secs() {
-        s if s < 60 => "less than a minute left".into(),
-        _ if min < 60 => format!("about {min} min left"),
-        _ => format!("about {} h {} min left", min / 60, min % 60),
     }
 }
 

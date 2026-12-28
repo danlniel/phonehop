@@ -1,5 +1,5 @@
-//! The terminal UI's worker: a thread that talks to the phones and runs the same jobs as the
-//! commands. The screen sends it a `Command` and gets `Message`s back. It decides nothing that
+//! The worker of both UIs: a thread that talks to the phones and runs the same jobs as the
+//! commands. A UI sends it a `Command` and gets `Message`s back. It decides nothing that
 //! a command does not decide too.
 
 use std::path::PathBuf;
@@ -21,16 +21,35 @@ use phonehop_core::stop::StopFlag;
 use phonehop_core::survey::{Survey, survey};
 use phonehop_core::{Error, Result};
 
-use super::model::{Command, Kind, LoadError, Message, Offer, Pick, Row, Spec};
+use super::{Command, Kind, LoadError, Message, Offer, Pick, Row, Spec};
 use crate::awake::KeepAwake;
-use crate::fake_setup::save_fake_phone;
-use crate::phones::Phone;
+use crate::cli::Cli;
+use crate::fake_setup::{fake_phone, has_fake_phone, save_fake_phone, second_fake_phone};
+use crate::phones::{Phone, list_phones, open_phone};
 use crate::render::{counted, human_bytes};
 
 /// Where phones come from: adb, or the tests' fake ones.
 pub trait Phones: Sync {
     fn list(&self) -> Result<Vec<ListedDevice>>;
     fn open(&self, serial: &str) -> Result<Phone>;
+}
+
+/// The phones of the command line: adb's, or the tests' fake ones.
+pub struct CliPhones<'a>(pub &'a Cli);
+
+impl Phones for CliPhones<'_> {
+    fn list(&self) -> Result<Vec<ListedDevice>> {
+        list_phones(self.0)
+    }
+
+    fn open(&self, serial: &str) -> Result<Phone> {
+        if has_fake_phone() {
+            let mut fakes = [fake_phone(), second_fake_phone()].into_iter().flatten();
+            let found = fakes.find(|p| p.device().info().serial == serial);
+            return found.ok_or_else(|| Error::Usage(format!("phone {serial} is not connected")));
+        }
+        open_phone(self.0, Some(serial))
+    }
 }
 
 pub struct Worker<'a> {
@@ -422,9 +441,10 @@ mod tests {
     use phonehop_core::engine::Outcome;
     use phonehop_core::fake_phone::{FakeApp, FakeDevice};
 
-    use super::super::model::tests::keys;
-    use super::super::model::{App, Ask, Key, Screen, Tab};
     use super::*;
+    use crate::flow::{Ask, Screen, Tab};
+    use crate::tui::model::tests::keys;
+    use crate::tui::model::{App, Key};
 
     struct Fakes(Vec<FakeDevice>);
 
@@ -822,7 +842,7 @@ mod tests {
         let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
         drive(&mut app, &w, &["vv\n\n"]);
         assert_eq!(app.screen, Screen::Home);
-        let error = app.error.unwrap_or_default();
+        let error = app.flow.error.unwrap_or_default();
         assert!(
             error.contains("locked") && error.contains("unlock it"),
             "{error}"
