@@ -6,12 +6,13 @@ use std::io::Write;
 
 use crate::Result;
 use crate::category::phone_data::export::Pages;
-use crate::category::phone_data::export::page::{escape, link, page};
+use crate::category::phone_data::export::page::{link, page};
 use crate::category::phone_data::messages::{ENDINGS, Mms, OWN_NUMBER, RECEIVED};
 use crate::category::phone_data::text_files::{each_sound_file, is_ours, read_all, read_text};
 use crate::category::phone_data::{Count, Row, keys, number, text};
 use crate::export_dir::{ExportDir, Exported, OpenFile, safe_name};
 use crate::format::part_reader::SeriesReader;
+use crate::html::escape;
 
 /// More on one page makes a browser slow.
 const PER_PAGE: usize = 5000;

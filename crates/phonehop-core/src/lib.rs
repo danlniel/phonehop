@@ -11,10 +11,12 @@ pub mod export_dir;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake_phone;
 pub mod format;
+pub mod html;
 pub mod journal;
 pub mod local_time;
 pub mod model;
 pub mod private;
+pub mod secret;
 pub mod state_dir;
 pub mod stop;
 pub mod survey;

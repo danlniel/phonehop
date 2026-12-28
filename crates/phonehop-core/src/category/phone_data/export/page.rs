@@ -1,6 +1,8 @@
 //! The pages of an export: plain HTML without scripts and without anything from the network.
 //! What they show was written by anybody who ever sent a message.
 
+use crate::html::escape;
+
 const HEAD: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -25,24 +27,6 @@ th, td { text-align: left; vertical-align: top; padding: .3rem .8rem .3rem 0; bo
 </style>
 "#;
 
-/// Text of the backup for a page. Control characters show nothing, so they are left out.
-pub fn escape(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for c in raw.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            '\n' | '\t' => out.push(c),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// A path in the export for `href` and `src`.
 pub fn link(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
@@ -66,14 +50,6 @@ pub fn page(title: &str, body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn what_somebody_sent_stays_text() {
-        assert_eq!(
-            escape("<script>alert('x')</script> & \"y\"\n\u{0}\u{1b}👋"),
-            "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt; &amp; &quot;y&quot;\n👋"
-        );
-    }
 
     /// Nothing in a link can end it, or make it one to another place.
     #[test]
