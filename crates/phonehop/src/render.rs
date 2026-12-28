@@ -184,6 +184,15 @@ pub fn final_summary(report: &Report) -> Text {
     s
 }
 
+/// Where an export is. What is there of one that stopped is whole, but nobody can see from the
+/// folder what is missing.
+fn export_line(folder: &str, stopped: bool) -> String {
+    match stopped {
+        false => format!("Exported to: {folder} (not encrypted)"),
+        true => format!("Unfinished export in: {folder}. Delete it before you try again."),
+    }
+}
+
 /// Share of `total` that is `done`, 0 to 100; 0 when `total` is 0.
 fn percent(done: u64, total: u64) -> u64 {
     (done * 100).checked_div(total).unwrap_or(0).min(100)
@@ -258,7 +267,11 @@ impl EventSink for TextProgress {
                 }
                 item_lines(&mut s, [report]);
             }
-            Event::Finished { report, backup, .. } => {
+            Event::Finished {
+                report,
+                backup,
+                export,
+            } => {
                 s.line("");
                 s.line("Summary:");
                 s.add(final_summary(report));
@@ -270,6 +283,9 @@ impl EventSink for TextProgress {
                         Some(_) => "Unfinished backup in",
                     };
                     s.line(format!("{what}: {folder}"));
+                }
+                if let Some(folder) = export {
+                    s.line(export_line(folder, report.stopped.is_some()));
                 }
             }
         }
@@ -383,6 +399,17 @@ mod tests {
             "{s}"
         );
         assert!(s.contains("photos:DCIM"), "{s}");
+    }
+
+    #[test]
+    fn an_export_that_stopped_is_called_unfinished() {
+        let whole = export_line("out/x_export", false);
+        assert_eq!(whole, "Exported to: out/x_export (not encrypted)");
+        let stopped = export_line("out/x_export", true);
+        assert!(
+            stopped.starts_with("Unfinished export in: out/x_export."),
+            "{stopped}"
+        );
     }
 
     #[test]

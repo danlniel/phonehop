@@ -51,6 +51,9 @@ pub enum Command {
     Backup(BackupArgs),
     /// Restore a backup to a phone
     Restore(RestoreArgs),
+    /// Write what is in a backup as files that other programs open: photos, contacts,
+    /// calendars, and messages as pages for a browser. Needs no phone
+    Export(ExportArgs),
     /// Move photos, files, apps and more from an old phone straight to a new one
     Transfer(TransferArgs),
     /// Check that a backup is intact and that it finished (encrypted: needs the password)
@@ -137,6 +140,22 @@ pub struct RestoreArgs {
     /// --skip-folder Android/media/com.example.chat
     #[arg(long = "skip-folder", value_name = "FOLDER")]
     pub skip_folder: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct ExportArgs {
+    /// The backup: the folder that `phonehop backup` made
+    pub backup: PathBuf,
+    /// Folder to create the export in. It is not encrypted, also when the backup is
+    #[arg(long)]
+    pub to: PathBuf,
+    /// Only these categories (comma-separated): photos, files, appmedia, contacts,
+    /// messages, calls, calendar
+    #[arg(long)]
+    pub only: Option<String>,
+    /// Read the password from the first line of this file (UTF-8)
+    #[arg(long)]
+    pub password_file: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
