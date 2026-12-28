@@ -33,6 +33,8 @@ struct State {
     log: Vec<String>,
     /// The streams that phonehop gave up on, as in `log`.
     abandoned: Vec<String>,
+    /// Bytes of file data that `tar -c` streams of this phone held.
+    data_read: u64,
     free_kb: u64,
     faults: faults::Faults,
     sys: system::SysState,
@@ -76,6 +78,7 @@ impl FakeDevice {
                 fs: tree::Tree::new(sdk),
                 log: Vec::new(),
                 abandoned: Vec::new(),
+                data_read: 0,
                 free_kb: 50_000_000,
                 faults: Default::default(),
                 sys: Default::default(),
@@ -99,6 +102,12 @@ impl FakeDevice {
     }
     pub fn log(&self) -> Vec<String> {
         self.state.lock().unwrap().log.clone()
+    }
+
+    /// Bytes of file data that the `tar -c` streams of this phone held (headers not
+    /// counted), whether phonehop read them to their end or not.
+    pub fn bytes_read(&self) -> u64 {
+        self.state.lock().unwrap().data_read
     }
 
     /// The commands whose stream phonehop gave up on (`SourceStream::abandon`), as in `log`.

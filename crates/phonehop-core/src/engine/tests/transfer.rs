@@ -436,6 +436,44 @@ const A: &str = "DCIM/Camera/a.jpg";
 const B: &str = "DCIM/Camera/b.jpg";
 const C: &str = "DCIM/Camera/c.jpg";
 
+/// The new phone has its own, different a.jpg (from a cloud backup, say). It keeps it, so the
+/// old phone's a.jpg is not read, in this move or in any later one; the report still says it
+/// was kept.
+#[test]
+fn a_file_the_new_phone_keeps_is_never_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = photo_phone(34);
+    let new = FakeDevice::android(35).with_serial("NEW01");
+    new.put_file(&format!("{R}/{A}"), b"mine", 5);
+    for run_no in 1..=2 {
+        let mut j = transfer(&old, &new, tmp.path());
+        j.target.only = Some(vec![CategoryId::Photos]);
+        let (report, _) = run(j);
+        assert_eq!(report.exit_code(), 0, "{report:#?}");
+        let dcim = item(&report, "photos:DCIM");
+        let moved = if run_no == 1 { 2 } else { 0 };
+        let want = format!(
+            "{moved} files moved (0.0 MB), {} already there, 1 kept the phone's own version",
+            2 - moved
+        );
+        assert_eq!(
+            dcim.outcome,
+            Outcome::Done { detail: want },
+            "move {run_no}"
+        );
+        let kept = "kept the phone's own DCIM/Camera/a.jpg (4 bytes; the old phone's is 6 bytes)";
+        assert_eq!(dcim.warnings, [kept], "move {run_no}");
+    }
+    let reads: Vec<String> = old
+        .log()
+        .into_iter()
+        .filter(|c| c.starts_with("tar -c") && c.contains("a.jpg"))
+        .collect();
+    assert_eq!(reads, Vec::<String>::new());
+    assert_eq!(old.bytes_read(), 4_100, "b.jpg and c.jpg, once");
+    assert_eq!(new.file(&format!("{R}/{A}")).unwrap().0, b"mine");
+}
+
 /// A new phone. With a photo of its own in DCIM, only the files it lacks are named to the
 /// old phone's tar; without, one tar sends the whole folder.
 fn new_phone(one_stream: bool) -> FakeDevice {

@@ -518,8 +518,8 @@ impl Stream<'_, '_> {
     }
 
     /// A folder of the old phone. Only the files the new phone lacks, or has in another
-    /// version, are read: in one stream of the whole folder when the new phone has none of
-    /// it and nothing is left out, otherwise named in batches (spec §8.3).
+    /// version that it does not keep, are read: in one stream of the whole folder when the new
+    /// phone has none of it and nothing is left out, otherwise named in batches (spec §8.3).
     fn phone(&mut self, from: &PhoneFolder, top: &str) -> Result<()> {
         let mut wanted = Vec::new();
         // The listing has these names changed: tar cannot be given them.
@@ -556,6 +556,15 @@ impl Stream<'_, '_> {
             let is_own = |(have_size, _)| {
                 changed || !self.rules.cut_short.contains(&key) || have_size > size
             };
+            // The new phone keeps its own version: `send` says so, as when the file comes in
+            // the stream, and it is not read.
+            if self.rules.conflict == Conflict::KeepPhone && have.is_some_and(is_own) {
+                leaves_out = true;
+                let (kind, sent_before) = (EntryKind::File { size }, self.stats.files);
+                self.send(rel, mtime, 0o660, kind, &mut io::empty())?;
+                debug_assert_eq!(self.stats.files, sent_before, "a kept file was sent");
+                continue;
+            }
             if asks_first && have.is_some_and(is_own) {
                 replaces.insert(rel.clone());
             }
@@ -975,6 +984,7 @@ fn sending_failed_or(ended: Result<Result<()>>, sent: &mut SentFiles) -> Result<
 mod tests {
     use super::*;
     use crate::category::shared_storage::tests::{R, backup_of, phone};
+    use crate::device::storage::storage_key;
     use crate::fake_phone::FakeDevice;
     use crate::format::part_writer::PartSeriesWriter;
     use crate::format::{PartInfo, Password};
@@ -1050,12 +1060,32 @@ mod tests {
         folder: &str,
         excludes: &[String],
     ) -> Result<RestoreStats> {
+        move_folder_with(
+            old,
+            new,
+            folder,
+            excludes,
+            Conflict::KeepPhone,
+            &HashSet::new(),
+        )
+    }
+
+    /// The same with these rules: what to do with a file the new phone has in another
+    /// version, and what an earlier run left cut short (by `storage_key`).
+    fn move_folder_with(
+        old: &FakeDevice,
+        new: &FakeDevice,
+        folder: &str,
+        excludes: &[String],
+        conflict: Conflict,
+        cut_short: &HashSet<String>,
+    ) -> Result<RestoreStats> {
         let on_phone = list_files(new, &[folder.to_string()]).unwrap();
         let rules = RestoreRules {
             on_phone: &on_phone,
-            conflict: Conflict::KeepPhone,
+            conflict,
             space_left: u64::MAX,
-            cut_short: &HashSet::new(),
+            cut_short,
             taken: &Taken::default(),
             stop: &StopFlag::default(),
         };
@@ -1121,6 +1151,64 @@ mod tests {
         assert!(reads[0].contains("odd/it"), "{reads:?}");
         assert!(!reads[0].contains("a.jpg"), "{reads:?}");
         assert!(new.exists(&format!("{R}/DCIM/odd/it's [1].jpg")));
+    }
+
+    /// The names the old phone's `tar -c` commands got, and the bytes of files it sent.
+    fn named_and_read(old: &FakeDevice, name: &str) -> (usize, u64) {
+        let named = reads(old).iter().filter(|c| c.contains(name)).count();
+        (named, old.bytes_read())
+    }
+
+    /// A file the new phone has in another version keeps that version: reading the old
+    /// phone's copy over USB would be wasted, on every move (with app media restored from a
+    /// cloud backup, gigabytes). It still counts and reads as kept.
+    #[test]
+    fn a_file_the_new_phone_keeps_is_not_read() {
+        let old = old_phone();
+        let new = FakeDevice::android(35).with_serial("NEW01");
+        new.put_file(&format!("{R}/DCIM/Camera/a.jpg"), b"mine", 5);
+        let s = move_folder(&old, &new, "DCIM", &[]).unwrap();
+        assert_eq!((s.files, s.identical, s.conflicts), (1, 0, 1));
+        assert_eq!(
+            s.warnings,
+            ["kept the phone's own DCIM/Camera/a.jpg (4 bytes; the old phone's is 6 bytes)"]
+        );
+        assert_eq!(
+            new.file(&format!("{R}/DCIM/Camera/a.jpg")).unwrap().0,
+            b"mine"
+        );
+        assert_eq!(named_and_read(&old, "a.jpg"), (0, 3), "{:?}", reads(&old));
+        assert!(new.exists(&format!("{R}/DCIM/odd/it's [1].jpg")));
+    }
+
+    /// Only the kept file differs: nothing is read at all.
+    #[test]
+    fn a_folder_with_only_kept_files_reads_nothing() {
+        let old = old_phone();
+        let new = FakeDevice::android(35).with_serial("NEW01");
+        new.put_file(&format!("{R}/DCIM/Camera/a.jpg"), b"mine", 5);
+        new.put_file(&format!("{R}/DCIM/odd/it's [1].jpg"), b"odd", 1_600_000_001);
+        let s = move_folder(&old, &new, "DCIM", &[]).unwrap();
+        assert_eq!((s.files, s.identical, s.conflicts), (0, 1, 1));
+        assert_eq!(reads(&old), Vec::<String>::new());
+    }
+
+    /// With `--overwrite`, or when an earlier run of this move left the file cut short
+    /// (phonehop's own), the old phone's version is read and replaces it, as before.
+    #[test]
+    fn a_file_that_is_replaced_is_still_read() {
+        let key = |new: &FakeDevice| storage_key("DCIM/Camera/a.jpg", new.info().sdk);
+        for (conflict, ours) in [(Conflict::Overwrite, false), (Conflict::KeepPhone, true)] {
+            let old = old_phone();
+            let new = FakeDevice::android(35).with_serial("NEW01");
+            new.put_file(&format!("{R}/DCIM/Camera/a.jpg"), b"jpe", 5);
+            let cut: HashSet<String> = ours.then(|| key(&new)).into_iter().collect();
+            let s = move_folder_with(&old, &new, "DCIM", &[], conflict, &cut).unwrap();
+            assert_eq!((s.files, s.conflicts), (2, 0), "{conflict:?}");
+            let a = new.file(&format!("{R}/DCIM/Camera/a.jpg")).unwrap();
+            assert_eq!(a, (b"jpeg-a".to_vec(), 1_600_000_000), "{conflict:?}");
+            assert_eq!(named_and_read(&old, "a.jpg"), (1, 9), "{conflict:?}");
+        }
     }
 
     /// A second move of the same folder reads no file at all.
