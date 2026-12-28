@@ -74,6 +74,7 @@ pub fn dispatch(cli: &Cli) -> Result<i32> {
         Command::Restore(a) => restore::run(cli, a),
         Command::Export(a) => export::run(cli, a),
         Command::Transfer(a) => transfer::run(cli, a),
+        Command::Gui { no_browser } => crate::web::run(cli, *no_browser),
     }
 }
 

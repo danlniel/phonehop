@@ -56,6 +56,13 @@ pub enum Command {
     Export(ExportArgs),
     /// Move photos, files, apps and more from an old phone straight to a new one
     Transfer(TransferArgs),
+    /// Open phonehop as a page in the browser of this computer: back up, restore, move and
+    /// export with the mouse
+    Gui {
+        /// Only print the link of the page; open it yourself
+        #[arg(long)]
+        no_browser: bool,
+    },
     /// Check that a backup is intact and that it finished (encrypted: needs the password)
     Verify {
         /// The backup: the folder that `phonehop backup` made
