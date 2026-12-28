@@ -282,7 +282,8 @@ impl<'a> Worker<'a> {
             Kind::Export => {
                 let mut job = ExportJob::new(s.backup.clone(), s.save_to.clone());
                 job.password = s.password.clone();
-                job.only = Some(s.only.clone());
+                // Without a choice, the export also says what stays in the backup.
+                job.only = (!s.all_rows).then(|| s.only.clone());
                 job.stop = stop.clone();
                 run_export(job, &mut sink).map(|(_, report)| vec![report])
             }
@@ -1053,6 +1054,35 @@ mod tests {
         all_fine(&app);
         let folder = app.exported_to.clone().unwrap();
         assert!(Path::new(&folder).join("README.txt").is_file(), "{folder}");
+    }
+
+    /// Everything that can be exported is ticked: the README.txt then says what stays in the
+    /// backup, as after `phonehop export`, and Done says it once. With a row off it is an
+    /// export of what was picked, as with `--only`.
+    #[test]
+    fn an_export_of_everything_says_what_stays_in_the_backup() {
+        let stays = "only a phone can use this, so it stays in the backup";
+        let tmp = tempfile::tempdir().unwrap();
+        let (phones, stop) = (old_and_new(), Mutex::default());
+        let w = worker(&phones, tmp.path(), &stop);
+        let backup = back_up(&phones, &w, tmp.path());
+        for (row_off, in_readme) in [("", true), (" ", false)] {
+            let mut app = App::new(Vec::new(), tmp.path().join("exports"));
+            keys(&mut app, "vvv\n");
+            type_in(&mut app, backup.to_str().unwrap());
+            drive(&mut app, &w, &["\n", "pw\n", row_off, "\n\n"]);
+            all_fine(&app);
+            let folder = app.exported_to.clone().unwrap();
+            let readme = std::fs::read_to_string(Path::new(&folder).join("README.txt")).unwrap();
+            let line = format!("- apps: {stays}\n");
+            assert_eq!(readme.contains(&line), in_readme, "{readme}");
+            let done = app.summary();
+            let about_apps = done
+                .iter()
+                .filter(|l| l.contains("Apps") || l.contains("apps:"));
+            let about_apps: Vec<&String> = about_apps.collect();
+            assert_eq!(about_apps, [&format!("Apps: {stays}")], "{done:#?}");
+        }
     }
 
     /// Without the word the job would go on to the last file.

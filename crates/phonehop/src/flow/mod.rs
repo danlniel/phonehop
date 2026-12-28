@@ -92,6 +92,8 @@ pub struct Spec {
     /// that `phonehop restore` tries.
     pub open_with: Vec<Password>,
     pub only: Vec<CategoryId>,
+    /// `only` is every row there is.
+    pub all_rows: bool,
     /// None: every app.
     pub apps: Option<Vec<String>>,
     /// Folders switched off: a restore skips them, a backup or move leaves them out.
@@ -118,6 +120,7 @@ impl Spec {
             password: None,
             open_with: Vec::new(),
             only: Vec::new(),
+            all_rows: false,
             apps: None,
             skip_folders: Vec::new(),
             excludes: Vec::new(),
@@ -585,6 +588,7 @@ impl Flow {
             return None;
         }
         self.spec.only = only;
+        self.spec.all_rows = self.offer.rows.iter().all(|r| r.on);
         let on: Vec<String> = names(&self.offer.apps, true);
         self.spec.apps = (on.len() < self.offer.apps.len()).then_some(on);
         self.spec.skip_folders = names(&self.offer.folders, false);
@@ -844,6 +848,15 @@ impl Flow {
         v
     }
 
+    /// What an export left in the backup and `staying_behind` names.
+    fn stays(&self, i: &ItemReport) -> bool {
+        let Outcome::Skipped { reason } = &i.outcome else {
+            return false;
+        };
+        let line = format!("{}: {reason}", i.category.label());
+        self.offer.stays.contains(&line)
+    }
+
     /// What to keep in mind during a move and after it (spec §8.3 "Before").
     fn move_warnings(&self) -> Vec<String> {
         let mut v = Vec::new();
@@ -933,8 +946,10 @@ impl Flow {
             if self.reports.len() > 1 || self.spec.keep_copy {
                 v.push(format!("{}:", r.job));
             }
+            let items: Vec<&ItemReport> = r.items.iter().filter(|i| !self.stays(i)).collect();
             for c in CategoryId::ALL {
-                let of: Vec<&ItemReport> = r.items.iter().filter(|i| i.category == c).collect();
+                let of = items.iter().filter(|i| i.category == c);
+                let of: Vec<&&ItemReport> = of.collect();
                 if of.is_empty() {
                     continue;
                 }
@@ -951,7 +966,7 @@ impl Flow {
                 .not_done()
                 .filter(|i| matches!(i.outcome, Outcome::Skipped { .. }))
                 .collect();
-            for i in &r.items {
+            for i in items {
                 match &i.outcome {
                     Outcome::Failed { error } => v.push(format!("FAILED {}: {error}", i.item)),
                     Outcome::Skipped { .. } if not_reached.contains(&i) => {}

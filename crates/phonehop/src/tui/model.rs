@@ -1490,4 +1490,38 @@ pub(crate) mod tests {
             );
         }
     }
+
+    /// What `Not exported` names is not said a second time, and what only the report knows is
+    /// said.
+    #[test]
+    fn a_finished_export_says_each_thing_once() {
+        let skipped = |name: &str, c, why: &str| {
+            let reason = why.to_string();
+            item(name, c, Outcome::Skipped { reason })
+        };
+        let (stays, newer) = ("only a phone can use this", "made by a newer phonehop");
+        let mut a = app(&[]);
+        a.flow.spec.kind = Kind::Export;
+        a.offer.stays = vec![format!("Apps: {stays}")];
+        let r = report(
+            "export",
+            vec![
+                item("photos:DCIM", CategoryId::Photos, done()),
+                skipped("newdata", CategoryId::Files, newer),
+                skipped("apps", CategoryId::Apps, stays),
+            ],
+        );
+        a.message(Message::Ended(Ok(vec![r])));
+        assert_eq!(
+            a.summary(),
+            [
+                "Photos & videos: 1 done, 0 skipped, 0 failed",
+                "Files & downloads: 0 done, 1 skipped, 0 failed",
+                "skipped newdata: made by a newer phonehop",
+                "",
+                "Not exported:",
+                "Apps: only a phone can use this",
+            ]
+        );
+    }
 }
