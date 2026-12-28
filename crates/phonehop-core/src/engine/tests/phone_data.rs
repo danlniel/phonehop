@@ -230,6 +230,9 @@ fn what_a_lost_phone_still_writes_does_not_come_twice() {
     let mut said = Vec::new();
     let mut j = restore_job(&new, &dir, Some("pw"));
     j.only = Some(KINDS.to_vec());
+    // The helper gets at most this long (`helper_limit`): its three looks must fit, also on a
+    // busy computer. The fake phone is back at once, so nothing else waits for it.
+    j.reconnect_timeout = Duration::from_secs(5);
     let r = run_restore(j, &mut |e: &Event| {
         if let Event::Waiting { reason } = e {
             said.push(reason.clone());

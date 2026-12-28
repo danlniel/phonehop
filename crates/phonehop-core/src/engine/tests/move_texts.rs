@@ -125,6 +125,9 @@ fn a_helper_that_still_writes_is_named_by_its_phone() {
     new.helper_goes_on(3);
     let mut j = transfer(&old, &new, tmp.path());
     j.target.only = Some(vec![CategoryId::Contacts]);
+    // The helper gets at most this long (`helper_limit`): its three looks must fit, also on a
+    // busy computer. The fake phone is back at once, so nothing else waits for it.
+    j.target.reconnect_timeout = Duration::from_secs(5);
     let (report, waits) = run(j);
     assert_eq!(report.exit_code(), 0, "{report:#?}");
     let writing = waits.iter().filter(|w| w.contains("still writing"));
