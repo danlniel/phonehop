@@ -1,0 +1,72 @@
+//! The README.txt of an export: what is where, and what is not in it.
+
+use crate::export_dir::ExportDir;
+use crate::format::Manifest;
+use crate::local_time::Zone;
+use crate::model::report::{ItemReport, Outcome};
+
+/// What can be in an export, and the lines about it.
+const WHERE: [(&str, &str); 7] = [
+    (
+        "Contacts",
+        "Contacts/   For any address book. Phone.vcf has the phone's own contacts. A file\n            named after an account, such as com.google.vcf, has the contacts of\n            that account: signing in to it brings them back, too.\n",
+    ),
+    (
+        "Calendar",
+        "Calendar/   For any calendar app: one .ics file for each calendar.\n",
+    ),
+    (
+        "Calls.html",
+        "Calls.html  The call history. Open it in a browser.\n",
+    ),
+    (
+        "Messages",
+        "Messages/   Open index.html in a browser. files/ holds the attachments.\n",
+    ),
+    (
+        "Photos",
+        "Photos/     Photos and videos: the phone's folders, and in each one folder for\n            each month. The files keep their dates.\n",
+    ),
+    (
+        "Files",
+        "Files/      Downloads and other files, in the phone's folders.\n",
+    ),
+    (
+        "App media",
+        "App media/  What apps keep for you, such as chat photos: one folder for each app.\n",
+    ),
+];
+
+pub(super) fn text(
+    backup: &str,
+    manifest: &Manifest,
+    zone: &Zone,
+    out: &ExportDir,
+    notices: &[String],
+    items: &[ItemReport],
+) -> String {
+    let mut t = format!(
+        "This folder was made with phonehop from a backup of an Android phone.\n\nBackup:  {backup}\nPhone:   {}\nMade:    {}\n\nIt is NOT encrypted: anyone who can open this folder can read it.\nTimes and months are those of {}.\n\nWhat is where:\n\n",
+        manifest.source.display_name(),
+        manifest.created_at,
+        zone.name(),
+    );
+    for (_, line) in WHERE.iter().filter(|(name, _)| out.has(name)) {
+        t.push_str(line);
+    }
+    let mut lacks: Vec<String> = notices.iter().map(|n| format!("- {n}\n")).collect();
+    for i in items {
+        match &i.outcome {
+            Outcome::Done { .. } => {}
+            Outcome::Skipped { reason: why } | Outcome::Failed { error: why } => {
+                lacks.push(format!("- {}: {why}\n", i.item));
+            }
+        }
+        lacks.extend(i.warnings.iter().map(|w| format!("- {}: {w}\n", i.item)));
+    }
+    if !lacks.is_empty() {
+        t.push_str("\nWhat is not here:\n\n");
+        t.push_str(&lacks.concat());
+    }
+    t
+}

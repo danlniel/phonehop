@@ -288,21 +288,24 @@ fn a_plain_backup_with_a_password_file_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let backup = make_backup(&tmp.path().join("b"), None, false);
     let file = password_file(tmp.path(), "secret\n");
-    for cmd in ["verify", "inspect", "restore"] {
+    for cmd in ["verify", "inspect", "restore", "export"] {
         let empty = tempfile::tempdir().unwrap();
         let commands = tmp.path().join("commands");
-        let out = fake(&mut bin(), empty.path())
+        let mut c = bin();
+        fake(&mut c, empty.path())
             .env("PHONEHOP_FAKE_DUMP_COMMANDS", &commands)
             .arg(cmd)
             .arg(&backup)
             .arg("--password-file")
-            .arg(&file)
-            .output()
-            .unwrap();
+            .arg(&file);
+        if cmd == "export" {
+            c.arg("--to").arg(empty.path());
+        }
+        let out = c.output().unwrap();
         let t = text(&out);
         assert_eq!(out.status.code(), Some(64), "{cmd}: {t}");
         assert!(
-            t.contains("is not encrypted, but a password was given"),
+            t.contains("is not encrypted, but a password was given") && t.contains("do not use it"),
             "{cmd}: {t}"
         );
         assert!(!t.contains("Backup is OK"), "{cmd}: {t}");
@@ -314,7 +317,7 @@ fn a_plain_backup_with_a_password_file_is_refused() {
 fn a_plain_backup_with_only_the_environment_password_is_read_with_a_warning() {
     let tmp = tempfile::tempdir().unwrap();
     let backup = make_backup(tmp.path(), None, false);
-    for cmd in ["verify", "inspect", "restore"] {
+    for cmd in ["verify", "inspect", "restore", "export"] {
         for json in [false, true] {
             let empty = tempfile::tempdir().unwrap();
             let mut c = bin();
@@ -322,6 +325,9 @@ fn a_plain_backup_with_only_the_environment_password_is_read_with_a_warning() {
                 .env("PHONEHOP_PASSWORD", "secret")
                 .arg(cmd)
                 .arg(&backup);
+            if cmd == "export" {
+                c.arg("--to").arg(empty.path());
+            }
             if json {
                 c.arg("--json");
             }
@@ -330,7 +336,8 @@ fn a_plain_backup_with_only_the_environment_password_is_read_with_a_warning() {
             assert_eq!(out.status.code(), Some(0), "{cmd}: {}", text(&out));
             assert!(
                 err.contains("warning: this backup is not encrypted")
-                    && err.contains("PHONEHOP_PASSWORD"),
+                    && err.contains("PHONEHOP_PASSWORD")
+                    && err.contains("do not use it"),
                 "{cmd}: {err}"
             );
             if json {

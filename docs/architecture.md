@@ -1,6 +1,6 @@
 # Architecture
 
-phonehop backs up an Android phone to a computer and restores the backup to a phone, over a cable or Wi-Fi.
+phonehop backs up an Android phone to a computer and restores the backup to a phone, over a cable or Wi-Fi. It also turns a backup into files that other programs open.
 It is one program for the computer. It talks to the phone through `adb` and installs nothing on it; for personal data it runs [a small helper](#the-phone-helper) from a temporary file.
 
 This page is for people who want to change the code. It says where things are, what may use what, and where new code goes.
@@ -11,7 +11,7 @@ What must hold for the user when a cable is pulled or a disk is full, and the kn
 
 | Crate | What it is |
 |---|---|
-| `crates/phonehop-core` | A library that does all the work: phone, backup format, backup, restore |
+| `crates/phonehop-core` | A library that does all the work: phone, backup format, backup, restore, export |
 | `crates/phonehop` | The command line. It reads options, asks questions and prints. It makes no decision about your data |
 
 A **face** is a program on top of the library. The command line is the only one so far. Everything a second face would need belongs in the library.
@@ -27,19 +27,20 @@ A module uses only modules below it.
           |
       category                how photos, apps, Wi-Fi … are read and written
       /      \
- journal    format            what to undo after a crash | the backup on disk
+ journal    format,           what to undo after a crash | the backup on disk,
+     |      export_dir          the folder of an export
      |         |
   device       |              the phone: commands, adb, what it answers
       \       /
        model                  plain types: categories, reports, events
           |
-   small helpers              errors, time, files, checksums, XML
+   small helpers              errors, time, local time, files, checksums, XML
 ```
 
 The rules:
 
-1. `format` never uses `device`. A backup can be read and checked with no phone connected.
-2. `journal` and `format` do not know each other.
+1. `format` and `export_dir` never use `device`. A backup can be read, checked and exported with no phone connected.
+2. `journal`, `format` and `export_dir` do not know each other.
 3. `model` holds data and simple rules. It opens no file and sends no command.
 4. Only `device`, `journal` and `category` build phone commands. `engine` calls them.
 5. A category never uses another category. What two of them need goes one layer down.
@@ -55,6 +56,7 @@ The test `crates/phonehop-core/tests/layers.rs` checks rules 1, 2, 4, 5 and 7, a
 crates/phonehop-core/src/
   error.rs            the one error type
   time.rs             UTC timestamps
+  local_time.rs       what the clock of this computer showed at a moment (the crate `jiff`)
   state_dir.rs        phonehop's own folder on the computer
   stop.rs             stopping a job on the user's word
   atomic_file.rs      write to .partial, sync, rename; remove what is not finished
@@ -62,6 +64,7 @@ crates/phonehop-core/src/
   counting_reader.rs  a reader that reports progress
   private.rs          files and folders only their owner can open
   xml.rs              a small XML reader and writer
+  export_dir.rs       the folder of an export: names that every system takes, no file over another
 
   model/
     category.rs       the categories, and which folder belongs to which
@@ -109,24 +112,30 @@ crates/phonehop-core/src/
 
   category/
     phone_tar/        the phone's tar: copy (reading), send (writing), check (sizes afterwards), names (as stored), pattern (--exclude)
-    shared_storage/   photos, files and app media (one folder of Android/media per app)
+    shared_storage/   photos, files and app media (one folder of Android/media per app);
+                      export: the same as plain files, photos by month
     apps/             APK files, installing, Play Protect
     app_data/         app data (root); long_links reads what tar on Android 9 and 10 cannot;
                       kept_settings puts back what Android switches off when it stops an app
     phone_data/       contacts, calls, calendar and messages: helper (runs it), one file per kind,
                       vcard and ical (the files in a backup), keys (what is there already),
-                      count (how many, without the helper)
+                      count (how many, without the helper); export/ (.vcf and .ics files, and
+                      pages of calls and messages with the names from the contacts)
     permissions.rs
     wifi.rs
     device_id.rs
 
   engine/
     job_run.rs        a running job: items, events, retries, waiting for the phone
+    ticker.rs         the progress events of one item, not too many of them
     selection.rs      which categories run
     backup/           run_backup, one file per category
     restore/          plan_restore and run_restore, one file per category;
                       parts.rs: where the steps get their parts, a backup or the old phone
     transfer.rs       plan_transfer and run_transfer: phone to phone, through the restore steps
+    export/           run_export: a backup as files for other programs. It has no phone, so it
+                      does not use job_run; plan.rs decides what is exported, readme.rs writes
+                      its README.txt
   survey.rs           what a phone holds, with sizes
   fake_phone/         a phone in memory, for tests
   test_support.rs     test data and builders, only in tests
@@ -214,6 +223,24 @@ part file → format/part_reader (checksum, decrypt, unpack) → category/phone_
 ```
 
 `plan_restore` changes nothing. The command line calls it to know what to ask, and `run_restore` calls it again to do the work.
+
+## How an export runs
+
+It needs no phone, so nothing is locked and nothing has to be undone. The backup is only read.
+
+| Step | Module |
+|---|---|
+| 1. Read the manifest, decide what is exported | `engine/export/plan` |
+| 2. Check the free space, make a new folder | `engine/export`, `export_dir` |
+| 3. Contacts, calendar, calls, messages | `category/phone_data/export` |
+| 4. Photos, files, app media | `category/shared_storage/export` |
+| 5. README.txt, last: an export without it is unfinished | `engine/export/readme` |
+
+```
+part file → format/part_reader (checksum, decrypt, unpack) → category/…/export → export_dir → .partial file → final name
+```
+
+A damaged part costs what it held. The item fails and names the part, and the others are exported: the phone may be gone, so what is left counts. A restore sends nothing of such a folder instead.
 
 ## How a move runs
 
@@ -306,7 +333,7 @@ A job does not print. It sends **events** to an `EventSink` and returns a **repo
 | `counted` | For one item without a size, such as `contacts`: how many entries are done, and of how many. In a move the number runs twice: while they are read, and while they are written |
 | `waiting` | The phone is gone, starting or locked, or the user must do something on it |
 | `notice` | Something to know that is not an item, such as a lost phone that is back |
-| `finished` | The report, and the backup's folder |
+| `finished` | The report, and the folder of the backup (`backup`) or of the export (`export`, only there) |
 
 With `--json`, each event is one line. Scripts read these lines, and `report.json` in a backup has the same report. So names and fields in `model/event.rs` and `model/report.rs` are a promise: add fields, do not rename or remove them.
 
@@ -346,7 +373,7 @@ Every item ends as **done**, **skipped** (with a reason) or **failed** (with an 
 
 | You want to add | Put it here |
 |---|---|
-| A category | Its id in `model/category.rs`, where it also leaves the list `NOT_COPIED`; when it is available in `model/capability.rs`; its series name in `format/series.rs`; reading and writing in `category/<name>.rs`; its steps in `engine/backup/<name>.rs` and `engine/restore/<name>.rs`; its size in `survey.rs` |
+| A category | Its id in `model/category.rs`, where it also leaves the list `NOT_COPIED`; when it is available in `model/capability.rs`; its series name in `format/series.rs`; reading and writing in `category/<name>.rs`; its steps in `engine/backup/<name>.rs` and `engine/restore/<name>.rs`; its size in `survey.rs`; in `engine/export/plan.rs`, whether it can be exported or why it stays in the backup |
 | A phone command | `device/` if it is about the phone in general, `category/` if one category needs it. Then its answer in `fake_phone/` |
 | A command or option | `cli.rs` and `commands/`. The work itself goes into the library |
 | A question to the user | `prompt.rs`. Also say what happens without a terminal and with `--json` |

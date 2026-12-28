@@ -56,3 +56,7 @@ Run on at least one non-rooted and one rooted phone, on macOS and Windows.
 - [ ] Contacts of a Samsung with groups, photos, birthdays and two numbers each: after a restore to another maker's phone nothing is missing, and a second restore adds nothing
 - [ ] Unpack `contacts/0001.vcf` and `calendar/0001.ics` from a backup by hand: the contacts open in Google Contacts, in Samsung Contacts and on an iPhone, with photos and umlauts; the calendar opens in Google Calendar on the web
 - [ ] Move with contacts, messages, calls and calendar between two real phones: the numbers on both phones match, and the old phone is as before
+- [ ] Export a backup of a phone in daily use: note the time, the size, and the number of messages. `Contacts/Phone.vcf` opens in Google Contacts, in Apple Contacts and in Outlook, with photos and umlauts; a `Calendar/*.ics` opens in Google Calendar on the web, in Apple Calendar and in Outlook, with the right times
+- [ ] The pages of that export in Safari, Chrome, Firefox and Edge, opened from the folder: pictures show, links open, times match the phone, light and dark; the longest conversation scrolls well
+- [ ] The photos of that export in the viewer of macOS, Windows and Linux: sorted by date they are in the right order
+- [ ] An export onto a USB stick with FAT32 or exFAT: names with umlauts and emoji are there, and a video over 4 GB is named as too large

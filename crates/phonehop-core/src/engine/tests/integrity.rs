@@ -100,7 +100,8 @@ fn a_plain_backup_is_refused_when_a_password_was_given() {
             panic!("{result:?}");
         };
         assert!(
-            message.contains("is not encrypted, but a password was given"),
+            message.contains("is not encrypted, but a password was given")
+                && message.contains("do not use it"),
             "{message}"
         );
     }

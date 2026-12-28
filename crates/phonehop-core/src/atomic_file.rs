@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
 
 use crate::{Result, private};
 
@@ -35,6 +36,8 @@ pub struct AtomicFile {
 
 impl AtomicFile {
     pub fn create(path: &Path) -> Result<AtomicFile> {
+        #[cfg(test)]
+        small_disk::takes_name(path)?;
         Ok(AtomicFile {
             path: path.into(),
             file: Some(
@@ -92,6 +95,21 @@ impl AtomicFile {
         #[cfg(unix)]
         let _ = File::open(self.folder()).and_then(|folder| folder.sync_all());
         Ok(())
+    }
+
+    /// Gives a finished file its date (seconds since 1970) and its name, without waiting for the
+    /// disk: for files that can be made again. The answer: whether the drive took the date. FAT32
+    /// knows none before 1980.
+    pub fn place(mut self, date: Option<u64>) -> Result<bool> {
+        let file = self.open()?;
+        let kept = date.is_none_or(|secs| {
+            let when = UNIX_EPOCH.checked_add(Duration::from_secs(secs));
+            when.is_some_and(|t| file.set_modified(t).is_ok())
+        });
+        self.file = None;
+        fs::rename(partial_path(&self.path), &self.path)?;
+        self.committed = true;
+        Ok(kept)
     }
 }
 
@@ -170,6 +188,8 @@ pub(crate) mod small_disk {
         bytes: u64,
         largest_file: u64,
         too_large: io::ErrorKind,
+        /// It takes no name with this text in it.
+        refused: Option<String>,
     }
 
     /// While this lives, the files below `folder` have room for `bytes` in all, as on a disk
@@ -192,6 +212,18 @@ pub(crate) mod small_disk {
             SmallDisk::with_both(folder, u64::MAX, largest_file, too_large)
         }
 
+        /// A drive that refuses the names of files and folders with `text` in them, as APFS
+        /// does for a character that the system does not know.
+        pub fn with_refused_name(folder: &Path, text: &str) -> SmallDisk {
+            let disk = SmallDisk::new(folder, u64::MAX);
+            DISK.with_borrow_mut(|d| {
+                if let Some(d) = d {
+                    d.refused = Some(text.into());
+                }
+            });
+            disk
+        }
+
         pub fn with_both(
             folder: &Path,
             bytes: u64,
@@ -203,6 +235,7 @@ pub(crate) mod small_disk {
                 bytes,
                 largest_file,
                 too_large,
+                refused: None,
             }));
             SmallDisk
         }
@@ -211,6 +244,19 @@ pub(crate) mod small_disk {
     impl Drop for SmallDisk {
         fn drop(&mut self) {
             DISK.set(None);
+        }
+    }
+
+    /// The error of such a disk when it does not take the name of `path`.
+    pub fn takes_name(path: &Path) -> io::Result<()> {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let refuses = |d: &Disk| {
+            let text = d.refused.as_ref();
+            path.starts_with(&d.folder) && text.is_some_and(|text| name.contains(text))
+        };
+        match DISK.with_borrow(|disk| disk.as_ref().is_some_and(refuses)) {
+            true => Err(io::ErrorKind::InvalidFilename.into()),
+            false => Ok(()),
         }
     }
 

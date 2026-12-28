@@ -255,7 +255,7 @@ tests/emulator/personal.sh emulator-5554 ./target/release/phonehop   # contacts,
 tests/emulator/transfer.sh emulator-5556 emulator-5554 ./target/release/phonehop   # a move, old phone first
 ```
 
-`helper.sh` reads and writes the four kinds with the helper alone, and looks at what only Android can answer, such as the permission to write messages. `personal.sh` makes up contacts, calls, events and messages (`personal_data.py`), then checks the counts, backs up, wipes, restores, and restores again: the second time adds nothing. It also kills a restore and starts it again at once: every entry must be there once. What both share is in `personal_lib.sh`. All of this deletes the contacts, calls, events and messages of the emulator.
+`helper.sh` reads and writes the four kinds with the helper alone, and looks at what only Android can answer, such as the permission to write messages. `personal.sh` makes up contacts, calls, events and messages (`personal_data.py`), then checks the counts, backs up, exports the backup and counts what is in the files, wipes, restores, and restores again: the second time adds nothing. It also kills a restore and starts it again at once: every entry must be there once. What both share is in `personal_lib.sh`. All of this deletes the contacts, calls, events and messages of the emulator.
 
 `transfer.sh` moves everything without root, with contacts, calls, events and messages if the old phone gives them, moves again, sends single files, replaces one, is killed in the middle and finishes, keeps a copy, and moves app data with `adb root`. In CI, `second-emulator.sh` starts the old phone beside the new one.
 

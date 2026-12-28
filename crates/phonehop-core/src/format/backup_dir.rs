@@ -144,7 +144,7 @@ impl BackupDir {
         header.validate()?;
         if !header.encrypted && password.is_some() {
             return Err(Error::Usage(format!(
-                "{}: this backup is not encrypted, but a password was given. If you made it with a password, this is not your backup: do not restore it. If you did not, leave the password out.",
+                "{}: this backup is not encrypted, but a password was given. If you made it with a password, this is not your backup: do not use it. If you did not, leave the password out.",
                 root.display()
             )));
         }
@@ -278,7 +278,7 @@ impl BackupDir {
         self.read_json("manifest.json").map_err(|e| match e {
             Error::Io(io) if io.kind() == NotFound => Error::File {
                 path: self.root.clone(),
-                problem: "this backup was interrupted before it finished (it has no manifest), so it cannot be restored. Make a new backup.".into(),
+                problem: "this backup was interrupted before it finished (it has no manifest), so phonehop cannot tell what is in it. Make a new backup.".into(),
             },
             Error::Json(_) | Error::Format(_) => self.damaged("manifest.json", &e),
             Error::Io(ref io) if matches!(io.kind(), InvalidData | UnexpectedEof) => {

@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::device::Device;
 use crate::device::framework::{LOST_PHONE, lock_unclear, wait_until_usable};
 use crate::device::helper_process;
+use crate::engine::ticker::Ticker;
 use crate::journal::{self, Journal};
 use crate::model::category::CategoryId;
 use crate::model::event::{Event, EventSink, StepProgress};
@@ -13,13 +14,6 @@ use crate::model::report::{ItemReport, Outcome, Report};
 use crate::stop::StopFlag;
 use crate::time::{now_secs, utc_iso};
 use crate::{Error, Result};
-
-/// Progress events go out once per this many bytes: about 10 000 for a 10 GB job, not one
-/// per read (`--json` prints every event).
-const PROGRESS_STEP: u64 = 1024 * 1024;
-
-/// A step that counts entries says so about this often.
-const COUNTED_EVENTS: u64 = 200;
 
 /// How often a step is tried when the phone is lost while it runs. Before each new try
 /// phonehop waits for the phone.
@@ -541,7 +535,7 @@ impl<'a, 's> JobRun<'a, 's> {
             if let Some(why) = self.lacks_root(item) {
                 return Err(Error::Phone(why.into()));
             }
-            let (mut done, mut shown, mut counted) = (0u64, 0u64, 0u64);
+            let mut ticker = Ticker::new(item, bytes_total);
             let ready = if tries > 1 {
                 self.helpers_ended()
             } else {
@@ -549,43 +543,13 @@ impl<'a, 's> JobRun<'a, 's> {
             };
             let result = ready.and_then(|()| {
                 let sink = &mut *self.sink;
-                body(&mut |step| {
-                    let n = match step {
-                        StepProgress::Bytes(n) => n,
-                        StepProgress::Count { done, total } => {
-                            let step = (total / COUNTED_EVENTS).max(1);
-                            if done > counted && (done == total || done >= counted + step) {
-                                counted = done;
-                                let item = item.to_string();
-                                sink.emit(&Event::Counted { item, done, total });
-                            }
-                            return;
-                        }
-                        StepProgress::Waiting(reason) => {
-                            if !std::mem::replace(&mut said_waiting, true) {
-                                sink.emit(&Event::Waiting { reason });
-                            }
-                            return;
-                        }
-                    };
-                    done += n;
-                    if done - shown >= PROGRESS_STEP {
-                        shown = done;
-                        sink.emit(&Event::Progress {
-                            item: item.to_string(),
-                            bytes_done: done,
-                            bytes_total,
-                        });
-                    }
+                body(&mut |step| match step {
+                    // Said once, retries included.
+                    StepProgress::Waiting(_) if std::mem::replace(&mut said_waiting, true) => {}
+                    step => ticker.tell(step, &mut *sink),
                 })
             });
-            if done > shown {
-                self.sink.emit(&Event::Progress {
-                    item: item.to_string(),
-                    bytes_done: done,
-                    bytes_total,
-                });
-            }
+            ticker.end(&mut *self.sink);
             match result {
                 // Nobody waits for a phone that the job has given up.
                 Err(e @ Error::DeviceGone(_)) if self.has_stopped() => return Err(e),

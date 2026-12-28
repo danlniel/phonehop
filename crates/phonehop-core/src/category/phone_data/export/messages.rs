@@ -1,0 +1,452 @@
+//! Messages as pages: an index, and the pages of each conversation.
+
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::io::Write;
+
+use crate::Result;
+use crate::category::phone_data::export::Pages;
+use crate::category::phone_data::export::page::{escape, link, page};
+use crate::category::phone_data::messages::{ENDINGS, Mms, OWN_NUMBER, RECEIVED};
+use crate::category::phone_data::text_files::{each_sound_file, is_ours, read_all, read_text};
+use crate::category::phone_data::{Count, Row, keys, number, text};
+use crate::export_dir::{ExportDir, Exported, OpenFile, safe_name};
+use crate::format::part_reader::SeriesReader;
+
+/// More on one page makes a browser slow.
+const PER_PAGE: usize = 5000;
+/// Of the names in a group, so many letters go into the name of its page.
+const TITLE: usize = 80;
+/// The address of an MMS with this type is its sender's.
+const SENDER: i64 = 137;
+const FOLDER: &str = "Messages/";
+
+struct Message {
+    /// Seconds since 1970.
+    date: i64,
+    sent: bool,
+    /// Who wrote it, where that is not plain from the conversation.
+    from: String,
+    text: String,
+    files: Vec<Attachment>,
+}
+
+struct Attachment {
+    /// In the backup.
+    name: String,
+    /// Beside the pages; None when it did not come.
+    path: Option<String>,
+}
+
+struct Conversation {
+    /// The numbers of the others.
+    members: Vec<String>,
+    messages: Vec<Message>,
+}
+
+impl Conversation {
+    fn title(&self, pages: &Pages) -> String {
+        let names: Vec<String> = self.members.iter().map(|m| pages.names.who(m)).collect();
+        match names.is_empty() {
+            true => "Unknown".into(),
+            false => names.join(", "),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Conversations {
+    all: Vec<Conversation>,
+    /// Those with the same last digits.
+    alike: HashMap<String, Vec<usize>>,
+}
+
+/// Two texts, each on its own lines.
+fn joined(texts: impl IntoIterator<Item = String>) -> String {
+    let texts: Vec<String> = texts.into_iter().filter(|t| !t.is_empty()).collect();
+    texts.join("\n")
+}
+
+/// Android keeps the subject of an MMS as bytes, each written as a character.
+fn subject(mms: &Row) -> String {
+    let raw = text(mms, "sub");
+    let bytes: Option<Vec<u8>> = raw.chars().map(|c| u8::try_from(c).ok()).collect();
+    bytes.and_then(|b| String::from_utf8(b).ok()).unwrap_or(raw)
+}
+
+impl Conversations {
+    /// Where the message went: the conversation, and its place there.
+    fn add(&mut self, mut members: Vec<String>, message: Message) -> (usize, usize) {
+        members.sort_by_cached_key(|m| keys::number(m));
+        let digits: Vec<String> = members.iter().map(|m| keys::number(m)).collect();
+        let alike = self.alike.entry(digits.join(",")).or_default();
+        let same = |c: &Conversation| {
+            c.members.len() == members.len()
+                && c.members
+                    .iter()
+                    .zip(&members)
+                    .all(|(a, b)| keys::same_number(a, b))
+        };
+        let found = alike.iter().copied().find(|i| same(&self.all[*i]));
+        let at = found.unwrap_or(self.all.len());
+        if found.is_none() {
+            alike.push(at);
+            self.all.push(Conversation {
+                members,
+                messages: Vec::new(),
+            });
+        }
+        let messages = &mut self.all[at].messages;
+        messages.push(message);
+        (at, messages.len() - 1)
+    }
+
+    fn sms(&mut self, row: &Row) {
+        let message = Message {
+            date: number(row, "date").div_euclid(1000),
+            sent: number(row, "type") != RECEIVED,
+            from: String::new(),
+            text: joined([text(row, "subject"), text(row, "body")]),
+            files: Vec::new(),
+        };
+        self.add(vec![text(row, "address")], message);
+    }
+
+    fn mms(&mut self, m: &Mms) -> (usize, usize) {
+        let others = |a: &String| !a.is_empty() && a != OWN_NUMBER;
+        let mut members = m.thread.clone();
+        if members.is_empty() {
+            members = m.addrs.iter().map(|a| text(a, "address")).collect();
+            members.retain(others);
+        }
+        let sender = m.addrs.iter().find(|a| number(a, "type") == SENDER);
+        let sender = sender.map(|a| text(a, "address")).filter(others);
+        let words = m
+            .parts
+            .iter()
+            .filter(|p| text(&p.columns, "ct") == "text/plain");
+        let words = words.map(|p| text(&p.columns, "text"));
+        let files = m.parts.iter().filter_map(|p| p.file.clone());
+        let message = Message {
+            date: number(&m.mms, "date"),
+            sent: number(&m.mms, "msg_box") != RECEIVED,
+            from: sender.unwrap_or_default(),
+            text: joined([subject(&m.mms)].into_iter().chain(words)),
+            files: files.map(|name| Attachment { name, path: None }).collect(),
+        };
+        self.add(members, message)
+    }
+}
+
+/// A backup may come from anybody: `1.html` would open as a page.
+fn safe_ending(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((_, ending)) if ENDINGS.contains(&ending) => name.into(),
+        _ => format!("{name}.bin"),
+    }
+}
+
+fn beside_the_pages(path: &str) -> String {
+    path.strip_prefix(FOLDER).unwrap_or(path).into()
+}
+
+fn attachment(file: &Attachment) -> String {
+    let Some(path) = &file.path else {
+        return "<p class=\"note\">An attachment is not in the backup.</p>".into();
+    };
+    let to = link(path);
+    let is_picture = ["jpg", "png", "gif", "webp"]
+        .iter()
+        .any(|e| path.ends_with(&format!(".{e}")));
+    let shown = match is_picture {
+        true => format!("<img src=\"{to}\" alt=\"Picture\" loading=\"lazy\">"),
+        false => escape(path.rsplit('/').next().unwrap_or(path)),
+    };
+    format!("<a href=\"{to}\">{shown}</a>")
+}
+
+fn message_item(m: &Message, c: &Conversation, pages: &Pages) -> String {
+    let (class, who) = match (m.sent, c.members.as_slice()) {
+        (true, _) => ("out", "You".to_string()),
+        (false, [one]) => (
+            "in",
+            format!("<bdi>{}</bdi>", escape(&pages.names.who(one))),
+        ),
+        (false, _) => (
+            "in",
+            format!("<bdi>{}</bdi>", escape(&pages.names.who(&m.from))),
+        ),
+    };
+    let mut item = format!(
+        "<li class=\"{class}\"><p class=\"when\">{} {who}</p>",
+        pages.zone.clock(m.date)
+    );
+    if !m.text.is_empty() {
+        item.push_str(&format!("<p dir=\"auto\">{}</p>", escape(&m.text)));
+    }
+    item.extend(m.files.iter().map(attachment));
+    item.push_str("</li>\n");
+    item
+}
+
+/// `nav`: the links to the other pages of a long conversation, as HTML.
+fn conversation_page(c: &Conversation, messages: &[Message], nav: &str, pages: &Pages) -> String {
+    let title = c.title(pages);
+    let mut body = format!(
+        "<p><a href=\"index.html\">All conversations</a></p>\n<h1><bdi>{}</bdi></h1>\n<p class=\"note\"><bdi>{}</bdi>. Times: {}.</p>\n{nav}",
+        escape(&title),
+        escape(&c.members.join(", ")),
+        escape(pages.zone.name())
+    );
+    let mut day = String::new();
+    for m in messages {
+        let of_message = pages.zone.day(m.date);
+        if of_message != day {
+            if !day.is_empty() {
+                body.push_str("</ol>\n");
+            }
+            body.push_str(&format!("<h2>{of_message}</h2>\n<ol>\n"));
+            day = of_message;
+        }
+        body.push_str(&message_item(m, c, pages));
+    }
+    if !day.is_empty() {
+        body.push_str("</ol>\n");
+    }
+    page(&title, &body)
+}
+
+fn days(messages: &[Message], pages: &Pages) -> String {
+    let day = |m: Option<&Message>| m.map_or(String::new(), |m| pages.zone.day(m.date));
+    let (first, last) = (day(messages.first()), day(messages.last()));
+    match first == last {
+        true => first,
+        false => format!("{first} to {last}"),
+    }
+}
+
+/// The pages of a conversation, each with the days it covers.
+fn navigation(names: &[String], days: &[String], here: usize) -> String {
+    if names.len() < 2 {
+        return String::new();
+    }
+    let mut nav = String::from("<ul>\n");
+    for (n, (name, days)) in names.iter().zip(days).enumerate() {
+        let label = format!("Page {}: {days}", n + 1);
+        nav.push_str(&match n == here {
+            true => format!("<li><b>{label}</b></li>\n"),
+            false => format!("<li><a href=\"{}\">{label}</a></li>\n", link(name)),
+        });
+    }
+    nav.push_str("</ul>\n");
+    nav
+}
+
+/// Writes the pages of a conversation. Gives its latest date and its row in the index.
+fn write_pages(c: &Conversation, out: &mut ExportDir, pages: &Pages) -> Result<(i64, String)> {
+    let title = c.title(pages);
+    let name = safe_name(&title.chars().take(TITLE).collect::<String>());
+    let chunks: Vec<&[Message]> = c.messages.chunks(PER_PAGE).collect();
+    // All at once, because each links to the others: 200,000 messages are 40 files.
+    let mut files: Vec<OpenFile> = Vec::new();
+    for n in 1..=chunks.len() {
+        files.push(out.begin(&match n {
+            1 => format!("{FOLDER}{name}.html"),
+            n => format!("{FOLDER}{name} - page {n}.html"),
+        })?);
+    }
+    let names: Vec<String> = files.iter().map(|f| beside_the_pages(f.path())).collect();
+    let of_days: Vec<String> = chunks.iter().map(|m| days(m, pages)).collect();
+    for (here, (mut file, messages)) in files.into_iter().zip(chunks).enumerate() {
+        let nav = navigation(&names, &of_days, here);
+        file.write_all(conversation_page(c, messages, &nav, pages).as_bytes())?;
+        out.finish(file, None)?;
+    }
+    let row = format!(
+        "<tr><td><a href=\"{}\"><bdi>{}</bdi></a></td><td>{}</td><td>{}</td></tr>\n",
+        link(names.first().map_or("", String::as_str)),
+        escape(&title),
+        c.messages.len(),
+        days(&c.messages, pages)
+    );
+    Ok((c.messages.last().map_or(0, |m| m.date), row))
+}
+
+pub fn export(
+    series: &SeriesReader,
+    out: &mut ExportDir,
+    pages: &Pages,
+    count: &mut Count,
+) -> Result<Exported> {
+    // Begun first, so that no conversation gets its name.
+    let mut index = out.begin(&format!("{FOLDER}index.html"))?;
+    let mut book = Conversations::default();
+    // The picture message whose files come next: its folder, and where it is in the book.
+    let mut open: Option<(String, (usize, usize))> = None;
+    let (mut n, mut strays) = (0, 0u64);
+    let damaged = each_sound_file(series, |name, file| {
+        if is_ours(name, "sms", "jsonl") {
+            for line in read_text(file)?.lines() {
+                book.sms(&serde_json::from_str(line)?);
+                n += 1;
+                count(n);
+            }
+            return Ok(());
+        }
+        let mms = name.strip_prefix("mms/").and_then(|n| n.split_once('/'));
+        let Some((folder, name)) = mms else {
+            return Ok(()); // sims.json
+        };
+        if name == "message.json" {
+            let at = book.mms(&serde_json::from_slice(&read_all(file)?)?);
+            open = Some((folder.into(), at));
+            n += 1;
+            count(n);
+            return Ok(());
+        }
+        let message = match &open {
+            Some((f, (c, m))) if f == folder => Some(&mut book.all[*c].messages[*m]),
+            _ => None,
+        };
+        let date = message.as_ref().and_then(|m| u64::try_from(m.date).ok());
+        let wanted = format!("{FOLDER}files/{folder}-{}", safe_ending(name));
+        let path = beside_the_pages(&out.put(&wanted, date, file)?);
+        match message.and_then(|m| m.files.iter_mut().find(|f| f.name == name)) {
+            Some(f) => f.path = Some(path),
+            None => strays += 1,
+        }
+        Ok(())
+    })?;
+    let mut rows = Vec::new();
+    for c in &mut book.all {
+        c.messages.sort_by_key(|m| m.date);
+        rows.push(write_pages(c, out, pages)?);
+    }
+    rows.sort_by_key(|(last, _)| Reverse(*last));
+    let rows: String = rows.into_iter().map(|(_, row)| row).collect();
+    let body = format!(
+        "<h1>Messages</h1>\n<p class=\"note\">Times: {}.</p>\n<table>\n<tr><th>With</th><th>Messages</th><th>Days</th></tr>\n{rows}</table>\n",
+        escape(pages.zone.name())
+    );
+    index.write_all(page("Messages", &body).as_bytes())?;
+    out.finish(index, None)?;
+    let mut warnings = Vec::new();
+    if strays > 0 {
+        warnings.push(format!(
+            "{strays} attachment(s) in Messages/files are on no page: their messages are damaged in the backup"
+        ));
+    }
+    Ok(Exported {
+        count: n,
+        damaged,
+        warnings,
+        ..Exported::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::category::phone_data::export::Names;
+    use crate::category::phone_data::vcard::{Contact, ITEM};
+    use crate::local_time::Zone;
+    use crate::test_support::fixture;
+    use serde_json::{Value, json};
+
+    const ADA: &str = "+491705551234";
+
+    fn row(v: Value) -> Row {
+        v.as_object().unwrap().clone()
+    }
+
+    fn sms(book: &mut Conversations, from: &str, date: i64, kind: i64, body: &str) {
+        book.sms(&row(
+            json!({"address": from, "date": date * 1000, "type": kind, "body": body}),
+        ));
+    }
+
+    fn names() -> Names {
+        let mut names = Names::default();
+        names.add(&Contact {
+            rows: vec![
+                row(json!({"mimetype": format!("{ITEM}name"), "data1": "Ada"})),
+                row(json!({"mimetype": format!("{ITEM}phone_v2"), "data1": ADA})),
+            ],
+            ..Contact::default()
+        });
+        names
+    }
+
+    #[test]
+    fn a_conversation_page_as_a_whole() {
+        let (zone, names) = (Zone::from_rule("WIB-7"), names());
+        let pages = Pages {
+            zone: &zone,
+            names: &names,
+        };
+        let mut book = Conversations::default();
+        sms(
+            &mut book,
+            ADA,
+            1_773_453_900,
+            1,
+            "hello <b>you</b> & \"me\"\nsecond line",
+        );
+        sms(&mut book, "0170 5551234", 1_773_453_960, 2, "hi");
+        let files = [Some("000001-1.jpg"), Some("000001-2.mp4"), None].map(|f| Attachment {
+            name: String::new(),
+            path: f.map(|f| format!("files/{f}")),
+        });
+        let last = Message {
+            date: 1_773_513_000,
+            sent: true,
+            from: String::new(),
+            text: String::new(),
+            files: files.into(),
+        };
+        book.add(vec![ADA.into()], last);
+        assert_eq!(book.all.len(), 1, "two spellings of one number");
+        let c = &book.all[0];
+        let page = conversation_page(c, &c.messages, "", &pages);
+        let wanted = fixture("../export/conversation.html").replace("\r\n", "\n");
+        assert_eq!(page, wanted);
+    }
+
+    /// Their last seven digits are the same.
+    #[test]
+    fn two_people_do_not_share_a_conversation() {
+        let mut book = Conversations::default();
+        sms(&mut book, "+491705551234", 1, 1, "from one");
+        sms(&mut book, "+491605551234", 2, 1, "from another");
+        assert_eq!(book.all.len(), 2);
+    }
+
+    #[test]
+    fn a_group_is_a_conversation_of_its_own_and_says_who_wrote() {
+        let mut book = Conversations::default();
+        let mms = json!({
+            "mms": {"date": 5, "msg_box": 1, "sub": "GrÃ¶Ã\u{9f}e"},
+            "thread": ["+1555", ADA],
+            "addrs": [{"address": ADA, "type": 137}, {"address": "insert-address-token", "type": 151}],
+            "parts": [
+                {"ct": "application/smil", "text": "<smil/>"},
+                {"ct": "text/plain", "text": "look"},
+                {"ct": "image/jpeg", "file": "2.jpg"},
+            ],
+        });
+        book.mms(&serde_json::from_value(mms).unwrap());
+        sms(&mut book, ADA, 6, 1, "only to you");
+        assert_eq!(book.all.len(), 2);
+        let m = &book.all[0].messages[0];
+        assert_eq!((m.from.as_str(), m.sent, m.date), (ADA, false, 5));
+        assert_eq!(m.text, "Größe\nlook");
+        assert_eq!(m.files.len(), 1);
+    }
+
+    #[test]
+    fn the_ending_of_an_attachment_is_never_the_senders() {
+        assert_eq!(safe_ending("1.jpg"), "1.jpg");
+        assert_eq!(safe_ending("1.html"), "1.html.bin");
+        assert_eq!(safe_ending("run"), "run.bin");
+    }
+}

@@ -83,6 +83,35 @@ for kind in "${KINDS[@]}"; do
 done
 if grep -raq "+1555000" "$BACKUP"; then fail "a phone number is readable in the backup's folder"; fi
 
+echo "== export: every entry is in a file that other programs read"
+"$PH" --json export --to "$OUT/exports" --password-file "$OUT/pw" "$BACKUP" > "$OUT/export.json"
+for kind in "${KINDS[@]}"; do
+  expect "$OUT/export.json" "$kind" "$(entries "$kind" "$(made "$kind")")"
+done
+python3 - "$(echo "$OUT"/exports/*_export)" "$COUNT" "$PICTURES" "${KINDS[@]}" <<'PY'
+import pathlib, sys
+folder, count, pictures, *kinds = sys.argv[1:]
+folder, count, pictures = pathlib.Path(folder), int(count), int(pictures)
+def found(pattern, text):
+    return sum(f.read_text(encoding="utf-8").count(text) for f in folder.glob(pattern))
+want = {"contacts": ("Contacts/*.vcf", "BEGIN:VCARD", count),
+        "calendar": ("Calendar/*.ics", "BEGIN:VEVENT", count),
+        "calls": ("Calls.html", "<tr><td>", count),
+        "messages": ("Messages/*.html", '<li class="', count + pictures)}
+for kind in kinds:
+    pattern, text, n = want[kind]
+    if (got := found(pattern, text)) != n:
+        sys.exit(f"{pattern} has {got} {kind}, not {n}")
+files = list(folder.glob("Messages/files/*.png"))
+if "messages" in kinds and len(files) != pictures:
+    sys.exit(f"{len(files)} pictures, not {pictures}")
+if any(f.read_bytes()[:4] != b"\x89PNG" for f in files):
+    sys.exit("a picture is damaged")
+if not (folder / "README.txt").is_file():
+    sys.exit("no README.txt")
+print("  ", ", ".join(sorted(p.name for p in folder.iterdir())))
+PY
+
 echo "== restore to the empty phone: what was there before is there again"
 wipe_personal "$S"
 "$PH" --json restore -d "$S" --yes --password-file "$OUT/pw" "$BACKUP" > "$OUT/restore.json"

@@ -35,6 +35,7 @@ Two words used on this page: **root** is full access to the phone, which you onl
 | You stop a restore or a move with `q` in the full-screen interface | Ends after the current file; with contacts, messages, calls and events, after the current entry | Run the same command again |
 | The computer's disk fills up during a backup | Removes the folder or app it was writing, and stops. What was done before that stays usable | Make room, then make a new backup |
 | The phone fills up during a restore | Stops before a file that does not fit | Make room, then run the same restore again |
+| An export was interrupted | The files that are there are whole; one may end in `.partial`. There is no `README.txt`. The backup is only read | Delete the folder and export again |
 
 After a restart, a phone looks empty to a computer until you unlock it once. A screen that locks later does no harm. So phonehop asks Android whether the phone is unlocked before it copies anything, and again after every interruption.
 
@@ -140,6 +141,15 @@ Android has to stop, and the screen goes black for about a minute. The new IDs a
 - **Nothing readable stays on the computer,** unless you ask for a copy without a password (`--keep-copy` with `--no-encrypt`). Without `--keep-copy`, photos, files and app media go straight from phone to phone. Apps, their data, contacts, messages, calls, the calendar, Wi-Fi networks and device IDs pass through a temporary folder in phonehop's own folder, encrypted with a key that is only in memory, one at a time, and deleted right after. A folder left by a crash cannot be read, and the next move from that phone deletes it as soon as it starts. Without enough room there for the messages, only they fail, and the rest moves.
 - **Both phones are locked for the move** and put right first: what an earlier run left open on either phone is undone before anything else.
 
+## Exports
+
+- **An export is not encrypted, also when the backup is.** It is made for other programs, so anyone who can open its folder can read your messages. phonehop says so when it starts, at the end, and in the export's `README.txt`. On macOS and Linux, other users of the computer cannot open the folder, unless it is on a drive without permissions, such as most USB sticks. Delete it when you no longer need it.
+- **The backup is only read,** and no phone is needed. phonehop refuses to export into the backup's own folder.
+- **Nothing is written over.** Each export gets a new folder, and two files that would have the same name on your drive get a number: `a.jpg`, `a (2).jpg`. A name that your drive does not take is written with `_` for each character that is not plain ASCII, and phonehop lists the names it changed.
+- **A damaged part of a backup costs only what it held.** phonehop checks each part before it opens it. The rest is exported, and the summary and `README.txt` name what is missing. A file that your drive does not take, because of its size or its long path, costs only itself, too.
+- **The pages are safe to open.** They run no scripts and load nothing from the network, whatever is in a message. A message can still hold a dangerous address or attachment, as on the phone.
+- **Wi-Fi passwords, app data and device IDs stay in the backup.**
+
 ## What phonehop keeps on your computer
 
 | System | Folder |
@@ -188,6 +198,8 @@ Where each part is, and tests that show it. All paths are below `crates/phonehop
 | Sizes after a restore | `category/phone_tar/check.rs`, `category/shared_storage/sent.rs` | `engine/tests/interrupted.rs` |
 | App data | `category/app_data/restore.rs` | in the same file |
 | Contacts, messages, calls and calendar: what is there already, one file per kind | `category/phone_data/` | in the same files, `engine/tests/phone_data.rs`, and `tests/emulator/personal.sh` with a real Android |
+| Names of exported files that every system takes, no file over another | `export_dir.rs` | in the same file |
+| Damaged parts and full disks in an export | `engine/export/` | `engine/tests/export.rs` |
 | A phone that still writes for an earlier try or run | `device/helper_process.rs`, called in `engine/job_run.rs` and `journal/undo.rs` | `engine/tests/phone_data.rs` |
 
 The rule for changes that must be undone is in [architecture.md](architecture.md#changes-that-must-be-undone). What a reader of a backup must refuse is in [backup-format.md](backup-format.md#reading-a-backup-safely).

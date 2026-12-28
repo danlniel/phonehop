@@ -677,6 +677,7 @@ pub fn run_transfer(job: TransferJob<'_>, sink: &mut dyn EventSink) -> Result<Re
     sink.emit(&Event::Finished {
         report: report.clone(),
         backup: None,
+        export: None,
     });
     Ok(report)
 }

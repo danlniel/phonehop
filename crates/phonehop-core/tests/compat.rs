@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use phonehop_core::device::STORAGE_ROOT as R;
-use phonehop_core::engine::{BackupJob, Event, RestoreJob, run_backup, run_restore};
+use phonehop_core::engine::{
+    BackupJob, Event, ExportJob, RestoreJob, run_backup, run_export, run_restore,
+};
 use phonehop_core::fake_phone::FakeDevice;
 use phonehop_core::format::verify::verify;
 use phonehop_core::format::{BackupDir, Manifest, Password};
@@ -109,5 +111,21 @@ fn v010_backups_restore() {
             target.file(&format!("{R}/Download/doc.pdf")).unwrap().0,
             vec![7u8; 3000]
         );
+    }
+}
+
+#[test]
+fn v010_backups_can_be_exported() {
+    for (name, pw) in [("plain", None), ("encrypted", Some(PASSWORD))] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut j = ExportJob::new(fixtures().join(name), tmp.path().join("out"));
+        j.password = pw.map(Password::new);
+        let (dir, report) = run_export(j, &mut |_: &Event| {}).unwrap();
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        let pdf = std::fs::read(dir.join("Files/Download/doc.pdf")).unwrap();
+        assert_eq!(pdf, [7u8; 3000]);
+        // 13 September 2020, 12:26 UTC: September everywhere.
+        let photo = dir.join("Photos/DCIM/Camera/2020-09/a.jpg");
+        assert_eq!(std::fs::read(photo).unwrap(), b"jpeg-a");
     }
 }

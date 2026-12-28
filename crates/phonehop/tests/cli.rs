@@ -55,8 +55,13 @@ fn no_command_without_a_terminal_prints_the_help() {
 fn a_path_that_is_not_a_backup_is_named() {
     let dir = tempfile::tempdir().unwrap();
     let wrong = dir.path().join("not-a-backup");
-    for cmd in ["verify", "inspect", "restore"] {
-        let out = bin().arg(cmd).arg(&wrong).output().unwrap();
+    for cmd in ["verify", "inspect", "restore", "export"] {
+        let mut c = bin();
+        c.arg(cmd).arg(&wrong);
+        if cmd == "export" {
+            c.arg("--to").arg(dir.path());
+        }
+        let out = c.output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(64), "{cmd}: {err}");
         assert!(err.contains("not-a-backup"), "{cmd}: {err}");
@@ -401,12 +406,13 @@ mod with_fake_phone {
             std::fs::remove_file(backup.join(f)).unwrap();
         }
         let p = phone_dir();
-        for cmd in ["inspect", "restore"] {
-            let out = fake(&mut bin(), p.path())
-                .arg(cmd)
-                .arg(&backup)
-                .output()
-                .unwrap();
+        for cmd in ["inspect", "restore", "export"] {
+            let mut c = bin();
+            fake(&mut c, p.path()).arg(cmd).arg(&backup);
+            if cmd == "export" {
+                c.arg("--to").arg(dest.path());
+            }
+            let out = c.output().unwrap();
             let t = text(&out);
             assert_eq!(out.status.code(), Some(1), "{cmd}: {t}");
             assert!(t.contains(&backup.display().to_string()), "{cmd}: {t}");

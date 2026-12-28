@@ -1091,7 +1091,7 @@ impl App {
                 }
                 p.last_data = Some(now);
             }
-            Event::Finished { report, backup } => {
+            Event::Finished { report, backup, .. } => {
                 p.ended = true;
                 self.reports.push(report);
                 if backup.is_some() {
@@ -2052,6 +2052,7 @@ pub(super) mod tests {
             Event::Finished {
                 report: r,
                 backup: None,
+                export: None,
             },
         );
         assert_eq!(a.progress.percent(), 100);
@@ -2112,6 +2113,7 @@ pub(super) mod tests {
             Event::Finished {
                 report: r,
                 backup: None,
+                export: None,
             },
         );
         assert_eq!(a.progress.last_steps(), None);
@@ -2481,6 +2483,7 @@ pub(super) mod tests {
             Event::Finished {
                 report: copy,
                 backup: folder,
+                export: None,
             },
         );
         a.message(Message::Ended(Err("phone B is not connected".into())));

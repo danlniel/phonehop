@@ -7,6 +7,8 @@ use std::path::Path;
 
 /// Creates a folder; one that exists is an error.
 pub fn create_dir(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    crate::atomic_file::small_disk::takes_name(path)?;
     dir_builder().create(path)
 }
 

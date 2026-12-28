@@ -1,0 +1,311 @@
+//! An export: what a backup holds, as files that other programs open. It needs no phone.
+
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use crate::category::phone_data::export::{Names, Pages};
+use crate::category::{phone_data, shared_storage};
+use crate::engine::backup::disk_free;
+use crate::engine::export::plan::{ExportPlan, Planned};
+use crate::engine::job_run::megabytes;
+use crate::engine::restore::incomplete::Incomplete;
+use crate::engine::selection::nothing_to_do;
+use crate::engine::ticker::Ticker;
+use crate::export_dir::{ExportDir, Exported};
+use crate::format::{BackupDir, Manifest, Password, SeriesKind};
+use crate::local_time::Zone;
+use crate::model::category::CategoryId;
+use crate::model::event::{Event, EventSink, StepProgress};
+use crate::model::report::{ItemReport, Outcome, Report};
+use crate::time::{now_secs, utc_iso};
+use crate::{Error, Result};
+
+mod plan;
+mod readme;
+
+/// Room kept free on the drive: a file takes whole blocks, and pages have text of their own.
+pub const EXPORT_RESERVE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// How many names a text lists before it counts the rest.
+const NAMED: usize = 8;
+
+pub struct ExportJob {
+    pub backup: PathBuf,
+    pub password: Option<Password>,
+    /// The export becomes a new folder in this one.
+    pub to: PathBuf,
+    pub only: Option<Vec<CategoryId>>,
+    pub zone: Zone,
+    pub free_space: fn(&Path) -> Result<u64>,
+}
+
+impl ExportJob {
+    pub fn new(backup: PathBuf, to: PathBuf) -> Self {
+        ExportJob {
+            backup,
+            password: None,
+            to,
+            only: None,
+            zone: Zone::of_this_computer(),
+            free_space: disk_free,
+        }
+    }
+}
+
+/// Where `folder`, which may not be there yet, is or will be: links followed, `..` resolved.
+fn real_path(folder: &Path) -> Result<PathBuf> {
+    let mut real = PathBuf::new();
+    for part in std::path::absolute(folder)?.components() {
+        match part {
+            Component::ParentDir => {
+                real.pop();
+            }
+            part => real.push(part),
+        }
+        // `C:` alone means the current folder of that drive.
+        if !matches!(part, Component::Prefix(_)) && real.exists() {
+            real = fs::canonicalize(&real)?;
+        }
+    }
+    Ok(real)
+}
+
+fn list(names: &[String]) -> String {
+    let more = names.len().saturating_sub(NAMED);
+    let mut text = names[..names.len() - more].join(", ");
+    if more > 0 {
+        text.push_str(&format!(" and {more} more"));
+    }
+    text
+}
+
+fn report(planned: &Planned, done: Exported) -> ItemReport {
+    let has = match planned.folder {
+        Some(_) => format!("{} file(s), {}", done.count, megabytes(done.bytes)),
+        None => planned.category.entries(done.count),
+    };
+    let mut wrong = Vec::new();
+    if !done.damaged.is_empty() {
+        wrong.push(format!(
+            "{} of {} part(s) of it in the backup are damaged ({})",
+            done.damaged.len(),
+            planned.parts.len(),
+            list(&done.damaged)
+        ));
+    }
+    if !done.failed.is_empty() {
+        wrong.push(format!(
+            "{} file(s) are too large for this drive ({})",
+            done.failed.len(),
+            list(&done.failed)
+        ));
+    }
+    if !done.refused.is_empty() {
+        wrong.push(format!(
+            "{} file(s) have a name or a path that this drive does not take ({})",
+            done.refused.len(),
+            list(&done.refused)
+        ));
+    }
+    ItemReport {
+        item: planned.item.clone(),
+        category: planned.category,
+        outcome: match wrong.is_empty() {
+            true => Outcome::Done { detail: has },
+            false => Outcome::Failed {
+                error: format!("{}; the rest was exported: {has}", wrong.join("; ")),
+            },
+        },
+        warnings: done.warnings,
+    }
+}
+
+struct Run<'s> {
+    sink: &'s mut dyn EventSink,
+    items: Vec<ItemReport>,
+    notices: Vec<String>,
+    stopped: Option<String>,
+}
+
+impl Run<'_> {
+    fn finish(&mut self, report: ItemReport) {
+        self.sink.emit(&Event::ItemFinished {
+            report: report.clone(),
+        });
+        self.items.push(report);
+    }
+
+    /// The README.txt says it, too: it stays with the files.
+    fn notice(&mut self, message: String) {
+        self.notices.push(message.clone());
+        self.sink.emit(&Event::Notice { message });
+    }
+
+    fn export(
+        &mut self,
+        planned: &Planned,
+        body: impl FnOnce(&mut dyn FnMut(StepProgress)) -> Result<Exported>,
+    ) {
+        let (item, category) = (planned.item.as_str(), planned.category);
+        if self.stopped.is_some() {
+            return self.finish(ItemReport::not_reached(item, category));
+        }
+        let bytes_total = planned.shown_bytes();
+        self.sink.emit(&Event::ItemStarted {
+            item: item.into(),
+            bytes_total,
+        });
+        let mut ticker = Ticker::new(item, bytes_total);
+        let sink = &mut *self.sink;
+        let result = body(&mut |step| ticker.tell(step, &mut *sink));
+        ticker.end(&mut *self.sink);
+        let done = match result {
+            Ok(done) => report(planned, done),
+            Err(e) => {
+                if e.ends_job() {
+                    self.stopped = Some(e.to_string());
+                }
+                ItemReport::failed(item, category, &e)
+            }
+        };
+        self.finish(done);
+    }
+}
+
+/// The names of the backup's contacts, also when nobody asked for the contacts; and whether all
+/// could be read.
+fn names_in(dir: &BackupDir, manifest: &Manifest) -> (Names, bool) {
+    let mut series = manifest.series().into_iter();
+    match series.find(|(name, _)| SeriesKind::parse(name) == SeriesKind::Contacts) {
+        // Without names the pages are still worth having.
+        Some((_, parts)) => Names::read(&dir.series(&parts)).unwrap_or((Names::default(), false)),
+        None => (Names::default(), true),
+    }
+}
+
+/// Gives the new folder and what became of each item.
+pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, Report)> {
+    let started_at = utc_iso(now_secs());
+    let dir = BackupDir::open(&job.backup, job.password.clone())?;
+    let manifest = dir.manifest()?;
+    let incomplete = Incomplete::of(&dir)?;
+    let plan = ExportPlan::of(&manifest, job.only.as_deref(), &incomplete)?;
+    if plan.items.is_empty() {
+        return Err(nothing_to_do("export", &plan.left_out));
+    }
+    if real_path(&job.to)?.starts_with(fs::canonicalize(&job.backup)?) {
+        return Err(Error::Usage(format!(
+            "{} is inside the backup, which must stay as it is; choose another folder",
+            job.to.display()
+        )));
+    }
+    ExportDir::make_parent(&job.to)?;
+    let bytes = plan.items.iter().map(Planned::bytes);
+    let needed = bytes.fold(EXPORT_RESERVE_BYTES, u64::saturating_add);
+    let available = (job.free_space)(&job.to)?;
+    if needed > available {
+        return Err(Error::NoSpace { needed, available });
+    }
+    let backup = fs::canonicalize(&job.backup)?;
+    let backup = backup.file_name().unwrap_or("phonehop".as_ref());
+    let backup = backup.to_string_lossy();
+    let mut out = ExportDir::create(&job.to, &format!("{backup}_export"))?;
+
+    let mut run = Run {
+        sink,
+        items: Vec::new(),
+        notices: Vec::new(),
+        stopped: None,
+    };
+    let device = manifest.source.display_name();
+    let shown = plan.items.iter().map(Planned::shown_bytes);
+    run.sink.emit(&Event::Started {
+        job: "export".into(),
+        device: device.clone(),
+        items: plan.items.iter().map(|i| i.item.clone()).collect(),
+        total_bytes: shown.fold(0, u64::saturating_add),
+    });
+    if let Some(sentence) = incomplete.sentence() {
+        run.notice(sentence);
+    }
+    for report in plan.left_out {
+        run.finish(report);
+    }
+    let mut names = Names::default();
+    let with_names = [CategoryId::Calls, CategoryId::Messages];
+    if plan.items.iter().any(|i| with_names.contains(&i.category)) {
+        let (found, all_read) = names_in(&dir, &manifest);
+        names = found;
+        if !all_read {
+            run.notice("The contacts in this backup are damaged, so some calls and messages show a number instead of a name.".into());
+        }
+    }
+    let pages = Pages {
+        zone: &job.zone,
+        names: &names,
+    };
+    for planned in &plan.items {
+        let series = dir.series(&planned.parts);
+        run.export(planned, |step| match &planned.folder {
+            Some(folder) => {
+                let progress = &mut |n| step(StepProgress::Bytes(n));
+                shared_storage::export(
+                    &series,
+                    planned.category,
+                    folder,
+                    &mut out,
+                    &job.zone,
+                    progress,
+                )
+            }
+            None => {
+                let count = &mut |done: u64| {
+                    let total = planned.entries.max(done);
+                    step(StepProgress::Count { done, total });
+                };
+                phone_data::export::export(planned.category, &series, &mut out, &pages, count)
+            }
+        });
+    }
+    if out.undated() > 0 {
+        run.notice(format!(
+            "{} file(s) have today's date: this drive did not take theirs.",
+            out.undated()
+        ));
+    }
+    if !out.renamed().is_empty() {
+        run.notice(format!(
+            "{} name(s) were changed, because this drive does not take them: {}.",
+            out.renamed().len(),
+            list(out.renamed())
+        ));
+    }
+    // Last: an export without it is not finished.
+    if run.stopped.is_none() {
+        let text = readme::text(
+            &backup,
+            &manifest,
+            &job.zone,
+            &out,
+            &run.notices,
+            &run.items,
+        );
+        if let Err(e) = out.put("README.txt", None, &mut text.as_bytes()) {
+            run.stopped = Some(e.to_string());
+        }
+    }
+    let report = Report {
+        job: "export".into(),
+        device,
+        started_at,
+        finished_at: utc_iso(now_secs()),
+        stopped: run.stopped,
+        items: run.items,
+    };
+    run.sink.emit(&Event::Finished {
+        report: report.clone(),
+        backup: None,
+        export: Some(out.root().display().to_string()),
+    });
+    Ok((out.root().to_path_buf(), report))
+}

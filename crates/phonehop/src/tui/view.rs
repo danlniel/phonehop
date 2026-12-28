@@ -1208,6 +1208,7 @@ mod tests {
             Event::Finished {
                 report: copy,
                 backup,
+                export: None,
             },
         );
         a.message(Message::Ended(Err("phone B is not connected".into())));

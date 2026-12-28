@@ -14,6 +14,7 @@ use crate::{Error, Result};
 mod app_media;
 mod backup;
 mod exclude;
+mod export;
 pub mod gallery;
 mod restore;
 mod resume;
@@ -24,6 +25,7 @@ pub use backup::backup;
 pub use exclude::{
     PhoneSkips, exact_rule, excludes_all_below, plan_excludes, rule_covers_all_below,
 };
+pub use export::export;
 pub use restore::{
     Conflict, Entries, PhoneFolder, RestoreRules, RestoreStats, SendLog, Taken, restore,
 };
