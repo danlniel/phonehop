@@ -55,6 +55,14 @@ impl<'a> SeriesReader<'a> {
         Ok(())
     }
 
+    /// Whether this part is as it was written; its checksum says so. False also when it is gone.
+    pub fn is_sound(&self, part: &PartInfo) -> Result<bool> {
+        match verify_checksum(self.root, part) {
+            Err(Error::Checksum(_)) => Ok(false),
+            checked => checked.map(|()| true),
+        }
+    }
+
     /// Decrypts and unpacks one of the parts.
     pub fn open(&self, part: &PartInfo) -> Result<tar::Archive<Box<dyn Read>>> {
         open_part(self.root, part, self.password)

@@ -278,7 +278,7 @@ impl BackupDir {
         self.read_json("manifest.json").map_err(|e| match e {
             Error::Io(io) if io.kind() == NotFound => Error::File {
                 path: self.root.clone(),
-                problem: "this backup was interrupted before it finished (it has no manifest), so it cannot be restored. Make a new backup.".into(),
+                problem: "this backup was interrupted before it finished (it has no manifest), so phonehop cannot tell what is in it. Make a new backup.".into(),
             },
             Error::Json(_) | Error::Format(_) => self.damaged("manifest.json", &e),
             Error::Io(ref io) if matches!(io.kind(), InvalidData | UnexpectedEof) => {

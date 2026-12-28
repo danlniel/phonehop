@@ -1,0 +1,286 @@
+//! Whole exports from backups of the fake phone.
+
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use crate::Error;
+use crate::atomic_file::noise;
+use crate::atomic_file::small_disk::SmallDisk;
+use crate::device::STORAGE_ROOT as R;
+use crate::engine::{ExportJob, run_backup, run_export};
+use crate::fake_phone::FakeDevice;
+use crate::format::{BackupDir, Password};
+use crate::local_time::Zone;
+use crate::model::category::CategoryId;
+use crate::model::event::Event;
+use crate::model::report::{Outcome, Report};
+use crate::test_support::{CHAT, backup_of, chat, full_backup, job, source_phone};
+
+fn export_job(backup: &Path, to: &Path, pw: Option<&str>) -> ExportJob {
+    let mut j = ExportJob::new(backup.into(), to.into());
+    j.password = pw.map(Password::new);
+    j.zone = Zone::from_rule("WIB-7");
+    j.free_space = |_| Ok(u64::MAX);
+    j
+}
+
+fn export(backup: &Path, to: &Path, pw: Option<&str>) -> (PathBuf, Report) {
+    run_export(export_job(backup, to, pw), &mut |_: &Event| {}).unwrap()
+}
+
+/// Every file below `dir`, sorted.
+fn tree(dir: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, found);
+            } else {
+                let rel = path.strip_prefix(root).unwrap();
+                found.push(rel.to_str().unwrap().replace('\\', "/"));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(dir, dir, &mut found);
+    found.sort();
+    found
+}
+
+fn says(r: &Report, item: &str) -> String {
+    let found = r.items.iter().find(|i| i.item == item);
+    match &found.unwrap_or_else(|| panic!("{item}: {r:?}")).outcome {
+        Outcome::Done { detail } => detail.clone(),
+        Outcome::Skipped { reason } => format!("skipped: {reason}"),
+        Outcome::Failed { error } => format!("FAILED: {error}"),
+    }
+}
+
+#[test]
+fn photos_go_by_month_and_files_stay_where_they_were() {
+    for pw in [None, Some("pw")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = backup_of(&source_phone(), tmp.path(), pw);
+        let before = tree(&backup);
+        let (dir, report) = export(&backup, &tmp.path().join("out"), pw);
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        assert_eq!(
+            tree(&dir),
+            [
+                "Files/Download/doc.pdf",
+                "Photos/DCIM/Camera/2020-09/a.jpg",
+                "README.txt"
+            ]
+        );
+        let photo = dir.join("Photos/DCIM/Camera/2020-09/a.jpg");
+        assert_eq!(std::fs::read(&photo).unwrap(), b"jpeg-a");
+        let date = std::fs::metadata(&photo).unwrap().modified().unwrap();
+        let secs = date.duration_since(std::time::UNIX_EPOCH).unwrap();
+        assert_eq!(secs.as_secs(), 1_600_000_000);
+        assert_eq!(says(&report, "photos:DCIM"), "1 file(s), 0.0 MB");
+        assert_eq!(tree(&backup), before, "the backup is only read");
+        let name = backup.file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            dir.file_name().unwrap().to_str(),
+            Some(&*format!("{name}_export"))
+        );
+    }
+}
+
+/// Apps, their data and passwords stay in the backup, and the export says so.
+#[test]
+fn what_is_of_no_use_elsewhere_is_named() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = full_backup(tmp.path());
+    let (dir, report) = export(&backup, &tmp.path().join("out"), Some("pw"));
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    for item in ["apps", "permissions", "appdata", "wifi", "deviceid"] {
+        let says = says(&report, item);
+        assert!(
+            says.starts_with("skipped: ") && says.contains("in the backup"),
+            "{says}"
+        );
+    }
+    let readme = std::fs::read_to_string(dir.join("README.txt")).unwrap();
+    assert!(readme.contains("NOT encrypted"), "{readme}");
+    assert!(readme.contains("wifi: "), "{readme}");
+    assert!(!readme.contains("Contacts/"), "there are none: {readme}");
+}
+
+#[test]
+fn only_takes_what_can_be_exported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = full_backup(tmp.path());
+    let to = tmp.path().join("out");
+    let run = |only: CategoryId| {
+        let mut j = export_job(&backup, &to, Some("pw"));
+        j.only = Some(vec![only]);
+        run_export(j, &mut |_: &Event| {})
+    };
+    let Err(Error::Usage(why)) = run(CategoryId::Wifi) else {
+        panic!("an export of passwords")
+    };
+    assert!(why.contains("wifi") && why.contains("photos"), "{why}");
+    // Not in this backup: nothing to do, and no empty folder.
+    assert!(matches!(run(CategoryId::AppMedia), Err(Error::Usage(_))));
+    assert!(!to.exists());
+    let (dir, report) = run(CategoryId::Files).unwrap();
+    assert_eq!(tree(&dir), ["Files/Download/doc.pdf", "README.txt"]);
+    assert_eq!(report.items.len(), 1, "{report:?}");
+}
+
+#[test]
+fn app_media_keeps_the_folders_of_each_app() {
+    let dev = FakeDevice::android(34);
+    dev.install_app(chat());
+    let photo = format!("{R}/Android/media/{CHAT}/Chat/Media/IMG-1.jpg");
+    dev.put_file(&photo, b"from a friend", 1_600_000_000);
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&dev, tmp.path(), None);
+    let (dir, report) = export(&backup, &tmp.path().join("out"), None);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    let there = format!("App media/{CHAT}/Chat/Media/IMG-1.jpg");
+    assert_eq!(tree(&dir), [there.as_str(), "README.txt"]);
+    assert_eq!(
+        says(&report, &format!("appmedia:{CHAT}")),
+        "1 file(s), 0.0 MB"
+    );
+}
+
+/// FAT32 takes no file over 4 GB: that file is missing, and the others are not. Windows says
+/// "disk full" for it.
+#[test]
+fn a_file_too_large_for_the_drive_costs_only_itself() {
+    for answer in [ErrorKind::FileTooLarge, ErrorKind::StorageFull] {
+        let dev = FakeDevice::android(34);
+        dev.put_file(&format!("{R}/DCIM/big.mp4"), &noise(30_000), 1);
+        dev.put_file(&format!("{R}/DCIM/small.jpg"), &noise(3000), 1);
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = backup_of(&dev, tmp.path(), None);
+        let to = tmp.path().join("out");
+        std::fs::create_dir(&to).unwrap();
+        let disk = SmallDisk::with_largest_file(&to, 10_000, answer);
+        let (dir, report) = export(&backup, &to, None);
+        drop(disk);
+        assert_eq!(report.exit_code(), 2, "{report:?}");
+        let says = says(&report, "photos:DCIM");
+        assert!(
+            says.contains("too large for this drive (DCIM/big.mp4)") && says.contains("1 file(s)"),
+            "{says}"
+        );
+        assert_eq!(
+            tree(&dir),
+            ["Photos/DCIM/1970-01/small.jpg", "README.txt"],
+            "{answer}"
+        );
+    }
+}
+
+/// The old phone may be gone: what is whole is worth having.
+#[test]
+fn a_damaged_part_costs_only_itself() {
+    let dev = FakeDevice::android(34);
+    dev.put_file(&format!("{R}/DCIM/a.jpg"), &noise(30_000), 1);
+    dev.put_file(&format!("{R}/DCIM/b.jpg"), &noise(30_000), 1);
+    let tmp = tempfile::tempdir().unwrap();
+    let mut j = job(&dev, tmp.path());
+    j.split_bytes = 20_000;
+    let backup = run_backup(j, &mut |_: &Event| {}).unwrap().0;
+    let parts = BackupDir::open(&backup, None)
+        .unwrap()
+        .manifest()
+        .unwrap()
+        .parts;
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    std::fs::write(backup.join(&parts[0].path), b"damaged").unwrap();
+    let (dir, report) = export(&backup, &tmp.path().join("out"), None);
+    assert_eq!(report.exit_code(), 2);
+    let says = says(&report, "photos:DCIM");
+    assert!(
+        says.contains(&parts[0].path) && says.contains("1 file(s)"),
+        "{says}"
+    );
+    assert_eq!(
+        tree(&dir).len(),
+        2,
+        "one photo and README.txt: {:?}",
+        tree(&dir)
+    );
+}
+
+#[test]
+fn a_full_disk_stops_it_and_leaves_no_readme() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = FakeDevice::android(34);
+    dev.put_file(&format!("{R}/DCIM/a.jpg"), &noise(300_000), 1);
+    dev.put_file(&format!("{R}/Download/b.pdf"), &noise(3000), 1);
+    let backup = backup_of(&dev, tmp.path(), None);
+    let to = tmp.path().join("out");
+    std::fs::create_dir(&to).unwrap();
+    let disk = SmallDisk::new(&to, 100_000);
+    let (dir, report) = export(&backup, &to, None);
+    drop(disk);
+    assert_eq!(report.exit_code(), 1, "{report:?}");
+    assert_eq!(tree(&dir), Vec::<String>::new());
+}
+
+#[test]
+fn too_little_room_is_found_before_anything_is_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&source_phone(), tmp.path(), None);
+    let mut j = export_job(&backup, &tmp.path().join("out"), None);
+    j.free_space = |_| Ok(1000);
+    let result = run_export(j, &mut |_: &Event| {});
+    assert!(matches!(result, Err(Error::NoSpace { .. })), "{result:?}");
+    assert_eq!(tree(&tmp.path().join("out")), Vec::<String>::new());
+}
+
+#[test]
+fn an_export_does_not_go_into_the_backup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&source_phone(), tmp.path(), None);
+    // A folder that is not there yet is made, so `..` after it leads back.
+    let around = tmp.path().join("missing/..");
+    let around = around.join(backup.file_name().unwrap()).join("new");
+    for to in [
+        backup.clone(),
+        backup.join("media"),
+        backup.join("new"),
+        around,
+    ] {
+        let result = run_export(export_job(&backup, &to, None), &mut |_: &Event| {});
+        assert!(matches!(result, Err(Error::Usage(_))), "{result:?}");
+    }
+    assert!(!backup.join("new").exists());
+}
+
+/// A video that was too large when the backup was made: its folder is not in the backup.
+#[test]
+fn what_the_backup_lacks_is_said() {
+    let dev = FakeDevice::android(34);
+    dev.put_file(&format!("{R}/DCIM/big.mp4"), &noise(300_000), 1);
+    dev.put_file(&format!("{R}/Download/doc.pdf"), &noise(3000), 1);
+    let tmp = tempfile::tempdir().unwrap();
+    let mut j = job(&dev, tmp.path());
+    j.split_bytes = 5000;
+    j.space_reserve = 0;
+    let disk = SmallDisk::with_largest_file(tmp.path(), 10_000, ErrorKind::FileTooLarge);
+    let (backup, made) = run_backup(j, &mut |_: &Event| {}).unwrap();
+    drop(disk);
+    assert_eq!(made.exit_code(), 2, "{made:?}");
+    let mut said = Vec::new();
+    let job = export_job(&backup, &tmp.path().join("out"), None);
+    let (_, report) = run_export(job, &mut |e: &Event| {
+        if let Event::Notice { message } = e {
+            said.push(message.clone());
+        }
+    })
+    .unwrap();
+    assert!(said.iter().any(|s| s.contains("incomplete")), "{said:?}");
+    let photos = says(&report, "photos:DCIM");
+    assert!(
+        photos.starts_with("skipped: not in this backup"),
+        "{photos}"
+    );
+    assert_eq!(says(&report, "files:Download"), "1 file(s), 0.0 MB");
+}

@@ -5,6 +5,7 @@ mod backup;
 mod backup_apps;
 mod changed_meanwhile;
 mod disk_full;
+mod export;
 mod installs;
 mod integrity;
 mod interrupted;
