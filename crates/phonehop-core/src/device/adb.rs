@@ -844,4 +844,42 @@ mod tests {
             "a tar stream is at least two 512-byte blocks"
         );
     }
+
+    /// `run_within` with a real adb (a stand-in): it ends at its limit with `None`, and a phone
+    /// that adb no longer lists, or lists as offline, is a lost phone; a quick answer passes.
+    #[cfg(unix)]
+    #[test]
+    fn run_within_ends_at_its_limit_and_tells_a_lost_phone_from_a_slow_one() {
+        let limit = Duration::from_millis(300);
+        let cmd = Cmd::new("content");
+        for (listed, gone) in [("S1 device\\n", false), ("", true), ("S1 offline\\n", true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dev = scripted(tmp.path(), listed, "exec sleep 30");
+            let start = Instant::now();
+            let r = dev.run_within(&cmd, limit);
+            let took = start.elapsed();
+            // Far below the 30 s of the command, with room for a busy computer, which starts
+            // the stand-in slowly.
+            assert!(took < Duration::from_secs(15), "{listed}: {took:?}");
+            match gone {
+                true => assert!(
+                    matches!(&r, Err(Error::DeviceGone(s)) if s == "S1"),
+                    "{listed}: {r:?}"
+                ),
+                false => assert!(matches!(&r, Ok(None)), "{listed}: {r:?}"),
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = scripted(tmp.path(), "S1 device\\n", "echo Result: Bundle; exit 0");
+        let out = dev
+            .run_within(&cmd, Duration::from_secs(20))
+            .unwrap()
+            .unwrap();
+        assert_eq!((out.code, out.text().trim()), (0, "Result: Bundle"));
+        let dev = scripted(tmp.path(), "", "exit 255");
+        assert!(matches!(
+            dev.run_within(&cmd, limit),
+            Err(Error::DeviceGone(_))
+        ));
+    }
 }
