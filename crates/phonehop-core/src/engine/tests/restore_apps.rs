@@ -292,7 +292,7 @@ fn an_app_whose_install_failed_gets_no_device_id() {
 
 /// Both replace what the phone has, so they need a yes. Without one they are skipped, as a
 /// person who said no wants; when `--only` names them and nobody could be asked, they fail, so
-/// that a script sees that they are missing (as contacts, review-04 M10).
+/// that a script sees that they are missing (as contacts).
 #[test]
 fn app_data_and_device_ids_need_confirmation() {
     let tmp = tempfile::tempdir().unwrap();

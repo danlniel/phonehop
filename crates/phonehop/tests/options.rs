@@ -320,7 +320,7 @@ fn app_data_and_device_ids_need_a_yes() {
         )
     };
     // A script that does not say --yes keeps what the phone has. When it names them, it must
-    // see that they did not come (as contacts, review-04 M10): failed, exit code 2.
+    // see that they did not come (as contacts): failed, exit code 2.
     let both = ["--only", "appdata,deviceid"];
     for json in [true, false] {
         let mut args = both.to_vec();

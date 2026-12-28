@@ -85,8 +85,8 @@ fn an_app_moves_with_its_permission() {
 }
 
 /// App data and device IDs replace what the new phone has, so a script needs `--yes` for
-/// them. One that names them without it must see that they did not move (as contacts,
-/// review-04 M10); one that does not name them is fine; `--yes` moves them.
+/// them. One that names them without it must see that they did not move (as contacts); one
+/// that does not name them is fine; `--yes` moves them.
 #[test]
 fn app_data_and_device_ids_named_without_yes_fail() {
     let (old, new) = (phone_dir(), tempfile::tempdir().unwrap());

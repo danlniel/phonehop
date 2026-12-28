@@ -115,8 +115,7 @@ impl RestoreJob<'_> {
 
     /// An item of app data or device IDs that has no yes. When `--only` names its category
     /// and nobody could be asked, it fails, so that a script sees that it is missing (as
-    /// contacts, review-04 M10); after a person's own no, or when it was not named, it is
-    /// skipped.
+    /// contacts); after a person's own no, or when it was not named, it is skipped.
     pub(in crate::engine) fn without_a_yes(
         &self,
         run: &mut JobRun,
