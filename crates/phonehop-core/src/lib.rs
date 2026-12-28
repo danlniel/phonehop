@@ -7,6 +7,7 @@ pub mod counting_reader;
 pub mod device;
 pub mod engine;
 pub mod error;
+pub mod export_dir;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake_phone;
 pub mod format;

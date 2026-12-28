@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
 
 use crate::{Result, private};
 
@@ -92,6 +93,21 @@ impl AtomicFile {
         #[cfg(unix)]
         let _ = File::open(self.folder()).and_then(|folder| folder.sync_all());
         Ok(())
+    }
+
+    /// Gives a finished file its date (seconds since 1970) and its name, without waiting for the
+    /// disk: for files that can be made again. The answer: whether the drive took the date. FAT32
+    /// knows none before 1980.
+    pub fn place(mut self, date: Option<u64>) -> Result<bool> {
+        let file = self.open()?;
+        let kept = date.is_none_or(|secs| {
+            let when = UNIX_EPOCH.checked_add(Duration::from_secs(secs));
+            when.is_some_and(|t| file.set_modified(t).is_ok())
+        });
+        self.file = None;
+        fs::rename(partial_path(&self.path), &self.path)?;
+        self.committed = true;
+        Ok(kept)
     }
 }
 

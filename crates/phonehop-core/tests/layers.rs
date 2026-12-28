@@ -17,15 +17,26 @@ const HELPERS: [&str; 10] = [
 ];
 
 /// What each layer may use besides itself and the small helpers.
-const RULES: [(&str, &[&str]); 9] = [
+const RULES: [(&str, &[&str]); 10] = [
     ("model", &[]),
     ("device", &["model"]),
     ("format", &["model"]),
+    ("export_dir", &["model"]),
     ("journal", &["device", "model"]),
-    ("category", &["journal", "format", "device", "model"]),
+    (
+        "category",
+        &["journal", "export_dir", "format", "device", "model"],
+    ),
     (
         "engine",
-        &["category", "journal", "format", "device", "model"],
+        &[
+            "category",
+            "journal",
+            "export_dir",
+            "format",
+            "device",
+            "model",
+        ],
     ),
     (
         "survey",
@@ -39,6 +50,7 @@ const RULES: [(&str, &[&str]); 9] = [
             "engine",
             "category",
             "journal",
+            "export_dir",
             "format",
             "device",
             "model",
