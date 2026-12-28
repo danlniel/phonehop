@@ -1233,6 +1233,45 @@ fn the_lock_state_note_names_its_phone() {
     }
 }
 
+/// The move itself puts right what an earlier run left on a phone first, and finds there
+/// that the phone does not say its lock state: the note is said for either phone, once.
+#[test]
+fn the_lock_state_note_is_said_while_an_earlier_run_is_put_right() {
+    for odd_is_old in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (old, new) = phones_one_unclear(odd_is_old);
+        let mut j = transfer(&old, &new, tmp.path());
+        j.target.only = Some(vec![CategoryId::Photos]);
+        j.target.reconnect_timeout = Duration::from_millis(300);
+        let serial = if odd_is_old { "OLD01" } else { "NEW01" };
+        let change = crate::journal::Change::Setting {
+            namespace: "global".into(),
+            key: "verifier_verify_adb_installs".into(),
+            old: Some("1".into()),
+        };
+        j.target.journal.record(serial, change).unwrap();
+        let mut said = Vec::new();
+        let report = run_transfer(j, &mut |e: &Event| {
+            if let Event::Notice { message } = e {
+                said.push(message.clone());
+            }
+        })
+        .unwrap();
+        assert_eq!(report.exit_code(), 0, "{report:#?}");
+        let phone = if odd_is_old {
+            "the old phone"
+        } else {
+            "the new phone"
+        };
+        let notes: Vec<&String> = said.iter().filter(|n| n.contains("lock state")).collect();
+        let want = format!("phonehop could not read {phone}'s lock state");
+        assert!(
+            notes.len() == 1 && notes[0].starts_with(&want),
+            "{odd_is_old}: {said:#?}"
+        );
+    }
+}
+
 /// A kept copy is a backup of the old phone, then a restore to the new one. Both take the
 /// phones that the wait before the question found not saying their lock state: no second full
 /// wait, and the note is not said again.

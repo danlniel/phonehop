@@ -222,7 +222,9 @@ impl<'a, 's> JobRun<'a, 's> {
                 let (timeout, by_storage) = (self.reconnect_timeout, self.goes_by_storage(dev));
                 let sink = &mut *self.sink;
                 let usable = usable(dev, "old phone", false, by_storage, timeout, sink)?;
-                self.note_lock_unclear(dev, usable.lock_unclear);
+                if self.note_lock_unclear(dev, usable.lock_unclear) {
+                    self.notice(format!("{}.", lock_unclear("the old phone")));
+                }
             }
         }
         let mut undone = Vec::new();
