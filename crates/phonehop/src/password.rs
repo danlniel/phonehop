@@ -153,13 +153,13 @@ pub fn open_backup<T>(
     if !plain.header().encrypted {
         if file.is_some() {
             return Err(Error::Usage(format!(
-                "{} is not encrypted, but a password was given. If you made this backup with a password, somebody has replaced it: do not restore it. If you made it without one, leave out --password-file.",
+                "{} is not encrypted, but a password was given. If you made this backup with a password, somebody has replaced it: do not use it. If you made it without one, leave out --password-file.",
                 backup.display()
             )));
         }
         if from_env().is_some() {
             output::say(
-                "warning: this backup is not encrypted, so PHONEHOP_PASSWORD was not used. If you made the backup with a password, somebody has replaced it: do not restore it.",
+                "warning: this backup is not encrypted, so PHONEHOP_PASSWORD was not used. If you made the backup with a password, somebody has replaced it: do not use it.",
             );
         }
         return read(&plain);

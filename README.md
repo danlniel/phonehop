@@ -193,7 +193,7 @@ Without a terminal to ask in, a restore or a move starts right away, even withou
 
 **Password files.** A new backup refuses a password that starts or ends with a space, because you would not see the space when you type the password later. For an existing backup, phonehop tries the line without the invisible byte order mark that some Windows programs add, then the line exactly as it is, then without spaces around it, then with a byte order mark. So backups that an older phonehop made from such a file still open. Keep the file as it is while you have such a backup.
 
-**A password for a backup that has none** is an error with `--password-file`, and a warning with `PHONEHOP_PASSWORD`. If you did make that backup with a password, somebody has replaced it, so do not restore it.
+**A password for a backup that has none** is an error with `--password-file`, and a warning with `PHONEHOP_PASSWORD`. If you did make that backup with a password, somebody has replaced it, so do not use it.
 
 If the program that reads phonehop's output stops early, as in `phonehop backup --json | head -1`, the job still runs to its end.
 

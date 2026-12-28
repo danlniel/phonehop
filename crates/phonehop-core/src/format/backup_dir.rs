@@ -144,7 +144,7 @@ impl BackupDir {
         header.validate()?;
         if !header.encrypted && password.is_some() {
             return Err(Error::Usage(format!(
-                "{}: this backup is not encrypted, but a password was given. If you made it with a password, this is not your backup: do not restore it. If you did not, leave the password out.",
+                "{}: this backup is not encrypted, but a password was given. If you made it with a password, this is not your backup: do not use it. If you did not, leave the password out.",
                 root.display()
             )));
         }
