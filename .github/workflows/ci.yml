@@ -34,6 +34,9 @@ jobs:
       # As released. With --all-targets the tests would turn the feature `fake` on.
       - run: cargo clippy --workspace -- -D warnings
       - run: cargo test --workspace --all-features
+        env:
+          # The runners have a time zone: a test checks that phonehop finds it on each system.
+          PHONEHOP_EXPECT_SYSTEM_ZONE: "1"
       - run: cargo build --release --workspace
       - name: build macOS Intel
         if: matrix.extra_target

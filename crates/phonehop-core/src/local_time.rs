@@ -91,8 +91,14 @@ mod tests {
         }
     }
 
+    /// UTC in place of a zone that was not found has a name, too. A computer without a zone is
+    /// fine, such as a container; CI says that its computers have one.
     #[test]
     fn this_computer_has_a_zone_with_a_name() {
+        if std::env::var_os("PHONEHOP_EXPECT_SYSTEM_ZONE").is_some_and(|v| v == "1") {
+            let found = TimeZone::try_system();
+            assert!(found.as_ref().is_ok_and(|z| !z.is_unknown()), "{found:?}");
+        }
         assert!(!Zone::of_this_computer().name().is_empty());
     }
 }
