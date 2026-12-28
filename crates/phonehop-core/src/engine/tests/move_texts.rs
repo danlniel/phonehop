@@ -178,3 +178,31 @@ fn the_gallery_step_speaks_of_the_moved_files() {
         }
     );
 }
+
+/// An app of the new phone changes a file right after it was moved (review of 0.4.1, m2).
+#[test]
+fn a_moved_file_an_app_changed_is_said_for_the_move() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = camera_phone(&[("a.jpg", 1_000)]).with_serial("OLD01");
+    let new = FakeDevice::android(34).with_serial("NEW01");
+    new.grow_after_restore(&format!("{R}/DCIM/Camera/a.jpg"));
+    let mut j = transfer(&old, &new, tmp.path());
+    j.target.only = Some(vec![CategoryId::Photos]);
+    let (report, _) = run(j);
+    let want = "DCIM/Camera/a.jpg has already changed on the new phone since it was moved";
+    assert_eq!(item(&report, "photos:DCIM").warnings, [want], "{report:#?}");
+}
+
+/// A link in a folder of the old phone is left out, and the warning says so for the move.
+#[test]
+fn a_link_of_the_old_phone_is_said_for_the_move() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = camera_phone(&[("a.jpg", 1_000)]).with_serial("OLD01");
+    old.put_link(&format!("{R}/DCIM/Camera/l"), "a.jpg");
+    let new = FakeDevice::android(34).with_serial("NEW01");
+    let mut j = transfer(&old, &new, tmp.path());
+    j.target.only = Some(vec![CategoryId::Photos]);
+    let (report, _) = run(j);
+    let want = "skipped DCIM/Camera/l: Symlink entries are not moved";
+    assert_eq!(item(&report, "photos:DCIM").warnings, [want], "{report:#?}");
+}

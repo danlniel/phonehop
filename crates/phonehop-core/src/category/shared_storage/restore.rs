@@ -380,9 +380,10 @@ impl Stream<'_, '_> {
                 EntryKind::File { size: e.size() }
             }
             other => {
+                let done = self.sender.source().done();
                 self.stats
                     .warnings
-                    .push(format!("skipped {rel}: {other:?} entries are not restored"));
+                    .push(format!("skipped {rel}: {other:?} entries are not {done}"));
                 return Ok(());
             }
         };
@@ -876,6 +877,7 @@ pub fn restore(
     progress: &mut dyn FnMut(u64),
     log: &mut dyn SendLog,
 ) -> Result<()> {
+    let source = entries.source();
     if let Entries::Backup(series) = &entries {
         series.verify()?;
     }
@@ -957,11 +959,12 @@ pub fn restore(
         let _ = log.whole();
     }
     stats.broken = sizes.broken;
+    let (phone, done) = (source.phone(), source.done());
     stats.warnings.extend(
         sizes
             .grown
             .iter()
-            .map(|path| format!("{path} has already changed on the phone since it was restored")),
+            .map(|path| format!("{path} has already changed on {phone} since it was {done}")),
     );
     // Every file that went out arrived; the others wait for the next run.
     if stats.stopped {
