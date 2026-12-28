@@ -14,7 +14,7 @@ use crate::local_time::Zone;
 use crate::model::category::CategoryId;
 use crate::model::event::Event;
 use crate::model::report::{Outcome, Report};
-use crate::test_support::{CHAT, backup_of, chat, full_backup, job, source_phone};
+use crate::test_support::{CHAT, backup_of, chat, full_backup, job, people_phone, source_phone};
 
 fn export_job(backup: &Path, to: &Path, pw: Option<&str>) -> ExportJob {
     let mut j = ExportJob::new(backup.into(), to.into());
@@ -283,4 +283,50 @@ fn what_the_backup_lacks_is_said() {
         "{photos}"
     );
     assert_eq!(says(&report, "files:Download"), "1 file(s), 0.0 MB");
+}
+
+/// A backup of contacts, calls, calendar and messages only.
+fn people_backup(dest: &Path) -> PathBuf {
+    let dev = people_phone();
+    let mut j = job(&dev, dest);
+    j.only = Some(CategoryId::PHONE_DATA.to_vec());
+    j.password = Some(Password::new("pw"));
+    j.work_factor = Some(10);
+    run_backup(j, &mut |_: &Event| {}).unwrap().0
+}
+
+fn export_only(backup: &Path, to: &Path, only: &[CategoryId]) -> (PathBuf, Report) {
+    let mut j = export_job(backup, to, Some("pw"));
+    j.only = Some(only.to_vec());
+    run_export(j, &mut |_: &Event| {}).unwrap()
+}
+
+#[test]
+fn contacts_by_account_and_one_file_for_each_calendar() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = people_backup(tmp.path());
+    let only = [CategoryId::Contacts, CategoryId::Calendar];
+    let (dir, report) = export_only(&backup, &tmp.path().join("out"), &only);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert_eq!(
+        tree(&dir),
+        [
+            "Calendar/Home.ics",
+            "Contacts/Phone.vcf",
+            "Contacts/com.google.vcf",
+            "README.txt"
+        ]
+    );
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+    let phone = read("Contacts/Phone.vcf");
+    assert!(
+        phone.contains("FN:Ada\r\n") && phone.contains("FN:Bob\r\n"),
+        "{phone}"
+    );
+    assert!(phone.starts_with("BEGIN:VCARD\r\n") && phone.ends_with("END:VCARD\r\n"));
+    assert!(!phone.contains("Cem"), "{phone}");
+    assert!(read("Contacts/com.google.vcf").contains("FN:Cem\r\n"));
+    assert!(read("Calendar/Home.ics").contains("SUMMARY:All day\r\n"));
+    assert_eq!(says(&report, "contacts"), "3 contacts");
+    assert_eq!(says(&report, "calendar"), "1 event");
 }

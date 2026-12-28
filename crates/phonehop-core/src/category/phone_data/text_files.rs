@@ -2,6 +2,7 @@
 
 use std::io::Read;
 
+use crate::format::PartInfo;
 use crate::format::part_reader::SeriesReader;
 use crate::format::part_writer::PartSeriesWriter;
 use crate::format::safe_path::safe_rel_path;
@@ -78,13 +79,39 @@ pub fn each_file(
 ) -> Result<()> {
     series.verify()?;
     for part in series.parts() {
-        let mut archive = series.open(part)?;
-        for entry in archive.entries()? {
-            let mut entry = entry?;
-            if entry.header().entry_type().is_file() {
-                let name = safe_rel_path(&entry.path()?.to_string_lossy())?;
-                each(&name, &mut entry)?;
-            }
+        files_of(series, part, &mut each)?;
+    }
+    Ok(())
+}
+
+/// Like `each_file`, but passes over a damaged part and gives the names of those. For an
+/// export: nothing is written to a phone, and what is whole is worth having.
+pub fn each_sound_file(
+    series: &SeriesReader,
+    mut each: impl FnMut(&str, &mut dyn Read) -> Result<()>,
+) -> Result<Vec<String>> {
+    let mut damaged = Vec::new();
+    for part in series.parts() {
+        if series.is_sound(part)? {
+            files_of(series, part, &mut each)?;
+        } else {
+            damaged.push(part.path.clone());
+        }
+    }
+    Ok(damaged)
+}
+
+fn files_of(
+    series: &SeriesReader,
+    part: &PartInfo,
+    each: &mut dyn FnMut(&str, &mut dyn Read) -> Result<()>,
+) -> Result<()> {
+    let mut archive = series.open(part)?;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if entry.header().entry_type().is_file() {
+            let name = safe_rel_path(&entry.path()?.to_string_lossy())?;
+            each(&name, &mut entry)?;
         }
     }
     Ok(())
@@ -165,5 +192,27 @@ mod tests {
         });
         assert!(matches!(result, Err(Error::Checksum(_))), "{result:?}");
         assert_eq!(read, 0);
+    }
+
+    /// The old phone may be gone, so an export takes what is whole.
+    #[test]
+    fn an_export_passes_over_a_damaged_part_and_names_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spec = part_spec(tmp.path(), "calls", CategoryId::Calls);
+        spec.split_bytes = 1;
+        let mut w = PartSeriesWriter::new(spec);
+        for path in ["calls/0001.jsonl", "calls/0002.jsonl"] {
+            append(&mut w, path.into(), b"{}\n").unwrap();
+        }
+        let parts = w.finish().unwrap();
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        std::fs::write(tmp.path().join(&parts[0].path), b"damaged").unwrap();
+        let mut seen = Vec::new();
+        let damaged = each_sound_file(&SeriesReader::new(tmp.path(), &parts, None), |name, _| {
+            seen.push(name.to_string());
+            Ok(())
+        });
+        assert_eq!(damaged.unwrap(), [parts[0].path.as_str()]);
+        assert_eq!(seen, ["calls/0002.jsonl"]);
     }
 }

@@ -13,6 +13,7 @@ pub mod calendar;
 pub mod calls;
 pub mod contacts;
 pub mod count;
+pub mod export;
 pub mod helper;
 mod ical;
 mod keys;

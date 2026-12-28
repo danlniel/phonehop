@@ -8,9 +8,14 @@ use crate::model::category::CategoryId;
 use crate::model::report::{ItemReport, Outcome};
 use crate::{Error, Result};
 
-/// What can be exported, in the order of the job.
-pub(super) const EXPORTED: [CategoryId; 3] =
-    [CategoryId::Photos, CategoryId::Files, CategoryId::AppMedia];
+/// What can be exported, in the order of the job: what is small and hard to replace first.
+pub(super) const EXPORTED: [CategoryId; 5] = [
+    CategoryId::Contacts,
+    CategoryId::Calendar,
+    CategoryId::Photos,
+    CategoryId::Files,
+    CategoryId::AppMedia,
+];
 
 /// Why a category stays in the backup; None: it does not.
 fn stays(c: CategoryId) -> Option<&'static str> {
@@ -33,6 +38,8 @@ pub(super) struct Planned {
     /// The folder of the phone that it holds; None for contacts, calls, events and messages.
     pub folder: Option<String>,
     pub parts: Vec<PartInfo>,
+    /// How many entries it has, as far as it is known.
+    pub entries: u64,
 }
 
 impl Planned {
@@ -122,6 +129,7 @@ impl ExportPlan {
                 category,
                 folder,
                 parts,
+                entries: manifest.count(category).unwrap_or(0),
             });
         }
         plan.items

@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::category::shared_storage;
+use crate::category::{phone_data, shared_storage};
 use crate::engine::backup::disk_free;
 use crate::engine::export::plan::{ExportPlan, Planned};
 use crate::engine::job_run::megabytes;
@@ -210,17 +210,25 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
     }
     for planned in &plan.items {
         let series = dir.series(&planned.parts);
-        let folder = planned.folder.as_deref().unwrap_or_default();
-        run.export(planned, |step| {
-            let progress = &mut |n| step(StepProgress::Bytes(n));
-            shared_storage::export(
-                &series,
-                planned.category,
-                folder,
-                &mut out,
-                &job.zone,
-                progress,
-            )
+        run.export(planned, |step| match &planned.folder {
+            Some(folder) => {
+                let progress = &mut |n| step(StepProgress::Bytes(n));
+                shared_storage::export(
+                    &series,
+                    planned.category,
+                    folder,
+                    &mut out,
+                    &job.zone,
+                    progress,
+                )
+            }
+            None => {
+                let count = &mut |done: u64| {
+                    let total = planned.entries.max(done);
+                    step(StepProgress::Count { done, total });
+                };
+                phone_data::export::export(planned.category, &series, &mut out, count)
+            }
         });
     }
     if out.undated() > 0 {
