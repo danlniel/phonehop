@@ -558,8 +558,10 @@ impl Stream<'_, '_> {
                 changed || !self.rules.cut_short.contains(&key) || have_size > size
             };
             // The new phone keeps its own version: `send` says so, as when the file comes in
-            // the stream, and it is not read.
-            if self.rules.conflict == Conflict::KeepPhone && have.is_some_and(is_own) {
+            // the stream, and it is not read. A name that is no text is shown with a `�`, so it
+            // may only look like the new phone's: it is left out below, as before.
+            let is_text = !rel.contains(char::REPLACEMENT_CHARACTER);
+            if self.rules.conflict == Conflict::KeepPhone && is_text && have.is_some_and(is_own) {
                 leaves_out = true;
                 let (kind, sent_before) = (EntryKind::File { size }, self.stats.files);
                 self.send(rel, mtime, 0o660, kind, &mut io::empty())?;
@@ -1182,6 +1184,25 @@ mod tests {
         );
         assert_eq!(named_and_read(&old, "a.jpg"), (0, 3), "{:?}", reads(&old));
         assert!(new.exists(&format!("{R}/DCIM/odd/it's [1].jpg")));
+    }
+
+    /// Bytes that are no text are shown as `�`, so two different names can look the same.
+    /// Such a name is left out as before, and does not read as the new phone's own version.
+    #[test]
+    fn a_name_that_is_no_text_never_reads_as_kept() {
+        let old = FakeDevice::android(29).with_serial("OLD01");
+        let new = FakeDevice::android(29).with_serial("NEW01");
+        old.put_file(&format!("{R}/DCIM/x1"), b"old one", 1_600_000_000);
+        old.name_is_no_text(&format!("{R}/DCIM/x1"), b"b\xe4d.jpg");
+        new.put_file(&format!("{R}/DCIM/x2"), b"another", 1_500_000_000);
+        new.name_is_no_text(&format!("{R}/DCIM/x2"), b"b\xf6d.jpg");
+        let s = move_folder(&old, &new, "DCIM", &[]).unwrap();
+        assert_eq!((s.files, s.conflicts), (0, 0), "{s:?}");
+        assert_eq!(
+            s.warnings,
+            ["skipped DCIM/b\u{fffd}d.jpg: its name is not valid text"]
+        );
+        assert_eq!(reads(&old), Vec::<String>::new());
     }
 
     /// Only the kept file differs: nothing is read at all.
