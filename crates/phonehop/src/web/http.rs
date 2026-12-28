@@ -563,6 +563,19 @@ mod tests {
         drop(sent.join().unwrap());
     }
 
+    #[test]
+    fn a_head_that_just_fits_is_read_and_one_byte_more_is_not() {
+        for (length, refused) in [(MAX_HEAD, None), (MAX_HEAD + 1, Some(HEAD_TOO_LARGE))] {
+            let (mut client, mut conn) = pair(TIME);
+            let mut head = String::from("GET / HTTP/1.1\r\nCookie: ");
+            head += &"a".repeat(length - head.len() - 4);
+            head += "\r\n\r\n";
+            assert_eq!(head.len(), length);
+            client.write_all(head.as_bytes()).unwrap();
+            assert_eq!(conn.head().err(), refused);
+        }
+    }
+
     /// Refused by what it says, before any of it is there; and who sends it all the same can
     /// read why.
     #[test]
