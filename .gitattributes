@@ -1,1 +1,2 @@
 helper/helper.dex binary
+crates/phonehop/tests/fixtures/gui/*.html text eol=lf

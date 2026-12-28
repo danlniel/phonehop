@@ -250,8 +250,6 @@ pub const HOME: [(&str, Option<Kind>); 5] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Face {
     Terminal,
-    /// Nothing speaks as the page yet.
-    #[allow(dead_code)]
     Page,
 }
 

@@ -158,6 +158,26 @@ pub fn places() -> Vec<(String, PathBuf)> {
 }
 
 #[cfg(test)]
+pub fn sample() -> Listing {
+    let folder = |name: &str, backup| Folder {
+        name: name.into(),
+        path: format!("/home/me/{name}").into(),
+        backup,
+    };
+    Listing {
+        here: "/home/me".into(),
+        up: Some("/home".into()),
+        folders: vec![
+            folder("Documents", false),
+            folder("phonehop_20261221-143000Z_Pixel-7", true),
+        ],
+        more: false,
+        is_backup: false,
+        error: None,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::process::Command;
 
