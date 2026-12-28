@@ -147,6 +147,32 @@ fn app_media_keeps_the_folders_of_each_app() {
     );
 }
 
+/// `ls` of the storage and of `Android/media` lists files, too, so a backup has them.
+#[test]
+fn a_file_beside_the_folders_is_exported_too() {
+    let dev = source_phone();
+    dev.put_file(&format!("{R}/notes.txt"), b"my notes", 1_600_000_000);
+    dev.put_file(&format!("{R}/Android/media/.nomedia"), b"", 1_600_000_000);
+    dev.put_file(&format!("{R}/Android/media/log.txt"), b"log", 1_600_000_000);
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&dev, tmp.path(), None);
+    let (dir, report) = export(&backup, &tmp.path().join("out"), None);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert_eq!(
+        tree(&dir),
+        [
+            "App media/.nomedia",
+            "App media/log.txt",
+            "Files/Download/doc.pdf",
+            "Files/notes.txt",
+            "Photos/DCIM/Camera/2020-09/a.jpg",
+            "README.txt"
+        ]
+    );
+    let notes = std::fs::read(dir.join("Files/notes.txt")).unwrap();
+    assert_eq!(notes, b"my notes");
+}
+
 /// FAT32 takes no file over 4 GB: that file is missing, and the others are not. Windows says
 /// "disk full" for it.
 #[test]

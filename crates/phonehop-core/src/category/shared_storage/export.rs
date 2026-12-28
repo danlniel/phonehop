@@ -15,9 +15,11 @@ use crate::{Error, Result};
 fn place(path: &str, category: CategoryId, date: u64, zone: &Zone) -> String {
     match category {
         CategoryId::Photos => {
-            let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
             let month = zone.month(i64::try_from(date).unwrap_or(i64::MAX));
-            format!("Photos/{folder}/{month}/{name}")
+            match path.rsplit_once('/') {
+                Some((folder, name)) => format!("Photos/{folder}/{month}/{name}"),
+                None => format!("Photos/{month}/{path}"),
+            }
         }
         CategoryId::AppMedia => {
             let rest = path.strip_prefix(APP_MEDIA_DIR).unwrap_or(path);
@@ -27,7 +29,8 @@ fn place(path: &str, category: CategoryId, date: u64, zone: &Zone) -> String {
     }
 }
 
-/// Writes the files of one series. `folder`: the folder of the phone that it holds.
+/// Writes the files of one series. `folder`: the folder of the phone that it holds, or a file
+/// that lies beside the folders.
 pub fn export(
     series: &SeriesReader,
     category: CategoryId,
@@ -57,7 +60,7 @@ pub fn export(
             }
             let path = safe_rel_path(&entry.path()?.to_string_lossy())?;
             let below = path.strip_prefix(folder);
-            if !below.is_some_and(|rest| rest.starts_with('/')) {
+            if !below.is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) {
                 return Err(Error::UnsafePath(path));
             }
             if !seen.insert(path.clone()) {
@@ -165,6 +168,15 @@ mod tests {
         assert!(done.warnings[0].starts_with("1 link(s)"), "{done:?}");
         let folder = tmp.path().join("x_export/Photos/DCIM/2020-09");
         assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
+    }
+
+    /// A phone can have a file where most have the folder `DCIM`.
+    #[test]
+    fn a_file_named_like_the_folder_has_no_folder_of_its_own() {
+        let (tmp, done) = export_of(&[("DCIM", "x")]);
+        assert_eq!(done.unwrap().count, 1);
+        let file = tmp.path().join("x_export/Photos/2020-09/DCIM");
+        assert_eq!(std::fs::read(file).unwrap(), b"x");
     }
 
     /// Anyone can make a backup: a part may hold only what its name says.
