@@ -69,12 +69,12 @@ const PART: &[&str] = &[
 
 /// The boxes of a message, the same numbers for SMS (`type`) and MMS (`msg_box`). The others
 /// hold drafts and what was never sent.
-const RECEIVED: i64 = 1;
+pub(super) const RECEIVED: i64 = 1;
 const SENT: i64 = 2;
 /// An MMS that was announced and never downloaded: its address works for the old SIM only.
 const NOT_DOWNLOADED: i64 = 130;
 /// Stands for the phone's own number in an MMS.
-const OWN_NUMBER: &str = "insert-address-token";
+pub(super) const OWN_NUMBER: &str = "insert-address-token";
 /// What Android says about an attachment when the app op is missing.
 const NOT_ALLOWED: &str = "App op not allowed";
 /// The first Android that hides some messages from other apps.
@@ -85,24 +85,24 @@ type Files = BTreeMap<String, Vec<u8>>;
 
 /// `message.json` of a picture message.
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct Mms {
-    mms: Row,
+pub(super) struct Mms {
+    pub(super) mms: Row,
     /// The others in the conversation.
     #[serde(default)]
-    thread: Vec<String>,
+    pub(super) thread: Vec<String>,
     #[serde(default)]
-    addrs: Vec<Row>,
+    pub(super) addrs: Vec<Row>,
     #[serde(default)]
-    parts: Vec<Part>,
+    pub(super) parts: Vec<Part>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct Part {
+pub(super) struct Part {
     #[serde(flatten)]
-    columns: Row,
+    pub(super) columns: Row,
     /// The name of the file beside `message.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    file: Option<String>,
+    pub(super) file: Option<String>,
 }
 
 /// Endings for the files of a backup that somebody unpacks. Never from the sender's name.
@@ -120,6 +120,11 @@ fn ending(kind: &str) -> &str {
         _ => "bin",
     }
 }
+
+/// Every ending that `ending` gives.
+pub(super) const ENDINGS: [&str; 10] = [
+    "jpg", "png", "gif", "webp", "mp4", "3gp", "amr", "m4a", "vcf", "bin",
+];
 
 fn sms_key(row: &Row) -> String {
     let who = keys::number(&text(row, "address"));
@@ -750,5 +755,24 @@ mod tests {
             "{:?}",
             copied.warnings
         );
+    }
+
+    /// An export gives an attachment only an ending of this list.
+    #[test]
+    fn the_list_of_endings_is_whole() {
+        for kind in [
+            "image/jpeg",
+            "image/png",
+            "image/gif",
+            "image/webp",
+            "video/mp4",
+            "video/3gpp",
+            "audio/amr",
+            "audio/mp4",
+            "text/x-vcard",
+            "text/html",
+        ] {
+            assert!(ENDINGS.contains(&ending(kind)), "{kind}");
+        }
     }
 }

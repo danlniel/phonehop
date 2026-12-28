@@ -9,10 +9,11 @@ use crate::model::report::{ItemReport, Outcome};
 use crate::{Error, Result};
 
 /// What can be exported, in the order of the job: what is small and hard to replace first.
-pub(super) const EXPORTED: [CategoryId; 6] = [
+pub(super) const EXPORTED: [CategoryId; 7] = [
     CategoryId::Contacts,
     CategoryId::Calendar,
     CategoryId::Calls,
+    CategoryId::Messages,
     CategoryId::Photos,
     CategoryId::Files,
     CategoryId::AppMedia,

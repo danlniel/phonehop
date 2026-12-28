@@ -367,3 +367,119 @@ fn damaged_contacts_cost_the_calls_only_their_names() {
     let page = std::fs::read_to_string(dir.join("Calls.html")).unwrap();
     assert_eq!(page.matches("+491705551234").count(), 2, "{page}");
 }
+
+#[test]
+fn messages_are_pages_with_their_pictures() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = people_backup(tmp.path());
+    let (dir, report) = export(&backup, &tmp.path().join("out"), Some("pw"));
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert_eq!(says(&report, "messages"), "4 messages");
+    assert_eq!(
+        tree(&dir),
+        [
+            "Calendar/Home.ics",
+            "Calls.html",
+            "Contacts/Phone.vcf",
+            "Contacts/com.google.vcf",
+            "Messages/Ada.html",
+            "Messages/files/000001-1.jpg",
+            "Messages/index.html",
+            "README.txt"
+        ]
+    );
+    let picture = std::fs::read(dir.join("Messages/files/000001-1.jpg")).unwrap();
+    assert_eq!(picture, b"jpeg-1");
+    let page = std::fs::read_to_string(dir.join("Messages/Ada.html")).unwrap();
+    let at = |what: &str| page.find(what).unwrap_or_else(|| panic!("{what}: {page}"));
+    assert!(
+        at("hello") < at("see you") && at("see you") < at("look"),
+        "{page}"
+    );
+    assert!(page.contains("src=\"files/000001-1.jpg\""), "{page}");
+    let index = std::fs::read_to_string(dir.join("Messages/index.html")).unwrap();
+    assert!(
+        index.contains("<a href=\"Ada.html\"><bdi>Ada</bdi></a></td><td>4</td><td>1970-01-01</td>"),
+        "{index}"
+    );
+}
+
+/// A long conversation is cut into pages that name each other. A person called "index" or "Ada"
+/// twice costs nobody a page.
+#[test]
+fn many_messages_and_awkward_names() {
+    let dev = FakeDevice::android(34);
+    let sms = |n: u64, from: &str| serde_json::json!({"address": from, "date": n * 1000, "type": 1, "read": 1, "body": format!("m{n}")});
+    let mut texts: Vec<_> = (0..5001).map(|n| sms(n, "index")).collect();
+    texts.push(sms(9000, "a/b"));
+    dev.set_phone_data(crate::fake_phone::PhoneData {
+        sms: texts,
+        ..Default::default()
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let mut j = job(&dev, tmp.path());
+    j.only = Some(vec![CategoryId::Messages]);
+    let backup = run_backup(j, &mut |_: &Event| {}).unwrap().0;
+    let (dir, report) = export(&backup, &tmp.path().join("out"), None);
+    assert_eq!(says(&report, "messages"), "5002 messages");
+    assert_eq!(
+        tree(&dir),
+        [
+            "Messages/a_b.html",
+            "Messages/index (2).html",
+            "Messages/index - page 2.html",
+            "Messages/index.html",
+            "README.txt"
+        ]
+    );
+    let read = |name: &str| std::fs::read_to_string(dir.join("Messages").join(name)).unwrap();
+    assert_eq!(read("index (2).html").matches("<li class=").count(), 5000);
+    assert_eq!(read("index - page 2.html").matches("<li class=").count(), 1);
+    assert!(read("index (2).html").contains("href=\"index%20-%20page%202.html\""));
+    assert!(read("index.html").contains("href=\"index%20%282%29.html\""));
+}
+
+/// A picture and its message can be in two parts of the backup, and either can be damaged.
+#[test]
+fn a_picture_and_its_message_do_not_need_each_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = people_phone();
+    let mut j = job(&dev, tmp.path());
+    j.only = Some(vec![CategoryId::Messages]);
+    j.split_bytes = 1;
+    let backup = run_backup(j, &mut |_: &Event| {}).unwrap().0;
+    let dir = BackupDir::open(&backup, None).unwrap();
+    let parts = dir.manifest().unwrap().parts;
+    assert_eq!(parts.len(), 3, "texts, message, picture: {parts:?}");
+    let without = |n: usize| {
+        let path = backup.join(&parts[n].path);
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"damaged").unwrap();
+        let (dir, report) = export(&backup, &tmp.path().join("out"), None);
+        std::fs::write(&path, whole).unwrap();
+        assert_eq!(report.exit_code(), 2, "{report:?}");
+        // Without contacts it has the number as its name.
+        let page = std::fs::read_to_string(dir.join("Messages/+491705551234.html"));
+        (tree(&dir), report, page.unwrap())
+    };
+    let picture = "Messages/files/000001-1.jpg".to_string();
+    let (files, report, page) = without(1);
+    assert!(files.contains(&picture), "{files:?}");
+    assert!(
+        says(&report, "messages").contains("3 messages"),
+        "{report:?}"
+    );
+    assert!(!page.contains("<img"), "{page}");
+    let warnings = &report.items[0].warnings;
+    assert!(warnings[0].starts_with("1 attachment(s)"), "{warnings:?}");
+    let (files, report, page) = without(2);
+    assert!(!files.contains(&picture), "{files:?}");
+    assert!(
+        says(&report, "messages").contains("4 messages"),
+        "{report:?}"
+    );
+    assert!(
+        page.contains("An attachment is not in the backup."),
+        "{page}"
+    );
+}

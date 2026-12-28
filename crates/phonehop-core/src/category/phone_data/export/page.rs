@@ -43,6 +43,20 @@ pub fn escape(raw: &str) -> String {
     out
 }
 
+/// A path in the export for `href` and `src`.
+pub fn link(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'/' => {
+                out.push(char::from(b));
+            }
+            b => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 /// A whole page. `title` is text; `body` is HTML.
 pub fn page(title: &str, body: &str) -> String {
     let title = escape(title);
@@ -59,6 +73,17 @@ mod tests {
             escape("<script>alert('x')</script> & \"y\"\n\u{0}\u{1b}👋"),
             "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt; &amp; &quot;y&quot;\n👋"
         );
+    }
+
+    /// Nothing in a link can end it, or make it one to another place.
+    #[test]
+    fn links_are_relative_and_encoded() {
+        assert_eq!(
+            link("Ada & Bob #1 (2).html"),
+            "Ada%20%26%20Bob%20%231%20%282%29.html"
+        );
+        assert_eq!(link("javascript:x"), "javascript%3Ax");
+        assert_eq!(link("files/ä.jpg"), "files/%C3%A4.jpg");
     }
 
     #[test]

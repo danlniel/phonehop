@@ -13,6 +13,7 @@ use crate::local_time::Zone;
 use crate::model::category::CategoryId;
 
 mod calls;
+mod messages;
 mod names;
 mod page;
 
@@ -35,6 +36,7 @@ pub fn export(
         CategoryId::Contacts => contacts(series, out, count),
         CategoryId::Calendar => calendars(series, out, count),
         CategoryId::Calls => calls::export(series, out, pages, count),
+        CategoryId::Messages => messages::export(series, out, pages, count),
         other => Err(not_ours(other)),
     }
 }
