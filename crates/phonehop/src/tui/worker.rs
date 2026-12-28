@@ -191,7 +191,7 @@ impl<'a> Worker<'a> {
         let plan = plan_transfer(source, target, None, None, &[])?;
         let mut offer = plan_offer(&plan.restore, pair(source.info(), target.info()));
         offer.contacts_to_account = to_account(&plan.restore, target)?;
-        offer.warnings.extend(notes);
+        offer.notes = notes;
         Ok(offer)
     }
 
@@ -848,8 +848,8 @@ mod tests {
                 drive(&mut app, &w, &["vv\n\n"]);
                 assert_eq!(app.screen, Screen::Choose(Tab::What), "{:?}", app.error);
                 let note = format!("phonehop could not read the {phone}'s lock state");
-                let warned = app.offer.warnings.iter().filter(|w| w.starts_with(&note));
-                assert_eq!(warned.count(), 1, "{:?}", app.offer.warnings);
+                let noted = app.offer.notes.iter().filter(|w| w.starts_with(&note));
+                assert_eq!(noted.count(), 1, "{:?}", app.offer.notes);
                 let looks = || {
                     let log = dev.log().into_iter();
                     log.filter(|c| c.contains("get-started-user-state")).count()
@@ -871,6 +871,42 @@ mod tests {
                 assert_eq!(again.count(), 0, "{case}: {log:#?}");
             }
         }
+    }
+
+    /// On Confirm the move's lines (leave the computer on, keep the old phone) come before the
+    /// lock-state notes, so a small window shows them; the notes ask for nothing, so they are
+    /// not shown like errors.
+    #[test]
+    fn on_confirm_the_lock_state_notes_come_after_the_moves_warnings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        for dev in &phones.0 {
+            dev.put_file(&format!("{R}/Download/x"), b"x", 1);
+            dev.is_unclear_about_its_user(u32::MAX, 0, "ODD_STATE", "");
+        }
+        let stop = Mutex::default();
+        let mut w = worker(&phones, tmp.path(), &stop);
+        w.reconnect_timeout = std::time::Duration::from_millis(300);
+        let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+        drive(&mut app, &w, &["vv\n\n"]);
+        assert_eq!(app.screen, Screen::Choose(Tab::What), "{:?}", app.error);
+        let lines = app.confirm_lines();
+        let at = |text: &str| {
+            let found = lines.iter().position(|l| l.starts_with(text));
+            found.unwrap_or_else(|| panic!("{text}: {lines:#?}"))
+        };
+        let notes = [
+            at("phonehop could not read the old phone"),
+            at("phonehop could not read the new phone"),
+        ];
+        for line in ["Leave the computer on", "Keep the old phone"] {
+            assert!(notes.iter().all(|n| at(line) < *n), "{lines:#?}");
+        }
+        // The first lines of the offer's warnings are shown like errors.
+        assert!(
+            notes.iter().all(|n| *n >= app.offer.warnings.len()),
+            "{lines:#?}"
+        );
     }
 
     #[test]
