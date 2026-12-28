@@ -46,6 +46,9 @@ pub struct Offer {
     /// backup without a password (someone may have replaced one made with a password), and
     /// what an incomplete backup lacks.
     pub warnings: Vec<String>,
+    /// Said on Confirm after what to keep in mind, plainly: they ask for nothing. What the wait
+    /// before a move found out, such as a phone that does not say its lock state.
+    pub notes: Vec<String>,
     /// New contacts on the phone that is written go to an account, such as Google (Android 16+).
     pub contacts_to_account: bool,
     /// Said when there are so many picture messages that they take a while.
@@ -105,7 +108,7 @@ pub struct Spec {
 }
 
 impl Spec {
-    fn new(kind: Kind, save_to: PathBuf) -> Self {
+    pub(super) fn new(kind: Kind, save_to: PathBuf) -> Self {
         Spec {
             kind,
             phone: String::new(),
@@ -1230,7 +1233,8 @@ impl App {
     }
 
     /// The text of Confirm, below its consents. It starts with the offer's warnings and, for a
-    /// move, with what to keep in mind: they must be in sight in a small window too.
+    /// move, with what to keep in mind: they must be in sight in a small window too. The
+    /// offer's notes come after them.
     pub fn confirm_lines(&self) -> Vec<String> {
         let s = &self.spec;
         let mut v = self.offer.warnings.clone();
@@ -1242,6 +1246,7 @@ impl App {
                 "No contact is added: the phone would upload them to an account, such as Google. Agree above to put them there.".into()
             });
         }
+        v.extend(self.offer.notes.iter().cloned());
         if !v.is_empty() {
             v.push(String::new());
         }
@@ -1456,6 +1461,7 @@ pub(super) mod tests {
                 pick("Android/media/com.a.one"),
             ],
             warnings: vec![],
+            notes: vec![],
             contacts_to_account: false,
             slow_messages: None,
             password: None,

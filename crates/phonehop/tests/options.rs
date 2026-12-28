@@ -195,6 +195,44 @@ fn restore_uses_only_and_apps() {
     assert_eq!(restore(&["--only", "apps", "--apps", CHAT]), [chat]);
 }
 
+/// Android's media scan once sat silent for 10 minutes: now a person reads what the phone is
+/// doing, and a scan that does not answer in time is a note, not a failure.
+#[test]
+fn a_media_scan_that_never_answers_is_said_and_ends_well() {
+    let phone = phone_dir();
+    let dest = backup(fake(&mut bin(), phone.path()), &["--no-encrypt"], 0);
+    let restore = |json: bool| {
+        let empty = tempfile::tempdir().unwrap();
+        let mut cmd = bin();
+        fake(&mut cmd, empty.path()).env("PHONEHOP_FAKE_SCAN_HANGS", "1");
+        cmd.arg("restore");
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.arg(only_entry(dest.path())).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        out
+    };
+    let t = text(&restore(false));
+    let said = t.find("The phone is adding the restored files to its gallery.");
+    let ended = t.find("done     media-scan");
+    assert!(said.is_some() && said < ended, "{t}");
+    assert!(
+        t.contains("or a restart of the phone, to show the restored files"),
+        "{t}"
+    );
+    let out = restore(true);
+    assert_eq!(outcomes(&out)["media-scan"], "done", "{}", text(&out));
+    let warned = events(&out).into_iter().any(|e| {
+        e["report"]["item"] == "media-scan"
+            && e["report"]["warnings"][0]
+                .as_str()
+                .unwrap_or("")
+                .contains("restart of the phone")
+    });
+    assert!(warned, "{}", text(&out));
+}
+
 /// Scripts take exit code 2 for "some items failed".
 #[test]
 fn a_job_with_a_failed_item_exits_2() {
@@ -281,11 +319,36 @@ fn app_data_and_device_ids_need_a_yes() {
                 .arg(only_entry(dest.path())),
         )
     };
-    // A script that does not say --yes keeps what the phone has.
+    // A script that does not say --yes keeps what the phone has. When it names them, it must
+    // see that they did not come (as contacts): failed, exit code 2.
     let both = ["--only", "appdata,deviceid"];
-    let items = outcomes(&restore(bin(), &[&both[..], &["--json"]].concat()));
+    for json in [true, false] {
+        let mut args = both.to_vec();
+        args.extend(json.then_some("--json"));
+        let out = restore(bin(), &args);
+        let t = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {t}");
+        if json {
+            let items = outcomes(&out);
+            assert_eq!(items["appdata:com.example.chat"], "failed", "{items:?}");
+            assert_eq!(items["deviceid"], "failed", "{items:?}");
+        } else {
+            assert!(t.contains("FAILED   deviceid"), "{t}");
+        }
+        let because = t.matches("needs confirmation (--yes)").count();
+        assert!(because >= 3, "{args:?}: {t}");
+    }
+    for only in ["appdata", "deviceid"] {
+        let out = restore(bin(), &["--json", "--only", only]);
+        assert_eq!(out.status.code(), Some(2), "{only}: {}", text(&out));
+    }
+    // Not named: app data is left out as before, and no failure. Device IDs come only when
+    // they are asked for.
+    let out = restore(bin(), &["--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let items = outcomes(&out);
     assert_eq!(items["appdata:com.example.chat"], "skipped", "{items:?}");
-    assert_eq!(items["deviceid"], "skipped", "{items:?}");
+    assert!(!items.contains_key("deviceid"), "{items:?}");
     let items = outcomes(&restore(bin(), &["--json", "--yes", "--only", "appdata"]));
     assert_eq!(items["appdata:com.example.chat"], "done", "{items:?}");
     // Without the app there: giving an ID to one stops the phone's screen and takes a while.

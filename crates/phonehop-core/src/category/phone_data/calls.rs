@@ -11,6 +11,7 @@ use crate::category::phone_data::{Copied, Count, Restored, Row, Sims, keep, keys
 use crate::format::part_reader::SeriesReader;
 use crate::format::part_writer::PartSeriesWriter;
 use crate::model::category::CategoryId;
+use crate::model::source::Source;
 
 const COLUMNS: &[&str] = &[
     "number",
@@ -106,7 +107,11 @@ pub fn restore(helper: &Helper, series: &SeriesReader, count: &mut Count) -> Res
     })?;
     let mut r = r.answered(sent, answer);
     if r.added > KEPT_BY_ANDROID {
-        r.notes.push("Android keeps only the last 500 calls of a SIM, so older ones can go away with the next call. They stay in the backup, if you made one".into());
+        let kept = match series.source() {
+            Source::Backup => "They stay in the backup, if you made one",
+            Source::OldPhone => "They stay on the old phone",
+        };
+        r.notes.push(format!("Android keeps only the last 500 calls of a SIM, so older ones can go away with the next call. {kept}"));
     }
     Ok(r)
 }
@@ -215,6 +220,18 @@ mod tests {
         });
         let (_, parts) = back_up(&old, tmp.path());
         let r = put_back(&FakeDevice::android(34), tmp.path(), &parts);
-        assert!(r.notes[0].contains("last 500 calls"), "{:?}", r.notes);
+        let note = "Android keeps only the last 500 calls of a SIM, so older ones can go away with the next call.";
+        assert_eq!(
+            r.notes,
+            [format!("{note} They stay in the backup, if you made one")]
+        );
+        // In a move they stay on the old phone.
+        let r = tests::put_back(&FakeDevice::android(34), tmp.path(), &parts, |h, s| {
+            restore(h, &(*s).read_from(Source::OldPhone), &mut |_| {})
+        });
+        assert_eq!(
+            r.unwrap().notes,
+            [format!("{note} They stay on the old phone")]
+        );
     }
 }

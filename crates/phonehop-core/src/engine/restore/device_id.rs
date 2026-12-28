@@ -22,12 +22,8 @@ pub(crate) fn restore_device_ids(
         return;
     }
     let dev = run.dev;
-    if !job.confirm_device_id {
-        run.skipped(
-            "deviceid",
-            CategoryId::DeviceId,
-            "needs confirmation (--yes)".into(),
-        );
+    if !job.restarts_for_device_ids() {
+        job.without_a_yes(run, "deviceid", CategoryId::DeviceId, job.confirm_device_id);
         return;
     }
     run.started("deviceid", 0);

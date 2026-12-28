@@ -1501,4 +1501,24 @@ mod tests {
         keys(&mut a, "vvv");
         assert_eq!(frame(&a, 40, 10)[2], "a         more choices");
     }
+
+    /// Confirm of a move at 40 x 10 with the lock-state notes of both phones: what to keep in
+    /// mind during the move is in sight first; the notes follow.
+    #[test]
+    fn confirm_of_a_move_shows_what_to_keep_in_mind_before_the_notes() {
+        let note = |p: &str| {
+            format!(
+                "phonehop could not read the {p}'s lock state, so it goes by the {p}'s storage: the user's folders are there, so the {p} is unlocked."
+            )
+        };
+        let mut a = app(&["A", "B"]);
+        keys(&mut a, "vv\n\n");
+        let mut o = super::super::model::tests::offer();
+        o.notes = vec![note("old phone"), note("new phone")];
+        a.message(Message::Loaded(Ok(o)));
+        keys(&mut a, "\n");
+        let shown = frame(&a, 40, 10).join("\n");
+        assert!(shown.contains("Leave the computer on"), "{shown}");
+        assert!(shown.contains("Keep the old phone"), "{shown}");
+    }
 }

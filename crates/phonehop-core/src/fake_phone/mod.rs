@@ -33,6 +33,8 @@ struct State {
     log: Vec<String>,
     /// The streams that phonehop gave up on, as in `log`.
     abandoned: Vec<String>,
+    /// Bytes of file data that `tar -c` streams of this phone held.
+    data_read: u64,
     free_kb: u64,
     faults: faults::Faults,
     sys: system::SysState,
@@ -76,6 +78,7 @@ impl FakeDevice {
                 fs: tree::Tree::new(sdk),
                 log: Vec::new(),
                 abandoned: Vec::new(),
+                data_read: 0,
                 free_kb: 50_000_000,
                 faults: Default::default(),
                 sys: Default::default(),
@@ -99,6 +102,12 @@ impl FakeDevice {
     }
     pub fn log(&self) -> Vec<String> {
         self.state.lock().unwrap().log.clone()
+    }
+
+    /// Bytes of file data that the `tar -c` streams of this phone held (headers not
+    /// counted), whether phonehop read them to their end or not.
+    pub fn bytes_read(&self) -> u64 {
+        self.state.lock().unwrap().data_read
     }
 
     /// The commands whose stream phonehop gave up on (`SourceStream::abandon`), as in `log`.
@@ -196,6 +205,11 @@ impl Device for FakeDevice {
         if let Some(out) = self.still_locked(&a) {
             return Ok(with_end_mark(cmd, out));
         }
+        if self.scan_hangs(&a) {
+            // What the limit of a short command leaves (`AdbDevice::run`).
+            self.scan_given_up(None);
+            return Ok(Self::out(-1, "", "timed out"));
+        }
         if a.starts_with(&["pm", "install-commit"]) {
             self.commit_wait()?;
         }
@@ -247,6 +261,16 @@ impl Device for FakeDevice {
                 .extend_from_slice(format!("{CONFIRMATION}\n").as_bytes());
         }
         self.cut_answer(&line, with_end_mark(cmd, out))
+    }
+
+    fn run_within(&self, cmd: &Cmd, limit: Duration) -> Result<Option<CmdOutput>> {
+        let a: Vec<&str> = cmd.argv().iter().map(String::as_str).collect();
+        if self.scan_hangs(&a) {
+            self.enter(cmd)?;
+            self.scan_given_up(Some(limit));
+            return Ok(None);
+        }
+        self.run(cmd).map(Some)
     }
 
     fn read_stream(&self, cmd: &Cmd) -> Result<Box<dyn SourceStream>> {

@@ -11,8 +11,18 @@ use crate::engine::{RestoreJob, RestorePlan};
 use crate::model::category::CategoryId;
 use crate::model::event::StepProgress;
 use crate::model::report::{ItemReport, Outcome};
+use crate::model::source::Source;
 
-const ASK_FIRST: &str = "new contacts on this phone go to an account, such as Google, and phonehop does not upload yours without asking. Say yes when phonehop asks (or use --contacts-to-google), or choose \"Device\" for new contacts in the Contacts app, then restore the contacts again";
+/// Why contacts are not written: the phone would upload them.
+fn ask_first(source: Source) -> String {
+    let (phone, job) = match source {
+        Source::Backup => ("this phone", "restore"),
+        Source::OldPhone => ("the new phone", "move"),
+    };
+    format!(
+        "new contacts on {phone} go to an account, such as Google, and phonehop does not upload yours without asking. Say yes when phonehop asks (or use --contacts-to-google), or choose \"Device\" for new contacts in the Contacts app, then {job} the contacts again"
+    )
+}
 
 pub(crate) fn restore_phone_data(
     run: &mut JobRun,
@@ -44,11 +54,11 @@ pub(crate) fn restore_phone_data(
                     if job.contacts_to_google.is_none()
                         && job.only.as_ref().is_some_and(|o| o.contains(&kind)) =>
                 {
-                    run.fail(item, kind, &Error::Phone(ASK_FIRST.into()));
+                    run.fail(item, kind, &Error::Phone(ask_first(src.source())));
                     continue;
                 }
                 Ok(true) => {
-                    run.skipped(item, kind, ASK_FIRST.into());
+                    run.skipped(item, kind, ask_first(src.source()));
                     continue;
                 }
                 Err(e) => {

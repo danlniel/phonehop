@@ -52,6 +52,8 @@ struct OpenFolder<'a> {
     sender: Sender<'a>,
     /// Path and size of every file sent.
     files: Vec<(String, u64)>,
+    /// Where the data comes from: the texts name the restore or the move.
+    source: Source,
 }
 
 fn start_location<'a>(
@@ -88,6 +90,7 @@ fn start_location<'a>(
     };
     Ok(OpenFolder {
         loc,
+        source,
         sender: Sender::new(dev, &folder, target, source),
         folder,
         owner,
@@ -97,7 +100,12 @@ fn start_location<'a>(
 
 /// Before Android 11 tar does not notice when a write fails, as with a full disk: the file is
 /// cut short, its date is right, and tar ends with 0.
-fn check_files(dev: &dyn Device, folder: &str, files: &[(String, u64)]) -> Result<()> {
+fn check_files(
+    dev: &dyn Device,
+    folder: &str,
+    files: &[(String, u64)],
+    source: Source,
+) -> Result<()> {
     if dev.info().sdk >= 30 || files.is_empty() {
         return Ok(());
     }
@@ -116,8 +124,12 @@ fn check_files(dev: &dyn Device, folder: &str, files: &[(String, u64)]) -> Resul
     if broken.is_empty() {
         return Ok(());
     }
+    let (phone, again) = match source {
+        Source::Backup => ("phone", "Restore"),
+        Source::OldPhone => ("new phone", "Move"),
+    };
     Err(Error::Phone(format!(
-        "not all files in {folder} are whole: {}. Is the phone full? Restore this app again.",
+        "not all files in {folder} are whole: {}. Is the {phone} full? {again} this app again.",
         name_broken(&broken)
     )))
 }
@@ -129,9 +141,10 @@ fn finish_location(dev: &dyn Device, t: OpenFolder) -> Result<()> {
         owner,
         sender,
         files,
+        source,
     } = t;
     sender.finish()?;
-    check_files(dev, &folder, &files)?;
+    check_files(dev, &folder, &files, source)?;
     run_ok(dev, &root_cmd("chown", &[&owner, &folder]))?;
     run_ok(
         dev,
@@ -181,7 +194,7 @@ fn send_entries<'a>(
         for entry in ar.entries()? {
             let mut e = entry?;
             let full = safe_rel_path(&e.path()?.to_string_lossy())?;
-            let (loc, rel) = place_of(pkg, &full)?;
+            let (loc, rel) = place_of(pkg, &full, series.source())?;
             let in_shared_storage = matches!(loc, DataFolder::Ext | DataFolder::Obb);
             // Kept on the phone, and `lib` is a link out of the app's folder.
             if loc.never_touches(rel.split('/').next().unwrap_or(rel)) {
@@ -204,7 +217,9 @@ fn send_entries<'a>(
             }
             let t = open.as_mut().expect("opened above");
             let own = loc.targets_of_links(pkg);
-            let Some(kind) = phone_tar::entry_kind(&e, rel, &own, &mut stats.warnings)? else {
+            let source = series.source();
+            let Some(kind) = phone_tar::entry_kind(&e, rel, &own, &mut stats.warnings, source)?
+            else {
                 continue;
             };
             if in_shared_storage && matches!(kind, EntryKind::Symlink { .. }) {
@@ -244,14 +259,19 @@ fn send_entries<'a>(
 const BLOCK: u64 = 4096;
 
 /// The location of an entry of the backup, and its path in there.
-fn place_of<'p>(pkg: &str, full: &'p str) -> Result<(DataFolder, &'p str)> {
+fn place_of<'p>(pkg: &str, full: &'p str, source: Source) -> Result<(DataFolder, &'p str)> {
     let (prefix, rel) = full
         .split_once('/')
         .ok_or_else(|| Error::UnsafePath(full.to_string()))?;
     let loc = DataFolder::from_prefix(prefix).ok_or_else(|| {
-        Error::Format(format!(
-            "{pkg}: the backup holds app data in {prefix}/, which this phonehop does not know (made by a newer one?)"
-        ))
+        Error::Format(match source {
+            Source::Backup => format!(
+                "{pkg}: the backup holds app data in {prefix}/, which this phonehop does not know (made by a newer one?)"
+            ),
+            Source::OldPhone => format!(
+                "{pkg}: the old phone's app data has a folder {prefix}/, which this phonehop does not know"
+            ),
+        })
     })?;
     Ok((loc, rel))
 }
@@ -261,13 +281,14 @@ fn place_of<'p>(pkg: &str, full: &'p str) -> Result<(DataFolder, &'p str)> {
 /// for nothing. Gives the space the entries take on the phone (whole blocks) and the
 /// locations they are in, in their order.
 fn read_entries(pkg: &str, series: SeriesReader) -> Result<(u64, Vec<DataFolder>)> {
+    let source = series.source();
     let (mut bytes, mut locations) = (0u64, Vec::<DataFolder>::new());
     for part in series.parts() {
         for entry in series.open(part)?.entries()? {
             let e = entry?;
             bytes = bytes.saturating_add(e.size().div_ceil(BLOCK).max(1).saturating_mul(BLOCK));
             let full = safe_rel_path(&e.path()?.to_string_lossy())?;
-            let (loc, rel) = place_of(pkg, &full)?;
+            let (loc, rel) = place_of(pkg, &full, source)?;
             if loc.never_touches(rel.split('/').next().unwrap_or(rel)) {
                 continue;
             }
@@ -328,6 +349,10 @@ pub fn restore(
 ) -> Result<DataStats> {
     need_root(dev)?;
     series.verify()?;
+    let (this_phone, done) = match series.source() {
+        Source::Backup => ("this phone", "restored"),
+        Source::OldPhone => ("the new phone", "moved"),
+    };
     // Read on the computer only, before anything on the phone.
     let (needed, locations) = read_entries(pkg, series)?;
     // That can take minutes, and the phone may have restarted meanwhile. A locked one hides the
@@ -337,12 +362,12 @@ pub fn restore(
     }
     let Some((app_uid, _)) = owner_of(dev, &DataFolder::Ce.folder(pkg, dev.info().sdk))? else {
         return Err(Error::Phone(format!(
-            "{pkg} is not installed on this phone, so its data was not restored"
+            "{pkg} is not installed on {this_phone}, so its data was not {done}"
         )));
     };
     if app_uid < FIRST_APP_UID {
         return Err(Error::Phone(format!(
-            "{pkg} is part of Android on this phone; its data was left as it is"
+            "{pkg} is part of Android on {this_phone}; its data was left as it is"
         )));
     }
     let serial = dev.info().serial.clone();
@@ -530,6 +555,29 @@ mod tests {
         }
     }
 
+    /// A location this phonehop does not know: from a newer phonehop's backup, or (it cannot
+    /// happen, but the text must fit) from the old phone in a move.
+    #[test]
+    fn an_unknown_location_is_named_for_the_backup_or_the_move() {
+        let err = |source| place_of(P, "zz/x", source).unwrap_err().to_string();
+        let backup = format!(
+            "{P}: the backup holds app data in zz/, which this phonehop does not know (made by a newer one?)"
+        );
+        assert!(
+            err(Source::Backup).ends_with(&backup),
+            "{}",
+            err(Source::Backup)
+        );
+        let moved = format!(
+            "{P}: the old phone's app data has a folder zz/, which this phonehop does not know"
+        );
+        assert!(
+            err(Source::OldPhone).ends_with(&moved),
+            "{}",
+            err(Source::OldPhone)
+        );
+    }
+
     #[test]
     fn an_app_that_is_not_installed_is_reported_and_nothing_is_changed() {
         let tmp = tempfile::tempdir().unwrap();
@@ -539,8 +587,19 @@ mod tests {
         let err = restored(&target, &journal, tmp.path(), &parts)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("not installed"), "{err}");
+        assert_eq!(
+            err,
+            format!("{P} is not installed on this phone, so its data was not restored")
+        );
         assert!(journal.pending(&target.info().serial).unwrap().is_empty());
+        // In a move it names the new phone and the move.
+        let series = SeriesReader::new(tmp.path(), &parts, None).read_from(Source::OldPhone);
+        let err = restore(&target, &journal, P, series, &mut |_| {});
+        let err = err.unwrap_err().to_string();
+        assert_eq!(
+            err,
+            format!("{P} is not installed on the new phone, so its data was not moved")
+        );
         let log = target.log();
         assert!(
             log.iter()

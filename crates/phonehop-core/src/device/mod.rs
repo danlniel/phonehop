@@ -83,6 +83,10 @@ pub trait Device: Send + Sync {
     fn info(&self) -> &DeviceInfo;
     /// Short command; stdout and stderr captured.
     fn run(&self, cmd: &Cmd) -> Result<CmdOutput>;
+    /// A short command that may take longer than it is worth waiting for: given up after
+    /// `limit`, with `None`. It may still run on the phone then. A phone that is gone by then
+    /// is `DeviceGone`, as in `run`.
+    fn run_within(&self, cmd: &Cmd, limit: Duration) -> Result<Option<CmdOutput>>;
     /// Long-running command whose binary stdout is read as a stream.
     fn read_stream(&self, cmd: &Cmd) -> Result<Box<dyn SourceStream>>;
     /// Long-running command fed through its stdin.

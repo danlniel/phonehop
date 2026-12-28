@@ -142,7 +142,8 @@ fn stream_top(
         .args(patterns.iter().flat_map(|p| ["--exclude", p.as_str()]))
         .arg(operand);
     let mut stats = BackupStats::default();
-    let mut names = StoredNames::new("", true);
+    let source = writer.source();
+    let mut names = StoredNames::new("", true, source);
     let copied = phone_tar::copy(dev, &cmd, writer, progress, |entry| {
         let path = entry.path_bytes();
         let raw = String::from_utf8_lossy(&path);
@@ -158,7 +159,8 @@ fn stream_top(
             }
             return Ok(None);
         }
-        let Some(kind) = phone_tar::entry_kind(entry, &rel, &[], &mut stats.warnings)? else {
+        let Some(kind) = phone_tar::entry_kind(entry, &rel, &[], &mut stats.warnings, source)?
+        else {
             return Ok(None);
         };
         let is_folder = kind == EntryKind::Dir;

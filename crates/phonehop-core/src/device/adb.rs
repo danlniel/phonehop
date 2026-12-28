@@ -247,6 +247,15 @@ impl AdbDevice {
     }
 
     fn run_with_timeout(&self, cmd: &Cmd, timeout: Duration) -> Result<CmdOutput> {
+        Ok(self.run_until(cmd, timeout)?.unwrap_or_else(|| CmdOutput {
+            code: -1,
+            stdout: Vec::new(),
+            stderr: "timed out".into(),
+        }))
+    }
+
+    /// The command's answer, or `None` when it took longer than `timeout` and was ended.
+    fn run_until(&self, cmd: &Cmd, timeout: Duration) -> Result<Option<CmdOutput>> {
         let run = self.spawn(cmd, Stdio::null())?;
         let out = drain(run.child().stdout.take().unwrap());
         let deadline = Instant::now() + timeout;
@@ -254,15 +263,12 @@ impl AdbDevice {
             if Instant::now() >= deadline {
                 let _ = run.child().kill();
                 let _ = run.child().wait();
-                return Ok(CmdOutput {
-                    code: -1,
-                    stdout: Vec::new(),
-                    stderr: "timed out".into(),
-                });
+                return Ok(None);
             }
             std::thread::sleep(Duration::from_millis(100));
         }
         run.finish(Kind::Short, out.join().unwrap_or_default())
+            .map(Some)
     }
 
     fn root_answers_within(&self, how: RootMode, limit: Duration) -> Result<bool> {
@@ -289,6 +295,16 @@ impl Device for AdbDevice {
 
     fn run(&self, cmd: &Cmd) -> Result<CmdOutput> {
         self.run_with_timeout(cmd, Duration::from_secs(600))
+    }
+
+    fn run_within(&self, cmd: &Cmd, limit: Duration) -> Result<Option<CmdOutput>> {
+        match self.run_until(cmd, limit)? {
+            // adb may wait without a word for a phone that has gone.
+            None if !self.adb.lists(&self.info.serial) => {
+                Err(Error::DeviceGone(self.info.serial.clone()))
+            }
+            out => Ok(out),
+        }
     }
 
     fn read_stream(&self, cmd: &Cmd) -> Result<Box<dyn SourceStream>> {
@@ -827,5 +843,43 @@ mod tests {
             buf.len() >= 1024,
             "a tar stream is at least two 512-byte blocks"
         );
+    }
+
+    /// `run_within` with a real adb (a stand-in): it ends at its limit with `None`, and a phone
+    /// that adb no longer lists, or lists as offline, is a lost phone; a quick answer passes.
+    #[cfg(unix)]
+    #[test]
+    fn run_within_ends_at_its_limit_and_tells_a_lost_phone_from_a_slow_one() {
+        let limit = Duration::from_millis(300);
+        let cmd = Cmd::new("content");
+        for (listed, gone) in [("S1 device\\n", false), ("", true), ("S1 offline\\n", true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dev = scripted(tmp.path(), listed, "exec sleep 30");
+            let start = Instant::now();
+            let r = dev.run_within(&cmd, limit);
+            let took = start.elapsed();
+            // Far below the 30 s of the command, with room for a busy computer, which starts
+            // the stand-in slowly.
+            assert!(took < Duration::from_secs(15), "{listed}: {took:?}");
+            match gone {
+                true => assert!(
+                    matches!(&r, Err(Error::DeviceGone(s)) if s == "S1"),
+                    "{listed}: {r:?}"
+                ),
+                false => assert!(matches!(&r, Ok(None)), "{listed}: {r:?}"),
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = scripted(tmp.path(), "S1 device\\n", "echo Result: Bundle; exit 0");
+        let out = dev
+            .run_within(&cmd, Duration::from_secs(20))
+            .unwrap()
+            .unwrap();
+        assert_eq!((out.code, out.text().trim()), (0, "Result: Bundle"));
+        let dev = scripted(tmp.path(), "", "exit 255");
+        assert!(matches!(
+            dev.run_within(&cmd, limit),
+            Err(Error::DeviceGone(_))
+        ));
     }
 }

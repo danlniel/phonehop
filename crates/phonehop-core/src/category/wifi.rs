@@ -106,7 +106,7 @@ fn network(conf: &Element) -> std::result::Result<Network, String> {
         "OWE" => Security::Owe,
         "WPA_PSK" => Security::Wpa2,
         "SAE" => Security::Wpa3,
-        "WEP" => return Err(format!("{ssid}: WEP is outdated and not restored")),
+        "WEP" => return Err(format!("{ssid}: WEP is outdated")),
         other => {
             return Err(format!(
                 "{ssid}: an enterprise or other network ({other}); add it by hand"
@@ -395,7 +395,7 @@ mod tests {
             "{:?}",
             b.skipped
         );
-        assert!(b.skipped[1].contains("WEP"));
+        assert_eq!(b.skipped[1], "Old: WEP is outdated");
         assert!(b.skipped[2].contains("raw key"));
         assert!(b.skipped[3].contains("not text"));
         assert!(parse_store("<WifiConfigStoreData/>").is_err());

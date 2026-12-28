@@ -44,8 +44,8 @@ fn transfer<'a>(old: &'a FakeDevice, new: &'a FakeDevice, dir: &Path) -> Transfe
     t.journal = Journal::new(dir.join(".state"));
     t.reconnect_timeout = Duration::from_millis(10);
     t.only = Some(everything());
-    t.confirm_app_data = true;
-    t.confirm_device_id = true;
+    t.confirm_app_data = Some(true);
+    t.confirm_device_id = Some(true);
     t.framework_timeout = Duration::from_secs(1);
     t.framework_settle = Duration::ZERO;
     t.wifi_save_timeout = Duration::from_secs(1);
@@ -435,6 +435,44 @@ fn photo_phone(sdk: u32) -> FakeDevice {
 const A: &str = "DCIM/Camera/a.jpg";
 const B: &str = "DCIM/Camera/b.jpg";
 const C: &str = "DCIM/Camera/c.jpg";
+
+/// The new phone has its own, different a.jpg (from a cloud backup, say). It keeps it, so the
+/// old phone's a.jpg is not read, in this move or in any later one; the report still says it
+/// was kept.
+#[test]
+fn a_file_the_new_phone_keeps_is_never_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = photo_phone(34);
+    let new = FakeDevice::android(35).with_serial("NEW01");
+    new.put_file(&format!("{R}/{A}"), b"mine", 5);
+    for run_no in 1..=2 {
+        let mut j = transfer(&old, &new, tmp.path());
+        j.target.only = Some(vec![CategoryId::Photos]);
+        let (report, _) = run(j);
+        assert_eq!(report.exit_code(), 0, "{report:#?}");
+        let dcim = item(&report, "photos:DCIM");
+        let moved = if run_no == 1 { 2 } else { 0 };
+        let want = format!(
+            "{moved} files moved (0.0 MB), {} already there, 1 kept the phone's own version",
+            2 - moved
+        );
+        assert_eq!(
+            dcim.outcome,
+            Outcome::Done { detail: want },
+            "move {run_no}"
+        );
+        let kept = "kept the phone's own DCIM/Camera/a.jpg (4 bytes; the old phone's is 6 bytes)";
+        assert_eq!(dcim.warnings, [kept], "move {run_no}");
+    }
+    let reads: Vec<String> = old
+        .log()
+        .into_iter()
+        .filter(|c| c.starts_with("tar -c") && c.contains("a.jpg"))
+        .collect();
+    assert_eq!(reads, Vec::<String>::new());
+    assert_eq!(old.bytes_read(), 4_100, "b.jpg and c.jpg, once");
+    assert_eq!(new.file(&format!("{R}/{A}")).unwrap().0, b"mine");
+}
 
 /// A new phone. With a photo of its own in DCIM, only the files it lacks are named to the
 /// old phone's tar; without, one tar sends the whole folder.
@@ -1150,6 +1188,129 @@ fn a_plan_before_the_move_waits_for_a_locked_phone() {
     let err = err.unwrap_err();
     assert!(matches!(err, Error::PhoneNotReady(_)), "{err:?}");
     assert!(err.to_string().contains("locked"), "{err}");
+}
+
+/// Both phones show the user's folders; `odd` never says whether it is locked.
+fn phones_one_unclear(odd_is_old: bool) -> (FakeDevice, FakeDevice) {
+    let (old, new) = (old_phone(), rooted_target());
+    for d in [&old, &new] {
+        d.put_file(&format!("{R}/Download/x"), b"x", 1);
+        d.put_file(&format!("{R}/Android/y"), b"y", 1);
+    }
+    let odd = if odd_is_old { &old } else { &new };
+    odd.is_unclear_about_its_user(u32::MAX, 0, "ODD_STATE", "");
+    (old, new)
+}
+
+/// How often `dev` was asked whether its user is unlocked.
+fn lock_looks(dev: &FakeDevice) -> usize {
+    let log = dev.log().into_iter();
+    log.filter(|c| c.contains("get-started-user-state")).count()
+}
+
+/// The note says which phone it is about, also for the old phone, whose note was lost.
+#[test]
+fn the_lock_state_note_names_its_phone() {
+    for odd_is_old in [true, false] {
+        let (old, new) = phones_one_unclear(odd_is_old);
+        let mut said = Vec::new();
+        let mut note = |e: &Event| {
+            if let Event::Notice { message } = e {
+                said.push(message.clone());
+            }
+        };
+        let wait = Duration::from_millis(300);
+        let unclear = wait_for_phones(&old, &new, None, wait, &mut note).unwrap();
+        let (serial, phone) = match odd_is_old {
+            true => ("OLD01", "the old phone"),
+            false => ("NEW01", "the new phone"),
+        };
+        assert_eq!(unclear, [serial]);
+        let want = format!(
+            "phonehop could not read {phone}'s lock state, so it goes by {phone}'s storage: the user's folders are there, so {phone} is unlocked."
+        );
+        assert_eq!(said, [want]);
+    }
+}
+
+/// The move itself puts right what an earlier run left on a phone first, and finds there
+/// that the phone does not say its lock state: the note is said for either phone, once.
+#[test]
+fn the_lock_state_note_is_said_while_an_earlier_run_is_put_right() {
+    for odd_is_old in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (old, new) = phones_one_unclear(odd_is_old);
+        let mut j = transfer(&old, &new, tmp.path());
+        j.target.only = Some(vec![CategoryId::Photos]);
+        j.target.reconnect_timeout = Duration::from_millis(300);
+        let serial = if odd_is_old { "OLD01" } else { "NEW01" };
+        let change = crate::journal::Change::Setting {
+            namespace: "global".into(),
+            key: "verifier_verify_adb_installs".into(),
+            old: Some("1".into()),
+        };
+        j.target.journal.record(serial, change).unwrap();
+        let mut said = Vec::new();
+        let report = run_transfer(j, &mut |e: &Event| {
+            if let Event::Notice { message } = e {
+                said.push(message.clone());
+            }
+        })
+        .unwrap();
+        assert_eq!(report.exit_code(), 0, "{report:#?}");
+        let phone = if odd_is_old {
+            "the old phone"
+        } else {
+            "the new phone"
+        };
+        let notes: Vec<&String> = said.iter().filter(|n| n.contains("lock state")).collect();
+        let want = format!("phonehop could not read {phone}'s lock state");
+        assert!(
+            notes.len() == 1 && notes[0].starts_with(&want),
+            "{odd_is_old}: {said:#?}"
+        );
+    }
+}
+
+/// A kept copy is a backup of the old phone, then a restore to the new one. Both take the
+/// phones that the wait before the question found not saying their lock state: no second full
+/// wait, and the note is not said again.
+#[test]
+fn a_kept_copy_goes_by_what_the_first_wait_found() {
+    for odd_is_old in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (old, new) = phones_one_unclear(odd_is_old);
+        let wait = Duration::from_millis(300);
+        let mut said = Vec::new();
+        let mut note = |e: &Event| {
+            if let Event::Notice { message } = e {
+                said.push(message.clone());
+            }
+        };
+        let unclear = wait_for_phones(&old, &new, None, wait, &mut note).unwrap();
+        let before = lock_looks(&old) + lock_looks(&new);
+        let mut backup = job(&old, tmp.path());
+        backup.password = Some(crate::format::Password::new("pw"));
+        backup.work_factor = Some(10);
+        backup.only = Some(vec![CategoryId::Photos]);
+        backup.reconnect_timeout = wait;
+        backup.lock_unclear = unclear.clone();
+        let restore = |dir: std::path::PathBuf| {
+            let mut j = RestoreJob::new(&new, dir);
+            j.password = Some(crate::format::Password::new("pw"));
+            j.reconnect_timeout = wait;
+            j.journal = Journal::new(tmp.path().join(".state"));
+            j.lock_unclear = unclear.clone();
+            j
+        };
+        let (_, reports) = run_transfer_with_copy(backup, &new, restore, &mut note).unwrap();
+        assert!(reports.iter().all(|r| r.exit_code() == 0), "{reports:#?}");
+        // A full wait asks about 80 times.
+        let looks = lock_looks(&old) + lock_looks(&new) - before;
+        assert!(looks < 30, "{odd_is_old}: {looks} looks");
+        let told = said.iter().filter(|n| n.contains("lock state")).count();
+        assert_eq!(told, 1, "{said:#?}");
+    }
 }
 
 /// A phone that never says whether it is locked is given the full wait once, and then goes by

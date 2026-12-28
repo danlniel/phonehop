@@ -58,8 +58,9 @@ pub fn backup(
             .args(names)
             .root();
         let own = loc.targets_of_links(pkg);
-        let mut stored =
-            StoredNames::new(&format!("{}/", loc.prefix()), loc.is_in_shared_storage());
+        let source = writer.source();
+        let prefix = format!("{}/", loc.prefix());
+        let mut stored = StoredNames::new(&prefix, loc.is_in_shared_storage(), source);
         let copied = phone_tar::copy(dev, &cmd, writer, progress, |entry| {
             let path = entry.path_bytes();
             let raw = String::from_utf8_lossy(&path);
@@ -67,7 +68,8 @@ pub fn backup(
                 stats.warnings.push(format!("skipped unsafe path {raw}"));
                 return Ok(None);
             };
-            let Some(kind) = phone_tar::entry_kind(entry, &rel, &own, &mut stats.warnings)? else {
+            let Some(kind) = phone_tar::entry_kind(entry, &rel, &own, &mut stats.warnings, source)?
+            else {
                 return Ok(None);
             };
             let is_folder = kind == EntryKind::Dir;

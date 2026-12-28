@@ -965,7 +965,7 @@ fn a_restore_waits_for_root_only_when_something_uses_it() {
         let target = rooted_target();
         target.end_adb_root();
         let mut j = confirmed(&target, &backup);
-        (j.confirm_app_data, j.confirm_device_id) = (agreed, agreed);
+        (j.confirm_app_data, j.confirm_device_id) = (Some(agreed), Some(agreed));
         let mut said = Said::default();
         run_restore(j, &mut |e: &Event| said.note(e)).unwrap();
         assert_eq!(said.waiting.len(), asks, "{agreed}: {:?}", said.waiting);

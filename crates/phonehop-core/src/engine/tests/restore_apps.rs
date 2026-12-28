@@ -143,7 +143,7 @@ fn an_unrooted_phone_gets_apps_permissions_and_wifi() {
     let target = FakeDevice::android(35).with_serial("PLAIN");
     target.install_app(store());
     let mut j = restore_job(&target, &backup, Some("pw"));
-    j.confirm_app_data = true;
+    j.confirm_app_data = Some(true);
     let report = run_restore(j, &mut |_: &Event| {}).unwrap();
     assert_eq!(report.exit_code(), 0, "{report:?}");
     let item = |n: &str| {
@@ -290,23 +290,59 @@ fn an_app_whose_install_failed_gets_no_device_id() {
     );
 }
 
+/// Both replace what the phone has, so they need a yes. Without one they are skipped, as a
+/// person who said no wants; when `--only` names them and nobody could be asked, they fail, so
+/// that a script sees that they are missing (as contacts).
 #[test]
 fn app_data_and_device_ids_need_confirmation() {
     let tmp = tempfile::tempdir().unwrap();
     let backup = full_backup(tmp.path());
-    let target = rooted_target();
-    let mut j = confirmed(&target, &backup);
-    j.confirm_app_data = false;
-    j.confirm_device_id = false;
-    let report = run_restore(j, &mut |_: &Event| {}).unwrap();
-    for n in ["appdata:com.example.chat", "deviceid"] {
-        let i = report.items.iter().find(|i| i.item == n).unwrap();
-        assert!(
-            matches!(&i.outcome, Outcome::Skipped { reason } if reason.contains("--yes")),
-            "{i:?}"
+    for (answer, named, ends) in [
+        (None, false, "skipped"),
+        (None, true, "failed"),
+        (Some(false), false, "skipped"),
+        (Some(false), true, "skipped"),
+        (Some(true), true, "done"),
+    ] {
+        let target = rooted_target();
+        let mut j = confirmed(&target, &backup);
+        (j.confirm_app_data, j.confirm_device_id) = (answer, answer);
+        if !named {
+            j.only = None;
+        }
+        let report = run_restore(j, &mut |_: &Event| {}).unwrap();
+        let case = format!("{answer:?}, named {named}");
+        // Device IDs come only when they are asked for.
+        let items = if named {
+            &["appdata:com.example.chat", "deviceid"][..]
+        } else {
+            &["appdata:com.example.chat"]
+        };
+        assert_eq!(
+            report.items.iter().any(|i| i.item == "deviceid"),
+            named,
+            "{case}"
+        );
+        for n in items {
+            let i = report.items.iter().find(|i| i.item == *n);
+            let i = i.unwrap_or_else(|| panic!("{case}: {n} in {report:#?}"));
+            match (&i.outcome, ends) {
+                (Outcome::Skipped { reason }, "skipped")
+                | (Outcome::Failed { error: reason }, "failed") => {
+                    assert_eq!(reason, "needs confirmation (--yes)", "{case}: {i:?}")
+                }
+                (Outcome::Done { .. }, "done") => {}
+                _ => panic!("{case}: {i:?}"),
+            }
+        }
+        let code = if ends == "failed" { 2 } else { 0 };
+        assert_eq!(report.exit_code(), code, "{case}: {report:#?}");
+        assert_eq!(
+            target.framework_stops(),
+            u32::from(ends == "done"),
+            "{case}"
         );
     }
-    assert_eq!(target.framework_stops(), 0);
 }
 
 #[test]

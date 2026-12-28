@@ -110,7 +110,9 @@ impl LongLinks {
         warnings: &mut Vec<String>,
     ) -> Result<()> {
         for link in &self.links {
-            let kind = phone_tar::link_kind(&link.path, &link.target, own_folders, warnings);
+            let source = writer.source();
+            let kind =
+                phone_tar::link_kind(&link.path, &link.target, own_folders, warnings, source);
             let Some(kind) = kind else {
                 continue;
             };

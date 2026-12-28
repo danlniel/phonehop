@@ -52,8 +52,13 @@ pub struct Usable {
     pub lock_unclear: bool,
 }
 
-/// What to tell the user about such a phone.
-pub const LOCK_UNCLEAR: &str = "phonehop could not read the phone's lock state, so it goes by the phone's storage: the user's folders are there, so the phone is unlocked";
+/// What phonehop says about `phone` ("the phone", "the old phone") when the phone does not say
+/// whether it is locked, and phonehop goes by its storage.
+pub fn lock_unclear(phone: &str) -> String {
+    format!(
+        "phonehop could not read {phone}'s lock state, so it goes by {phone}'s storage: the user's folders are there, so {phone} is unlocked"
+    )
+}
 
 /// What to do about a phone that adb has lost. phonehop cannot tell a restart from a pulled
 /// cable, so this fits both. With Android's USB Protection a locked phone makes no new USB
@@ -137,45 +142,49 @@ impl Blocker {
         )
     }
 
-    /// What to tell the user while phonehop waits.
-    fn waiting(self, root: RootMode, timeout: Duration) -> String {
+    /// What to tell the user while phonehop waits for `phone` ("phone", "old phone").
+    fn waiting(self, root: RootMode, timeout: Duration, phone: &str) -> String {
         let what = match self {
-            Blocker::Gone => &format!("The phone does not answer. {LOST_PHONE}"),
-            Blocker::Starting => "The phone is still starting.",
-            Blocker::Unclear => {
-                "The phone does not say whether it is unlocked. Look at its screen, and unlock it if it is locked."
-            }
-            Blocker::Locked => {
-                "The phone was restarted and is locked. Unlock it with its PIN, pattern or password: until then nobody can read its files."
-            }
-            Blocker::Unlocking => "The phone is unlocked and gets its files ready.",
-            Blocker::NoStorage => "The phone's storage does not answer.",
-            Blocker::NoRoot if root == RootMode::Adbd => {
-                "The phone was restarted, and adb has no root access any more. Run `adb root`."
-            }
-            Blocker::NoRoot => {
-                "The phone does not give root access any more. Look at its screen, or at its root app, and allow it."
-            }
+            Blocker::Gone => format!("The {phone} does not answer. {LOST_PHONE}"),
+            Blocker::Starting => format!("The {phone} is still starting."),
+            Blocker::Unclear => format!(
+                "The {phone} does not say whether it is unlocked. Look at its screen, and unlock it if it is locked."
+            ),
+            Blocker::Locked => format!(
+                "The {phone} was restarted and is locked. Unlock it with its PIN, pattern or password: until then nobody can read its files."
+            ),
+            Blocker::Unlocking => format!("The {phone} is unlocked and gets its files ready."),
+            Blocker::NoStorage => format!("The {phone}'s storage does not answer."),
+            Blocker::NoRoot if root == RootMode::Adbd => format!(
+                "The {phone} was restarted, and adb has no root access any more. Run `adb root`."
+            ),
+            Blocker::NoRoot => format!(
+                "The {phone} does not give root access any more. Look at its screen, or at its root app, and allow it."
+            ),
         };
         format!("{what} Waiting up to {} seconds.", timeout.as_secs())
     }
 
     /// The error when the time is up. None: without root a job can still do a part of its work.
-    fn error(self, serial: &str) -> Option<Error> {
+    fn error(self, serial: &str, phone: &str) -> Option<Error> {
         let what = match self {
             Blocker::Gone => return Some(Error::DeviceGone(serial.into())),
             Blocker::NoRoot => return None,
-            Blocker::Starting => "the phone has not finished starting: wait until it has",
-            Blocker::Unclear => {
-                "the phone does not say whether it is unlocked: unlock it, or restart it and unlock it"
+            Blocker::Starting => {
+                format!("the {phone} has not finished starting: wait until it has")
             }
-            Blocker::Locked => {
-                "the phone is locked since it was restarted, so its files cannot be read: unlock it"
-            }
+            Blocker::Unclear => format!(
+                "the {phone} does not say whether it is unlocked: unlock it, or restart it and unlock it"
+            ),
+            Blocker::Locked => format!(
+                "the {phone} is locked since it was restarted, so its files cannot be read: unlock it"
+            ),
             Blocker::Unlocking => {
-                "the phone was unlocked, but its files are not ready: wait a moment"
+                format!("the {phone} was unlocked, but its files are not ready: wait a moment")
             }
-            Blocker::NoStorage => "the phone's storage does not answer: restart the phone",
+            Blocker::NoStorage => {
+                format!("the {phone}'s storage does not answer: restart the {phone}")
+            }
         };
         Some(Error::PhoneNotReady(format!("{what}, then run this again")))
     }
@@ -191,8 +200,10 @@ const MAX_SETBACKS: u32 = 10;
 /// when the phone restarts during the wait, it gets that again. `waiting` is called at most
 /// once for each stage of a start. `by_storage`: the phone is known not to say whether it
 /// is locked (`Usable::lock_unclear` of an earlier wait), so its storage says it at once.
+/// `phone` names it in what is said: "phone", or in a move "old phone" or "new phone".
 pub fn wait_until_usable(
     dev: &dyn Device,
+    phone: &str,
     with_root: bool,
     by_storage: bool,
     timeout: Duration,
@@ -240,14 +251,14 @@ pub fn wait_until_usable(
         let is_told = told.contains(&found);
         if stage == Some(found) && !is_told && !(is_new && found.may_pass_at_once()) {
             told.push(found);
-            waiting(found.waiting(dev.info().root, timeout));
+            waiting(found.waiting(dev.info().root, timeout, phone));
         }
         if !is_new && Instant::now() >= deadline {
             if found == Blocker::Unclear && !by_storage {
                 by_storage = true;
                 continue;
             }
-            return match found.error(&dev.info().serial) {
+            return match found.error(&dev.info().serial, phone) {
                 Some(e) => Err(e),
                 None => Ok(Usable {
                     lacks_root: true,
@@ -266,7 +277,7 @@ pub enum LockState {
     Unlocked,
     /// Locked since its restart, or its storage is as empty as if it was.
     Locked,
-    /// The phone does not say it. Its storage shows the user's folders (`LOCK_UNCLEAR`).
+    /// The phone does not say it. Its storage shows the user's folders (`lock_unclear`).
     Unclear,
 }
 
@@ -278,7 +289,7 @@ pub fn lock_state(dev: &dyn Device) -> Result<LockState> {
         Some(Blocker::Unclear) if shows_user_folders(dev)? => Ok(LockState::Unclear),
         Some(Blocker::Unclear | Blocker::Locked | Blocker::Unlocking) => Ok(LockState::Locked),
         Some(other) => {
-            let error = other.error(&dev.info().serial);
+            let error = other.error(&dev.info().serial, "phone");
             error.map_or(Ok(LockState::Unlocked), Err)
         }
     }
@@ -464,7 +475,7 @@ mod tests {
 
     fn waits(dev: &FakeDevice, timeout: Duration) -> (Result<Usable>, Vec<String>) {
         let mut said = Vec::new();
-        let result = wait_until_usable(dev, false, false, timeout, &mut |w| said.push(w));
+        let result = wait_until_usable(dev, "phone", false, false, timeout, &mut |w| said.push(w));
         (result, said)
     }
 
@@ -528,12 +539,19 @@ mod tests {
         let dev = FakeDevice::android(34);
         dev.lock();
         let mut restarts = 0;
-        let result = wait_until_usable(&dev, false, false, Duration::from_millis(100), &mut |w| {
-            if w.contains("Unlock") {
-                restarts += 1;
-                dev.is_starting(2);
-            }
-        });
+        let result = wait_until_usable(
+            &dev,
+            "phone",
+            false,
+            false,
+            Duration::from_millis(100),
+            &mut |w| {
+                if w.contains("Unlock") {
+                    restarts += 1;
+                    dev.is_starting(2);
+                }
+            },
+        );
         assert!(matches!(result, Err(Error::PhoneNotReady(_))), "{result:?}");
         assert!(restarts <= MAX_SETBACKS + 1, "{restarts}");
     }
@@ -597,11 +615,18 @@ mod tests {
         let dev = FakeDevice::android(34);
         dev.lock();
         let mut asked = 0;
-        let result = wait_until_usable(&dev, false, false, Duration::from_millis(500), &mut |w| {
-            assert!(w.contains("Unlock"), "{w}");
-            asked += 1;
-            dev.is_unclear_about_its_user(1, 0, "", "");
-        });
+        let result = wait_until_usable(
+            &dev,
+            "phone",
+            false,
+            false,
+            Duration::from_millis(500),
+            &mut |w| {
+                assert!(w.contains("Unlock"), "{w}");
+                asked += 1;
+                dev.is_unclear_about_its_user(1, 0, "", "");
+            },
+        );
         assert!(matches!(result, Err(Error::PhoneNotReady(_))), "{result:?}");
         assert_eq!(asked, 1);
     }
@@ -685,12 +710,19 @@ mod tests {
         dev.put_file(&format!("{STORAGE_ROOT}/DCIM/a.jpg"), b"a", 1);
         dev.is_unclear_about_its_user(u32::MAX, 0, "", "");
         dev.end_adb_root();
-        let result = wait_until_usable(&dev, true, false, Duration::from_millis(100), &mut |w| {
-            if w.contains("adb root") {
-                dev.lock();
-                dev.adb_root_again();
-            }
-        });
+        let result = wait_until_usable(
+            &dev,
+            "phone",
+            true,
+            false,
+            Duration::from_millis(100),
+            &mut |w| {
+                if w.contains("adb root") {
+                    dev.lock();
+                    dev.adb_root_again();
+                }
+            },
+        );
         assert!(matches!(result, Err(Error::PhoneNotReady(_))), "{result:?}");
     }
 

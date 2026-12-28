@@ -87,7 +87,8 @@ pub struct BackupArgs {
     /// data and app media
     #[arg(long)]
     pub apps: Option<String>,
-    /// Skip paths matching this pattern (repeatable), e.g. --exclude 'Download/*.iso'
+    /// Skip paths matching this pattern (repeatable), e.g. --exclude 'Download/*.iso'. * matches
+    /// any characters, also /, and ? one; \*, \? and \\ stand for the character itself
     #[arg(long)]
     pub exclude: Vec<String>,
     /// Store the backup without encryption
@@ -154,7 +155,8 @@ pub struct TransferArgs {
     /// data and app media
     #[arg(long)]
     pub apps: Option<String>,
-    /// Skip paths matching this pattern (repeatable), e.g. --exclude 'Download/*.iso'
+    /// Skip paths matching this pattern (repeatable), e.g. --exclude 'Download/*.iso'. * matches
+    /// any characters, also /, and ? one; \*, \? and \\ stand for the character itself
     #[arg(long)]
     pub exclude: Vec<String>,
     /// Replace files the new phone already has with the old phone's version (in scripts: with --yes)

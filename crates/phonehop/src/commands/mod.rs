@@ -37,6 +37,16 @@ fn ask_about_contacts(
     }
 }
 
+/// The answer to a question about replacing something on a phone: yes with `--yes`, the
+/// person's own answer in a terminal; None when nobody could be asked.
+fn confirm(yes: bool, interactive: bool, question: &str) -> Result<Option<bool>> {
+    match (yes, interactive) {
+        (true, _) => Ok(Some(true)),
+        (false, true) => prompt::ask(question, false).map(Some),
+        (false, false) => Ok(None),
+    }
+}
+
 /// Returns the process exit code.
 pub fn dispatch(cli: &Cli) -> Result<i32> {
     let Some(command) = &cli.command else {

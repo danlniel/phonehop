@@ -173,18 +173,25 @@ impl<'a> Worker<'a> {
         let new = self.phones.open(&s.new_phone)?;
         let (source, target) = (old.device(), new.device());
         // A phone that is locked or still starting shows too little. The screen says to
-        // unlock it; when the time is up, the error says why.
+        // unlock it; when the time is up, the error says why. What the wait found out (a phone
+        // that does not say its lock state) the jobs take as known, so Confirm says it.
+        let mut notes = Vec::new();
         let unclear = wait_for_phones(
             source,
             target,
             None,
             self.reconnect_timeout,
-            &mut |_: &Event| {},
+            &mut |e: &Event| {
+                if let Event::Notice { message } = e {
+                    notes.push(message.clone());
+                }
+            },
         )?;
         *self.lock_unclear.borrow_mut() = unclear;
         let plan = plan_transfer(source, target, None, None, &[])?;
         let mut offer = plan_offer(&plan.restore, pair(source.info(), target.info()));
         offer.contacts_to_account = to_account(&plan.restore, target)?;
+        offer.notes = notes;
         Ok(offer)
     }
 
@@ -275,8 +282,8 @@ impl<'a> Worker<'a> {
             Conflict::KeepPhone
         };
         j.pause_play_protect = s.pause_play_protect;
-        j.confirm_app_data = s.replace_app_data;
-        j.confirm_device_id = s.restart_for_device_id;
+        j.confirm_app_data = Some(s.replace_app_data);
+        j.confirm_device_id = Some(s.restart_for_device_id);
         j.contacts_to_google = Some(s.contacts_to_google);
         j.journal = self.journal.clone();
         j.stop = stop.clone();
@@ -711,6 +718,54 @@ mod tests {
         assert_eq!(new.apps().len(), 1);
     }
 
+    /// The running screen says what the new phone does at the end, and a gallery that is
+    /// still busy after the limit is a note on the Done screen, not a failure.
+    #[test]
+    fn a_move_says_that_the_new_phone_adds_the_files_to_its_gallery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        phones.0[1].media_scan_never_answers();
+        let stop = Mutex::default();
+        let w = worker(&phones, tmp.path(), &stop);
+        let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+        drive(&mut app, &w, &["vv\n\n"]);
+        drive(&mut app, &w, &["\n\n"]);
+        all_fine(&app);
+        let log = &app.progress.log;
+        let said = "The new phone is adding the moved files to its gallery.";
+        assert!(log.iter().any(|l| l.starts_with(said)), "{log:#?}");
+        let scan = app.reports.iter().flat_map(|r| &r.items);
+        let scan: Vec<_> = scan.filter(|i| i.item == "media-scan").collect();
+        assert!(matches!(scan[0].outcome, Outcome::Done { .. }), "{scan:?}");
+        assert!(
+            scan[0].warnings[0].contains("restart of the new phone"),
+            "{scan:?}"
+        );
+    }
+
+    /// The Confirm screen's ticks are a person's answers: one left off is a no, which skips
+    /// those items with exit code 0 even when they were picked. Only nobody's answer fails
+    /// them (`phonehop restore --only appdata` without a terminal or `--yes`).
+    #[test]
+    fn a_consent_left_off_on_confirm_is_a_no() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        let stop = Mutex::default();
+        let w = worker(&phones, tmp.path(), &stop);
+        for (kind, on) in [
+            (Kind::Restore, false),
+            (Kind::Transfer, false),
+            (Kind::Restore, true),
+        ] {
+            let mut s = Spec::new(kind, tmp.path().to_path_buf());
+            s.only = vec![CategoryId::AppData, CategoryId::DeviceId];
+            (s.replace_app_data, s.restart_for_device_id) = (on, on);
+            let j = w.restore_job(&phones.0[1], tmp.path().join("b"), &s, &StopFlag::default());
+            let answers = (j.confirm_app_data, j.confirm_device_id);
+            assert_eq!(answers, (Some(on), Some(on)), "{kind:?}");
+        }
+    }
+
     /// A folder switched off is left out by name: a `*` or `?` in it is no wildcard.
     #[test]
     fn a_folder_switched_off_leaves_out_itself_alone() {
@@ -771,6 +826,86 @@ mod tests {
         assert!(
             error.contains("locked") && error.contains("unlock it"),
             "{error}"
+        );
+    }
+
+    /// A phone that does not say whether it is locked: the offer's wait gives it its time
+    /// once, and Confirm says that phonehop goes by its storage. The move, or the kept copy's
+    /// backup and restore, take that as known: no second wait, no second note.
+    #[test]
+    fn a_phone_that_does_not_say_its_lock_state_is_waited_for_once() {
+        for (odd, phone) in [(0, "old phone"), (1, "new phone")] {
+            for keep_copy in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let phones = old_and_new();
+                let dev = &phones.0[odd];
+                dev.put_file(&format!("{R}/Download/x"), b"x", 1); // the user's folders
+                dev.is_unclear_about_its_user(u32::MAX, 0, "ODD_STATE", "");
+                let stop = Mutex::default();
+                let mut w = worker(&phones, tmp.path(), &stop);
+                w.reconnect_timeout = std::time::Duration::from_millis(300);
+                let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+                drive(&mut app, &w, &["vv\n\n"]);
+                assert_eq!(app.screen, Screen::Choose(Tab::What), "{:?}", app.error);
+                let note = format!("phonehop could not read the {phone}'s lock state");
+                let noted = app.offer.notes.iter().filter(|w| w.starts_with(&note));
+                assert_eq!(noted.count(), 1, "{:?}", app.offer.notes);
+                let looks = || {
+                    let log = dev.log().into_iter();
+                    log.filter(|c| c.contains("get-started-user-state")).count()
+                };
+                let before = looks();
+                let keys = if keep_copy {
+                    "a\t\t\t \npw\npw\n\n"
+                } else {
+                    "\n\n"
+                };
+                drive(&mut app, &w, &[keys]);
+                all_fine(&app);
+                assert_eq!(app.reports.len(), 1 + usize::from(keep_copy));
+                // A full wait asks about 80 times.
+                let case = format!("{phone}, keep_copy {keep_copy}");
+                assert!(looks() - before < 30, "{case}: {} looks", looks() - before);
+                let log = &app.progress.log;
+                let again = log.iter().filter(|l| l.contains("lock state"));
+                assert_eq!(again.count(), 0, "{case}: {log:#?}");
+            }
+        }
+    }
+
+    /// On Confirm the move's lines (leave the computer on, keep the old phone) come before the
+    /// lock-state notes, so a small window shows them; the notes ask for nothing, so they are
+    /// not shown like errors.
+    #[test]
+    fn on_confirm_the_lock_state_notes_come_after_the_moves_warnings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        for dev in &phones.0 {
+            dev.put_file(&format!("{R}/Download/x"), b"x", 1);
+            dev.is_unclear_about_its_user(u32::MAX, 0, "ODD_STATE", "");
+        }
+        let stop = Mutex::default();
+        let mut w = worker(&phones, tmp.path(), &stop);
+        w.reconnect_timeout = std::time::Duration::from_millis(300);
+        let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+        drive(&mut app, &w, &["vv\n\n"]);
+        assert_eq!(app.screen, Screen::Choose(Tab::What), "{:?}", app.error);
+        let lines = app.confirm_lines();
+        let at = |text: &str| {
+            let found = lines.iter().position(|l| l.starts_with(text));
+            found.unwrap_or_else(|| panic!("{text}: {lines:#?}"))
+        };
+        let notes = [
+            at("phonehop could not read the old phone"),
+            at("phonehop could not read the new phone"),
+        ];
+        for line in ["Leave the computer on", "Keep the old phone"] {
+            assert!(notes.iter().all(|n| at(line) < *n), "{lines:#?}");
+        }
+        // The first lines of the offer's warnings are shown like errors.
+        assert!(
+            notes.iter().all(|n| *n >= app.offer.warnings.len()),
+            "{lines:#?}"
         );
     }
 

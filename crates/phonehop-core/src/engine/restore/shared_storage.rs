@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::category::phone_tar::{BrokenFile, name_broken};
+use crate::category::shared_storage::gallery::Refreshed;
 use crate::category::shared_storage::{
     self, PhoneFiles, RestoreRules, RestoreStats, SendLog, SentFiles, Taken,
 };
@@ -369,7 +370,8 @@ fn size_of(parts: &[PartInfo]) -> u64 {
 
 /// Shows the restored files in the gallery, then looks once more whether the files of these
 /// folders are whole: an emulator had an empty file after this step once. Returns those that
-/// are not.
+/// are not. Android's scan gets a limit of its own: when it runs out, the files are on the
+/// phone, and the gallery shows them later.
 fn refresh_gallery(
     run: &mut JobRun,
     restored: &[String],
@@ -378,11 +380,19 @@ fn refresh_gallery(
 ) -> Vec<String> {
     let dev = run.dev;
     let mut broken: Vec<BrokenFile> = Vec::new();
+    let done = source.done();
+    run.started("media-scan", 0);
+    run.notice(format!(
+        "{} is adding the {done} files to its gallery. This can take a few minutes.",
+        source.phone_starts()
+    ));
     let scanned = run.retry("media-scan", || {
-        shared_storage::gallery::refresh(dev, restored)
+        let limit = shared_storage::gallery::SCAN_LIMIT;
+        shared_storage::gallery::refresh(dev, restored, limit)
     });
+    let mut warnings = Vec::new();
     let outcome = match scanned {
-        Ok(()) => {
+        Ok(refreshed) => {
             let checked = folders.iter().try_for_each(|sent| {
                 broken.extend(run.retry("media-scan", || sent.check(dev))?.broken);
                 Ok::<(), Error>(())
@@ -391,23 +401,36 @@ fn refresh_gallery(
                 _ if !broken.is_empty() => Outcome::Failed {
                     error: not_whole(&broken, source),
                 },
+                Ok(()) if refreshed == Refreshed::OutOfTime => {
+                    warnings.push(format!(
+                        "The gallery may take a few minutes, or a restart of {}, to show the {done} files: Android had not finished adding them after {} minutes.",
+                        source.phone(),
+                        shared_storage::gallery::SCAN_LIMIT.as_secs() / 60
+                    ));
+                    Outcome::Done {
+                        detail: format!("the {done} files are on {}", source.phone()),
+                    }
+                }
                 Ok(()) => Outcome::Done {
-                    detail: "gallery and file apps will show the restored files".into(),
+                    detail: format!("gallery and file apps will show the {done} files"),
                 },
                 Err(e) => Outcome::Failed {
-                    error: format!("{e}; the restored files could not be checked again"),
+                    error: format!("{e}; the {done} files could not be checked again"),
                 },
             }
         }
         Err(e) => Outcome::Failed {
-            error: format!("{e}; restart the phone to make restored photos appear"),
+            error: format!(
+                "{e}; restart {} to make {done} photos appear",
+                source.phone()
+            ),
         },
     };
     run.finish(ItemReport {
         item: "media-scan".into(),
         category: CategoryId::Photos,
         outcome,
-        warnings: vec![],
+        warnings,
     });
     broken.into_iter().map(|f| f.path).collect()
 }

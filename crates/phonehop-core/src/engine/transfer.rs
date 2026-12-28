@@ -141,6 +141,9 @@ fn different_phones(source: &dyn Device, target: &dyn Device) -> Result<()> {
 /// Waits until both phones can be read, as a move does before it plans: a phone that is
 /// locked, or still starting after a restart, would show too little. For what is planned
 /// before the move (the preview, the question); it says the same and gives up the same way.
+/// Gives the serials of the phones that do not say whether they are locked, so that phonehop
+/// went by their storage: hand them to the jobs that follow (`lock_unclear`), which then go by
+/// the storage at once instead of waiting the full time again.
 pub fn wait_for_phones(
     source: &dyn Device,
     target: &dyn Device,
@@ -499,7 +502,7 @@ impl Parts for Staged<'_> {
         let spec = self
             .dir
             .part_spec(&first.series, first.category, 1, DEFAULT_SPLIT_BYTES);
-        let mut w = PartSeriesWriter::new(spec);
+        let mut w = PartSeriesWriter::new(spec).written_from(Source::OldPhone);
         match self.read(&first.series, &mut w, progress) {
             Ok(()) => w.finish(),
             Err(e) => {
@@ -602,8 +605,8 @@ pub fn run_transfer(job: TransferJob<'_>, sink: &mut dyn EventSink) -> Result<Re
     left_out.extend(messages_without_room(&job, &mut plan)?);
     let plan = plan;
     let agreed = |c: &CategoryId| match c {
-        CategoryId::AppData => restore.confirm_app_data,
-        CategoryId::DeviceId => restore.confirm_device_id,
+        CategoryId::AppData => restore.replaces_app_data(),
+        CategoryId::DeviceId => restore.restarts_for_device_ids(),
         _ => true,
     };
     let items = plan.restore.items();
@@ -665,7 +668,7 @@ pub fn run_transfer(job: TransferJob<'_>, sink: &mut dyn EventSink) -> Result<Re
     );
     staged.finish(&mut run);
     drop(staged);
-    let data_moved = plan.restore.data_apps() > 0 && restore.confirm_app_data;
+    let data_moved = plan.restore.data_apps() > 0 && restore.replaces_app_data();
     if data_moved {
         run.notice("Don't use the moved apps on both phones: chat apps and others with logins can break when two copies are in use.".into());
     }

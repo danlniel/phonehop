@@ -617,6 +617,10 @@ pub(super) fn read_stream(dev: &FakeDevice, a: &[&str]) -> Box<dyn SourceStream>
         }
         _ => (Vec::new(), 127),
     };
+    let mut entries = tar::Archive::new(&bytes[..]);
+    if let Ok(entries) = entries.entries() {
+        st.data_read += entries.map_while(|e| e.ok()).map(|e| e.size()).sum::<u64>();
+    }
     let mut lost = None;
     if let Some(cut) = cut {
         bytes.truncate(cut.after);

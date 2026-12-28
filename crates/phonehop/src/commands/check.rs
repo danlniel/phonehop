@@ -1,5 +1,5 @@
 use phonehop_core::Result;
-use phonehop_core::device::framework::{LOCK_UNCLEAR, LockState};
+use phonehop_core::device::framework::{LockState, lock_unclear};
 use phonehop_core::engine::{
     Event, RECONNECT_TIMEOUT, TransferPlan, plan_transfer, wait_for_phones,
 };
@@ -35,7 +35,7 @@ fn not_known(phone_has: &Survey) -> Vec<String> {
     let mut notices = Vec::new();
     match phone_has.lock {
         LockState::Unlocked => {}
-        LockState::Unclear => notices.push(LOCK_UNCLEAR.into()),
+        LockState::Unclear => notices.push(lock_unclear("the phone")),
         LockState::Locked => notices.push("the phone is locked since it was restarted, so the sizes of its files cannot be read, nor its contacts and messages counted: unlock it, then run check again".into()),
     }
     if let Some(gap) = &phone_has.media_gap {

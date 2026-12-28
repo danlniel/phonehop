@@ -81,8 +81,8 @@ pub(in crate::engine) fn clean_up(run: &mut JobRun, helper: &Helper) {
     let cleaned = run.with_retry_steps("", 0, |step| {
         if helper.has_open()? {
             let mut waiting = |why| step(StepProgress::Waiting(why));
-            ended =
-                helper_process::wait_for_end(helper.dev(), limit, &mut waiting)?.or(ended.take());
+            ended = helper_process::wait_for_end(helper.dev(), phone, limit, &mut waiting)?
+                .or(ended.take());
         }
         helper.clean_up()
     });

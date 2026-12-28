@@ -158,9 +158,10 @@ fn write_and_commit(
         )));
     }
     let commit = Cmd::new("pm").args(["install-commit".to_string(), session.to_string()]);
+    let phone = series.source().phone();
     let out = run_noticing(dev, &commit, notice_after, || {
         step(StepProgress::Waiting(format!(
-            "Waiting for the phone: {} is not installed yet; if the phone asks about it (Play Protect), answer there",
+            "Waiting for {phone}: {} is not installed yet; if {phone} asks about it (Play Protect), answer there",
             rec.package
         )));
     })?;

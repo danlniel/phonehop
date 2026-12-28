@@ -280,6 +280,7 @@ All access to a phone goes through one trait in `device/mod.rs`:
 |---|---|
 | `info` | Model, Android version, root |
 | `run` | A short command with its output |
+| `run_within` | A short command that may take longer than it is worth waiting for, such as Android's media scan: given up after a time limit. A phone that is gone by then is a lost phone |
 | `read_stream` | A command whose output is read while it runs |
 | `write_stream` | A command that is fed while it runs |
 | `root_answers` | Ask for root. A question that nobody answers on the phone counts as no after 15 seconds |

@@ -26,6 +26,23 @@ impl Source {
         }
     }
 
+    /// The phone the data goes to, as in "a restart of the phone": "the phone", or "the new
+    /// phone".
+    pub fn phone(self) -> &'static str {
+        match self {
+            Source::Backup => "the phone",
+            Source::OldPhone => "the new phone",
+        }
+    }
+
+    /// The same at the start of a sentence.
+    pub fn phone_starts(self) -> &'static str {
+        match self {
+            Source::Backup => "The phone",
+            Source::OldPhone => "The new phone",
+        }
+    }
+
     /// The job, as in "run the restore again".
     pub fn job(self) -> &'static str {
         match self {
