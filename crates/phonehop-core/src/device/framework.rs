@@ -52,7 +52,6 @@ pub struct Usable {
     pub lock_unclear: bool,
 }
 
-/// What to tell the user about such a phone.
 /// What phonehop says about `phone` ("the phone", "the old phone") when the phone does not say
 /// whether it is locked, and phonehop goes by its storage.
 pub fn lock_unclear(phone: &str) -> String {
