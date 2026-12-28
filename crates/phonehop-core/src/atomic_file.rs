@@ -188,7 +188,7 @@ pub(crate) mod small_disk {
         bytes: u64,
         largest_file: u64,
         too_large: io::ErrorKind,
-        /// It takes no file with this name.
+        /// It takes no name with this text in it.
         refused: Option<String>,
     }
 
@@ -212,12 +212,13 @@ pub(crate) mod small_disk {
             SmallDisk::with_both(folder, u64::MAX, largest_file, too_large)
         }
 
-        /// A drive like APFS, which refuses names with a character that it does not know.
-        pub fn with_refused_name(folder: &Path, name: &str) -> SmallDisk {
+        /// A drive that refuses the names of files and folders with `text` in them, as APFS
+        /// does for a character that the system does not know.
+        pub fn with_refused_name(folder: &Path, text: &str) -> SmallDisk {
             let disk = SmallDisk::new(folder, u64::MAX);
             DISK.with_borrow_mut(|d| {
                 if let Some(d) = d {
-                    d.refused = Some(name.into());
+                    d.refused = Some(text.into());
                 }
             });
             disk
@@ -246,16 +247,17 @@ pub(crate) mod small_disk {
         }
     }
 
-    pub(super) fn takes_name(file: &Path) -> io::Result<()> {
-        DISK.with_borrow(|disk| match disk {
-            Some(d) if file.starts_with(&d.folder) => {
-                match d.refused.as_ref().is_some_and(|name| file.ends_with(name)) {
-                    true => Err(io::ErrorKind::InvalidFilename.into()),
-                    false => Ok(()),
-                }
-            }
-            _ => Ok(()),
-        })
+    /// The error of such a disk when it does not take the name of `path`.
+    pub fn takes_name(path: &Path) -> io::Result<()> {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let refuses = |d: &Disk| {
+            let text = d.refused.as_ref();
+            path.starts_with(&d.folder) && text.is_some_and(|text| name.contains(text))
+        };
+        match DISK.with_borrow(|disk| disk.as_ref().is_some_and(refuses)) {
+            true => Err(io::ErrorKind::InvalidFilename.into()),
+            false => Ok(()),
+        }
     }
 
     /// How many of `wanted` bytes still fit; the error of such a disk when none do.

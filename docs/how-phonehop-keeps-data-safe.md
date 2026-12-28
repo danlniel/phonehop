@@ -145,8 +145,8 @@ Android has to stop, and the screen goes black for about a minute. The new IDs a
 
 - **An export is not encrypted, also when the backup is.** It is made for other programs, so anyone who can open its folder can read your messages. phonehop says so when it starts, at the end, and in the export's `README.txt`. On macOS and Linux, other users of the computer cannot open the folder, unless it is on a drive without permissions, such as most USB sticks. Delete it when you no longer need it.
 - **The backup is only read,** and no phone is needed. phonehop refuses to export into the backup's own folder.
-- **Nothing is written over.** Each export gets a new folder, and two files that would have the same name on your drive get a number: `a.jpg`, `a (2).jpg`.
-- **A damaged part of a backup costs only what it held.** phonehop checks each part before it opens it. The rest is exported, and the summary and `README.txt` name what is missing. A file that your drive does not take, because of its size, its name or its path, costs only itself, too.
+- **Nothing is written over.** Each export gets a new folder, and two files that would have the same name on your drive get a number: `a.jpg`, `a (2).jpg`. A name that your drive does not take is written with `_` for each character that is not plain ASCII, and phonehop lists the names it changed.
+- **A damaged part of a backup costs only what it held.** phonehop checks each part before it opens it. The rest is exported, and the summary and `README.txt` name what is missing. A file that your drive does not take, because of its size or its long path, costs only itself, too.
 - **The pages are safe to open.** They run no scripts and load nothing from the network, whatever is in a message. A message can still hold a dangerous address or attachment, as on the phone.
 - **Wi-Fi passwords, app data and device IDs stay in the backup.**
 

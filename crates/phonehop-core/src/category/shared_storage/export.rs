@@ -75,9 +75,8 @@ pub fn export(
             };
             let mut file = match out.begin(&place(&path, category, date, zone)) {
                 Ok(file) => file,
-                // Nobody can give a file in a backup another name. But a drive that is gone
-                // takes no name at all.
-                Err(e @ Error::Io(_)) if !e.ends_job() && out.root().is_dir() => {
+                // Too long, for example. Nobody can give a file in a backup another name.
+                Err(e) if out.refused(&e) => {
                     done.refused.push(path);
                     continue;
                 }

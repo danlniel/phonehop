@@ -54,6 +54,12 @@ pub fn safe_name(raw: &str) -> String {
     name
 }
 
+/// The same with `_` for every character that is not plain ASCII.
+fn plain_name(name: &str) -> String {
+    let plain = |c: char| if c.is_ascii() { c } else { '_' };
+    safe_name(&name.chars().map(plain).collect::<String>())
+}
+
 /// `("a", ".jpg")`. A name without an ending has an empty one.
 fn split_ending(name: &str) -> (&str, &str) {
     match name.rfind('.') {
@@ -98,6 +104,14 @@ fn numbered(name: &str, n: u32) -> String {
     format!("{stem} ({n}){ending}")
 }
 
+/// The path of `name` in `folder`; the export itself is `""`.
+fn within(folder: &str, name: &str) -> String {
+    match folder {
+        "" => name.into(),
+        folder => format!("{folder}/{name}"),
+    }
+}
+
 pub struct ExportDir {
     root: PathBuf,
     /// What is in it, by how the loosest drive compares names: the path it got, and whether it
@@ -106,6 +120,7 @@ pub struct ExportDir {
     /// `Photos`, `Calls.html`: what lies directly in it and has at least one whole file.
     filled: HashSet<String>,
     undated: u64,
+    renamed: Vec<String>,
 }
 
 /// A file that is still being written. Unless it is finished, it is removed.
@@ -161,6 +176,7 @@ impl ExportDir {
                         names: HashMap::new(),
                         filled: HashSet::new(),
                         undated: 0,
+                        renamed: Vec::new(),
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists && n < 100 => n += 1,
@@ -188,6 +204,16 @@ impl ExportDir {
         self.undated
     }
 
+    /// The names that this drive did not take, and those they got: `Photos/a?.jpg → a_.jpg`.
+    pub fn renamed(&self) -> &[String] {
+        &self.renamed
+    }
+
+    /// Whether an error is about the name of a file. A drive that is gone takes no name at all.
+    pub fn refused(&self, e: &Error) -> bool {
+        matches!(e, Error::Io(_)) && !e.ends_job() && self.root.is_dir()
+    }
+
     /// Name by name: Windows does not take `/` in every kind of path.
     fn on_disk(&self, path: &str) -> PathBuf {
         let mut full = self.root.clone();
@@ -195,42 +221,75 @@ impl ExportDir {
         full
     }
 
-    /// The path in `folder` that `wanted` gets. A folder that is there is used again; a file
-    /// gets the next free number.
-    fn name(&mut self, folder: &str, wanted: &str, is_folder: bool) -> Result<String> {
-        let wanted = safe_name(wanted);
+    /// The next free path for `name` in `folder`, and its key in `names`.
+    fn free(&self, folder: &str, name: &str) -> (String, String) {
         let mut n = 1;
         loop {
-            let name = numbered(&wanted, n);
-            let path = match folder {
-                "" => name,
-                folder => format!("{folder}/{name}"),
-            };
+            let path = within(folder, &numbered(name, n));
             let key = storage_key(&path, u32::MAX);
+            if !self.names.contains_key(&key) {
+                return (path, key);
+            }
+            n += 1;
+        }
+    }
+
+    /// Makes a file or a folder called `name` in `folder` with `make`, and gives its path. No
+    /// drive takes every name: macOS refuses characters that it does not know. Such a name gets
+    /// plain characters.
+    fn make<T>(
+        &mut self,
+        folder: &str,
+        name: &str,
+        is_folder: bool,
+        make: impl Fn(&Path) -> Result<T>,
+    ) -> Result<(String, T)> {
+        let (path, key) = self.free(folder, name);
+        match make(&self.on_disk(&path)) {
+            Ok(made) => {
+                self.names.insert(key, (path.clone(), is_folder));
+                Ok((path, made))
+            }
+            Err(e) if self.refused(&e) && !name.is_ascii() => {
+                let (plain, plain_key) = self.free(folder, &plain_name(name));
+                let made = make(&self.on_disk(&plain))?;
+                let new = plain.rsplit('/').next().unwrap_or_default();
+                self.renamed.push(format!("{path} → {new}"));
+                self.names.insert(plain_key, (plain.clone(), is_folder));
+                // What comes next for the refused folder goes into the same one.
+                self.names.insert(key, (plain.clone(), is_folder));
+                Ok((plain, made))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The path of the folder `name` in `folder`. One that is there is used again.
+    fn folder(&mut self, folder: &str, name: &str) -> Result<String> {
+        let name = safe_name(name);
+        // A file can have the name: then the folder has a number.
+        for n in 1.. {
+            let key = storage_key(&within(folder, &numbered(&name, n)), u32::MAX);
             match self.names.get(&key) {
-                Some((there, true)) if is_folder => return Ok(there.clone()),
-                Some(_) => n += 1,
-                None => {
-                    if is_folder {
-                        private::create_dir(&self.on_disk(&path))?;
-                    }
-                    self.names.insert(key, (path.clone(), is_folder));
-                    return Ok(path);
-                }
+                Some((there, true)) => return Ok(there.clone()),
+                Some(_) => {}
+                None => break,
             }
         }
+        let made = self.make(folder, &name, true, |path| Ok(private::create_dir(path)?))?;
+        Ok(made.0)
     }
 
     /// Begins the file `wanted`, such as `Contacts/Phone.vcf`, and makes the folders it needs.
     pub fn begin(&mut self, wanted: &str) -> Result<OpenFile> {
         let mut folders: Vec<&str> = wanted.split('/').collect();
-        let file = folders.pop().unwrap_or_default();
+        let file = safe_name(folders.pop().unwrap_or_default());
         let mut folder = String::new();
         for name in folders {
-            folder = self.name(&folder, name, true)?;
+            folder = self.folder(&folder, name)?;
         }
-        let path = self.name(&folder, file, false)?;
-        let out = BufWriter::new(AtomicFile::create(&self.on_disk(&path))?);
+        let (path, out) = self.make(&folder, &file, false, AtomicFile::create)?;
+        let out = BufWriter::new(out);
         Ok(OpenFile { out, path })
     }
 
@@ -316,6 +375,8 @@ mod tests {
         assert_eq!(put(&mut out, "photos/A.jpg", "2"), "Photos/A (2).jpg");
         assert_eq!(put(&mut out, "Photos/a.jpg", "3"), "Photos/a (3).jpg");
         assert_eq!(put(&mut out, "Photos/a.jpg/b", "4"), "Photos/a (4).jpg/b");
+        // The rest of that folder goes with it.
+        assert_eq!(put(&mut out, "Photos/a.jpg/c", "5"), "Photos/a (4).jpg/c");
         let read = |name: &str| std::fs::read_to_string(out.root().join(name)).unwrap();
         assert_eq!(read("Photos/a.jpg"), "1");
         assert_eq!(read("Photos/A (2).jpg"), "2");

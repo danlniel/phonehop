@@ -3,12 +3,14 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use serde_json::json;
+
 use crate::Error;
 use crate::atomic_file::noise;
 use crate::atomic_file::small_disk::SmallDisk;
 use crate::device::STORAGE_ROOT as R;
 use crate::engine::{ExportJob, run_backup, run_export};
-use crate::fake_phone::FakeDevice;
+use crate::fake_phone::{FakeDevice, PhoneData};
 use crate::format::{BackupDir, Password};
 use crate::local_time::Zone;
 use crate::model::category::CategoryId;
@@ -202,25 +204,101 @@ fn a_file_too_large_for_the_drive_costs_only_itself() {
     }
 }
 
-/// Nobody can give a file in a backup another name.
+/// macOS refuses characters that it does not know, and one name must not cost all messages.
+#[test]
+fn a_character_that_the_drive_refuses_changes_the_name() {
+    const ODD: &str = "\u{378}";
+    let dev = FakeDevice::android(34);
+    for name in ["b_", &format!("b{ODD}")] {
+        let path = format!("{R}/DCIM/Trip{ODD}/{name}.jpg");
+        dev.put_file(&path, name.as_bytes(), 1);
+    }
+    let kind = |k: &str| format!("vnd.android.cursor.item/{k}");
+    let ada = json!({"account_type": null, "starred": 0, "groups": [], "data": [
+        {"mimetype": kind("name"), "data1": format!("Ada{ODD}"), "data2": format!("Ada{ODD}")},
+        {"mimetype": kind("phone_v2"), "data1": "+491705551234", "data2": 2},
+    ]});
+    let calendar = json!({
+        "account_type": "LOCAL", "calendar_displayName": format!("Home{ODD}"),
+        "calendar_timezone": "Europe/Berlin",
+    });
+    let day = json!({
+        "_id": 1, "title": "All day", "start": {"text": "20260501"},
+        "end": {"text": "20260502"}, "reminders": [], "guests": [],
+    });
+    dev.set_phone_data(PhoneData {
+        contacts: vec![(ada, Vec::new())],
+        sms: vec![
+            json!({"address": "+491705551234", "date": 1000, "type": 1, "read": 1, "body": "hello"}),
+        ],
+        calendars: vec![(calendar, vec![day])],
+        ..PhoneData::default()
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&dev, tmp.path(), None);
+    let to = tmp.path().join("out");
+    std::fs::create_dir(&to).unwrap();
+    let mut said = Vec::new();
+    let disk = SmallDisk::with_refused_name(&to, ODD);
+    let (dir, report) = run_export(export_job(&backup, &to, None), &mut |e: &Event| {
+        if let Event::Notice { message } = e {
+            said.push(message.clone());
+        }
+    })
+    .unwrap();
+    drop(disk);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert_eq!(
+        tree(&dir),
+        [
+            "Calendar/Home_.ics",
+            "Contacts/Phone.vcf",
+            "Messages/Ada_.html",
+            "Messages/index.html",
+            "Photos/DCIM/Trip_/1970-01/b_ (2).jpg",
+            "Photos/DCIM/Trip_/1970-01/b_.jpg",
+            "README.txt"
+        ]
+    );
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+    // Nothing was written over the file that has this name on the phone.
+    assert_eq!(read("Photos/DCIM/Trip_/1970-01/b_.jpg"), "b_");
+    let index = read("Messages/index.html");
+    let link = format!("<a href=\"Ada_.html\"><bdi>Ada{ODD}</bdi></a>");
+    assert!(index.contains(&link), "{index}");
+    let changed: Vec<_> = said.iter().filter(|s| s.contains(" → ")).collect();
+    assert_eq!(changed.len(), 1, "once: {said:?}");
+    for names in [
+        format!("Calendar/Home{ODD}.ics → Home_.ics"),
+        format!("Messages/Ada{ODD}.html → Ada_.html"),
+        format!("Photos/DCIM/Trip{ODD} → Trip_"),
+        format!("Photos/DCIM/Trip_/1970-01/b{ODD}.jpg → b_ (2).jpg"),
+    ] {
+        assert!(changed[0].contains(&names), "{names}: {changed:?}");
+    }
+    assert!(changed[0].starts_with("4 name(s)"), "{changed:?}");
+    assert!(read("README.txt").contains(changed[0].as_str()));
+}
+
+/// Nobody can give a file in a backup another name, and a plain one can be refused, too.
 #[test]
 fn a_name_that_the_drive_refuses_costs_only_that_file() {
     let dev = FakeDevice::android(34);
-    for name in ["a", "b", "c", "d"] {
+    for name in ["a", "b", "bä", "c", "d"] {
         dev.put_file(&format!("{R}/DCIM/Camera/{name}.jpg"), b"x", 1);
     }
     let tmp = tempfile::tempdir().unwrap();
     let backup = backup_of(&dev, tmp.path(), None);
     let to = tmp.path().join("out");
     std::fs::create_dir(&to).unwrap();
-    let disk = SmallDisk::with_refused_name(&to, "b.jpg");
+    let disk = SmallDisk::with_refused_name(&to, "b");
     let (dir, report) = export(&backup, &to, None);
     drop(disk);
     assert_eq!(report.exit_code(), 2, "{report:?}");
     let says = says(&report, "photos:DCIM");
     assert!(
-        says.contains("1 file(s) have a name or a path that this drive does not take")
-            && says.contains("(DCIM/Camera/b.jpg)")
+        says.contains("2 file(s) have a name or a path that this drive does not take")
+            && says.contains("(DCIM/Camera/b.jpg, DCIM/Camera/bä.jpg)")
             && says.contains("the rest was exported: 3 file(s)"),
         "{says}"
     );
@@ -505,9 +583,9 @@ fn many_messages_and_awkward_names() {
     let sms = |n: u64, from: &str| serde_json::json!({"address": from, "date": n * 1000, "type": 1, "read": 1, "body": format!("m{n}")});
     let mut texts: Vec<_> = (0..5001).map(|n| sms(n, "index")).collect();
     texts.push(sms(9000, "a/b"));
-    dev.set_phone_data(crate::fake_phone::PhoneData {
+    dev.set_phone_data(PhoneData {
         sms: texts,
-        ..Default::default()
+        ..PhoneData::default()
     });
     let tmp = tempfile::tempdir().unwrap();
     let mut j = job(&dev, tmp.path());

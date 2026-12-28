@@ -273,6 +273,13 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
             out.undated()
         ));
     }
+    if !out.renamed().is_empty() {
+        run.notice(format!(
+            "{} name(s) were changed, because this drive does not take them: {}.",
+            out.renamed().len(),
+            list(out.renamed())
+        ));
+    }
     // Last: an export without it is not finished.
     if run.stopped.is_none() {
         let text = readme::text(
