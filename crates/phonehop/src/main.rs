@@ -15,6 +15,9 @@ mod phones;
 mod prompt;
 mod render;
 mod tui;
+// Nothing starts it yet.
+#[allow(dead_code)]
+mod web;
 
 use std::ffi::OsString;
 
