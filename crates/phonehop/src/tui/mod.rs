@@ -14,6 +14,7 @@ use phonehop_core::stop::StopFlag;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::cli::Cli;
+use crate::flow::words;
 use crate::flow::work::{Leave, Work};
 use crate::flow::worker::{CliPhones, Worker};
 use crate::output;
@@ -151,9 +152,7 @@ pub fn run(cli: &Cli) -> Result<i32> {
                                 Leave::Hard => {
                                     phonehop_core::device::adb::end_streams();
                                     ratatui::restore();
-                                    output::say(
-                                        "Stopped. Run phonehop again to finish or clean up.",
-                                    );
+                                    output::say(words::left_at_once(app.spec.kind));
                                     std::process::exit(1);
                                 }
                             },

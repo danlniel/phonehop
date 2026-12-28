@@ -20,7 +20,7 @@ pub enum Leave {
     Now,
     /// At once, without waiting for the worker: it only reads.
     WithoutWaiting,
-    /// At once, in the middle of a job: the next run cleans up.
+    /// At once, in the middle of a job: the next run cleans up on the phone.
     Hard,
 }
 

@@ -78,6 +78,16 @@ pub fn consent(c: Consent) -> &'static str {
     }
 }
 
+/// Said after a job was left at once, in the middle of a file.
+pub fn left_at_once(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Export => {
+            "Stopped. The export is unfinished: delete its folder before you try again."
+        }
+        _ => "Stopped. Run phonehop again to finish or clean up.",
+    }
+}
+
 /// "1.2 GB of 3.4 GB", the speed and the time left, or how long nothing has come.
 pub fn numbers(f: &Flow) -> Vec<String> {
     let p = &f.progress;

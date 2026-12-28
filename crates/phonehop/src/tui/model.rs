@@ -349,6 +349,9 @@ impl App {
             v.push(("?", "show these keys; any key hides them"));
         }
         let ctrl_c = match self.screen {
+            Screen::Running if self.stopping && self.spec.kind == Kind::Export => {
+                "leave at once; the export is then unfinished"
+            }
             Screen::Running if self.stopping => "leave at once; the next run cleans up",
             Screen::Running => "stop after this file; once more: leave at once",
             _ => "quit",
@@ -1522,6 +1525,32 @@ pub(crate) mod tests {
                 "Not exported:",
                 "Apps: only a phone can use this",
             ]
+        );
+    }
+
+    /// Leaving a job at once leaves something to clean up on a phone. An export has no phone,
+    /// and no next run finishes it: what is there of it has to go.
+    #[test]
+    fn leaving_an_export_at_once_promises_no_clean_up() {
+        let mut a = running();
+        for (kind, help) in [
+            (Kind::Transfer, "leave at once; the next run cleans up"),
+            (Kind::Export, "leave at once; the export is then unfinished"),
+        ] {
+            a.spec.kind = kind;
+            a.flow.stopping = true;
+            assert_eq!(a.key_help().last(), Some(&("Ctrl-C", help)));
+        }
+        let of = crate::flow::words::left_at_once;
+        for kind in [Kind::Backup, Kind::Restore, Kind::Transfer] {
+            assert_eq!(
+                of(kind),
+                "Stopped. Run phonehop again to finish or clean up."
+            );
+        }
+        assert_eq!(
+            of(Kind::Export),
+            "Stopped. The export is unfinished: delete its folder before you try again."
         );
     }
 }

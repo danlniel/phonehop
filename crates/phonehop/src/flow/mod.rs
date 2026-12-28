@@ -153,7 +153,7 @@ pub enum Command {
     Start(Box<Spec>),
     /// Finish the current file, then end the job.
     Stop,
-    /// Leave. While a job runs this is the hard way out: the next run cleans up.
+    /// Leave. While a job runs this is the hard way out: the next run cleans up on the phone.
     Quit,
 }
 
