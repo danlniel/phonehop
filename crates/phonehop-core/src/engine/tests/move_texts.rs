@@ -182,7 +182,7 @@ fn the_gallery_step_speaks_of_the_moved_files() {
     );
 }
 
-/// An app of the new phone changes a file right after it was moved (review of 0.4.1, m2).
+/// An app of the new phone changes a file right after it was moved.
 #[test]
 fn a_moved_file_an_app_changed_is_said_for_the_move() {
     let tmp = tempfile::tempdir().unwrap();
