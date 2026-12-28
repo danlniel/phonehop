@@ -711,6 +711,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn what_was_wrong_is_said_until_the_next_press() {
+        let mut t = choosing();
+        for row in ["photos", "appmedia", "apps"] {
+            t.click("row", row);
+        }
+        t.click("next", "");
+        assert!(t.html().contains("Nothing is picked"));
+        t.press("row", "photos", true, json!({}));
+        assert!(!t.html().contains("Nothing is picked"));
+    }
+
+    /// What this job does not have is refused, and nothing changes.
+    #[test]
+    fn choose_takes_only_what_it_shows() {
+        let mut t = choosing();
+        for (act, id) in [
+            ("row", "nothing"),
+            ("app", "com.c.three"),
+            ("dir", "com.a.one"),
+            ("option", "overwrite"),
+            ("option", "nothing"),
+            ("all", "nothing"),
+            ("agree", "app_data"),
+            ("start", ""),
+        ] {
+            assert!(
+                matches!(t.send_act(act, id), Err(BAD_REQUEST)),
+                "{act} {id}"
+            );
+        }
+        assert!(t.page.flow.offer.apps.iter().all(|a| a.on));
+        // A restore saves nothing on this computer.
+        t.page.flow.spec.kind = Kind::Restore;
+        assert!(matches!(t.send_act("edit", ""), Err(BAD_REQUEST)));
+    }
+
     /// Lines are in groups, and no group is an empty one.
     #[test]
     fn a_screen_has_no_empty_list() {
@@ -857,7 +894,18 @@ mod tests {
         t.click("phone", "B");
         t.got(Message::Loaded(Ok(o)));
         t.press("more", "", true, json!({"excludes": bad}));
+        t.page.flow.spec.save_to = bad.into();
         seen.push(t.html());
+        t.click("edit", "");
+        let mut listing = crate::web::folders::sample();
+        listing.here = bad.into();
+        listing.folders[0].name = bad.into();
+        listing.folders[0].path = bad.into();
+        listing.error = Some(bad.into());
+        t.page.listing = Some(listing);
+        t.page.places = vec![(bad.into(), bad.into())];
+        seen.push(t.html());
+        t.click("back", "");
         t.press("app", bad, false, json!({}));
         assert!(!t.page.flow.offer.apps[0].on, "and still names what it is");
         t.press("option", "encrypt", false, json!({}));

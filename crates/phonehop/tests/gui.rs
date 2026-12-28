@@ -3,7 +3,7 @@
 
 mod support;
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -166,11 +166,23 @@ impl Gui {
         }
     }
 
+    /// Its exit code, soon.
+    fn ends(&mut self) -> Option<i32> {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status.code();
+            }
+            assert!(Instant::now() < until, "still there");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// "Quit phonehop": what it said on the terminal meanwhile.
     fn quit(&mut self) -> String {
         self.click("quit", "");
         assert_eq!(self.now["ended"], true);
-        assert_eq!(self.child.wait().unwrap().code(), Some(0));
+        assert_eq!(self.ends(), Some(0));
         let mut said = String::new();
         let mut stderr = self.child.stderr.take().unwrap();
         stderr.read_to_string(&mut said).unwrap();
@@ -304,11 +316,7 @@ fn a_signal_ends_it_in_a_job() {
     let pid = g.child.id().to_string();
     let sent = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
     assert!(sent.success());
-    let until = Instant::now() + Duration::from_secs(5);
-    while g.child.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < until, "still there");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    assert_eq!(g.ends(), None, "by the signal");
     let names = std::fs::read_dir(only_entry(dir.path())).unwrap();
     let names: Vec<_> = names.map(|e| e.unwrap().file_name()).collect();
     let has = |start: &str| names.iter().any(|n| n.to_string_lossy().starts_with(start));
@@ -419,7 +427,18 @@ fn many_silent_connections_do_not_stay() {
     g.start(Some("pw"));
     let connect = || TcpStream::connect((Ipv4Addr::LOCALHOST, g.port)).unwrap();
     let silent: Vec<TcpStream> = (0..40).map(|_| connect()).collect();
-    std::thread::sleep(Duration::from_secs(8));
+    let began = Instant::now();
+    let closed = |s: &TcpStream| {
+        s.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        // Closed, with or without a word; not: nothing yet.
+        let got = (&*s).read(&mut [0; 16]);
+        !got.is_err_and(|e| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
+    };
+    assert!(silent[34..].iter().all(closed), "beyond the limit");
+    assert!(began.elapsed() < Duration::from_secs(3));
+    std::thread::sleep(Duration::from_secs(6));
+    assert!(silent.iter().all(closed), "after their time");
     drop(silent);
     g.look();
     g.wait_for("Done");
