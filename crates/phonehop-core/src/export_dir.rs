@@ -1,6 +1,6 @@
 //! The folder that an export writes: names that every system takes, and no file over another.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -103,6 +103,8 @@ pub struct ExportDir {
     /// What is in it, by how the loosest drive compares names: the path it got, and whether it
     /// is a folder.
     names: HashMap<String, (String, bool)>,
+    /// `Photos`, `Calls.html`: what lies directly in it and has at least one whole file.
+    filled: HashSet<String>,
     undated: u64,
 }
 
@@ -157,6 +159,7 @@ impl ExportDir {
                     return Ok(ExportDir {
                         root,
                         names: HashMap::new(),
+                        filled: HashSet::new(),
                         undated: 0,
                     });
                 }
@@ -173,6 +176,11 @@ impl ExportDir {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Whether something was written as `name` or into the folder `name`.
+    pub fn has(&self, name: &str) -> bool {
+        self.filled.contains(name)
     }
 
     /// How many files have today's date, because the drive did not take theirs.
@@ -232,6 +240,8 @@ impl ExportDir {
         if !out.place(date)? {
             self.undated += 1;
         }
+        let top = file.path.split('/').next().unwrap_or_default();
+        self.filled.insert(top.into());
         Ok(file.path)
     }
 

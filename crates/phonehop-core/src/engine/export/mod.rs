@@ -123,6 +123,7 @@ fn report(planned: &Planned, done: Exported) -> ItemReport {
 struct Run<'s> {
     sink: &'s mut dyn EventSink,
     items: Vec<ItemReport>,
+    notices: Vec<String>,
     stopped: Option<String>,
 }
 
@@ -134,7 +135,9 @@ impl Run<'_> {
         self.items.push(report);
     }
 
+    /// The README.txt says it, too: it stays with the files.
     fn notice(&mut self, message: String) {
+        self.notices.push(message.clone());
         self.sink.emit(&Event::Notice { message });
     }
 
@@ -211,6 +214,7 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
     let mut run = Run {
         sink,
         items: Vec::new(),
+        notices: Vec::new(),
         stopped: None,
     };
     let device = manifest.source.display_name();
@@ -271,7 +275,14 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
     }
     // Last: an export without it is not finished.
     if run.stopped.is_none() {
-        let text = readme::text(&backup, &manifest, &job.zone, &run.items);
+        let text = readme::text(
+            &backup,
+            &manifest,
+            &job.zone,
+            &out,
+            &run.notices,
+            &run.items,
+        );
         if let Err(e) = out.put("README.txt", None, &mut text.as_bytes()) {
             run.stopped = Some(e.to_string());
         }

@@ -346,6 +346,36 @@ fn what_the_backup_lacks_is_said() {
     assert_eq!(says(&report, "files:Download"), "1 file(s), 0.0 MB");
 }
 
+/// The terminal is closed long before somebody opens the folder again.
+#[test]
+fn the_readme_says_what_the_terminal_said() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = people_backup(tmp.path());
+    std::fs::remove_file(backup.join("report.json.age")).unwrap();
+    let dir = BackupDir::open(&backup, Some(Password::new("pw"))).unwrap();
+    let parts = dir.manifest().unwrap().parts;
+    let contacts = parts.iter().find(|p| p.category == CategoryId::Contacts);
+    std::fs::write(backup.join(&contacts.unwrap().path), b"damaged").unwrap();
+    let mut said = Vec::new();
+    let job = export_job(&backup, &tmp.path().join("out"), Some("pw"));
+    let (dir, _) = run_export(job, &mut |e: &Event| {
+        if let Event::Notice { message } = e {
+            said.push(message.clone());
+        }
+    })
+    .unwrap();
+    assert_eq!(said.len(), 2, "interrupted, and no names: {said:?}");
+    let readme = std::fs::read_to_string(dir.join("README.txt")).unwrap();
+    let (_, lacks) = readme.split_once("What is not here:").unwrap();
+    for sentence in &said {
+        assert!(lacks.contains(sentence.as_str()), "{sentence}: {readme}");
+    }
+    assert!(said[0].contains("interrupted"), "{said:?}");
+    assert!(!dir.join("Contacts").exists());
+    assert!(!readme.contains("Contacts/"), "nothing is there: {readme}");
+    assert!(readme.contains("Calls.html  "), "{readme}");
+}
+
 /// A backup of contacts, calls, calendar and messages only.
 fn people_backup(dest: &Path) -> PathBuf {
     let dev = people_phone();
