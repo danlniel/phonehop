@@ -1,24 +1,43 @@
 //! Opens the page in the browser of this computer, with the system's own tool.
 
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
-/// The program and its arguments; None: there is no screen to open a browser on.
-fn opener<'a>(os: &str, display: bool, link: &'a str) -> Option<(&'static str, Vec<&'a str>)> {
+/// The program and its arguments; None: there is no screen to open a browser on, or no way to
+/// be sure of the program.
+fn opener<'a>(
+    os: &str,
+    display: bool,
+    system_root: Option<&Path>,
+    link: &'a str,
+) -> Option<(PathBuf, Vec<&'a str>)> {
     match os {
-        "macos" => Some(("/usr/bin/open", vec![link])),
-        // The link has no character that `cmd` acts on: digits, letters, `:`, `/`, `.` and `#`.
-        "windows" => Some(("cmd", vec!["/C", "start", "", link])),
-        _ => display.then(|| ("xdg-open", vec![link])),
+        "macos" => Some(("/usr/bin/open".into(), vec![link])),
+        // - By its name, Windows would look for `cmd` in the folder of phonehop.exe first, and
+        //   that can be Downloads.
+        // - The link has no character that `cmd` acts on: digits, letters, `:`, `/`, `.`, `#`.
+        "windows" => {
+            let cmd = system_root?.join("System32").join("cmd.exe");
+            Some((cmd, vec!["/C", "start", "", link]))
+        }
+        _ => display.then(|| ("xdg-open".into(), vec![link])),
     }
+}
+
+/// The folder of Windows, such as `C:\Windows`.
+fn system_root() -> Option<PathBuf> {
+    let root = std::env::var_os("SystemRoot").map(PathBuf::from);
+    root.filter(|r| r.is_absolute())
 }
 
 /// Whether it seems to open.
 pub fn open(link: &str) -> bool {
     let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
     let display = set("DISPLAY") || set("WAYLAND_DISPLAY");
-    let Some((program, args)) = opener(std::env::consts::OS, display, link) else {
+    let root = system_root();
+    let Some((program, args)) = opener(std::env::consts::OS, display, root.as_deref(), link) else {
         return false;
     };
     let mut command = Command::new(program);
@@ -49,14 +68,29 @@ mod tests {
     #[test]
     fn each_system_has_its_own_way() {
         let link = "http://127.0.0.1:5/#ab";
-        let of = |os, display| opener(os, display, link);
-        assert_eq!(of("macos", false), Some(("/usr/bin/open", vec![link])));
-        assert_eq!(of("linux", true), Some(("xdg-open", vec![link])));
+        let of = |os, display| opener(os, display, None, link);
+        assert_eq!(
+            of("macos", false),
+            Some(("/usr/bin/open".into(), vec![link]))
+        );
+        assert_eq!(of("linux", true), Some(("xdg-open".into(), vec![link])));
         // Without a display it could start a text browser in this terminal.
         assert_eq!(of("linux", false), None);
+    }
+
+    /// By its name alone, Windows would first look beside phonehop.exe: in Downloads, where any
+    /// website can put a `cmd.exe`.
+    #[test]
+    fn windows_starts_its_own_cmd_and_no_other() {
+        let link = "http://127.0.0.1:5/#ab";
+        let of = |root: Option<&Path>| opener("windows", false, root, link);
+        let (program, args) = of(Some(Path::new("ROOT"))).unwrap();
+        assert_eq!(program, Path::new("ROOT").join("System32").join("cmd.exe"));
         // `start` takes its first quoted argument for a title.
-        let windows = Some(("cmd", vec!["/C", "start", "", link]));
-        assert_eq!(of("windows", false), windows);
+        assert_eq!(args, ["/C", "start", "", link]);
+        assert_eq!(of(None), None, "then the link on the terminal is there");
+        #[cfg(windows)]
+        assert!(of(system_root().as_deref()).unwrap().0.is_file());
     }
 
     /// Some tools only end when the browser does: nobody waits for that.
