@@ -16,7 +16,7 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, Ke
 use crate::cli::Cli;
 use crate::flow::words;
 use crate::flow::work::{Leave, Work};
-use crate::flow::worker::{CliPhones, Worker};
+use crate::flow::worker::{CliPhones, Worker, pass_on};
 use crate::output;
 use crate::phones::list_phones;
 use model::{App, Command, Key, Screen};
@@ -156,12 +156,9 @@ pub fn run(cli: &Cli) -> Result<i32> {
                                     std::process::exit(1);
                                 }
                             },
-                            Some(Command::Stop) => {
-                                stop.lock().unwrap_or_else(|e| e.into_inner()).stop();
-                            }
                             Some(c) => {
                                 work.sent(&c);
-                                let _ = commands.send(c);
+                                pass_on(c, &commands, &stop);
                             }
                             None => {}
                         }
@@ -301,6 +298,7 @@ mod tests {
         assert!(matches!(start, Command::Start(_)));
         w.sent(&start);
         assert_eq!(w.leave(), Leave::Hard);
+        w.sent(&Command::Stop);
         w.got(&Message::Job(phonehop_core::engine::Event::Notice {
             message: "x".into(),
         }));

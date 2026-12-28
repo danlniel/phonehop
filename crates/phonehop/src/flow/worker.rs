@@ -53,6 +53,18 @@ impl Phones for CliPhones<'_> {
     }
 }
 
+/// Passes a command on to the worker. `Stop` goes past it, because it is busy with the job.
+/// Each job gets its flag here, and not when it begins: a stop can come before that.
+pub fn pass_on(c: Command, commands: &Sender<Command>, stop: &Mutex<StopFlag>) {
+    let mut flag = stop.lock().unwrap_or_else(|e| e.into_inner());
+    match c {
+        Command::Stop => return flag.stop(),
+        Command::Start(_) => *flag = StopFlag::default(),
+        _ => {}
+    }
+    let _ = commands.send(c);
+}
+
 pub struct Worker<'a> {
     pub phones: &'a dyn Phones,
     /// How long a phone that is locked or still starting is waited for before a move is
@@ -64,7 +76,7 @@ pub struct Worker<'a> {
     pub journal: Journal,
     /// Where apps pass through the computer in a move.
     pub staging: PathBuf,
-    /// Shared with the key loop, which sets it. Each job gets a new one.
+    /// The flag of the last job that was asked for (`pass_on`).
     pub stop: &'a Mutex<StopFlag>,
     /// How hard a backup's password is to try out (scrypt); None: as for `phonehop backup`.
     pub work_factor: Option<u8>,
@@ -101,7 +113,7 @@ impl<'a> Worker<'a> {
                     };
                     Message::Ended(self.start(&s, &mut sink).map_err(text))
                 }
-                // The key loop handles these.
+                // The faces handle these.
                 Command::Stop | Command::Quit => continue,
             };
             if out.send(answer).is_err() {
@@ -231,8 +243,7 @@ impl<'a> Worker<'a> {
 
     /// Runs the job of `s`, as its command would.
     pub fn start(&self, s: &Spec, sink: &mut dyn FnMut(&Event)) -> Result<Vec<Report>> {
-        let stop = StopFlag::default();
-        *self.stop.lock().unwrap_or_else(|e| e.into_inner()) = stop.clone();
+        let stop = self.stop.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut sink = |e: &Event| sink(e);
         // Until the job has ended, whatever its kind.
         let (_awake, says) = (self.keep_awake)();
@@ -1082,6 +1093,33 @@ mod tests {
                 .filter(|l| l.contains("Apps") || l.contains("apps:"));
             let about_apps: Vec<&String> = about_apps.collect();
             assert_eq!(about_apps, [&format!("Apps: {stays}")], "{done:#?}");
+        }
+    }
+
+    /// Start, and Stop before the worker has begun: nothing is exported. The job after it is
+    /// not stopped.
+    #[test]
+    fn a_stop_that_comes_before_the_job_begins_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (phones, stop) = (old_and_new(), Mutex::default());
+        let w = worker(&phones, tmp.path(), &stop);
+        let mut s = Spec::new(Kind::Export, tmp.path().join("exports"));
+        s.backup = back_up(&phones, &w, tmp.path());
+        s.password = Some(Password::new("pw"));
+        s.all_rows = true;
+        for (stops, says) in [(true, Some("stopped by you")), (false, None)] {
+            let (commands, inbox) = channel();
+            let (out, answers) = channel();
+            pass_on(Command::Start(Box::new(s.clone())), &commands, &stop);
+            if stops {
+                pass_on(Command::Stop, &commands, &stop);
+            }
+            drop(commands);
+            w.run(inbox, out);
+            let Some(Message::Ended(Ok(reports))) = answers.into_iter().last() else {
+                panic!("no reports");
+            };
+            assert_eq!(reports[0].stopped.as_deref(), says);
         }
     }
 

@@ -26,6 +26,9 @@ pub enum Leave {
 
 impl Work {
     pub fn sent(&mut self, c: &Command) {
+        if matches!(c, Command::Stop | Command::Quit) {
+            return;
+        }
         self.unanswered += 1;
         self.job |= matches!(c, Command::Start(_));
     }
