@@ -23,7 +23,7 @@ phonehop is one small command-line program for macOS, Linux and Windows. It copi
 > [!WARNING]
 > **phonehop is in pre-release. Do not use it as your only backup yet.**
 >
-> - **It needs more tests on real phones.** Version 0.2.1 was tested on one, shortly before its last fixes: Android 16, not rooted, from macOS. It backed up real WhatsApp media, and brought a deleted photo and voice note back to the same phone. Everything new in 0.4 (contacts, messages, call history and calendar) and in 0.3 (moving from phone to phone, the full-screen interface), the last fixes of 0.2.1, restoring to another phone, locked phones, all root features, Linux and Windows have had only automated tests, with simulated phones and emulators of Android 9 to 14, 16 and 17. So compare the numbers of contacts and messages on both phones before you wipe one. Please [report](https://github.com/danlniel/phonehop/issues/new/choose) how it works on your phone.
+> - **It needs more tests on real phones.** Version 0.2.1 was tested on one, shortly before its last fixes: Android 16, not rooted, from macOS. It backed up real WhatsApp media, and brought a deleted photo and voice note back to the same phone. Everything new in 0.4 (contacts, messages, call history, calendar, and exporting a backup) and in 0.3 (moving from phone to phone, the full-screen interface), the last fixes of 0.2.1, restoring to another phone, locked phones, all root features, Linux and Windows have had only automated tests, with simulated phones and emulators of Android 9 to 14, 16 and 17. So compare the numbers of contacts and messages on both phones before you wipe one. Please [report](https://github.com/danlniel/phonehop/issues/new/choose) how it works on your phone.
 > - **In rare cases a restore replaces a file it should keep,** for example one that an app saves while its folder is being sent. So leave the phone alone while a restore runs. [All known gaps](docs/how-phonehop-keeps-data-safe.md#known-gaps)
 
 ## Quick start
@@ -147,6 +147,7 @@ RCS chats are the messages that Google Messages sends over the internet. Only th
 | `phonehop check` | Shows what can be backed up, with sizes and reasons; `--apps` lists every app |
 | `phonehop backup --to FOLDER` | Makes a new backup inside the folder |
 | `phonehop restore BACKUP` | Restores a backup to the connected phone |
+| `phonehop export BACKUP --to FOLDER` | Writes what is in a backup as files for other programs, inside the folder; needs no phone |
 | `phonehop transfer --from OLD --to NEW` | Copies straight from one phone to another; the old phone is only read |
 | `phonehop check --from OLD --to NEW` | Shows what a move would copy, with sizes and reasons, and moves nothing |
 | `phonehop verify BACKUP` | Checks that a backup is undamaged and that it finished |
@@ -162,7 +163,7 @@ With more than one phone connected, choose one with `-d SERIAL`. phonehop runs o
 
 | Option | Works with | What it does |
 |---|---|---|
-| `--only photos,files` | backup, restore, transfer | Only these kinds: `photos`, `files`, `appmedia`, `apps`, `permissions`, `appdata`, `contacts`, `messages`, `calls`, `calendar`, `wifi`, `deviceid`. A kind named here that this phone cannot do (no root, too old an Android) counts as failed: exit code 2 |
+| `--only photos,files` | backup, restore, transfer, export | Only these kinds: `photos`, `files`, `appmedia`, `apps`, `permissions`, `appdata`, `contacts`, `messages`, `calls`, `calendar`, `wifi`, `deviceid`. A kind named here that this phone cannot do (no root, too old an Android) counts as failed: exit code 2. An export takes only `photos`, `files`, `appmedia`, `contacts`, `messages`, `calls` and `calendar` |
 | `--apps com.example.chat` | backup, restore, transfer | Only these apps, separated by commas: their app media, APK files, permissions and data. Photos and files are still included unless you leave them out with `--only` |
 | `--exclude 'Download/*.iso'` | backup, transfer | Skips matching files; can be repeated. `*` stands for any characters and `?` for one; `\*` and `\?` stand for the character itself. phonehop tells you when a pattern left nothing out |
 | `--skip-folder Movies` | restore | Leaves out one folder: a top-level one, or `Android/media/APP` for one app's media; can be repeated |
@@ -177,7 +178,7 @@ Without a terminal to ask in, a restore or a move starts right away, even withou
 | Option | Works with | What it does |
 |---|---|---|
 | `--json` | every command | Prints JSON instead of text, and never asks anything. A restore or a move then starts right away |
-| `--password-file FILE` | backup, restore, verify, inspect, transfer with `--keep-copy` | Reads the password from the first line of a UTF-8 text file; or set `PHONEHOP_PASSWORD` |
+| `--password-file FILE` | backup, restore, export, verify, inspect, transfer with `--keep-copy` | Reads the password from the first line of a UTF-8 text file; or set `PHONEHOP_PASSWORD` |
 | `--no-encrypt` | backup, transfer with `--keep-copy` | Makes a backup without a password; app data, Wi-Fi networks and device IDs then stay out of it. Contacts and messages are in it, and anyone who gets the folder can read them |
 | `--yes` | restore, transfer | Answers yes to the questions, including replacing app data and moving or restoring device IDs. Without it, scripts skip those two. When `--only` names them and nobody could be asked, they count as failed: exit code 2. A no in the terminal skips them |
 | `--pause-play-protect` | restore, transfer | Pauses Play Protect's check while apps install; `--yes` does not include this |
@@ -228,6 +229,27 @@ A backup keeps each app's APK files, its version and the store it came from. A r
 
 ## Your data stays readable without phonehop
 
+`phonehop export BACKUP --to FOLDER` turns a backup into files that you can use without phonehop and without a phone: photos and videos in the phone's folders and by month, contacts as `.vcf`, calendars as `.ics`, and messages and calls as pages for your browser. Photos and other files keep their dates.
+
+```
+FOLDER/phonehop_20261221-143000Z_Pixel-8_export/
+  Contacts/Phone.vcf                       the phone's own contacts
+  Contacts/com.google.vcf                  one file for each account
+  Calendar/Home.ics                        one file for each calendar
+  Calls.html                               newest first
+  Messages/index.html                      the conversations, the latest first
+  Messages/Ada.html                        one page for each, the oldest message first
+  Messages/files/000001-1.jpg              the attachments
+  Photos/DCIM/Camera/2026-03/IMG_1.jpg     the phone's folder, then the month
+  Files/Download/doc.pdf                   as on the phone
+  App media/com.example.chat/…             as on the phone
+  README.txt
+```
+
+**An export is not encrypted, also when the backup is.** Anyone who can open its folder can read your messages. Delete it when you no longer need it.
+
+Apps, app data and Wi-Fi passwords stay in the backup. Import only `Contacts/Phone.vcf` into an account that already has its own contacts. Google Calendar takes `.ics` files of up to 1 MB.
+
 A backup is a folder of standard files: tar archives compressed with [zstd](https://facebook.github.io/zstd/), and encrypted with [age](https://age-encryption.org) when you set a password. `README.txt` inside every backup has the commands to unpack it by hand. Contacts are vCard files and calendars are iCalendar files, which other programs can import. Messages and calls are JSON lines. To check the files for damage without the password, run `phonehop verify` and press Enter when it asks for the password, or `sha256sum -c checksums.sha256` in the backup's folder.
 
 An encrypted backup cannot be opened without its password, and phonehop cannot recover a lost one. Keep the password somewhere safe.
@@ -249,7 +271,7 @@ Two other good open-source tools, as of December 2026:
 | App data | With root | Yes | No |
 | App permissions | Yes | Yes | No |
 | Contacts | Yes | No | Yes |
-| Messages and call history | Yes, both ways (messages from Android 10, calls from Android 12) | No | Saved to read, not restored |
+| Messages and call history | Yes, both ways (messages from Android 10, calls from Android 12), and as pages to read | No | Saved to read, not restored |
 | Encrypted backups | Yes, with age | No | Yes, with 7-Zip |
 | Cloud or network storage | No | Yes: WebDAV, SMB, FTP, SFTP | Not documented |
 | After the cable is pulled | Waits; a stopped restore carries on when run again | No cable needed | Can also work over Wi-Fi; resuming is not documented |
@@ -295,7 +317,7 @@ Choose DataBackup if your phone is rooted and you want backups without a compute
 | 0.1 | Photos, videos and files, encrypted backups | Done |
 | 0.2 | Apps and permissions; with root also app data, Wi-Fi networks and device IDs; ready-made downloads (from 0.2.1 on) | Done |
 | 0.3 | Moving straight from one phone to another, and a terminal interface with an easy and an advanced mode | Done |
-| 0.4 | Contacts, messages, call history and calendar | Pre-release |
+| 0.4 | Contacts, messages, call history and calendar; exporting a backup to files for other programs (from 0.4.2 on) | Pre-release |
 | 0.5 | A graphical interface in your browser | Next |
 | 0.6 | iPhone to Android: photos, contacts, messages, call history and calendar | Planned |
 
