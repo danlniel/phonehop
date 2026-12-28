@@ -330,3 +330,40 @@ fn contacts_by_account_and_one_file_for_each_calendar() {
     assert_eq!(says(&report, "contacts"), "3 contacts");
     assert_eq!(says(&report, "calendar"), "1 event");
 }
+
+/// Names come from the backup's contacts, also when only calls are exported.
+#[test]
+fn the_call_history_is_a_page_with_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = people_backup(tmp.path());
+    let (dir, report) = export_only(&backup, &tmp.path().join("out"), &[CategoryId::Calls]);
+    assert_eq!(says(&report, "calls"), "2 calls");
+    assert_eq!(tree(&dir), ["Calls.html", "README.txt"]);
+    let page = std::fs::read_to_string(dir.join("Calls.html")).unwrap();
+    assert_eq!(page.matches("<bdi>Ada</bdi>").count(), 2, "{page}");
+    let (missed, incoming) = (page.find("Missed").unwrap(), page.find("Incoming").unwrap());
+    assert!(missed < incoming, "the newest first: {page}");
+}
+
+#[test]
+fn damaged_contacts_cost_the_calls_only_their_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = people_backup(tmp.path());
+    let dir = BackupDir::open(&backup, Some(Password::new("pw"))).unwrap();
+    let parts = dir.manifest().unwrap().parts;
+    let contacts = parts.iter().find(|p| p.category == CategoryId::Contacts);
+    std::fs::write(backup.join(&contacts.unwrap().path), b"damaged").unwrap();
+    let mut job = export_job(&backup, &tmp.path().join("out"), Some("pw"));
+    job.only = Some(vec![CategoryId::Calls]);
+    let mut said = Vec::new();
+    let (dir, report) = run_export(job, &mut |e: &Event| {
+        if let Event::Notice { message } = e {
+            said.push(message.clone());
+        }
+    })
+    .unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert!(said.iter().any(|s| s.contains("contacts")), "{said:?}");
+    let page = std::fs::read_to_string(dir.join("Calls.html")).unwrap();
+    assert_eq!(page.matches("+491705551234").count(), 2, "{page}");
+}

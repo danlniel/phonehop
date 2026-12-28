@@ -9,17 +9,32 @@ use crate::category::phone_data::text_files::{each_sound_file, is_ours, read_tex
 use crate::category::phone_data::{Count, ical, not_ours, vcard};
 use crate::export_dir::{ExportDir, Exported, OpenFile, safe_name};
 use crate::format::part_reader::SeriesReader;
+use crate::local_time::Zone;
 use crate::model::category::CategoryId;
+
+mod calls;
+mod names;
+mod page;
+
+pub use names::Names;
+
+/// What every page needs.
+pub struct Pages<'a> {
+    pub zone: &'a Zone,
+    pub names: &'a Names,
+}
 
 pub fn export(
     kind: CategoryId,
     series: &SeriesReader,
     out: &mut ExportDir,
+    pages: &Pages,
     count: &mut Count,
 ) -> Result<Exported> {
     match kind {
         CategoryId::Contacts => contacts(series, out, count),
         CategoryId::Calendar => calendars(series, out, count),
+        CategoryId::Calls => calls::export(series, out, pages, count),
         other => Err(not_ours(other)),
     }
 }

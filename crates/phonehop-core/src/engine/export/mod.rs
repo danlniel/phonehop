@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use crate::category::phone_data::export::{Names, Pages};
 use crate::category::{phone_data, shared_storage};
 use crate::engine::backup::disk_free;
 use crate::engine::export::plan::{ExportPlan, Planned};
@@ -11,7 +12,7 @@ use crate::engine::restore::incomplete::Incomplete;
 use crate::engine::selection::nothing_to_do;
 use crate::engine::ticker::Ticker;
 use crate::export_dir::{ExportDir, Exported};
-use crate::format::{BackupDir, Password};
+use crate::format::{BackupDir, Manifest, Password, SeriesKind};
 use crate::local_time::Zone;
 use crate::model::category::CategoryId;
 use crate::model::event::{Event, EventSink, StepProgress};
@@ -161,6 +162,17 @@ impl Run<'_> {
     }
 }
 
+/// The names of the backup's contacts, also when nobody asked for the contacts; and whether all
+/// could be read.
+fn names_in(dir: &BackupDir, manifest: &Manifest) -> (Names, bool) {
+    let mut series = manifest.series().into_iter();
+    match series.find(|(name, _)| SeriesKind::parse(name) == SeriesKind::Contacts) {
+        // Without names the pages are still worth having.
+        Some((_, parts)) => Names::read(&dir.series(&parts)).unwrap_or((Names::default(), false)),
+        None => (Names::default(), true),
+    }
+}
+
 /// Gives the new folder and what became of each item.
 pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, Report)> {
     let started_at = utc_iso(now_secs());
@@ -208,6 +220,19 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
     for report in plan.left_out {
         run.finish(report);
     }
+    let mut names = Names::default();
+    let with_names = [CategoryId::Calls, CategoryId::Messages];
+    if plan.items.iter().any(|i| with_names.contains(&i.category)) {
+        let (found, all_read) = names_in(&dir, &manifest);
+        names = found;
+        if !all_read {
+            run.notice("The contacts in this backup are damaged, so some calls and messages show a number instead of a name.".into());
+        }
+    }
+    let pages = Pages {
+        zone: &job.zone,
+        names: &names,
+    };
     for planned in &plan.items {
         let series = dir.series(&planned.parts);
         run.export(planned, |step| match &planned.folder {
@@ -227,7 +252,7 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
                     let total = planned.entries.max(done);
                     step(StepProgress::Count { done, total });
                 };
-                phone_data::export::export(planned.category, &series, &mut out, count)
+                phone_data::export::export(planned.category, &series, &mut out, &pages, count)
             }
         });
     }
