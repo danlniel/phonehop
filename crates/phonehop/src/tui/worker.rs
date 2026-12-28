@@ -275,8 +275,8 @@ impl<'a> Worker<'a> {
             Conflict::KeepPhone
         };
         j.pause_play_protect = s.pause_play_protect;
-        j.confirm_app_data = s.replace_app_data;
-        j.confirm_device_id = s.restart_for_device_id;
+        j.confirm_app_data = Some(s.replace_app_data);
+        j.confirm_device_id = Some(s.restart_for_device_id);
         j.contacts_to_google = Some(s.contacts_to_google);
         j.journal = self.journal.clone();
         j.stop = stop.clone();
@@ -734,6 +734,29 @@ mod tests {
             scan[0].warnings[0].contains("restart of the new phone"),
             "{scan:?}"
         );
+    }
+
+    /// The Confirm screen's ticks are a person's answers: one left off is a no, which skips
+    /// those items with exit code 0 even when they were picked. Only nobody's answer fails
+    /// them (`phonehop restore --only appdata` without a terminal or `--yes`).
+    #[test]
+    fn a_consent_left_off_on_confirm_is_a_no() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        let stop = Mutex::default();
+        let w = worker(&phones, tmp.path(), &stop);
+        for (kind, on) in [
+            (Kind::Restore, false),
+            (Kind::Transfer, false),
+            (Kind::Restore, true),
+        ] {
+            let mut s = Spec::new(kind, tmp.path().to_path_buf());
+            s.only = vec![CategoryId::AppData, CategoryId::DeviceId];
+            (s.replace_app_data, s.restart_for_device_id) = (on, on);
+            let j = w.restore_job(&phones.0[1], tmp.path().join("b"), &s, &StopFlag::default());
+            let answers = (j.confirm_app_data, j.confirm_device_id);
+            assert_eq!(answers, (Some(on), Some(on)), "{kind:?}");
+        }
     }
 
     /// A folder switched off is left out by name: a `*` or `?` in it is no wildcard.

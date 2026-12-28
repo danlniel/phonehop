@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::Result;
 use crate::category::shared_storage::Conflict;
 use crate::device::Device;
 use crate::device::storage::RESTORE_RESERVE_BYTES;
@@ -21,6 +20,7 @@ use crate::model::category::CategoryId;
 use crate::model::event::{Event, EventSink};
 use crate::model::report::{ItemReport, Outcome, Report};
 use crate::stop::StopFlag;
+use crate::{Error, Result};
 
 mod app_data;
 mod apps;
@@ -46,10 +46,12 @@ pub struct RestoreJob<'a> {
     pub apps: Option<Vec<String>>,
     /// The user agreed to pause Play Protect's USB checks while apps are installed.
     pub pause_play_protect: bool,
-    /// The user agreed to replace the data of apps already on the phone.
-    pub confirm_app_data: bool,
-    /// The user agreed to restart the phone's screen (Android framework) for device IDs.
-    pub confirm_device_id: bool,
+    /// The user's answer: replace the data of apps already on the phone? None: nobody could
+    /// be asked (no terminal, or `--json`, without `--yes`).
+    pub confirm_app_data: Option<bool>,
+    /// The user's answer: restart the phone's screen (Android framework) for device IDs? None:
+    /// nobody could be asked.
+    pub confirm_device_id: Option<bool>,
     /// The user's answer: put the phone's own contacts into the account that new contacts go to
     /// (Android 16+)? That uploads them. None: nobody was asked.
     pub contacts_to_google: Option<bool>,
@@ -86,8 +88,8 @@ impl<'a> RestoreJob<'a> {
             journal: Journal::in_state_dir(),
             apps: None,
             pause_play_protect: false,
-            confirm_app_data: false,
-            confirm_device_id: false,
+            confirm_app_data: None,
+            confirm_device_id: None,
             contacts_to_google: None,
             framework_timeout: crate::device::framework::FRAMEWORK_TIMEOUT,
             framework_settle: crate::device::framework::SETTLE_BEFORE_STOP,
@@ -96,6 +98,38 @@ impl<'a> RestoreJob<'a> {
             stop: StopFlag::default(),
             skip_folders: Vec::new(),
             lock_unclear: Vec::new(),
+        }
+    }
+}
+
+impl RestoreJob<'_> {
+    /// The user agreed to replace the data of apps already on the phone.
+    pub fn replaces_app_data(&self) -> bool {
+        self.confirm_app_data == Some(true)
+    }
+
+    /// The user agreed to restart the phone's screen for device IDs.
+    pub fn restarts_for_device_ids(&self) -> bool {
+        self.confirm_device_id == Some(true)
+    }
+
+    /// An item of app data or device IDs that has no yes. When `--only` names its category
+    /// and nobody could be asked, it fails, so that a script sees that it is missing (as
+    /// contacts, review-04 M10); after a person's own no, or when it was not named, it is
+    /// skipped.
+    pub(in crate::engine) fn without_a_yes(
+        &self,
+        run: &mut JobRun,
+        item: &str,
+        category: CategoryId,
+        answer: Option<bool>,
+    ) {
+        let why = "needs confirmation (--yes)";
+        let named = self.only.as_ref().is_some_and(|o| o.contains(&category));
+        if answer.is_none() && named {
+            run.fail(item, category, &Error::Phone(why.into()));
+        } else {
+            run.skipped(item, category, why.into());
         }
     }
 }
@@ -125,7 +159,8 @@ pub(in crate::engine) fn restore_steps(
     // App media after the apps, so that the app is there when its files come.
     if !folders.is_empty() {
         // Installs and app data took room since the phone was looked at.
-        let apps_took_room = plan.installs() > 0 || (plan.data_apps() > 0 && job.confirm_app_data);
+        let apps_took_room =
+            plan.installs() > 0 || (plan.data_apps() > 0 && job.replaces_app_data());
         let media_warnings = apps::media_warnings(run, plan, &failed_installs, src.source());
         folders.restore(run, src, job, apps_took_room, &media_warnings, backup_id);
     }
@@ -197,8 +232,8 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     }
     // What the user did not agree to is skipped, so it needs no root.
     let agreed = |c: &CategoryId| match c {
-        CategoryId::AppData => job.confirm_app_data,
-        CategoryId::DeviceId => job.confirm_device_id,
+        CategoryId::AppData => job.replaces_app_data(),
+        CategoryId::DeviceId => job.restarts_for_device_ids(),
         _ => true,
     };
     run.works_on(plan.items().into_iter().map(|(_, c)| c).filter(agreed));

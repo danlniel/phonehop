@@ -181,8 +181,8 @@ pub fn rooted_target() -> FakeDevice {
 pub fn confirmed<'a>(target: &'a FakeDevice, backup: &Path) -> RestoreJob<'a> {
     let mut j = restore_job(target, backup, Some("pw"));
     j.only = Some(EVERYTHING.to_vec());
-    j.confirm_app_data = true;
-    j.confirm_device_id = true;
+    j.confirm_app_data = Some(true);
+    j.confirm_device_id = Some(true);
     j.framework_timeout = Duration::from_secs(1);
     j.framework_settle = Duration::ZERO;
     j.wifi_save_timeout = Duration::from_secs(1);

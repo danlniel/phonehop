@@ -84,6 +84,45 @@ fn an_app_moves_with_its_permission() {
     assert_eq!(chat["granted"][0], "android.permission.CAMERA");
 }
 
+/// App data and device IDs replace what the new phone has, so a script needs `--yes` for
+/// them. One that names them without it must see that they did not move (as contacts,
+/// review-04 M10); one that does not name them is fine; `--yes` moves them.
+#[test]
+fn app_data_and_device_ids_named_without_yes_fail() {
+    let (old, new) = (phone_dir(), tempfile::tempdir().unwrap());
+    let extra = tempfile::tempdir().unwrap();
+    let moved = |args: &[&str]| {
+        let mut c = bin();
+        rooted(&mut c, old.path(), extra.path())
+            .env("PHONEHOP_FAKE_DEVICE_2", new.path())
+            .env("PHONEHOP_FAKE_ROOT_2", "adbd")
+            .env("PHONEHOP_FAKE_APPS_2", two_apps_file(extra.path()))
+            .args(["transfer", "--from", "FAKE01", "--to", "FAKE02", "--json"])
+            .args(args);
+        within_time(&mut c)
+    };
+    for (args, code, appdata, deviceid) in [
+        (&["--only", "appdata,deviceid"][..], 2, "failed", "failed"),
+        (&["--only", "appdata"], 2, "failed", ""),
+        (&["--only", "deviceid"], 2, "", "failed"),
+        (&["--only", "apps,appdata,deviceid"], 2, "failed", "failed"),
+        // Device IDs come only when they are asked for.
+        (&[], 0, "skipped", ""),
+        (&["--yes", "--only", "appdata"], 0, "done", ""),
+    ] {
+        let out = moved(args);
+        let t = text(&out);
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {t}");
+        let items = outcomes(&out);
+        let of = |item: &str| items.get(item).map_or("", String::as_str);
+        assert_eq!(of("appdata:com.example.chat"), appdata, "{args:?}: {t}");
+        assert_eq!(of("deviceid"), deviceid, "{args:?}: {t}");
+        if code == 2 {
+            assert!(t.contains("needs confirmation (--yes)"), "{args:?}: {t}");
+        }
+    }
+}
+
 #[test]
 fn overwrite_in_a_script_needs_yes() {
     let (old, new) = (phone_dir(), tempfile::tempdir().unwrap());

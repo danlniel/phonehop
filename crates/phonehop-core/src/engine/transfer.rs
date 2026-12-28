@@ -602,8 +602,8 @@ pub fn run_transfer(job: TransferJob<'_>, sink: &mut dyn EventSink) -> Result<Re
     left_out.extend(messages_without_room(&job, &mut plan)?);
     let plan = plan;
     let agreed = |c: &CategoryId| match c {
-        CategoryId::AppData => restore.confirm_app_data,
-        CategoryId::DeviceId => restore.confirm_device_id,
+        CategoryId::AppData => restore.replaces_app_data(),
+        CategoryId::DeviceId => restore.restarts_for_device_ids(),
         _ => true,
     };
     let items = plan.restore.items();
@@ -665,7 +665,7 @@ pub fn run_transfer(job: TransferJob<'_>, sink: &mut dyn EventSink) -> Result<Re
     );
     staged.finish(&mut run);
     drop(staged);
-    let data_moved = plan.restore.data_apps() > 0 && restore.confirm_app_data;
+    let data_moved = plan.restore.data_apps() > 0 && restore.replaces_app_data();
     if data_moved {
         run.notice("Don't use the moved apps on both phones: chat apps and others with logins can break when two copies are in use.".into());
     }

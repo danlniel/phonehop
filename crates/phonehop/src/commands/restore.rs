@@ -4,7 +4,7 @@ use phonehop_core::{Error, Result};
 
 use crate::awake::KeepAwake;
 use crate::cli::{Cli, RestoreArgs, parse_categories, parse_packages};
-use crate::commands::ask_about_contacts;
+use crate::commands::{ask_about_contacts, confirm};
 use crate::fake_setup::save_fake_phone;
 use crate::output;
 use crate::password::{Missing, open_backup};
@@ -65,14 +65,22 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
             return Ok(1);
         }
     }
-    let confirm = |q: &str| -> Result<bool> { Ok(a.yes || (interactive && ask(q, false)?)) };
-    let confirm_app_data = plan.data_apps() > 0
-        && confirm(&format!(
-            "Replace the app data of {} app(s) on this phone with the backup's?",
-            plan.data_apps()
-        ))?;
-    let confirm_device_id = !plan.deviceid.is_empty()
-        && confirm("Restoring device IDs restarts the phone's screen (about a minute). Continue?")?;
+    let confirm_app_data = match plan.data_apps() {
+        0 => None,
+        n => confirm(
+            a.yes,
+            interactive,
+            &format!("Replace the app data of {n} app(s) on this phone with the backup's?"),
+        )?,
+    };
+    let confirm_device_id = match plan.deviceid.is_empty() {
+        true => None,
+        false => confirm(
+            a.yes,
+            interactive,
+            "Restoring device IDs restarts the phone's screen (about a minute). Continue?",
+        )?,
+    };
     let contacts_to_google = match a.contacts_to_google {
         true => Some(true),
         false => ask_about_contacts(interactive && !a.yes, &plan, dev, "this phone")?,

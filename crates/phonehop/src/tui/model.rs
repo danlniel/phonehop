@@ -105,7 +105,7 @@ pub struct Spec {
 }
 
 impl Spec {
-    fn new(kind: Kind, save_to: PathBuf) -> Self {
+    pub(super) fn new(kind: Kind, save_to: PathBuf) -> Self {
         Spec {
             kind,
             phone: String::new(),

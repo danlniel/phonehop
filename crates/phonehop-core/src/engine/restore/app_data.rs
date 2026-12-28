@@ -25,7 +25,7 @@ pub(crate) fn restore_app_data(
     // Replacing an app's data stops the app; Android then switches off its keyboard and
     // accessibility services. They are put back after the last app.
     let mut kept = app_data::KeptSettings::default();
-    if job.confirm_app_data {
+    if job.replaces_app_data() {
         let noted = run.retry("", || app_data::keep_settings(dev, &job.journal, &mut kept));
         if let Err(e) = noted {
             run.notice(format!(
@@ -42,12 +42,8 @@ pub(crate) fn restore_app_data(
         if run.stopped_before(&item, CategoryId::AppData) {
             continue;
         }
-        if !job.confirm_app_data {
-            run.skipped(
-                &item,
-                CategoryId::AppData,
-                "needs confirmation (--yes)".into(),
-            );
+        if !job.replaces_app_data() {
+            job.without_a_yes(run, &item, CategoryId::AppData, job.confirm_app_data);
             continue;
         }
         let Some(&have) = installed.get(&rec.package) else {
@@ -120,7 +116,7 @@ pub(crate) fn restore_app_data(
             }
         }
     }
-    if job.confirm_app_data {
+    if job.replaces_app_data() {
         let put = run.retry("", || app_data::put_back(dev, &job.journal, &kept));
         if let Err(e) = put {
             run.notice(format!(

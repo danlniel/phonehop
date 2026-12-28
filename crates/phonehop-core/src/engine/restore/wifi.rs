@@ -36,7 +36,7 @@ pub(crate) fn restore_wifi(
     let mut warnings = src.warnings();
     warnings.extend(s.failed.iter().map(|(n, why)| format!("{n}: {why}")));
     // The device ID restore stops Android next, and loses what it has not saved by then.
-    if !plan.deviceid.is_empty() && job.confirm_device_id {
+    if !plan.deviceid.is_empty() && job.restarts_for_device_ids() {
         let added: Vec<wifi::Network> = b
             .networks
             .into_iter()

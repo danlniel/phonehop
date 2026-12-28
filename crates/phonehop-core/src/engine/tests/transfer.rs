@@ -44,8 +44,8 @@ fn transfer<'a>(old: &'a FakeDevice, new: &'a FakeDevice, dir: &Path) -> Transfe
     t.journal = Journal::new(dir.join(".state"));
     t.reconnect_timeout = Duration::from_millis(10);
     t.only = Some(everything());
-    t.confirm_app_data = true;
-    t.confirm_device_id = true;
+    t.confirm_app_data = Some(true);
+    t.confirm_device_id = Some(true);
     t.framework_timeout = Duration::from_secs(1);
     t.framework_settle = Duration::ZERO;
     t.wifi_save_timeout = Duration::from_secs(1);

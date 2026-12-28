@@ -10,7 +10,7 @@ use phonehop_core::{Error, Result};
 
 use crate::awake::KeepAwake;
 use crate::cli::{Cli, TransferArgs, parse_categories, parse_packages};
-use crate::commands::ask_about_contacts;
+use crate::commands::{ask_about_contacts, confirm};
 use crate::fake_setup::save_fake_phone;
 use crate::output;
 use crate::password;
@@ -56,8 +56,8 @@ struct Choices {
     apps: Option<Vec<String>>,
     conflict: Conflict,
     pause: bool,
-    confirm_app_data: bool,
-    confirm_device_id: bool,
+    confirm_app_data: Option<bool>,
+    confirm_device_id: Option<bool>,
     contacts_to_google: Option<bool>,
 }
 
@@ -139,19 +139,24 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
             return Ok(1);
         }
     }
-    let confirm = |q: &str| -> Result<bool> { Ok(a.yes || (interactive && ask(q, false)?)) };
     // A copy without a password takes no app data and no device IDs: nothing to agree to.
-    let confirm_app_data = plan.restore.data_apps() > 0
-        && !unencrypted_copy
-        && confirm(&format!(
-            "Replace the app data of {} app(s) on the new phone with the old phone's?",
-            plan.restore.data_apps()
-        ))?;
-    let confirm_device_id = !plan.restore.deviceid.is_empty()
-        && !unencrypted_copy
-        && confirm(
+    let confirm_app_data = match plan.restore.data_apps() {
+        0 => None,
+        _ if unencrypted_copy => None,
+        n => confirm(
+            a.yes,
+            interactive,
+            &format!("Replace the app data of {n} app(s) on the new phone with the old phone's?"),
+        )?,
+    };
+    let confirm_device_id = match plan.restore.deviceid.is_empty() || unencrypted_copy {
+        true => None,
+        false => confirm(
+            a.yes,
+            interactive,
             "Moving device IDs restarts the new phone's screen (about a minute). Continue?",
-        )?;
+        )?,
+    };
     let contacts_to_google = match a.contacts_to_google {
         true => Some(true),
         false => {

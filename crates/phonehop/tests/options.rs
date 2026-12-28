@@ -319,11 +319,36 @@ fn app_data_and_device_ids_need_a_yes() {
                 .arg(only_entry(dest.path())),
         )
     };
-    // A script that does not say --yes keeps what the phone has.
+    // A script that does not say --yes keeps what the phone has. When it names them, it must
+    // see that they did not come (as contacts, review-04 M10): failed, exit code 2.
     let both = ["--only", "appdata,deviceid"];
-    let items = outcomes(&restore(bin(), &[&both[..], &["--json"]].concat()));
+    for json in [true, false] {
+        let mut args = both.to_vec();
+        args.extend(json.then_some("--json"));
+        let out = restore(bin(), &args);
+        let t = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {t}");
+        if json {
+            let items = outcomes(&out);
+            assert_eq!(items["appdata:com.example.chat"], "failed", "{items:?}");
+            assert_eq!(items["deviceid"], "failed", "{items:?}");
+        } else {
+            assert!(t.contains("FAILED   deviceid"), "{t}");
+        }
+        let because = t.matches("needs confirmation (--yes)").count();
+        assert!(because >= 3, "{args:?}: {t}");
+    }
+    for only in ["appdata", "deviceid"] {
+        let out = restore(bin(), &["--json", "--only", only]);
+        assert_eq!(out.status.code(), Some(2), "{only}: {}", text(&out));
+    }
+    // Not named: app data is left out as before, and no failure. Device IDs come only when
+    // they are asked for.
+    let out = restore(bin(), &["--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let items = outcomes(&out);
     assert_eq!(items["appdata:com.example.chat"], "skipped", "{items:?}");
-    assert_eq!(items["deviceid"], "skipped", "{items:?}");
+    assert!(!items.contains_key("deviceid"), "{items:?}");
     let items = outcomes(&restore(bin(), &["--json", "--yes", "--only", "appdata"]));
     assert_eq!(items["appdata:com.example.chat"], "done", "{items:?}");
     // Without the app there: giving an ID to one stops the phone's screen and takes a while.
