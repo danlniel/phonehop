@@ -117,13 +117,14 @@ fn ending(kind: &str) -> &str {
         "audio/amr" => "amr",
         "audio/mp4" => "m4a",
         "text/x-vcard" | "text/vcard" => "vcf",
+        "application/pdf" => "pdf",
         _ => "bin",
     }
 }
 
 /// Every ending that `ending` gives.
-pub(super) const ENDINGS: [&str; 10] = [
-    "jpg", "png", "gif", "webp", "mp4", "3gp", "amr", "m4a", "vcf", "bin",
+pub(super) const ENDINGS: [&str; 11] = [
+    "jpg", "png", "gif", "webp", "mp4", "3gp", "amr", "m4a", "vcf", "pdf", "bin",
 ];
 
 fn sms_key(row: &Row) -> String {
@@ -774,5 +775,7 @@ mod tests {
         ] {
             assert!(ENDINGS.contains(&ending(kind)), "{kind}");
         }
+        assert_eq!(ending("application/pdf"), "pdf");
+        assert!(ENDINGS.contains(&"pdf"));
     }
 }
