@@ -26,7 +26,7 @@ impl Drop for Lock {
 
 /// How many jobs may read an iPhone backup at the same time.
 const PASS_THROUGH: u32 = 4;
-/// How long a job waits for one that only tidies up in the last free place.
+/// How long a job waits for others that start at the same time: each looks into every place.
 const A_MOMENT: Duration = Duration::from_secs(1);
 
 impl Journal {
@@ -47,17 +47,12 @@ impl Journal {
         }
     }
 
-    /// None: each place is held, by a job or by one that tidies up there.
+    /// None: each place is held, by a job or by one that only looks what is left there.
     fn free_place(&self) -> Result<Option<(PathBuf, Lock)>> {
         let all = self.dir.join("iphone");
         let mut mine = None;
         for n in 1..=PASS_THROUGH {
             let folder = all.join(n.to_string());
-            // A place that this job does not need is only looked at when something is there: a
-            // lock that is held for nothing refuses a job that starts at the same time.
-            if mine.is_some() && !folder.exists() {
-                continue;
-            }
             let Some(lock) = lock(&all.join(format!("{n}.lock")))? else {
                 continue;
             };

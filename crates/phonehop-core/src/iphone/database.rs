@@ -263,10 +263,10 @@ impl Database {
         let id = ROW_NUMBER.iter().find(is_free);
         let id = id.ok_or_else(|| damaged(&self.name))?;
         let only = only.map_or(String::new(), |n| format!(" WHERE {id} = {n}"));
-        // Without an index the rows come in the order of their numbers, and nothing is sorted:
-        // that would need room for the whole table.
+        // Rows lie in the order of their numbers, so nothing is sorted: that would need room for
+        // the whole table.
         Ok(Some(format!(
-            "SELECT {id}{columns} FROM \"{table}\" NOT INDEXED{only} ORDER BY {id}"
+            "SELECT {id}{columns} FROM \"{table}\"{only} ORDER BY {id}"
         )))
     }
 
