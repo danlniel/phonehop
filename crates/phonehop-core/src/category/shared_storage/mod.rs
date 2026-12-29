@@ -16,6 +16,7 @@ mod backup;
 mod exclude;
 mod export;
 pub mod gallery;
+pub mod iphone;
 mod restore;
 mod resume;
 mod sent;
@@ -27,7 +28,8 @@ pub use exclude::{
 };
 pub use export::export;
 pub use restore::{
-    Conflict, Entries, PhoneFolder, RestoreRules, RestoreStats, SendLog, Taken, restore,
+    Conflict, Entries, IphoneFolder, PhoneFolder, RestoreRules, RestoreStats, SendLog, Taken,
+    restore,
 };
 pub use resume::resume;
 pub use sent::SentFiles;

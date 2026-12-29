@@ -30,7 +30,14 @@ const RULES: [(&str, &[&str]); 11] = [
     ("journal", &["device", "model"]),
     (
         "category",
-        &["journal", "export_dir", "format", "device", "model"],
+        &[
+            "iphone",
+            "journal",
+            "export_dir",
+            "format",
+            "device",
+            "model",
+        ],
     ),
     (
         "engine",

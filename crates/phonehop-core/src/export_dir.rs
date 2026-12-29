@@ -31,6 +31,8 @@ pub struct Exported {
     pub failed: Vec<String>,
     /// Files with a name or a path that this drive does not take.
     pub refused: Vec<String>,
+    /// Photos that the backup of an iPhone lists but does not hold whole.
+    pub unread: Vec<String>,
     pub warnings: Vec<String>,
 }
 

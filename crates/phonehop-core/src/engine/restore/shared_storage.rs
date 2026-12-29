@@ -284,6 +284,23 @@ impl Folders {
                             },
                             warnings,
                         });
+                    } else if !stats.unread.is_empty() {
+                        whole_folders.push(sent);
+                        run.finish(ItemReport {
+                            item: item.clone(),
+                            category,
+                            outcome: Outcome::Failed {
+                                error: format!(
+                                    "{} could not be read in the iPhone backup: {}. The others are on the phone: {} {}, {} already there.",
+                                    count_files(stats.unread.len() as u64),
+                                    named(&stats.unread),
+                                    count_files(stats.files),
+                                    source.done(),
+                                    stats.identical
+                                ),
+                            },
+                            warnings,
+                        });
                     } else {
                         whole_folders.push(sent);
                         let detail = format!(

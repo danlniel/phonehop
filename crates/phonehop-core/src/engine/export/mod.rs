@@ -3,8 +3,9 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use crate::category::phone_data;
 use crate::category::phone_data::export::{Names, Pages};
-use crate::category::{phone_data, shared_storage};
+use crate::category::shared_storage::{self, Entries};
 use crate::engine::backup::disk_free;
 use crate::engine::export::plan::{ExportPlan, Planned};
 use crate::engine::job_run::megabytes;
@@ -162,6 +163,13 @@ fn report(planned: &Planned, done: Exported) -> ItemReport {
             "{} file(s) have a name or a path that this drive does not take ({})",
             done.refused.len(),
             list(&done.refused)
+        ));
+    }
+    if !done.unread.is_empty() {
+        wrong.push(format!(
+            "{} file(s) could not be read in the iPhone backup ({})",
+            done.unread.len(),
+            list(&done.unread)
         ));
     }
     ItemReport {
@@ -330,7 +338,7 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
             Some(folder) => {
                 let progress = &mut |n| step(StepProgress::Bytes(n));
                 shared_storage::export(
-                    &series,
+                    &Entries::Backup(series),
                     planned.category,
                     folder,
                     out,
