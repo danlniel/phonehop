@@ -3,7 +3,7 @@
 use crate::model::category::{APP_MEDIA_DIR, CategoryId, classify};
 use crate::model::package_name::valid_package;
 
-/// What a part series holds, read from its name (spec §7).
+/// What a part series holds, read from its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SeriesKind {
     Media {

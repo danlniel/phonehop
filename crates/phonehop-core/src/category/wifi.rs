@@ -1,4 +1,4 @@
-//! Wi-Fi networks (spec §8.6): read from WifiConfigStore.xml as root; added back with
+//! Wi-Fi networks: read from WifiConfigStore.xml as root; added back with
 //! `cmd wifi add-network` (Android 11+, no root), fed through a shell's stdin so no
 //! password is ever in a command line on the computer.
 
@@ -55,7 +55,7 @@ impl Security {
     }
 }
 
-/// A saved network. Its Debug output hides the passphrase (spec §10).
+/// A saved network. Its Debug output hides the passphrase.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Network {
     pub ssid: String,
@@ -163,7 +163,7 @@ pub fn read_backup(series: SeriesReader) -> Result<WifiBackup> {
 }
 
 /// How long Android may take to write new networks to its store: about 10–15 s after a
-/// change (spike 2026-12-21).
+/// change (tried 2026-12-21).
 pub const SAVE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Marks the start of `cmd wifi list-networks` in the restore output.
@@ -171,7 +171,7 @@ const LIST_MARK: &str = "@list";
 
 /// The lines fed to `sh` on the phone: per network a marker, the command, its exit code;
 /// then the phone's list of networks, since `add-network` exits 0 also when Android
-/// refuses a network (spike 2026-12-21).
+/// refuses a network (tried 2026-12-21).
 pub fn restore_script(networks: &[Network]) -> String {
     let mut s = String::new();
     for (i, n) in networks.iter().enumerate() {
@@ -476,7 +476,7 @@ mod tests {
         );
     }
 
-    /// Spike 2026-12-21: `add-network` exits 0 with no output also when Android refuses a
+    /// Tried 2026-12-21: `add-network` exits 0 with no output also when Android refuses a
     /// network; only `list-networks` tells. The output and the list come from API 37.
     #[test]
     fn counts_only_networks_the_phone_lists() {
@@ -558,7 +558,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
-    /// Spec §10: a passphrase never reaches a report, event or log, so not Debug either.
+    /// A passphrase never reaches a report, event or log, so not Debug either.
     #[test]
     fn debug_output_never_shows_a_password() {
         let n = net("Home", Security::Wpa2, Some("s3cret pass"), false);

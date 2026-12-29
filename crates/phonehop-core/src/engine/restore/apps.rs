@@ -1,4 +1,4 @@
-//! Installs the backup's apps (spec §8.2 step 1, §8.6).
+//! Installs the backup's apps.
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -1,4 +1,4 @@
-//! Backs up each app: its APKs, its permissions and its data (spec §8.1, §8.6).
+//! Backs up each app: its APKs, its permissions and its data.
 
 use std::collections::BTreeMap;
 

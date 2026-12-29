@@ -1,4 +1,4 @@
-//! Contacts, calls, calendar and messages through whole jobs (spec §9, §12).
+//! Contacts, calls, calendar and messages through whole jobs.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

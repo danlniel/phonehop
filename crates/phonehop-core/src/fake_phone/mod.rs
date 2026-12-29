@@ -235,7 +235,7 @@ impl Device for FakeDevice {
                     )
                 }
             }
-            // Spike 2026-12-21: API 28 throws for scan_volume but still exits 0; 29/30 untested.
+            // Tried 2026-12-21: API 28 throws for scan_volume but still exits 0; 29/30 untested.
             // `content` reports the error with System.err + printStackTrace, so it lands on stderr.
             ["content", "call", ..] if self.info.sdk < 31 => Self::out(
                 0,

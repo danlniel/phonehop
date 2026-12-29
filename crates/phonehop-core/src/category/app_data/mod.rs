@@ -1,4 +1,4 @@
-//! App data (spec §8.6), root on both phones: an app's four folders, without caches.
+//! App data, root on both phones: an app's four folders, without caches.
 
 use std::collections::BTreeMap;
 
@@ -250,7 +250,7 @@ mod tests {
         );
     }
 
-    /// API 34: obb lives under /data/media/0/Android/obb (spike 2026-12-21, change 5a);
+    /// API 34: obb lives under /data/media/0/Android/obb (tried 2026-12-21);
     /// /data/media/obb is the place of Android 9 and some Android 10, and is not read on 30+.
     pub(super) fn seeded() -> FakeDevice {
         let d = rooted(34);

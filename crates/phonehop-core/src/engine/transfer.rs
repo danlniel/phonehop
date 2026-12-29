@@ -1,4 +1,4 @@
-//! Phone → phone (spec §8.3). Photos, files and app media stream straight from the old phone
+//! Phone → phone. Photos, files and app media stream straight from the old phone
 //! into the new one. Apps, app data, contacts, calls, calendar, messages, Wi-Fi and device IDs
 //! pass through a small temporary folder, one series at a time, encrypted with a key that is
 //! never written down, so that they go through exactly the restore code that a backup goes

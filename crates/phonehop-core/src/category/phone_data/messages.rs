@@ -1,4 +1,4 @@
-//! SMS and MMS (spec §9). Android 10 or newer.
+//! SMS and MMS. Android 10 or newer.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;

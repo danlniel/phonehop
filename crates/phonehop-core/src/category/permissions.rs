@@ -1,4 +1,4 @@
-//! App permissions (spec §8.6): the runtime permissions the user granted, recorded at
+//! App permissions: the runtime permissions the user granted, recorded at
 //! backup and granted again with `pm grant` once the app is installed.
 
 use std::collections::BTreeSet;
@@ -156,7 +156,7 @@ mod tests {
         assert_eq!(recorded(&d), s(&[FINE, BACKGROUND]));
     }
 
-    /// Made on API 37 with the fixed script (spike change 4b): the message after `@fail` is
+    /// Made on API 37 with this script: the message after `@fail` is
     /// the first useful line of `pm grant`'s answer.
     #[test]
     fn parses_the_grant_script_from_the_emulator() {
@@ -240,7 +240,7 @@ esac
     }
 
     /// On API 37 `pm grant` of a permission the app does not ask for exits 0 and grants
-    /// nothing (spike change 4a): such a permission is not sent, it becomes a warning.
+    /// nothing: such a permission is not sent, it becomes a warning.
     #[test]
     fn grants_in_one_call_only_what_the_app_asks_for() {
         let d = FakeDevice::android(34);

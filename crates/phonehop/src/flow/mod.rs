@@ -855,7 +855,7 @@ impl Flow {
         self.offer.stays.contains(&line)
     }
 
-    /// What to keep in mind during a move and after it (spec §8.3 "Before").
+    /// What to keep in mind during a move and after it.
     fn move_warnings(&self) -> Vec<String> {
         let mut v = Vec::new();
         if self.spec.kind != Kind::Transfer {

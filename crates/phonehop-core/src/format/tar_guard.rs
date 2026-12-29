@@ -1,4 +1,4 @@
-//! A guard for tar streams read from a backup (spec §10): extended and sparse headers, which
+//! A guard for tar streams read from a backup: extended and sparse headers, which
 //! phonehop never writes, and a long-name header that claims more than MAX_META bytes are
 //! refused, because the tar crate reads such a
 //! header's data into memory whole, and a hand-made backup could claim gigabytes.

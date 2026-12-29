@@ -1,4 +1,4 @@
-//! What phonehop compares to see that the phone has an entry already (spec §9).
+//! What phonehop compares to see that the phone has an entry already.
 
 use unicode_normalization::UnicodeNormalization;
 

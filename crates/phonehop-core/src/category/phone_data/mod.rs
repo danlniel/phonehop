@@ -1,4 +1,4 @@
-//! Contacts, call history, calendar and messages, through phonehop's helper (spec §9).
+//! Contacts, call history, calendar and messages, through phonehop's helper.
 
 use serde_json::Value;
 

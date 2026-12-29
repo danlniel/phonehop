@@ -80,7 +80,7 @@ fn every_permission_refused_is_a_failure_with_one_hint() {
     assert!(t.app(CHAT).unwrap().granted.is_empty());
 }
 
-/// One refused permission stays a warning (spec §8.6).
+/// One refused permission stays a warning.
 #[test]
 fn some_permissions_granted_is_done_with_warnings() {
     let tmp = tempfile::tempdir().unwrap();

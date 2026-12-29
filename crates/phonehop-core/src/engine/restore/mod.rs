@@ -1,4 +1,4 @@
-//! A restore, from a backup folder to a phone (spec §8.2).
+//! A restore, from a backup folder to a phone.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -133,7 +133,7 @@ impl RestoreJob<'_> {
     }
 }
 
-/// The steps of a restore, in their order (spec §8.2). `src` gives the parts: a backup, or in
+/// The steps of a restore, in their order. `src` gives the parts: a backup, or in
 /// a transfer the old phone. `backup_id` names the restore log of earlier runs.
 pub(in crate::engine) fn restore_steps(
     run: &mut JobRun,
@@ -144,7 +144,7 @@ pub(in crate::engine) fn restore_steps(
     backup_id: String,
 ) {
     // Apps first: permissions and app data need them, and their size decides how much room
-    // photos and files have. Device IDs last: they restart the Android framework (spec §8.2).
+    // photos and files have. Device IDs last: they restart the Android framework.
     // An older app that stays on the phone because its update failed may be someone else's.
     let mut failed_installs: BTreeSet<String> = BTreeSet::new();
     if let Some(mut installed) = apps::installed_apps(run, plan) {

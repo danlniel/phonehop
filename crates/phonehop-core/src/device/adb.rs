@@ -347,7 +347,7 @@ impl Device for AdbDevice {
 static READING: Mutex<Vec<(String, Weak<Mutex<Child>>)>> = Mutex::new(Vec::new());
 
 /// Ends the adb of every stream that reads a phone now, for a way out that runs no `Drop`
-/// (`process::exit`): adb would read the phone's `tar -c` on to its end (spec §14 S20). What
+/// (`process::exit`): adb would read the phone's `tar -c` on to its end. What
 /// the phone has written is in the cleanup journal, as after any stop.
 pub fn end_streams() {
     end_streams_of(|_| true);
@@ -376,7 +376,7 @@ fn end_streams_of(which: impl Fn(&str) -> bool) {
 }
 
 /// How long adb may take to end by itself once its stream is given up on: long enough to
-/// notice a phone that went away at the same moment (spec §14 S20).
+/// notice a phone that went away at the same moment.
 const ABANDON_GRACE: Duration = Duration::from_secs(1);
 
 struct AdbSource {

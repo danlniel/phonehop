@@ -1,7 +1,7 @@
 //! Settings that Android changes when an app is stopped (`am force-stop`, before its data is
 //! copied): a stopped keyboard app is no longer the default keyboard, and a stopped
 //! accessibility service is switched off. They are noted in the journal before the first app
-//! is stopped, and put back after the last one, or by the next run after a crash (spec §10).
+//! is stopped, and put back after the last one, or by the next run after a crash.
 
 use crate::Result;
 use crate::device::Device;

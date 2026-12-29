@@ -1,4 +1,4 @@
-//! Backs up contacts, call history, calendar and messages (spec §9). First of all: they are
+//! Backs up contacts, call history, calendar and messages. First of all: they are
 //! small, and nobody wants to lose them to a cable that is pulled during the photos.
 
 use std::collections::BTreeMap;

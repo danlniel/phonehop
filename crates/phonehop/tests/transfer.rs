@@ -193,7 +193,7 @@ fn the_question_says_what_stays_behind() {
 }
 
 /// With `--yes` nobody is asked, but what stays behind is said all the same, before the
-/// move starts (spec §8.3).
+/// move starts.
 #[test]
 fn yes_still_says_first_what_stays_behind() {
     let (old, new) = (phone_dir(), tempfile::tempdir().unwrap());

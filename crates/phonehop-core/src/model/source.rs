@@ -1,5 +1,5 @@
-//! Where the data that goes to a phone comes from. A restore and a move share their steps
-//! (spec §8.3), and the texts of those steps name it.
+//! Where the data that goes to a phone comes from. A restore and a move share their
+//! steps, and the texts of those steps name it.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {

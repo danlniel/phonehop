@@ -1,4 +1,4 @@
-//! `phonehop transfer`: from an old phone straight to a new one (spec §8.3).
+//! `phonehop transfer`: from an old phone straight to a new one.
 
 use phonehop_core::engine::{
     BackupJob, Conflict, EventSink, RestoreJob, TransferJob, TransferPlan, plan_transfer,
@@ -101,7 +101,7 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
     let unclear = wait_for_phones(source, target, only.as_deref(), wait, &mut *early)?;
     let plan = plan_transfer(source, target, only.as_deref(), apps.as_deref(), &a.exclude)?;
     let unencrypted_copy = a.keep_copy.is_some() && a.no_encrypt;
-    // Before the start, also when nobody is asked (spec §8.3).
+    // Before the start, also when nobody is asked.
     if !cli.json {
         output::say("Not moved:");
         for line in stays_behind(&plan, unencrypted_copy) {

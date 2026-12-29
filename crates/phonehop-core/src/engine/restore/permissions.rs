@@ -1,5 +1,5 @@
-//! Grants the permissions the apps had on the old phone (spec §8.2 step 2). An app the phone
-//! granted none of them has failed; single refusals are warnings (spec §8.6).
+//! Grants the permissions the apps had on the old phone. An app the phone
+//! granted none of them has failed; single refusals are warnings.
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -6,7 +6,7 @@ use crate::{Error, Result};
 
 /// Highest scrypt work factor accepted when decrypting (2^22, about 4 GiB of memory). age's
 /// own cap depends on how fast this computer is, so a backup made on a much faster one would
-/// not open (spec §10).
+/// not open.
 pub const MAX_WORK_FACTOR: u8 = 22;
 
 #[derive(Clone)]
@@ -119,7 +119,7 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
-    /// A backup from a much faster computer (spec §10). Needs about 4 GiB of memory:
+    /// A backup from a much faster computer. Needs about 4 GiB of memory:
     /// `cargo test -p phonehop-core --release -- --ignored work_factor_22`
     #[test]
     #[ignore = "needs about 4 GiB of memory; run by hand once"]

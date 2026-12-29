@@ -1,4 +1,4 @@
-//! A backup, from the phone to a folder on the computer (spec §8.1).
+//! A backup, from the phone to a folder on the computer.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -219,7 +219,7 @@ pub fn run_backup(job: BackupJob<'_>, sink: &mut dyn EventSink) -> Result<(PathB
     }
 
     // Contacts, calls, calendar and messages, then photos, files and app media, then apps, Wi-Fi
-    // and device IDs (spec §8.1).
+    // and device IDs.
     let mut backup = BackupRun {
         run,
         job: &job,

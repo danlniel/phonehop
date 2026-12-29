@@ -1,4 +1,4 @@
-//! Backups made by phonehop 0.1.0 must keep working (spec §7, compatibility).
+//! Backups made by phonehop 0.1.0 must keep working.
 #![cfg(feature = "fake")]
 
 use std::path::{Path, PathBuf};

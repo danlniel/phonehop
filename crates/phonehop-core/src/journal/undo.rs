@@ -1,4 +1,4 @@
-//! Undoes what an earlier run left on a phone (spec §10).
+//! Undoes what an earlier run left on a phone.
 
 use std::time::Duration;
 
@@ -173,7 +173,7 @@ pub fn undo_pending(
     Ok(open)
 }
 
-/// Undoes what an earlier run left on this phone, before anything else (spec §10). A job
+/// Undoes what an earlier run left on this phone, before anything else. A job
 /// runs the two parts itself, and waits in between until the phone is ready.
 pub fn recover(dev: &dyn Device, journal: &Journal) -> Result<Vec<String>> {
     recover_and_tell(dev, journal, &mut |_| {})

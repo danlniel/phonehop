@@ -132,7 +132,7 @@ fn a_full_disk_is_not_blamed_on_the_phone() {
 }
 
 /// The disk filled up in the middle of a folder: the phone's stream is given up on at once,
-/// not read to its end (adb would read all of it, spec §14 S20).
+/// not read to its end (adb would read all of it).
 #[test]
 fn a_full_disk_abandons_the_phones_stream() {
     let dev = FakeDevice::android(34);

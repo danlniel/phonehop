@@ -149,7 +149,7 @@ pub fn backup_states_with(
 }
 
 /// What can move from `source` to `target`: what the old phone can give and the new one can
-/// take (spec §8.3). The lock names the phone that is in the way. Without a kept copy nothing
+/// take. The lock names the phone that is in the way. Without a kept copy nothing
 /// stays on the computer, so no category needs a password.
 pub fn transfer_states(source: &DeviceInfo, target: &DeviceInfo) -> Vec<CategoryState> {
     transfer_states_with(source, target, |c| c.backup_ready() && c.restore_ready())
@@ -247,7 +247,7 @@ pub fn restore_states_with(
         .collect()
 }
 
-/// One item inside a category (spec §5.1): an app, for Apps, App permissions and App data.
+/// One item inside a category: an app, for Apps, App permissions and App data.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemState {
     pub category: CategoryId,
@@ -347,7 +347,7 @@ mod tests {
     const ALL_READY: fn(CategoryId) -> bool = |_| true;
 
     /// What can move is what the old phone gives and the new one takes; the lock names the
-    /// phone in the way (spec §8.3).
+    /// phone in the way.
     #[test]
     fn transfer_states_name_the_phone_in_the_way() {
         let rooted = p14(RootMode::Su);

@@ -205,8 +205,8 @@ pub fn read_entries(
         // To the end of the stream, for what tar says about it.
         let _ = io::copy(&mut incoming, &mut io::sink());
     }
-    // Nothing more is needed: adb would read the rest of the phone's stream all the same
-    // (spec §14 S20).
+    // Nothing more is needed: adb would read the rest of the phone's stream all
+    // the same.
     let closed = if not_written || give_up {
         stream.abandon()
     } else {

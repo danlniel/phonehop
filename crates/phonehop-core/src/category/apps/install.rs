@@ -22,7 +22,7 @@ pub enum InstallDecision {
     NeedsNewerAndroid,
 }
 
-/// Skip same or newer installed versions; never downgrade (spec §8.6).
+/// Skip same or newer installed versions; never downgrade.
 pub fn decide(rec: &AppRecord, installed: Option<u64>, target_sdk: u32) -> InstallDecision {
     if rec.min_sdk > target_sdk {
         return InstallDecision::NeedsNewerAndroid;
@@ -192,7 +192,7 @@ fn close_earlier_sessions(dev: &dyn Device, journal: &Journal) -> Result<()> {
     Ok(())
 }
 
-/// Installs one app from its APK series in one session (spec §8.6 steps 3–6). The session
+/// Installs one app from its APK series in one session. The session
 /// is journaled; on any failure it is abandoned, after a lost phone the retry or the next
 /// run does it.
 pub fn install(
@@ -296,7 +296,7 @@ mod tests {
         assert!(!old.log().iter().any(|c| c.contains("bypass")));
     }
 
-    /// The phone prints the refusal on stdout (spike 2026-12-21); the words come from it.
+    /// The phone prints the refusal on stdout (tried 2026-12-21); the words come from it.
     #[test]
     fn a_refused_install_is_abandoned_and_explained() {
         let tmp = tempfile::tempdir().unwrap();

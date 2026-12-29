@@ -1,4 +1,4 @@
-//! Phone to phone on two fake phones (spec §8.3, §12).
+//! Phone to phone on two fake phones.
 
 use std::path::Path;
 use std::time::Duration;
@@ -218,7 +218,7 @@ fn waits(events: &[Event]) -> Vec<&String> {
     waits.collect()
 }
 
-/// Wi-Fi needs root on the old phone only, and Android 11 on the new one (spec §8.3): a new
+/// Wi-Fi needs root on the old phone only, and Android 11 on the new one: a new
 /// phone without root is never asked for it.
 #[test]
 fn wifi_moves_to_a_new_phone_without_root() {

@@ -1,4 +1,4 @@
-//! Cleanup journal (spec §10): every change phonehop makes to a phone is recorded here
+//! Cleanup journal: every change phonehop makes to a phone is recorded here
 //! before it is made, so a later run can undo it after a crash or a pulled cable.
 
 use std::fs;
