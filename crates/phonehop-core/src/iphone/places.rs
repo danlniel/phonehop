@@ -85,15 +85,11 @@ pub fn unreadable(folder: &Path) -> Option<Unreadable> {
     let has = |name: &str| folder.join(name).is_file();
     let why = match (has("Manifest.db"), has("Manifest.plist")) {
         (true, true) if Facts::read(folder).is_ok() => return None,
-        (false, _) if has("Manifest.mbdb") => Why::TooOld,
         // Other programs have a file with one of these names, too.
-        (has_db, has_list) if has_db || has_list => {
-            if !has("Info.plist") && !has("Status.plist") {
-                return None;
-            }
-            Why::Damaged
-        }
-        _ => return None,
+        _ if !has("Info.plist") && !has("Status.plist") => return None,
+        (false, _) if has("Manifest.mbdb") => Why::TooOld,
+        (false, false) => return None,
+        _ => Why::Damaged,
     };
     Some(Unreadable {
         folder: folder.into(),
@@ -226,8 +222,11 @@ mod tests {
         assert!(all.unreadable.iter().all(|u| u.facts.model == "iPhone 8"));
         let other = tmp.path().join("other");
         std::fs::create_dir(&other).unwrap();
-        std::fs::write(other.join("Manifest.db"), b"of another program").unwrap();
-        assert_eq!(super::unreadable(&other), None);
+        for name in ["Manifest.db", "Manifest.mbdb"] {
+            std::fs::write(other.join(name), b"of another program").unwrap();
+            assert_eq!(super::unreadable(&other), None, "{name}");
+            std::fs::remove_file(other.join(name)).unwrap();
+        }
         for folder in [&damaged, &half] {
             let e = backups_in(folder).unwrap_err().to_string();
             assert!(e.contains("damaged"), "{e}");
@@ -254,6 +253,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("Manifest.mbdb"), b"mbdb").unwrap();
         std::fs::write(tmp.path().join("Manifest.plist"), b"").unwrap();
+        std::fs::write(tmp.path().join("Info.plist"), b"").unwrap();
         let e = backups_in(tmp.path()).unwrap_err().to_string();
         assert!(e.contains("iOS 9 or older"), "{e}");
     }
