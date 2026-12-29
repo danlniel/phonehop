@@ -192,6 +192,8 @@ pub(crate) mod small_disk {
         refused: Option<String>,
         /// It takes no name longer than this, in bytes.
         longest_name: usize,
+        /// It takes nothing at all any more, with this error.
+        unwritable: Option<io::ErrorKind>,
     }
 
     /// While this lives, the files below `folder` have room for `bytes` in all, as on a disk
@@ -251,6 +253,7 @@ pub(crate) mod small_disk {
                 too_large,
                 refused: None,
                 longest_name: usize::MAX,
+                unwritable: None,
             }));
             SmallDisk
         }
@@ -262,8 +265,22 @@ pub(crate) mod small_disk {
         }
     }
 
+    /// From now on the disk takes nothing, as a drive that turned read-only (`kind`
+    /// `ReadOnlyFilesystem`) or lost its permissions (`PermissionDenied`).
+    pub fn turn_unwritable(kind: io::ErrorKind) {
+        DISK.with_borrow_mut(|d| {
+            if let Some(d) = d {
+                d.unwritable = Some(kind);
+            }
+        });
+    }
+
     /// The error of such a disk when it does not take the name of `path`.
     pub fn takes_name(path: &Path) -> io::Result<()> {
+        let unwritable = |d: &Disk| d.unwritable.filter(|_| path.starts_with(&d.folder));
+        if let Some(kind) = DISK.with_borrow(|disk| disk.as_ref().and_then(unwritable)) {
+            return Err(kind.into());
+        }
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let refuses = |d: &Disk| {
             let text = d.refused.as_ref();

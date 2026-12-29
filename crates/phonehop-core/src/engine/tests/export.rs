@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::Error;
 use crate::atomic_file::noise;
-use crate::atomic_file::small_disk::SmallDisk;
+use crate::atomic_file::small_disk::{self, SmallDisk};
 use crate::device::STORAGE_ROOT as R;
 use crate::engine::{ExportJob, Incomplete, offer_export, run_backup, run_export};
 use crate::fake_phone::{FakeDevice, PhoneData};
@@ -482,6 +482,55 @@ fn a_full_disk_stops_it_and_leaves_no_readme() {
     drop(disk);
     assert_eq!(report.exit_code(), 1, "{report:?}");
     assert_eq!(tree(&dir), Vec::<String>::new());
+}
+
+/// A drive can turn read-only part-way, or lose its permissions. That is no name's fault, and
+/// nothing after it can be written either.
+#[test]
+fn a_drive_that_cannot_be_written_to_any_more_stops_the_export() {
+    for kind in [ErrorKind::ReadOnlyFilesystem, ErrorKind::PermissionDenied] {
+        let dev = FakeDevice::android(34);
+        dev.put_file(&format!("{R}/DCIM/a.jpg"), b"x", 1);
+        dev.put_file(&format!("{R}/Download/doc.pdf"), b"x", 1);
+        dev.put_file(&format!("{R}/Music/song.mp3"), b"x", 1);
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = backup_of(&dev, tmp.path(), None);
+        let to = tmp.path().join("out");
+        std::fs::create_dir(&to).unwrap();
+        let disk = SmallDisk::new(&to, u64::MAX);
+        let (dir, report) = run_export(export_job(&backup, &to, None), &mut |e: &Event| {
+            if let Event::ItemFinished { report } = e
+                && matches!(report.outcome, Outcome::Done { .. })
+            {
+                small_disk::turn_unwritable(kind);
+            }
+        })
+        .unwrap();
+        drop(disk);
+        assert_eq!(report.exit_code(), 1, "{kind:?}: {report:?}");
+        let why = report.stopped.clone().unwrap();
+        assert!(
+            why.starts_with("phonehop can no longer write into the folder of the export")
+                && why.ends_with("then export again"),
+            "{kind:?}: {why}"
+        );
+        let outcomes: Vec<String> = report
+            .items
+            .iter()
+            .filter(|i| [CategoryId::Photos, CategoryId::Files].contains(&i.category))
+            .map(|i| says(&report, &i.item))
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                "1 file(s), 0.0 MB".to_string(),
+                format!("FAILED: {why}"),
+                "skipped: the job stopped before this item".into(),
+            ],
+            "{kind:?}"
+        );
+        assert!(!dir.join("README.txt").exists());
+    }
 }
 
 #[test]

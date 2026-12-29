@@ -34,6 +34,16 @@ pub struct Exported {
     pub warnings: Vec<String>,
 }
 
+/// Whether nothing can be written any more: the drive turned read-only, or the folder lost its
+/// permissions. Then no later file can be written either.
+pub fn unwritable(e: &Error) -> bool {
+    let kinds = [
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::ReadOnlyFilesystem,
+    ];
+    matches!(e, Error::Io(e) if kinds.contains(&e.kind()))
+}
+
 /// One file or folder name that Windows, macOS and Linux take.
 pub fn safe_name(raw: &str) -> String {
     // The marks that turn the reading direction can hide an ending such as `.exe`.
@@ -214,9 +224,10 @@ impl ExportDir {
         &self.renamed
     }
 
-    /// Whether an error is about the name of a file. A drive that is gone takes no name at all.
+    /// Whether an error is about the name of a file. A drive that is gone takes no name at all,
+    /// and neither does one that cannot be written to any more.
     pub fn refused(&self, e: &Error) -> bool {
-        matches!(e, Error::Io(_)) && !e.ends_job() && self.root.is_dir()
+        matches!(e, Error::Io(_)) && !e.ends_job() && !unwritable(e) && self.root.is_dir()
     }
 
     /// Name by name: Windows does not take `/` in every kind of path.

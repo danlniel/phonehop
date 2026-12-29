@@ -11,7 +11,7 @@ use crate::engine::job_run::megabytes;
 use crate::engine::restore::incomplete::Incomplete;
 use crate::engine::selection::nothing_to_do;
 use crate::engine::ticker::Ticker;
-use crate::export_dir::{ExportDir, Exported};
+use crate::export_dir::{ExportDir, Exported, unwritable};
 use crate::format::{BackupDir, Manifest, Password, SeriesKind};
 use crate::local_time::Zone;
 use crate::model::category::CategoryId;
@@ -125,6 +125,16 @@ fn list(names: &[String]) -> String {
     text
 }
 
+/// Why the export stopped, in words that say what to do.
+fn stop_reason(e: &Error) -> String {
+    match unwritable(e) {
+        true => format!(
+            "phonehop can no longer write into the folder of the export ({e}); check that its drive is still connected and not read-only, and that you may write there, then export again"
+        ),
+        false => e.to_string(),
+    }
+}
+
 fn report(planned: &Planned, done: Exported) -> ItemReport {
     let has = match planned.folder {
         Some(_) => format!("{} file(s), {}", done.count, megabytes(done.bytes)),
@@ -213,10 +223,16 @@ impl Run<'_> {
         let done = match result {
             Ok(done) => report(planned, done),
             Err(e) => {
-                if e.ends_job() {
-                    self.stopped = Some(e.to_string());
+                let why = stop_reason(&e);
+                if e.ends_job() || unwritable(&e) {
+                    self.stopped = Some(why.clone());
                 }
-                ItemReport::failed(item, category, &e)
+                ItemReport {
+                    item: item.into(),
+                    category,
+                    outcome: Outcome::Failed { error: why },
+                    warnings: Vec::new(),
+                }
             }
         };
         self.finish(done);
@@ -344,7 +360,7 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
             &run.items,
         );
         if let Err(e) = out.put("README.txt", None, &mut text.as_bytes()) {
-            run.stopped = Some(e.to_string());
+            run.stopped = Some(stop_reason(&e));
         }
     }
     let report = Report {
