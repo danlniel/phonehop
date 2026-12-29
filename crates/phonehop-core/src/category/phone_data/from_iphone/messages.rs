@@ -29,6 +29,8 @@ const MOST_PIECES: usize = 1000;
 /// What `message.json` says of a person, beside the number.
 const BYTES_PER_PERSON: u64 = 128;
 const NONE: &str = "this iPhone backup has no messages for the phone; when Messages in iCloud is on, an iPhone may keep them out of its backup: turn it off on the iPhone and make a new backup";
+/// The longest e-mail address has 320 letters.
+const MOST_IN_AN_ADDRESS: usize = 320;
 /// What an iPhone calls a file has some 40 letters. Each message that has the file compares it.
 const MOST_IN_A_FILES_ID: usize = 200;
 /// Stands in a text for a file, and for a message of an app.
@@ -144,7 +146,7 @@ impl Around {
         let mut a = Around::default();
         d.each_of_main("handle", &["id"], |r| {
             let who = r.text("id");
-            if !who.is_empty() {
+            if (1..=MOST_IN_AN_ADDRESS).contains(&who.len()) {
                 a.people.insert(r.id, who.into());
             }
             Ok(())
@@ -274,7 +276,7 @@ struct Left {
     without_date: u64,
     too_long: u64,
     twice: u64,
-    /// They were only files, and none of those comes.
+    /// They were only files, and none of those comes. These files are not counted as well.
     only_files: u64,
     texts_unread: u64,
     files_gone: u64,
@@ -399,6 +401,7 @@ fn message<'a>(r: &db::Row, a: &'a Around, pass: &mut Pass) -> Option<Message<'a
     let body = styled_text::read(styled);
     let text_unread = body.is_none() && !styled.is_empty() && plain.is_empty();
     let (text, names) = match body {
+        Some(b) if b.text.is_empty() => (Cow::from(plain), b.files),
         Some(b) => (b.text, b.files),
         None => (Cow::from(plain), Vec::new()),
     };
@@ -548,7 +551,7 @@ impl Message<'_> {
         folder: &str,
         left: &mut Left,
     ) -> Result<bool> {
-        let (mut parts, mut data) = (Vec::new(), Vec::new());
+        let (mut parts, mut data, mut unread) = (Vec::new(), Vec::new(), 0);
         for piece in &self.pieces {
             let i = parts.len();
             let (columns, file) = match piece {
@@ -566,7 +569,7 @@ impl Message<'_> {
                         .open_file(MEDIA, path)
                         .and_then(|f| Ok(f.take(*bytes).read_to_end(&mut content)?));
                     if read.is_err() {
-                        left.files_unread += 1;
+                        unread += 1;
                         continue;
                     }
                     let name = format!("{i}.{}", ending(&file.mime));
@@ -584,8 +587,10 @@ impl Message<'_> {
             });
         }
         if parts.is_empty() && self.subject.is_empty() {
+            left.only_files += 1;
             return Ok(false);
         }
+        left.files_unread += unread;
         let message = Mms {
             mms: self.columns(data.is_empty()),
             thread: self.others.iter().map(|o| o.to_string()).collect(),
@@ -693,7 +698,7 @@ impl Left {
             left_out(
                 self.only_files,
                 messages,
-                "of files only, which are not in the backup (often they are only in iCloud) or are over 64 MB",
+                "of files only, and none of them could be copied: not in the backup (often only in iCloud), over 64 MB, or damaged",
             ),
             left_out(
                 self.texts_unread,
@@ -956,7 +961,7 @@ mod tests {
                 "left out: 1 message of apps (games, polls, payments)",
                 "left out: 1 message without a number or an address (mostly of companies)",
                 "left out: 1 message without a date",
-                "left out: 2 messages of files only, which are not in the backup (often they are only in iCloud) or are over 64 MB",
+                "left out: 2 messages of files only, and none of them could be copied: not in the backup (often only in iCloud), over 64 MB, or damaged",
                 "left out: 1 text of a message that could not be read",
             ]
         );
@@ -1026,24 +1031,49 @@ mod tests {
     #[test]
     fn a_file_that_cannot_be_read_costs_only_itself() {
         let rows = format!(
-            "{A_MESSAGE} VALUES ('a', 'look', 1, 1);
+            "{A_MESSAGE} VALUES ('a', 'look', 1, 1), ('b', NULL, 1, 2);
             INSERT INTO attachment (ROWID, filename, transfer_name) VALUES (1, '~/Library/SMS/a.png', 'a.png');
-            INSERT INTO message_attachment_join VALUES (1, 1);"
+            INSERT INTO message_attachment_join VALUES (1, 1), (2, 1);"
         );
         let content = b"a picture of three blocks, or a little more";
         let (tmp, b) = with_files(&rows, &[("a.png", content)], Some("pw"));
-        assert_eq!(count(&b).unwrap().bytes, 48);
+        assert_eq!(count(&b).unwrap().bytes, 2 * 48);
         // The second file of the test's backup.
         let stored = tmp.path().join("07").join(format!("07{:038x}", 1));
         let whole = std::fs::read(&stored).unwrap();
         assert_eq!(whole.len(), 48);
         std::fs::write(&stored, &whole[..30]).unwrap();
-        let (all, said) = came(&b);
-        assert_eq!(all[0]["parts"].as_array().unwrap().len(), 1);
+        let (copied, files) = written(CategoryId::Messages, &b, "UTC");
+        let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["mms/000001/message.json"]);
+        assert_eq!(copied.count, 1);
         assert_eq!(
-            said,
-            ["left out: 1 file of a message that could not be read"]
+            copied.warnings,
+            [
+                "left out: 1 message of files only, and none of them could be copied: not in the backup (often only in iCloud), over 64 MB, or damaged",
+                "left out: 1 file of a message that could not be read",
+            ]
         );
+    }
+
+    #[test]
+    fn an_empty_styled_text_does_not_hide_the_plain_one() {
+        let (string, object) = (
+            b"\x92\x84\x84\x84\x08NSString\x01\x94",
+            b"\x84\x84\x08NSObject\0\x85",
+        );
+        let mut empty =
+            b"\x04\x0bstreamtyped\x81\xe8\x03\x84\x01@\x84\x84\x84\x12NSAttributedString\0"
+                .to_vec();
+        for piece in [&object[..], string, b"\x84\x01+\0\x86\x86"] {
+            empty.extend(piece);
+        }
+        assert_eq!(styled_text::read(&empty).unwrap().text, "");
+        let empty: String = empty.iter().map(|b| format!("{b:02x}")).collect();
+        let (_tmp, b) = with(&format!(
+            "INSERT INTO message (guid, attributedBody, text, handle_id, date) VALUES ('a', x'{empty}', 'plain', 1, 1);"
+        ));
+        assert_eq!(came(&b).0[0]["body"], "plain");
     }
 
     /// Android keeps a subject as bytes, each written as a character.
@@ -1102,7 +1132,7 @@ mod tests {
             ),
             (
                 format!(
-                    "INSERT INTO handle SELECT 2, {}, ''; {A_MESSAGE} VALUES ('a', 'x', 2, 1);",
+                    "UPDATE chat SET display_name = {}; INSERT INTO chat_handle_join VALUES (1, 1); {A_MESSAGE} VALUES ('a', 'x', 1, 1); INSERT INTO chat_message_join VALUES (1, 1);",
                     long(MOST_IN_WORDS)
                 ),
                 false,
@@ -1161,15 +1191,16 @@ mod tests {
         );
     }
 
-    /// Each message has the numbers of everybody in its conversation again: a small file could
-    /// fill the disk.
+    /// Each message has the name of its group again: a small file could fill the disk.
     #[test]
-    fn a_long_number_in_many_messages_is_damage() {
+    fn a_long_name_in_many_messages_is_damage() {
         let many = |n: u32| {
             let (_tmp, b) = with(&format!(
-                "INSERT INTO handle SELECT 2, CAST(zeroblob(1000000) AS TEXT), '';
+                "INSERT INTO chat (ROWID, style, display_name) VALUES (2, 43, CAST(zeroblob(1000000) AS TEXT));
+                INSERT INTO chat_handle_join VALUES (2, 1);
                 WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT {n})
-                {A_MESSAGE} SELECT n, 'x', 2, n FROM r;"
+                {A_MESSAGE} SELECT n, 'x', 1, n FROM r;
+                INSERT INTO chat_message_join SELECT 2, ROWID FROM message;"
             ));
             let tmp = tempfile::tempdir().unwrap();
             let kind = CategoryId::Messages;
@@ -1193,6 +1224,25 @@ mod tests {
         };
         assert_eq!(id(MOST_IN_A_FILES_ID), MOST_IN_A_FILES_ID);
         assert_eq!(id(MOST_IN_A_FILES_ID + 1), 0);
+    }
+
+    /// The people of each chat are compared with each other: a million times a megabyte would take
+    /// many minutes.
+    #[test]
+    fn a_long_address_is_none() {
+        let joins = "DROP TABLE chat_handle_join; CREATE TABLE chat_handle_join (chat_id, handle_id); WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 200000) INSERT INTO chat_handle_join SELECT 1, 2 FROM r;";
+        for (bytes, comes) in [
+            (MOST_IN_AN_ADDRESS, 1),
+            (MOST_IN_AN_ADDRESS + 1, 0),
+            (1_000_000, 0),
+        ] {
+            let (_tmp, b) = with(&format!(
+                "INSERT INTO handle SELECT 2, CAST(zeroblob({bytes}) AS TEXT), ''; {joins} {A_MESSAGE} VALUES ('a', 'x', 2, 1); INSERT INTO chat_message_join VALUES (1, 1);"
+            ));
+            let started = std::time::Instant::now();
+            assert_eq!(count(&b).unwrap().all, comes, "{bytes}");
+            assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+        }
     }
 
     #[test]
