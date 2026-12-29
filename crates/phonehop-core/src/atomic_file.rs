@@ -192,8 +192,8 @@ pub(crate) mod small_disk {
         refused: Option<String>,
         /// It takes no name longer than this, in bytes.
         longest_name: usize,
-        /// It takes nothing at all any more, with this error.
-        unwritable: Option<io::ErrorKind>,
+        /// It takes no new file or folder any more, with this error.
+        refuses_all: Option<io::ErrorKind>,
     }
 
     /// While this lives, the files below `folder` have room for `bytes` in all, as on a disk
@@ -253,7 +253,7 @@ pub(crate) mod small_disk {
                 too_large,
                 refused: None,
                 longest_name: usize::MAX,
-                unwritable: None,
+                refuses_all: None,
             }));
             SmallDisk
         }
@@ -265,20 +265,21 @@ pub(crate) mod small_disk {
         }
     }
 
-    /// From now on the disk takes nothing, as a drive that turned read-only (`kind`
-    /// `ReadOnlyFilesystem`) or lost its permissions (`PermissionDenied`).
-    pub fn turn_unwritable(kind: io::ErrorKind) {
+    /// From now on the disk takes no new file or folder, with the error `kind`: as a drive that
+    /// turned read-only (`ReadOnlyFilesystem`), lost its permissions (`PermissionDenied`) or is
+    /// full (`StorageFull`).
+    pub fn refuse_all(kind: io::ErrorKind) {
         DISK.with_borrow_mut(|d| {
             if let Some(d) = d {
-                d.unwritable = Some(kind);
+                d.refuses_all = Some(kind);
             }
         });
     }
 
     /// The error of such a disk when it does not take the name of `path`.
     pub fn takes_name(path: &Path) -> io::Result<()> {
-        let unwritable = |d: &Disk| d.unwritable.filter(|_| path.starts_with(&d.folder));
-        if let Some(kind) = DISK.with_borrow(|disk| disk.as_ref().and_then(unwritable)) {
+        let refuses_all = |d: &Disk| d.refuses_all.filter(|_| path.starts_with(&d.folder));
+        if let Some(kind) = DISK.with_borrow(|disk| disk.as_ref().and_then(refuses_all)) {
             return Err(kind.into());
         }
         let name = path.file_name().unwrap_or_default().to_string_lossy();

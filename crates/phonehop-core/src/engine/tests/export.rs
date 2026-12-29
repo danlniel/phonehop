@@ -502,7 +502,7 @@ fn a_drive_that_cannot_be_written_to_any_more_stops_the_export() {
             if let Event::ItemFinished { report } = e
                 && matches!(report.outcome, Outcome::Done { .. })
             {
-                small_disk::turn_unwritable(kind);
+                small_disk::refuse_all(kind);
             }
         })
         .unwrap();
