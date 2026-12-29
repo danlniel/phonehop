@@ -740,6 +740,17 @@ mod tests {
         }
     }
 
+    /// It can wait for a phone for minutes, and that screen has no button.
+    #[test]
+    fn a_move_that_gets_ready_says_how_to_leave() {
+        let mut t = Test::new(&["A", "B"]);
+        t.click("begin", "move");
+        t.click("phone", "A");
+        assert!(matches!(t.page.flow.screen, Screen::Busy(_)));
+        let says = "To leave, press Ctrl-C in the terminal.";
+        assert!(t.html().contains(says), "{}", t.html());
+    }
+
     /// Nobody ends phonehop from the page while something runs or is read.
     #[test]
     fn quit_is_on_home_and_done_only() {

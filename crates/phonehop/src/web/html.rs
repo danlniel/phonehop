@@ -278,7 +278,11 @@ fn passwords(ask: Ask) -> String {
 
 fn busy(f: &Flow) -> String {
     match f.spec.kind {
-        Kind::Transfer => format!("<p>{}</p>\n", escape(words::RESTARTED)),
+        // It can take minutes, and there is no button.
+        Kind::Transfer => format!(
+            "<p>{}</p>\n<p>To leave, press Ctrl-C in the terminal.</p>\n",
+            escape(words::RESTARTED)
+        ),
         _ => "<p>This can take a minute.</p>\n".into(),
     }
 }
