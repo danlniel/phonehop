@@ -154,7 +154,7 @@ fn pick_phone<'a>(all: &'a [ListedDevice], serial: Option<&str>) -> Result<&'a L
 }
 
 /// The way out of each state that adb lists a phone with, other than `device`.
-fn not_ready_help(d: &ListedDevice) -> String {
+pub fn not_ready_help(d: &ListedDevice) -> String {
     let help = match d.state.as_str() {
         "unauthorized" | "authorizing" => {
             "Unlock the phone and tap 'Allow' on the USB debugging prompt, then try again."

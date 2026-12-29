@@ -9,6 +9,7 @@ use crate::format::part_reader::SeriesReader;
 use crate::format::safe_path::safe_rel_path;
 use crate::local_time::Zone;
 use crate::model::category::{APP_MEDIA_DIR, CategoryId};
+use crate::stop::StopFlag;
 use crate::{Error, Result};
 
 /// Where a file goes. Photos: the phone's folder, then the month of the file's date.
@@ -38,6 +39,7 @@ pub fn export(
     out: &mut ExportDir,
     zone: &Zone,
     progress: &mut dyn FnMut(u64),
+    stop: &StopFlag,
 ) -> Result<Exported> {
     let mut done = Exported::default();
     let mut seen = HashSet::new();
@@ -57,6 +59,9 @@ pub fn export(
             if !kind.is_file() {
                 links += 1;
                 continue;
+            }
+            if stop.is_set() {
+                return Err(Error::Stopped);
             }
             let path = safe_rel_path(&entry.path()?.to_string_lossy())?;
             let below = path.strip_prefix(folder);
@@ -160,6 +165,7 @@ mod tests {
             &mut out,
             &zone,
             &mut |_| {},
+            &StopFlag::default(),
         );
         (tmp, done)
     }

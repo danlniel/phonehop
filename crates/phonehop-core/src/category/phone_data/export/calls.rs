@@ -4,11 +4,12 @@ use std::cmp::Reverse;
 
 use crate::Result;
 use crate::category::phone_data::export::Pages;
-use crate::category::phone_data::export::page::{escape, page};
+use crate::category::phone_data::export::page::page;
 use crate::category::phone_data::text_files::{each_sound_file, is_ours, read_text};
 use crate::category::phone_data::{Count, Row, number, text};
 use crate::export_dir::{ExportDir, Exported};
 use crate::format::part_reader::SeriesReader;
+use crate::html::escape;
 
 struct Call {
     /// Seconds since 1970.

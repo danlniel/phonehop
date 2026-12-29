@@ -1,0 +1,107 @@
+:root {
+  color-scheme: light dark;
+  --text: #1b1f24;
+  --quiet: #57606a;
+  --back: #ffffff;
+  --box: #f3f5f7;
+  --line: #8c959f;
+  --main: #4338ca;
+  --on-main: #ffffff;
+  --bad: #b42318;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text: #e6e9ec;
+    --quiet: #a5afba;
+    --back: #14171a;
+    --box: #20252a;
+    --line: #6e7781;
+    --main: #a5b4fc;
+    --on-main: #14171a;
+    --bad: #ff9b8f;
+  }
+}
+
+* { box-sizing: border-box; }
+
+/* What gets the focus stops above the bar at the bottom (`.end`). */
+html { scroll-padding-bottom: 9rem; }
+
+body {
+  margin: 0 auto;
+  max-width: 42rem;
+  padding: 1rem 1rem 0;
+  background: var(--back);
+  color: var(--text);
+  font: 1rem/1.5 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+
+header { display: flex; align-items: center; gap: .5rem; color: var(--quiet); }
+h1 { font-size: 1.5rem; line-height: 1.25; margin: 1rem 0; }
+h2 { font-size: 1.1rem; margin: 1.5rem 0 .5rem; }
+h1:focus { outline: none; }
+:focus-visible { outline: 3px solid var(--main); outline-offset: 2px; }
+
+button, input, select { font: inherit; color: inherit; }
+
+button {
+  min-height: 2.75rem;
+  margin: 0 .5rem .5rem 0;
+  padding: .5rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: .5rem;
+  background: var(--box);
+  text-align: start;
+  cursor: pointer;
+}
+
+button.main { background: var(--main); border-color: var(--main); color: var(--on-main); }
+
+.list button { display: block; width: 100%; margin-inline-end: 0; }
+
+fieldset { margin: 0 0 1rem; padding: .5rem 1rem; border: 1px solid var(--line); border-radius: .5rem; }
+legend { padding: 0 .25rem; font-weight: 600; }
+
+.row { display: flex; align-items: center; gap: .75rem; min-height: 2.75rem; }
+.row input { flex: none; width: 1.25rem; height: 1.25rem; }
+.row label { flex: 1; padding: .35rem 0; }
+.note { color: var(--quiet); }
+
+.field { margin: 0 0 1rem; }
+.field label { display: block; }
+.field input, .field select {
+  width: 100%;
+  min-height: 2.75rem;
+  padding: .5rem;
+  border: 1px solid var(--line);
+  border-radius: .5rem;
+  background: var(--back);
+}
+
+ul.lines { margin: 0 0 1rem; padding: 0; list-style: none; }
+/* Where a line ends that takes two in a narrow window. */
+ul.lines li { padding-inline-start: 1rem; text-indent: -1rem; }
+.row + ul.lines { margin-top: 1rem; }
+.pre { white-space: pre-line; }
+.warning, .error { color: var(--bad); font-weight: 600; }
+
+progress { width: 100%; height: 1.25rem; accent-color: var(--main); }
+
+/* What went wrong and what to press stay in sight below a long list. */
+.end {
+  position: sticky;
+  bottom: 0;
+  padding: .75rem 0 .5rem;
+  border-top: 1px solid var(--line);
+  background: var(--back);
+}
+
+.end p { margin: 0 0 .75rem; }
+
+/* A low window, or a large zoom: there it would hide too much. */
+@media (max-height: 30rem) {
+  html { scroll-padding-bottom: 0; }
+  .end { position: static; }
+}

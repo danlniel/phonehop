@@ -1,0 +1,34 @@
+<h1 id="title" tabindex="-1">Back up: Google Pixel 7 (Android 14)</h1>
+<fieldset>
+<legend>What</legend>
+<div class="row"><input type="checkbox" id="row-0" data-act="row" data-id="photos" checked><label for="row-0">Photos &amp; videos <span class="note">1.2 GB</span></label></div>
+<div class="row"><input type="checkbox" id="row-1" data-act="row" data-id="appmedia" checked><label for="row-1">App media (chat photos, voice notes) <span class="note">300.0 MB</span></label></div>
+<div class="row"><input type="checkbox" id="row-2" data-act="row" data-id="apps" checked><label for="row-2">Apps <span class="note">2 apps, 80.0 MB</span></label></div>
+<div class="row"><input type="checkbox" id="row-3" disabled><label for="row-3">App data (logins, chats, game saves) <span class="note">Needs a rooted phone</span></label></div>
+</fieldset>
+<p>Save in: <strong>backups</strong></p>
+<button type="button" id="edit" data-act="edit" data-id="">Change the folder</button>
+<div class="row"><input type="checkbox" id="more" data-act="more" data-id="" checked><label for="more">More choices</label></div>
+<fieldset>
+<legend>Apps</legend>
+<button type="button" id="all-apps" data-act="all" data-id="apps">All on, or all off</button>
+<div class="row"><input type="checkbox" id="app-0" data-act="app" data-id="com.a.one" checked><label for="app-0">com.a.one <span class="note">1.0 MB</span></label></div>
+<div class="row"><input type="checkbox" id="app-1" data-act="app" data-id="com.b.two" checked><label for="app-1">com.b.two <span class="note">1.0 MB</span></label></div>
+</fieldset>
+<fieldset>
+<legend>Folders</legend>
+<button type="button" id="all-dirs" data-act="all" data-id="dirs">All on, or all off</button>
+<div class="row"><input type="checkbox" id="dir-0" data-act="dir" data-id="DCIM" checked><label for="dir-0">DCIM <span class="note">1.0 MB</span></label></div>
+<div class="row"><input type="checkbox" id="dir-1" data-act="dir" data-id="Movies" checked><label for="dir-1">Movies <span class="note">1.0 MB</span></label></div>
+<div class="row"><input type="checkbox" id="dir-2" data-act="dir" data-id="Android/media/com.a.one" checked><label for="dir-2">Android/media/com.a.one <span class="note">1.0 MB</span></label></div>
+</fieldset>
+<fieldset>
+<legend>Options</legend>
+<div class="row"><input type="checkbox" id="encrypt" data-act="option" data-id="encrypt" checked><label for="encrypt">Protect the backup with a password</label></div>
+<div class="field"><label for="level">Compression: 1 is fast, 19 is small</label><select id="level" name="level"><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option><option>9</option><option>10</option><option>11</option><option>12</option><option>13</option><option>14</option><option>15</option><option>16</option><option>17</option><option>18</option><option>19</option></select></div>
+<div class="field"><label for="excludes">Skip paths (comma between them)</label><input type="text" id="excludes" name="excludes" value="" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+</fieldset>
+<div class="end">
+<button type="button" id="next" data-act="next" data-id="" class="main">Go on</button>
+<button type="button" id="back" data-act="back" data-id="">Back</button>
+</div>

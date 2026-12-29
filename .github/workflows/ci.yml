@@ -69,6 +69,18 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y age zstd
       - run: cargo build -p phonehop --features fake
       - run: tests/by-hand.sh target/debug/phonehop
+  browser:
+    # The page of `phonehop gui` in real browsers. The runner has both, with their drivers.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - run: cargo build -p phonehop --features fake
+      - run: python3 tests/browser/gui.py target/debug/phonehop chrome
+      - run: python3 tests/browser/gui.py target/debug/phonehop firefox
   helper:
     # The program that phonehop runs on the phone is committed as a built file. It must be what
     # its source builds to. On a difference, the job keeps its own build for a look.

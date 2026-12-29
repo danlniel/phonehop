@@ -40,9 +40,11 @@ Every test keeps its state in a temporary folder of its own, so several checkout
 | `crates/phonehop-core/src/engine/tests/` | Whole jobs on the fake phone | `cargo test -p phonehop-core --lib engine::tests` |
 | `crates/phonehop/tests/` | The program. `cli.rs`: commands from start to end. `options.rs`: options and exit codes. `questions.rs`, `passwords.rs`, `output.rs`: what the names say | `cargo test -p phonehop --features fake --test cli` |
 | `crates/phonehop/tests/backup_checks.rs` | What the program says about old, newer and swapped backups | `cargo test -p phonehop --test backup_checks` |
+| `crates/phonehop/tests/gui.rs` | `phonehop gui`, spoken to as a browser would, and with bad requests | `cargo test -p phonehop --features fake --test gui` |
 | `crates/phonehop-core/tests/compat.rs` | A backup made by 0.1.0 still opens | `cargo test -p phonehop-core --all-features --test compat` |
 | `crates/phonehop-core/tests/layers.rs` | The layer rules | `cargo test -p phonehop-core --test layers` |
 | `tests/by-hand.sh` | An encrypted backup opens with `age`, `zstd` and `tar` alone | see below |
+| `tests/browser/gui.py` | The page in Chrome or Firefox | [see below](#the-page) |
 | `tests/emulator/` | The program with a real Android | see below |
 
 `test_support.rs` has the data and builders that several tests share: a phone with photos, a phone with apps, a full backup, a restore that is ready to run. Look there before you write your own.
@@ -200,6 +202,32 @@ export PHONEHOP_FAKE_DEVICE=/tmp/try/phone PHONEHOP_STATE_DIR=/tmp/try/state
 cargo run -p phonehop --features fake -- check
 ```
 
+## The page
+
+`crates/phonehop/tests/gui.rs` starts the real program as `phonehop gui --no-browser` with a fake phone, and talks to it as a browser would: whole jobs, presses that come late, Ctrl-C in a job, bad requests, connections that say nothing. The HTML of each screen is compared with a file in `crates/phonehop/tests/fixtures/gui/`. After you change a screen, write the files again and read the diff:
+
+```bash
+PHONEHOP_WRITE_GOLDEN=1 cargo test -p phonehop --features fake the_screens_are_as_written_down
+git diff crates/phonehop/tests/fixtures/gui/
+```
+
+`tests/browser/gui.py` drives the page in a real browser through WebDriver, with nothing but Python's standard library: a backup with a password, then its export, at the width of a small phone. It needs `chromedriver` or `geckodriver`, on the `PATH` or in the folder that `CHROMEWEBDRIVER` or `GECKOWEBDRIVER` names, as on GitHub's runners:
+
+```bash
+cargo build -p phonehop --features fake
+python3 tests/browser/gui.py target/debug/phonehop chrome      # or firefox
+```
+
+To look at the page yourself, start it with a fake phone. **Never without `PHONEHOP_FAKE_DEVICE`:** without it, the program looks for real phones, and uses one that is plugged in.
+
+```bash
+T=$(mktemp -d) && mkdir -p "$T/phone/DCIM/Camera" "$T/work" && head -c 3000000 /dev/urandom > "$T/phone/DCIM/Camera/a.jpg"
+cargo build -p phonehop --features fake && P=$PWD/target/debug/phonehop
+cd "$T/work" && PHONEHOP_STATE_DIR="$T/state" PHONEHOP_FAKE_DEVICE="$T/phone" "$P" gui
+```
+
+Backups go into `$T/work`, unless you pick another folder on the page. Delete `$T` afterwards.
+
 ## The phone helper
 
 What it is and why it exists is in [architecture.md](architecture.md#the-phone-helper). After a change in `helper/src/`, build it again and commit `helper/helper.dex` with the source:
@@ -291,7 +319,7 @@ PHONEHOP_TEST_SERIAL=emulator-5554 cargo test -p phonehop-core --lib real_device
 
 | Workflow | When | What |
 |---|---|---|
-| `ci.yml` | Every pull request, and every push to `main` | The three checks and a release build on Linux, Windows and macOS, the tests with Rust 1.88, and `tests/by-hand.sh`. Builds the phone helper again and compares it with the committed one |
+| `ci.yml` | Every pull request, and every push to `main` | The three checks and a release build on Linux, Windows and macOS, the tests with Rust 1.88, `tests/by-hand.sh`, and the page in Chrome and Firefox. Builds the phone helper again and compares it with the committed one |
 | `advisories.yml` | Every Monday, and a pull request that changes `Cargo.lock` | Known security problems in the crates phonehop uses. Whether Google still has the pinned downloads of adb |
 | `emulator.yml` | Every pull request | `run.sh`, `apps.sh`, `helper.sh` and `personal.sh` on Android 9 to 17 (all but 12L and 15), with a program built like the Linux download; and `transfer.sh`, a move between two emulators, from Android 9 to 14 and from 14 to 16 |
 | `release.yml` | A version tag, or a pull request that changes the build | Runs the tests and builds every download; a tag also adds them to its release |

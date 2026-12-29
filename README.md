@@ -10,7 +10,7 @@
 
 </div>
 
-phonehop is one small command-line program for macOS, Linux and Windows. It copies your photos, files, contacts, messages, apps and more from an Android phone to a folder on your computer, and puts them back on the same phone or another one. With both phones plugged in, it can also copy straight from the old one to the new one. It is for anyone who is changing phones, resetting one, or wants a copy of their data that they control.
+phonehop is one small program for macOS, Linux and Windows, with a page in your browser, a full-screen terminal interface and commands. It copies your photos, files, contacts, messages, apps and more from an Android phone to a folder on your computer, and puts them back on the same phone or another one. With both phones plugged in, it can also copy straight from the old one to the new one. It is for anyone who is changing phones, resetting one, or wants a copy of their data that they control.
 
 - **No root needed.** Before it starts, phonehop shows what it can copy from your phone, and the reason for anything it cannot.
 - **Nothing to install on the phone.** It works over USB with Android's own debugging connection. For contacts, messages, calls and the calendar it puts one small file on the phone, and deletes it right after.
@@ -23,7 +23,7 @@ phonehop is one small command-line program for macOS, Linux and Windows. It copi
 > [!WARNING]
 > **phonehop is in pre-release. Do not use it as your only backup yet.**
 >
-> - **It needs more tests on real phones.** Version 0.2.1 was tested on one, shortly before its last fixes: Android 16, not rooted, from macOS. It backed up real WhatsApp media, and brought a deleted photo and voice note back to the same phone. Everything new in 0.4 (contacts, messages, call history, calendar, and exporting a backup) and in 0.3 (moving from phone to phone, the full-screen interface), the last fixes of 0.2.1, restoring to another phone, locked phones, all root features, Linux and Windows have had only automated tests, with simulated phones and emulators of Android 9 to 14, 16 and 17. So compare the numbers of contacts and messages on both phones before you wipe one. Please [report](https://github.com/danlniel/phonehop/issues/new/choose) how it works on your phone.
+> - **It needs more tests on real phones.** Version 0.2.1 was tested on one, shortly before its last fixes: Android 16, not rooted, from macOS. It backed up real WhatsApp media, and brought a deleted photo and voice note back to the same phone. The page in the browser (0.5), everything new in 0.4 (contacts, messages, call history, calendar, and exporting a backup) and in 0.3 (moving from phone to phone, the full-screen interface), the last fixes of 0.2.1, restoring to another phone, locked phones, all root features, Linux and Windows have had only automated tests, with simulated phones and emulators of Android 9 to 14, 16 and 17. The page has run only in Chrome and Firefox on macOS and Linux, not yet in Safari or Edge, on Windows, or with a screen reader. So compare the numbers of contacts and messages on both phones before you wipe one. Please [report](https://github.com/danlniel/phonehop/issues/new/choose) how it works on your phone.
 > - **In rare cases a restore replaces a file it should keep,** for example one that an app saves while its folder is being sent. So leave the phone alone while a restore runs. [All known gaps](docs/how-phonehop-keeps-data-safe.md#known-gaps)
 
 ## Quick start
@@ -53,7 +53,7 @@ The downloads are not signed, so your computer may warn you the first time. To c
 - **macOS** says it cannot check the program: run `xattr -d com.apple.quarantine phonehop` in the unpacked folder.
 - **Windows** SmartScreen says it protected your PC: choose **More info**, then **Run anyway**.
 
-Open a terminal in the unpacked folder and start the program with `./phonehop` (`.\phonehop.exe` on Windows), or move it to a folder on your `PATH`. The examples below just say `phonehop`.
+Open a terminal in the unpacked folder and start the program with `./phonehop` (`.\phonehop.exe` on Windows), or move it to a folder on your `PATH`. The examples below just say `phonehop`. On Windows, a double click on `phonehop page.cmd` in that folder opens the page of step 3.
 
 ### 2. Set up the phone (once)
 
@@ -65,7 +65,11 @@ Samsung: turn off Auto Blocker first. Xiaomi: also turn on **Install via USB** a
 
 ### 3. Back up, restore or move
 
-Run `phonehop` on its own and pick what to do with the arrow keys, Space and Enter. Press `a` for single apps, folders and options, and `?` for every key of a screen.
+Run `phonehop gui`. It opens a page in your browser: pick what to do and follow it. Leave the terminal open meanwhile.
+
+The page is only for this computer and for you. Nothing goes to the internet, and phonehop prints a link with a secret code: do not share it. If no browser opens, open that link yourself.
+
+Prefer the terminal? Run `phonehop` on its own and pick with the arrow keys, Space and Enter. Press `a` for single apps, folders and options, and `?` for every key of a screen.
 
 Or use the commands:
 
@@ -143,6 +147,7 @@ RCS chats are the messages that Google Messages sends over the internet. Only th
 
 | Command | What it does |
 |---|---|
+| `phonehop gui` | Opens a page in your browser to back up, restore, move and export; `--no-browser` only prints its link |
 | `phonehop devices` | Lists the connected phones |
 | `phonehop check` | Shows what can be backed up, with sizes and reasons; `--apps` lists every app |
 | `phonehop backup --to FOLDER` | Makes a new backup inside the folder |
@@ -199,7 +204,7 @@ If the program that reads phonehop's output stops early, as in `phonehop backup 
 
 ## Moving to a new phone
 
-Plug both phones into the computer and run `phonehop`, or `phonehop transfer --from OLD --to NEW`. A move needs no backup and no password. Photos, files and app media go straight from one phone to the other and never touch the computer's disk; apps and their data, contacts, messages, calls and the calendar pass through an encrypted temporary folder, one at a time, and are deleted right after. With `--keep-copy`, everything goes through a normal backup on the computer instead.
+Plug both phones into the computer and run `phonehop gui` or `phonehop`, or `phonehop transfer --from OLD --to NEW`. A move needs no backup and no password. Photos, files and app media go straight from one phone to the other and never touch the computer's disk; apps and their data, contacts, messages, calls and the calendar pass through an encrypted temporary folder, one at a time, and are deleted right after. With `--keep-copy`, everything goes through a normal backup on the computer instead.
 
 - **Only what the new phone lacks is sent.** If a move stops, run it again: it sends the rest and finishes the file it was writing.
 - **A file the old phone cannot read is not moved, and the report names it.** Copy it another way before you wipe the old phone.
@@ -209,6 +214,8 @@ Plug both phones into the computer and run `phonehop`, or `phonehop transfer --f
 - If a phone is lost during a move, plug it back in and **unlock it**: with Android's USB protection, a locked phone does not connect again.
 
 The full-screen interface works with the keyboard only. Every state is a word or a mark, so it also reads without colour (`NO_COLOR=1`). It puts the cursor on the selected row and draws no spinner. With a screen reader, the commands are easier to follow, and they can do everything that the screens can.
+
+The page works with the keyboard alone, and each field and button has a name that a screen reader can read. Nobody has tried it with one yet.
 
 ## Apps
 
@@ -229,7 +236,7 @@ A backup keeps each app's APK files, its version and the store it came from. A r
 
 ## Your data stays readable without phonehop
 
-`phonehop export BACKUP --to FOLDER` turns a backup into files that you can use without phonehop and without a phone: photos and videos in the phone's folders and by month, contacts as `.vcf`, calendars as `.ics`, and messages and calls as pages for your browser. Photos and other files keep their dates.
+`phonehop export BACKUP --to FOLDER` turns a backup into files that you can use without phonehop and without a phone: photos and videos in the phone's folders and by month, contacts as `.vcf`, calendars as `.ics`, and messages and calls as pages for your browser. Photos and other files keep their dates. The page of `phonehop gui` and the full-screen interface do the same with "Export a backup to files".
 
 ```
 FOLDER/phonehop_20261221-143000Z_Pixel-8_export/
@@ -260,7 +267,7 @@ A restore keeps the files' original dates and refreshes the gallery when it is d
 
 Two other good open-source tools, as of December 2026:
 
-| | phonehop 0.4 | [DataBackup](https://github.com/XayahSuSuSu/Android-DataBackup) 2.0.12 | [Open Android Backup](https://github.com/mrrfv/open-android-backup) 1.2.4 |
+| | phonehop 0.5 | [DataBackup](https://github.com/XayahSuSuSu/Android-DataBackup) 2.0.12 | [Open Android Backup](https://github.com/mrrfv/open-android-backup) 1.2.4 |
 |---|---|---|---|
 | Runs on | Computer | The phone itself | Computer |
 | Systems | macOS, Linux, Windows | Android | Linux, macOS, Windows (with WSL) |
@@ -310,6 +317,12 @@ Choose DataBackup if your phone is rooted and you want backups without a compute
 
 **The cable was pulled.** Plug it back in within 2 minutes and unlock the phone, and phonehop carries on. If it stops anyway, run the same command again. A restore or a move skips what is already on the phone and finishes the file it was writing; use the same computer and the same connection for that. A backup starts again in a new folder. Delete the unfinished one when the new one is done. [More about interruptions](docs/how-phonehop-keeps-data-safe.md#when-something-goes-wrong)
 
+**No page opens.** Open the link that `phonehop gui` shows in the terminal yourself. On a computer you reach with `ssh`, forward the link's port under the same number, `ssh -L PORT:127.0.0.1:PORT HOST`, and open the link on your own computer.
+
+**Safari says that the connection is not secure.** The page is plain `http://` because it does not leave your computer. Use another browser, or turn off "Warn before connecting to a website over HTTP" in Safari's settings. phonehop has not been tried in Safari yet.
+
+**The page says "This page is closed".** The link that phonehop gives the browser works only once, and only for a minute, and its tab is closed when you open the link that the terminal shows. A tab from an earlier start of phonehop is closed too. Open the terminal's link: it opens the page again, where it was.
+
 ## Roadmap
 
 | Version | What it adds | Status |
@@ -317,9 +330,9 @@ Choose DataBackup if your phone is rooted and you want backups without a compute
 | 0.1 | Photos, videos and files, encrypted backups | Done |
 | 0.2 | Apps and permissions; with root also app data, Wi-Fi networks and device IDs; ready-made downloads (from 0.2.1 on) | Done |
 | 0.3 | Moving straight from one phone to another, and a terminal interface with an easy and an advanced mode | Done |
-| 0.4 | Contacts, messages, call history and calendar; exporting a backup to files for other programs (from 0.4.2 on) | Pre-release |
-| 0.5 | A graphical interface in your browser | Next |
-| 0.6 | iPhone to Android: photos, contacts, messages, call history and calendar | Planned |
+| 0.4 | Contacts, messages, call history and calendar; exporting a backup to files for other programs (from 0.4.2 on) | Done |
+| 0.5 | A page in your browser to back up, restore, move and export | Pre-release |
+| 0.6 | iPhone to Android: photos, contacts, messages, call history and calendar | Next |
 
 Plans can change. Ideas are welcome as [issues](https://github.com/danlniel/phonehop/issues/new/choose).
 

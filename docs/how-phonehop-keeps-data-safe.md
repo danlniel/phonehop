@@ -30,12 +30,13 @@ Two words used on this page: **root** is full access to the phone, which you onl
 | The cable comes out | Waits up to 2 minutes for the same phone, then says that it is back and tries the same folder or app again, up to 4 times in all | Plug it back in |
 | The phone restarts | The same. It also waits until Android has started, you have unlocked the phone and its files can be read. Each of these gets up to 2 minutes | Leave the cable in, and unlock the phone |
 | The phone stays away or locked | Stops, and lists what is done and what is not | Run the same command again |
-| phonehop is killed, also by Ctrl+C on a command or by closing its window, or the computer goes off | The next run from the same computer and [connection](#after-a-restore-that-stopped) puts right what it can | Run the same command again |
+| phonehop is killed, also by Ctrl+C on a command or on `phonehop gui`, or by closing its window, or the computer goes off | The next run from the same computer and [connection](#after-a-restore-that-stopped) puts right what it can | Run the same command again |
 | The phone is still writing contacts or messages that it got before the interruption | Waits up to a minute for it, and says so. Otherwise the next try would not see them, and add them twice. If the phone does not finish, phonehop stops that and says so; a picture message may then be missing its picture | Nothing |
-| You stop a restore or a move with `q` in the full-screen interface | Ends after the current file; with contacts, messages, calls and events, after the current entry | Run the same command again |
+| You stop a restore or a move with `q` in the full-screen interface, or with Stop on the page | Ends after the current file; with contacts, messages, calls and events, after the current entry | Run the same command again |
+| You close the page's tab during a job | The job goes on | Open the link in the terminal again: the page is where it was |
 | The computer's disk fills up during a backup | Removes the folder or app it was writing, and stops. What was done before that stays usable | Make room, then make a new backup |
 | The phone fills up during a restore | Stops before a file that does not fit | Make room, then run the same restore again |
-| An export was interrupted | The files that are there are whole; one may end in `.partial`. There is no `README.txt`. The backup is only read | Delete the folder and export again |
+| An export was stopped or interrupted | The files that are there are whole; one may end in `.partial`. There is no `README.txt`. The backup is only read | Delete the folder and export again |
 
 After a restart, a phone looks empty to a computer until you unlock it once. A screen that locks later does no harm. So phonehop asks Android whether the phone is unlocked before it copies anything, and again after every interruption.
 
@@ -150,6 +151,35 @@ Android has to stop, and the screen goes black for about a minute. The new IDs a
 - **The pages are safe to open.** They run no scripts and load nothing from the network, whatever is in a message. A message can still hold a dangerous address or attachment, as on the phone.
 - **Wi-Fi passwords, app data and device IDs stay in the backup.**
 
+## The page in your browser
+
+`phonehop gui` shows phonehop as a page in the browser of this computer. Any website that is open in that browser can send requests to the page's address, and so can every program and every user of the computer. So the page checks who asks:
+
+| Who might try | What stops them |
+|---|---|
+| Another computer | phonehop answers only on this computer's own address, 127.0.0.1, on a port that is new at each start |
+| A website that you have open, sending requests in your name | Every action needs a key that only the page has, in a header that a website can send only after asking phonehop, and phonehop never says yes. The request must also come from the page's own address. phonehop sends no header that lets another site in |
+| A website whose name leads to your computer | phonehop answers only requests that are meant for 127.0.0.1 and its port, not for a name |
+| A website that shows the page inside its own | The page may not be shown in a frame |
+| Another user of the computer, who guesses or reads the link | Each link holds a code of 256 random bits. phonehop shows the link with the terminal's code only in the terminal. A browser that opens it keeps it in its history, code included; the code is worthless once phonehop ends. Others can see the arguments of a program, so the browser gets a link of its own, which works once, within a minute. If it is used twice, the page that it opened is closed too: somebody else may have been first. The same happens when no browser could be started, and when you open the terminal's link |
+| Another program of the computer that serves pages too | phonehop sets no cookie, because a browser sends cookies to every server on 127.0.0.1, whatever its port. The key stays in the tab |
+| A name from a phone or a backup that is written like HTML or a script | It is shown as text. The page runs no script but its own |
+| Requests that are huge, slow or malformed | At most 32 KB of headers and 64 KB of body, and 5 seconds for a whole request. Who sends it is checked before its body is read |
+| Another program that takes the port after phonehop has ended | After three requests in a row that fail, the page says that phonehop has ended and asks nothing more |
+
+**Passwords** that you type into the page travel only inside requests to 127.0.0.1. They are never in an address, in the page's HTML, in an answer or in phonehop's output.
+
+**Folders.** A browser does not tell a page where a folder is, so phonehop lists folders itself: their names only, no files, and no hidden folders. It does so only on the two screens that ask for a folder.
+
+**One page at a time.** A second `phonehop gui` says that one is open, and ends.
+
+**The end.** Ctrl-C in the terminal ends phonehop, as for a command. "Quit phonehop" on the page ends it too, but it is not offered during a job. Closing the tab never stops a job. After 30 minutes without a page phonehop ends by itself, but not while a job runs or its result waits.
+
+What the page does **not** protect from:
+
+- **A program that runs as you** can read everything you can, the link in the terminal too.
+- **Another user of the computer** can keep the page busy, for example by holding all of its connections, but cannot read it or stop a job. The page may then say that phonehop has ended while the job goes on. Open the link in the terminal again.
+
 ## What phonehop keeps on your computer
 
 | System | Folder |
@@ -158,7 +188,7 @@ Android has to stop, and the screen goes black for about a minute. The new IDs a
 | Linux | `~/.local/state/phonehop`, or `phonehop` in `$XDG_STATE_HOME` |
 | Windows | `%LOCALAPPDATA%\phonehop` |
 
-It holds the **journal**, a list of changes on a phone that must be undone, and the notes about restores that stopped. phonehop writes the entry first (for an app install, right after it began) and removes it when the change is undone. `backup`, `restore`, `transfer` and `check` look there first. adb is there too if phonehop downloaded it.
+It holds the **journal**, a list of changes on a phone that must be undone, and the notes about restores that stopped. phonehop writes the entry first (for an app install, right after it began) and removes it when the change is undone. `backup`, `restore`, `transfer` and `check` look there first. adb is there too if phonehop downloaded it. While `phonehop gui` runs, it holds `page.lock` there, an empty file, so that a second one does not start.
 
 For contacts, messages, calls and the calendar, the journal has an entry for the file on the phone, and one for the permission to write messages. If phonehop is stopped, its next run takes both away.
 
@@ -183,7 +213,7 @@ phonehop is in pre-release. What has been tested on real phones, and what has no
 
 ## For developers
 
-Where each part is, and tests that show it. All paths are below `crates/phonehop-core/src/`.
+Where each part is, and tests that show it. Paths are below `crates/phonehop-core/src/`, unless they begin with `crates/phonehop/` or `tests/`.
 
 | What | Code | Tests |
 |---|---|---|
@@ -201,6 +231,8 @@ Where each part is, and tests that show it. All paths are below `crates/phonehop
 | Names of exported files that every system takes, no file over another | `export_dir.rs` | in the same file |
 | Damaged parts and full disks in an export | `engine/export/` | `engine/tests/export.rs` |
 | A phone that still writes for an earlier try or run | `device/helper_process.rs`, called in `engine/job_run.rs` and `journal/undo.rs` | `engine/tests/phone_data.rs` |
+| The page: limits of a request, who may use it | `crates/phonehop/src/web/http.rs`, `crates/phonehop/src/web/door.rs` | in the same files, and `crates/phonehop/tests/gui.rs` with the real program |
+| The page in a real browser | `web/` at the top of the repository | `tests/browser/gui.py`, in Chrome and Firefox |
 
 The rule for changes that must be undone is in [architecture.md](architecture.md#changes-that-must-be-undone). What a reader of a backup must refuse is in [backup-format.md](backup-format.md#reading-a-backup-safely).
 

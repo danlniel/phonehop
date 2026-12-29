@@ -17,6 +17,7 @@ use crate::local_time::Zone;
 use crate::model::category::CategoryId;
 use crate::model::event::{Event, EventSink, StepProgress};
 use crate::model::report::{ItemReport, Outcome, Report};
+use crate::stop::StopFlag;
 use crate::time::{now_secs, utc_iso};
 use crate::{Error, Result};
 
@@ -37,6 +38,8 @@ pub struct ExportJob {
     pub only: Option<Vec<CategoryId>>,
     pub zone: Zone,
     pub free_space: fn(&Path) -> Result<u64>,
+    /// The user's word to stop: looked at between two files, and between two kinds of data.
+    pub stop: StopFlag,
 }
 
 impl ExportJob {
@@ -48,8 +51,51 @@ impl ExportJob {
             only: None,
             zone: Zone::of_this_computer(),
             free_space: disk_free,
+            stop: StopFlag::default(),
         }
     }
+}
+
+/// One kind of data that a backup can give to an export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportKind {
+    pub category: CategoryId,
+    pub bytes: u64,
+    /// How many contacts, calls, events or messages; 0 for files.
+    pub entries: u64,
+}
+
+/// What an export would do, for a face that shows it before the start.
+#[derive(Debug, Clone, Default)]
+pub struct ExportOffer {
+    /// In the order of the job.
+    pub kinds: Vec<ExportKind>,
+    /// What stays in the backup, and why.
+    pub stays: Vec<(CategoryId, String)>,
+}
+
+pub fn offer_export(manifest: &Manifest, incomplete: &Incomplete) -> Result<ExportOffer> {
+    let plan = ExportPlan::of(manifest, None, incomplete)?;
+    let mut offer = ExportOffer::default();
+    // The items of one category follow each other.
+    for i in &plan.items {
+        match offer.kinds.last_mut() {
+            Some(k) if k.category == i.category => k.bytes = k.bytes.saturating_add(i.bytes()),
+            _ => offer.kinds.push(ExportKind {
+                category: i.category,
+                bytes: i.bytes(),
+                entries: i.entries,
+            }),
+        }
+    }
+    // Single folders that the backup lacks are in the sentence of `Incomplete`.
+    let whole = plan.left_out.iter().filter(|i| i.item == i.category.id());
+    let stays = whole.filter_map(|i| match &i.outcome {
+        Outcome::Skipped { reason } => Some((i.category, reason.clone())),
+        _ => None,
+    });
+    offer.stays = stays.collect();
+    Ok(offer)
 }
 
 /// Where `folder`, which may not be there yet, is or will be: links followed, `..` resolved.
@@ -125,6 +171,7 @@ struct Run<'s> {
     items: Vec<ItemReport>,
     notices: Vec<String>,
     stopped: Option<String>,
+    stop: StopFlag,
 }
 
 impl Run<'_> {
@@ -147,6 +194,10 @@ impl Run<'_> {
         body: impl FnOnce(&mut dyn FnMut(StepProgress)) -> Result<Exported>,
     ) {
         let (item, category) = (planned.item.as_str(), planned.category);
+        if self.stop.is_set() {
+            let why = Error::Stopped.to_string();
+            self.stopped.get_or_insert(why);
+        }
         if self.stopped.is_some() {
             return self.finish(ItemReport::not_reached(item, category));
         }
@@ -216,6 +267,7 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
         items: Vec::new(),
         notices: Vec::new(),
         stopped: None,
+        stop: job.stop.clone(),
     };
     let device = manifest.source.display_name();
     let shown = plan.items.iter().map(Planned::shown_bytes);
@@ -256,6 +308,7 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
                     &mut out,
                     &job.zone,
                     progress,
+                    &job.stop,
                 )
             }
             None => {

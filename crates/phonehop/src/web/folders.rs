@@ -1,0 +1,353 @@
+//! Folders of this computer to pick from: a browser never tells a page the path of a folder.
+//! Names of folders only. A folder is looked into when somebody opens it, and not before: macOS
+//! asks before a program may look into Documents or a USB drive.
+
+use std::fs::DirEntry;
+use std::path::{Component, Path, PathBuf};
+
+/// More are not shown; a path can be typed.
+const MAX_FOLDERS: usize = 500;
+
+pub struct Listing {
+    pub here: PathBuf,
+    pub up: Option<PathBuf>,
+    pub folders: Vec<Folder>,
+    /// There are more than `MAX_FOLDERS`.
+    pub more: bool,
+    /// `here` is a backup itself.
+    pub is_backup: bool,
+    pub error: Option<String>,
+}
+
+pub struct Folder {
+    pub name: String,
+    pub path: PathBuf,
+    pub backup: bool,
+}
+
+fn has_header(dir: &Path) -> bool {
+    dir.join("header.json").is_file()
+}
+
+/// Named as phonehop names a backup: only these are looked into.
+fn named_like_a_backup(name: &str) -> bool {
+    let rest = name.strip_prefix("phonehop_");
+    rest.is_some_and(|r| r.contains("Z_"))
+}
+
+/// The whole path of a folder, so that one up is the folder above it. Where `..` leads after a
+/// link, only the system knows.
+fn whole(dir: &Path) -> std::io::Result<PathBuf> {
+    let path = std::path::absolute(dir)?;
+    if path.components().any(|c| c == Component::ParentDir) {
+        return path.canonicalize();
+    }
+    Ok(path)
+}
+
+/// Hidden by a mark on the folder, not by its name: `AppData` on Windows, `Library` on macOS.
+fn marked_hidden(entry: &DirEntry) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        let hidden = |m: std::fs::Metadata| m.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0;
+        entry.metadata().is_ok_and(hidden)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        const UF_HIDDEN: u32 = 0x8000;
+        entry
+            .metadata()
+            .is_ok_and(|m| m.st_flags() & UF_HIDDEN != 0)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = entry;
+        false
+    }
+}
+
+pub fn list(dir: &Path) -> Listing {
+    let mut listing = Listing {
+        here: dir.to_path_buf(),
+        up: None,
+        folders: Vec::new(),
+        more: false,
+        is_backup: false,
+        error: None,
+    };
+    let entries = whole(dir).and_then(|dir| {
+        listing.up = dir.parent().map(Path::to_path_buf);
+        listing.is_backup = has_header(&dir);
+        listing.here = dir;
+        std::fs::read_dir(&listing.here)
+    });
+    let entries = match entries {
+        Ok(entries) => entries,
+        Err(e) => {
+            listing.error = Some(format!("This folder cannot be opened: {e}"));
+            return listing;
+        }
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        // Through links too: a home folder's Documents can be one.
+        .filter(|e| match e.file_type() {
+            Ok(t) if t.is_symlink() => e.path().is_dir(),
+            Ok(t) => t.is_dir(),
+            Err(_) => false,
+        })
+        .filter(|e| !marked_hidden(e))
+        // A name that is no text cannot be sent to a page and back.
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !n.starts_with('.') && !n.starts_with('$'))
+        .collect();
+    names.sort_by_key(|n| (n.to_lowercase(), n.clone()));
+    listing.more = names.len() > MAX_FOLDERS;
+    names.truncate(MAX_FOLDERS);
+    let folder = |name: String| {
+        let path = listing.here.join(&name);
+        Folder {
+            backup: named_like_a_backup(&name) && has_header(&path),
+            name,
+            path,
+        }
+    };
+    listing.folders = names.into_iter().map(folder).collect();
+    listing
+}
+
+/// Where somebody may want to begin: home, the terminal's folder, connected drives.
+pub fn places() -> Vec<(String, PathBuf)> {
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    let mut add = |name: String, path: PathBuf| {
+        if path.is_dir() && !found.iter().any(|(_, p)| *p == path) {
+            found.push((name, path));
+        }
+    };
+    if let Some(home) = std::env::home_dir().filter(|h| h.is_absolute()) {
+        add("Home".into(), home);
+    }
+    if let Ok(here) = std::env::current_dir() {
+        add("The terminal's folder".into(), here);
+    }
+    if cfg!(windows) {
+        for letter in 'C'..='Z' {
+            add(
+                format!("Drive {letter}:"),
+                PathBuf::from(format!("{letter}:\\")),
+            );
+        }
+        return found;
+    }
+    let user = std::env::var("USER").unwrap_or_default();
+    let mounts = match cfg!(target_os = "macos") {
+        true => vec![PathBuf::from("/Volumes")],
+        false => vec![
+            Path::new("/run/media").join(&user),
+            Path::new("/media").join(&user),
+            PathBuf::from("/mnt"),
+        ],
+    };
+    for drive in mounts.iter().flat_map(|m| list(m).folders) {
+        add(drive.name, drive.path);
+    }
+    found
+}
+
+#[cfg(test)]
+pub fn sample() -> Listing {
+    let folder = |name: &str, backup| Folder {
+        name: name.into(),
+        path: format!("/home/me/{name}").into(),
+        backup,
+    };
+    Listing {
+        here: "/home/me".into(),
+        up: Some("/home".into()),
+        folders: vec![
+            folder("Documents", false),
+            folder("phonehop_20261221-143000Z_Pixel-7", true),
+        ],
+        more: false,
+        is_backup: false,
+        error: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    fn names(l: &Listing) -> Vec<(&str, bool)> {
+        l.folders
+            .iter()
+            .map(|f| (f.name.as_str(), f.backup))
+            .collect()
+    }
+
+    const BACKUP: &str = "phonehop_20261221-143000Z_Pixel-7";
+
+    #[test]
+    fn folders_only_and_backups_are_marked() {
+        let tmp = tempfile::tempdir().unwrap();
+        for dir in [
+            "b",
+            "A",
+            ".hidden",
+            BACKUP,
+            "phonehop_20261221-143000Z_empty",
+            "other",
+        ] {
+            std::fs::create_dir(tmp.path().join(dir)).unwrap();
+        }
+        std::fs::write(tmp.path().join("photo.jpg"), "x").unwrap();
+        std::fs::write(tmp.path().join(BACKUP).join("header.json"), "{}").unwrap();
+        // Not named like a backup: not looked into.
+        std::fs::write(tmp.path().join("other/header.json"), "{}").unwrap();
+        let l = list(tmp.path());
+        assert_eq!(
+            names(&l),
+            [
+                ("A", false),
+                ("b", false),
+                ("other", false),
+                ("phonehop_20261221-143000Z_empty", false),
+                (BACKUP, true),
+            ]
+        );
+        assert_eq!(l.up.as_deref(), tmp.path().parent());
+        assert!(!l.more && !l.is_backup && l.error.is_none());
+        assert!(list(&tmp.path().join(BACKUP)).is_backup);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_says_why_and_has_a_way_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let l = list(&tmp.path().join("gone"));
+        assert!(l.error.is_some() && l.folders.is_empty());
+        assert_eq!(l.up.as_deref(), Some(tmp.path()));
+    }
+
+    /// A press says which folder: whatever it says, the page gets names of folders or an error,
+    /// and at once.
+    #[test]
+    fn what_is_no_folder_is_not_opened() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("photo.jpg"), "x").unwrap();
+        let mut bad = vec![tmp.path().join("photo.jpg"), "".into(), "a\0b".into()];
+        if cfg!(unix) {
+            let pipe = tmp.path().join("pipe");
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&pipe)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            bad.extend([pipe, "/dev/null".into()]);
+        }
+        for path in bad {
+            let l = list(&path);
+            assert!(
+                l.error.is_some() && l.folders.is_empty() && !l.is_backup,
+                "{path:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_followed_to_folders_only() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |name: &str| tmp.path().join(name);
+        std::fs::create_dir(at("real")).unwrap();
+        std::fs::write(at("photo.jpg"), "x").unwrap();
+        for (to, name) in [
+            ("real", "to a folder"),
+            ("photo.jpg", "to a file"),
+            ("gone", "to nothing"),
+            ("loop", "loop"),
+        ] {
+            symlink(at(to), at(name)).unwrap();
+        }
+        let l = list(tmp.path());
+        assert_eq!(names(&l), [("real", false), ("to a folder", false)]);
+        assert!(list(&at("loop")).error.is_some());
+
+        std::fs::set_permissions(at("real"), PermissionsExt::from_mode(0o000)).unwrap();
+        let l = list(&at("real"));
+        // Root may read everything.
+        if std::fs::read_dir(at("real")).is_err() {
+            let error = l.error.unwrap();
+            assert!(!error.contains("real"), "{error}");
+        }
+        std::fs::set_permissions(at("real"), PermissionsExt::from_mode(0o700)).unwrap();
+    }
+
+    /// What is shown is where it is, and one folder up is the folder above it.
+    #[test]
+    fn a_path_is_made_whole() {
+        let here = std::env::current_dir().unwrap();
+        let l = list(Path::new("src"));
+        assert_eq!((l.here, l.up), (here.join("src"), Some(here)));
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("a/b")).unwrap();
+        let l = list(&tmp.path().join("a/b/../../a/.."));
+        assert_eq!(names(&l), [("a", false)]);
+        let dots = |p: &Path| p.components().any(|c| c.as_os_str() == "..");
+        assert!(!dots(&l.here), "{:?}", l.here);
+        assert_eq!(l.here.file_name(), tmp.path().file_name());
+        assert_eq!(l.up.as_deref(), l.here.parent());
+        assert!(!dots(&l.folders[0].path));
+        // Nothing can be above what is not there.
+        let l = list(&tmp.path().join("gone/../.."));
+        assert!(cfg!(windows) || (l.error.is_some() && l.up.is_none()));
+    }
+
+    /// As in the Finder and in the Explorer.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn what_the_system_hides_is_left_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        for dir in ["shown", "secret"] {
+            std::fs::create_dir(tmp.path().join(dir)).unwrap();
+        }
+        let (program, how) = match cfg!(windows) {
+            true => ("attrib", "+h"),
+            false => ("/usr/bin/chflags", "hidden"),
+        };
+        let mut hide = Command::new(program);
+        hide.arg(how).arg(tmp.path().join("secret"));
+        assert!(hide.status().unwrap().success());
+        assert_eq!(names(&list(tmp.path())), [("shown", false)]);
+    }
+
+    #[test]
+    fn a_huge_folder_is_cut() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..=MAX_FOLDERS {
+            std::fs::create_dir(tmp.path().join(format!("{i:04}"))).unwrap();
+        }
+        let l = list(tmp.path());
+        assert!(l.more);
+        assert_eq!(l.folders.len(), MAX_FOLDERS);
+    }
+
+    #[test]
+    fn places_are_whole_paths_that_exist() {
+        let places = places();
+        assert!(!places.is_empty());
+        assert!(
+            places.iter().all(|(_, p)| p.is_absolute() && p.is_dir()),
+            "{places:?}"
+        );
+    }
+}

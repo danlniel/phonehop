@@ -15,7 +15,9 @@ pub use crate::category::shared_storage::{Conflict, exact_rule};
 pub use crate::model::event::{Event, EventSink};
 pub use crate::model::report::{ItemReport, Outcome, Report};
 pub use backup::{BackupJob, disk_free, run_backup};
-pub use export::{EXPORT_RESERVE_BYTES, ExportJob, run_export};
+pub use export::{
+    EXPORT_RESERVE_BYTES, ExportJob, ExportKind, ExportOffer, offer_export, run_export,
+};
 pub use restore::incomplete::Incomplete;
 pub use restore::plan::{RestorePlan, plan_restore};
 pub use restore::{RestoreJob, run_restore};
