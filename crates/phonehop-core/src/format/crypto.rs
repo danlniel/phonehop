@@ -16,6 +16,10 @@ impl Password {
     pub fn new(s: impl Into<String>) -> Self {
         Password(s.into())
     }
+    /// For the keys of an iPhone backup, which are made from it.
+    pub(crate) fn text(&self) -> &str {
+        &self.0
+    }
     fn secret(&self) -> SecretString {
         SecretString::from(self.0.clone())
     }

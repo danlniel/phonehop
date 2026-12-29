@@ -13,6 +13,7 @@ pub mod export_dir;
 pub mod fake_phone;
 pub mod format;
 pub mod html;
+pub mod iphone;
 pub mod journal;
 pub mod local_time;
 pub mod model;

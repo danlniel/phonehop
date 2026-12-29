@@ -1418,6 +1418,7 @@ name = "phonehop-core"
 version = "0.5.1"
 dependencies = [
  "age",
+ "aws-lc-rs",
  "fs4",
  "jiff",
  "serde",
