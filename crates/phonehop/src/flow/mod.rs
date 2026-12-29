@@ -906,7 +906,10 @@ impl Flow {
                 "No contact is added: the phone would upload them to an account, such as Google. Agree above to put them there.".into()
             });
         }
-        v.extend(self.offer.notes.iter().cloned());
+        // The backup was opened without the hidden photos, so its note leaves them out.
+        let comes = |note: &str| s.hidden_photos && note.contains("Hidden album");
+        let notes = self.offer.notes.iter().filter(|n| !comes(n));
+        v.extend(notes.cloned());
         if !v.is_empty() {
             v.push(String::new());
         }
@@ -917,6 +920,9 @@ impl Flow {
             if self.picked(CategoryId::AppMedia) {
                 v.push("App media only of the picked apps".into());
             }
+        }
+        if s.hidden_photos && self.picked(CategoryId::Photos) {
+            v.push("Also the photos of the Hidden album".into());
         }
         if !s.skip_folders.is_empty() {
             v.push(format!("Not these folders: {}", s.skip_folders.join(", ")));

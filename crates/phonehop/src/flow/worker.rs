@@ -750,7 +750,15 @@ mod tests {
             "{notes:?}"
         );
         assert_eq!(app.options(), [Opt::Overwrite, Opt::HiddenPhotos]);
+        let left_out = |app: &App| {
+            let lines = app.confirm_lines();
+            let hidden: Vec<_> = lines.iter().filter(|l| l.contains("Hidden")).collect();
+            assert_eq!(hidden.len(), 1, "{lines:?}");
+            hidden[0].contains("left out")
+        };
+        assert!(left_out(&app));
         app.set_option(Opt::HiddenPhotos, true);
+        assert!(!left_out(&app), "Confirm says what will happen");
         drive(&mut app, &w, &["\n\n"]);
         all_fine(&app);
         assert!(done(&app, "contacts") && done(&app, "calls") && done(&app, "calendar"));
