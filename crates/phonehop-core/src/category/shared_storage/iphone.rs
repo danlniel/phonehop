@@ -65,7 +65,11 @@ struct Left {
     of_others: u64,
     edits: u64,
     originals: u64,
+    /// Live Photos that came without what makes them live.
+    videos: u64,
     unsafe_names: u64,
+    /// Files, not photos: nobody knows what they are.
+    unnamed: u64,
 }
 
 const ASSET: [&str; 13] = [
@@ -97,11 +101,42 @@ fn edited(stem: &str) -> String {
     }
 }
 
+/// People never see these files: how a photo was edited, and lists of the iPhone's own.
+fn is_media(path: &str) -> bool {
+    let ending = cut(path).1.to_lowercase();
+    !matches!(ending.as_str(), "aae" | "plist")
+}
+
+/// One of the files that a photo has, before the photo has a name that is free.
+struct File {
+    from: String,
+    /// The folder on the phone.
+    folder: String,
+    ending: String,
+    is_edit: bool,
+}
+
+impl File {
+    fn path(&self, stem: &str) -> Result<String> {
+        let name = match self.is_edit {
+            true => edited(stem),
+            false => stem.to_string(),
+        };
+        safe_rel_path(&match self.ending.as_str() {
+            "" => format!("{}/{name}", self.folder),
+            ending => format!("{}/{name}.{ending}", self.folder),
+        })
+    }
+}
+
 struct List<'a> {
     backup: &'a IphoneBackup,
     used: HashSet<String>,
     /// By a name that several photos have: the number that the next one tries first.
     next: HashMap<String, u64>,
+    /// The paths in the backup, without their endings, of the photos that were left out: another
+    /// file of such a photo, such as its video, is not counted again.
+    counted: HashSet<String>,
     photos: Photos,
     left: Left,
 }
@@ -112,6 +147,7 @@ impl List<'_> {
             backup,
             used: HashSet::new(),
             next: HashMap::new(),
+            counted: HashSet::new(),
             photos: Photos::default(),
             left: Left::default(),
         }
@@ -121,38 +157,81 @@ impl List<'_> {
         self.backup.has(CAMERA_ROLL, path)
     }
 
-    /// Android has names with and without capitals for one file on some cards.
+    /// One file that is a photo of its own.
     fn add(&mut self, from: String, to: &str, taken: u64) {
-        let Ok(to) = safe_rel_path(to) else {
-            self.left.unsafe_names += 1;
-            return;
+        let (folder, name) = to.rsplit_once('/').unwrap_or(("", to));
+        let (stem, ending) = cut(name);
+        let file = File {
+            from,
+            folder: folder.into(),
+            ending: ending.into(),
+            is_edit: false,
         };
-        let to = self.free_name(to);
-        self.used.insert(to.to_lowercase());
-        let bytes = self.backup.stored_bytes(CAMERA_ROLL, &from).unwrap_or(0);
-        self.photos.files.push(Photo {
-            from: Some(from),
-            to,
-            taken,
-            bytes,
-        });
+        self.add_photo(vec![file], stem, taken);
     }
 
-    /// `a.jpg`, or `a-2.jpg` when another photo has that name.
-    fn free_name(&mut self, to: String) -> String {
-        let small = to.to_lowercase();
-        if !self.used.contains(&small) {
-            return to;
+    /// All files of one photo: `a.heic` and `a.mov`, or `a-2.heic` and `a-2.mov` when another
+    /// photo has one of the names. False: with a name that no phone would write.
+    fn add_photo(&mut self, files: Vec<File>, stem: &str, taken: u64) -> bool {
+        let Ok(names) = self.free_names(&files, stem) else {
+            self.left.unsafe_names += 1;
+            return false;
+        };
+        for (file, to) in files.into_iter().zip(names) {
+            self.used.insert(to.to_lowercase());
+            let bytes = self.backup.stored_bytes(CAMERA_ROLL, &file.from);
+            self.photos.files.push(Photo {
+                from: Some(file.from),
+                to,
+                taken,
+                bytes: bytes.unwrap_or(0),
+            });
         }
-        let (stem, ending) = cut(&to);
-        let n = self.next.entry(small).or_insert(2);
+        true
+    }
+
+    /// Android has names with and without capitals for one file on some cards.
+    fn free_names(&mut self, files: &[File], stem: &str) -> Result<Vec<String>> {
+        let named = |stem: &str| {
+            files
+                .iter()
+                .map(|f| f.path(stem))
+                .collect::<Result<Vec<_>>>()
+        };
+        let used = &self.used;
+        let are_free = |names: &[String]| names.iter().all(|n| !used.contains(&n.to_lowercase()));
+        let names = named(stem)?;
+        if are_free(&names) {
+            return Ok(names);
+        }
+        let folder = files.first().map_or("", |f| f.folder.as_str());
+        let several = format!("{folder}/{stem}").to_lowercase();
+        let n = self.next.entry(several).or_insert(2);
         loop {
-            let name = format!("{stem}-{n}.{ending}");
+            let names = named(&format!("{stem}-{n}"))?;
             *n += 1;
-            if !self.used.contains(&name.to_lowercase()) {
-                return name;
+            if are_free(&names) {
+                return Ok(names);
             }
         }
+    }
+
+    /// This photo does not come, and is counted.
+    fn leaves(&mut self, from: &str) {
+        self.counted.insert(cut(from).0.to_string());
+    }
+
+    /// What lies in the folders beside the photos of the library: it could belong to a hidden
+    /// photo, so it is only counted.
+    fn count_the_unnamed(&mut self) -> Result<()> {
+        let files = self.photos.files.iter();
+        let copied: HashSet<&str> = files.filter_map(|p| p.from.as_deref()).collect();
+        for path in self.backup.below(CAMERA_ROLL, &format!("{MEDIA}DCIM/")) {
+            self.backup.look_for_a_stop()?;
+            let is_known = copied.contains(path) || self.counted.contains(cut(path).0);
+            self.left.unnamed += u64::from(is_media(path) && !is_known);
+        }
+        Ok(())
     }
 
     /// The video of a Live Photo lies beside it.
@@ -205,8 +284,7 @@ fn without_library(backup: &IphoneBackup) -> Result<List<'_>> {
     let place = format!("{MEDIA}DCIM/");
     for path in backup.below(CAMERA_ROLL, &place) {
         backup.look_for_a_stop()?;
-        let is_media = !path.to_lowercase().ends_with(".aae");
-        if is_media {
+        if is_media(path) {
             let taken = backup.modified(CAMERA_ROLL, path);
             let to = format!("{UNSORTED}/{}", &path[place.len()..]);
             l.add(path.into(), &to, taken);
@@ -247,20 +325,23 @@ fn from_library(b: &IphoneBackup, hidden: bool) -> Result<Option<List<'_>>> {
     };
     d.each_of_main(table, &ASSET, |r| {
         let n = |column: &str| r.int(column).unwrap_or(0);
-        if n("ZTRASHEDSTATE") != 0 {
-            l.left.deleted += 1;
-            return Ok(());
-        }
-        if OF_OTHERS.contains(&n("ZSAVEDASSETTYPE")) {
-            l.left.of_others += 1;
-            return Ok(());
-        }
-        if n("ZAVALANCHEPICKTYPE") == NOT_KEPT_OF_A_BURST {
-            l.left.of_a_burst += 1;
-            return Ok(());
-        }
         let (folder, name) = (r.text("ZDIRECTORY"), r.text("ZFILENAME"));
         let from = format!("{MEDIA}{folder}/{name}");
+        let left = &mut l.left;
+        let why = if n("ZTRASHEDSTATE") != 0 {
+            Some(&mut left.deleted)
+        } else if OF_OTHERS.contains(&n("ZSAVEDASSETTYPE")) {
+            Some(&mut left.of_others)
+        } else if n("ZAVALANCHEPICKTYPE") == NOT_KEPT_OF_A_BURST {
+            Some(&mut left.of_a_burst)
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            *why += 1;
+            l.leaves(&from);
+            return Ok(());
+        }
         let of_more = more.get(&n("ZADDITIONALATTRIBUTES"));
         let (first_name, size) = of_more.map_or(("", 0), |(name, size)| (name.as_str(), *size));
         let first_name = d.shared(first_name)?;
@@ -280,12 +361,14 @@ fn from_library(b: &IphoneBackup, hidden: bool) -> Result<Option<List<'_>>> {
             } else {
                 l.left.missing += 1;
             }
+            l.leaves(&from);
             return Ok(());
         }
         // Counted only when the choice would bring it.
         let is_hidden = n("ZHIDDEN") != 0;
         if is_hidden && !hidden {
             l.left.hidden += 1;
+            l.leaves(&from);
             return Ok(());
         }
         let taken = r.real("ZDATECREATED").and_then(unix);
@@ -305,32 +388,43 @@ fn from_library(b: &IphoneBackup, hidden: bool) -> Result<Option<List<'_>>> {
             true => format!("{HIDDEN}/{below}"),
             false => to_folder.to_string(),
         };
-        let to_stem = cut(to_name).0;
-        l.left.edits += u64::from(is_edited && edits.is_empty());
-        l.left.originals += u64::from(!has_original);
-        let mut files = Vec::new();
-        if has_original {
-            files.push((from, to_name.to_string()));
-        }
-        if has_original && n("ZKINDSUBTYPE") == LIVE {
-            let video = l.video_of(&folder, stem);
-            files.extend(video.map(|v| (v, format!("{to_stem}.MOV"))));
-        }
         // The edit is what people see on the iPhone, so the original leaves the gallery.
         let originals = match edits.is_empty() || is_hidden {
             true => to_folder.clone(),
             false => format!("{ORIGINALS}/{below}"),
         };
-        for (from, name) in files {
-            l.add(from, &format!("{originals}/{name}"), taken);
+        let (to_stem, ending) = cut(to_name);
+        let is_live = has_original && n("ZKINDSUBTYPE") == LIVE;
+        let video = match is_live {
+            true => l.video_of(&folder, stem),
+            false => None,
+        };
+        l.left.edits += u64::from(is_edited && edits.is_empty());
+        l.left.originals += u64::from(!has_original);
+        l.left.videos += u64::from(is_live && video.is_none());
+        let original = |from: String, ending: &str| File {
+            from,
+            folder: originals.clone(),
+            ending: ending.into(),
+            is_edit: false,
+        };
+        let mut files = Vec::new();
+        if has_original {
+            files.push(original(from.clone(), ending));
         }
-        for edit in edits {
-            let ending = cut(&edit).1.to_uppercase();
-            let to = format!("{to_folder}/{}.{ending}", edited(to_stem));
-            l.add(edit, &to, taken);
+        files.extend(video.map(|v| original(v, "MOV")));
+        files.extend(edits.into_iter().map(|edit| File {
+            ending: cut(&edit).1.to_uppercase(),
+            from: edit,
+            folder: to_folder.clone(),
+            is_edit: true,
+        }));
+        if !l.add_photo(files, to_stem, taken) {
+            l.leaves(&from);
         }
         Ok(())
     })?;
+    l.count_the_unnamed()?;
     Ok(Some(l))
 }
 
@@ -378,6 +472,23 @@ impl Left {
             notes.push(format!(
                 "{} came only in the edited version: the original is not in the backup, often because it is only in iCloud",
                 photos(self.originals)
+            ));
+        }
+        if self.videos > 0 {
+            let (photos, their) = match self.videos {
+                1 => ("Live Photo came as a picture only", "its video is"),
+                _ => ("Live Photos came as pictures only", "their videos are"),
+            };
+            notes.push(format!(
+                "{} {photos}: {their} not in the backup",
+                self.videos
+            ));
+        }
+        if self.unnamed > 0 {
+            let files = if self.unnamed == 1 { "file" } else { "files" };
+            notes.push(format!(
+                "left out: {} {files} in the photo folders that the photo library does not name, such as the RAW file of a photo",
+                self.unnamed
             ));
         }
         notes
@@ -506,6 +617,101 @@ mod tests {
             let p = photos(backup().database(CAMERA_ROLL, LIBRARY, &sql), hidden);
             assert_eq!((p.hidden, p.in_icloud), (u64::from(!hidden), 2));
         }
+    }
+
+    /// The video beside a photo has its name on the iPhone, and people look for it there.
+    #[test]
+    fn all_files_of_a_photo_get_the_same_number() {
+        let sql = format!(
+            "{SQL} INSERT INTO ZADDITIONALASSETATTRIBUTES VALUES (5, 'IMG_0007.HEIC', 1);
+            INSERT INTO ZASSET (Z_PK, ZDIRECTORY, ZFILENAME, ZKINDSUBTYPE, ZADJUSTMENTSSTATE, ZADDITIONALATTRIBUTES) VALUES
+            (30, 'PhotoData/CPLAssets/group3', '55EE.HEIC', 2, 0, 5),
+            (31, 'PhotoData/CPLAssets/group3', '66FF.HEIC', 0, 1, 5),
+            (32, 'PhotoData/CPLAssets/group3', '77AB.HEIC', 0, 1, 5);"
+        );
+        let edit = |name: &str| {
+            format!(
+                "PhotoData/Mutations/PhotoData/CPLAssets/group3/{name}/Adjustments/FullSizeRender.jpg"
+            )
+        };
+        let files = [
+            "PhotoData/CPLAssets/group3/55EE.HEIC".to_string(),
+            "PhotoData/CPLAssets/group3/55EE.MOV".to_string(),
+            "PhotoData/CPLAssets/group3/66FF.HEIC".to_string(),
+            "PhotoData/CPLAssets/group3/77AB.HEIC".to_string(),
+            edit("66FF"),
+            edit("77AB"),
+        ];
+        let more = files.iter().fold(backup(), |b, f| {
+            b.file(CAMERA_ROLL, &format!("{MEDIA}{f}"), f.as_bytes(), 77)
+        });
+        let p = photos(more.database(CAMERA_ROLL, LIBRARY, &sql), false);
+        let to = |from: &str| {
+            let from = format!("{MEDIA}{from}");
+            let file = p.files.iter().find(|f| f.from.as_ref() == Some(&from));
+            file.unwrap_or_else(|| panic!("{from}")).to.as_str()
+        };
+        // Two others have the name already.
+        assert_eq!(to(&files[0]), "DCIM/iPhone/IMG_0007-3.HEIC");
+        assert_eq!(to(&files[1]), "DCIM/iPhone/IMG_0007-3.MOV");
+        for (original, edited, number) in [(2, 4, ""), (3, 5, "-2")] {
+            let place = "Pictures/iPhone originals/iPhone/IMG_0007";
+            assert_eq!(to(&files[original]), format!("{place}{number}.HEIC"));
+            let place = "DCIM/iPhone/IMG_E0007";
+            assert_eq!(to(&files[edited]), format!("{place}{number}.JPG"));
+        }
+    }
+
+    /// Such as the RAW of a pair: the library names only the JPEG. It is not copied, because
+    /// nobody can tell whether it belongs to a hidden photo.
+    #[test]
+    fn files_that_the_library_does_not_name_are_counted() {
+        let more = [
+            "DCIM/100APPLE/IMG_0002.DNG",
+            "DCIM/100APPLE/IMG_0777.JPG",
+            "DCIM/101APPLE/IMG_0001.MOV",
+            // Of photos that were counted: deleted, hidden, of a burst.
+            "DCIM/100APPLE/IMG_0003.MOV",
+            "DCIM/100APPLE/IMG_0004.DNG",
+            "DCIM/100APPLE/IMG_0005.mov",
+            // Not photos.
+            "DCIM/100APPLE/IMG_0778.AAE",
+            "DCIM/.MISC/Info.plist",
+        ];
+        let add = |b: TestBackup, f: &&str| b.file(CAMERA_ROLL, &format!("{MEDIA}{f}"), b"x", 1);
+        let with_more = || more.iter().fold(backup(), add);
+        let told = |p: &Photos| -> Vec<String> {
+            let all = p
+                .notes
+                .iter()
+                .filter(|n| n.contains("library does not name"));
+            all.cloned().collect()
+        };
+        let named = photos(backup().database(CAMERA_ROLL, LIBRARY, SQL), false);
+        assert!(told(&named).is_empty(), "{:?}", named.notes);
+        for hidden in [false, true] {
+            let p = photos(with_more().database(CAMERA_ROLL, LIBRARY, SQL), hidden);
+            // With the Hidden album, the other file of a hidden photo is one more.
+            let n = 3 + u64::from(hidden);
+            assert_eq!(
+                told(&p),
+                [format!(
+                    "left out: {n} files in the photo folders that the photo library does not name, such as the RAW file of a photo"
+                )]
+            );
+            assert_eq!(
+                p.files.len(),
+                named.files.len() + if hidden { 2 } else { 0 }
+            );
+        }
+    }
+
+    #[test]
+    fn a_live_photo_without_its_video_is_counted() {
+        let sql = format!("{SQL} UPDATE ZASSET SET ZKINDSUBTYPE = 2 WHERE Z_PK IN (3, 4, 6, 7);");
+        let p = photos(backup().database(CAMERA_ROLL, LIBRARY, &sql), false);
+        let told = "1 Live Photo came as a picture only: its video is not in the backup";
+        assert!(p.notes.contains(&told.into()), "{:?}", p.notes);
     }
 
     #[test]
