@@ -5,6 +5,7 @@
 
 mod adb_setup;
 mod awake;
+mod clean;
 mod cli;
 mod commands;
 mod fake_setup;

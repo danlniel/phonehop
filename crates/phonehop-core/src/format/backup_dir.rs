@@ -502,7 +502,7 @@ mod tests {
         }
     }
 
-    /// Spec §7: a backup stays usable without phonehop, apps included.
+    /// A backup stays usable without phonehop, apps included.
     #[test]
     fn readme_tells_how_to_reinstall_apps_by_hand() {
         let tmp = tempfile::tempdir().unwrap();

@@ -69,7 +69,7 @@ fn full_fold(c: char) -> Option<&'static str> {
 }
 
 /// Unicode's default ignorable code points: shown as nothing.
-fn is_invisible(c: char) -> bool {
+pub fn is_invisible(c: char) -> bool {
     matches!(
         c,
         '\u{ad}'

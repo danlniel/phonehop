@@ -875,7 +875,7 @@ fn find_replaceable(dev: &FakeDevice, dir: &str, any_case: bool, action: &[&str]
 }
 
 /// After root's `mkdir -p` in the storage view of an app's data/obb folder, the real folder
-/// exists under /data/media. Android 11+ (spike 2026-12-21): owned by root with group
+/// exists under /data/media. Android 11+ (tried 2026-12-21): owned by root with group
 /// ext_data_rw (1078) / ext_obb_rw (1079). Android ≤ 10 (sdcardfs): media_rw (1023).
 /// A folder that already existed keeps its owner.
 pub(super) fn after_mkdir(dev: &FakeDevice, dir: &str) {
@@ -1256,7 +1256,7 @@ mod tests {
         assert_eq!(d.open_sessions(), 0);
     }
 
-    /// Like API 37 (spike 2026-12-21): a refused commit prints `Failure [...]` on stdout
+    /// Like API 37 (tried 2026-12-21): a refused commit prints `Failure [...]` on stdout
     /// with exit 1 and nothing on stderr.
     #[test]
     fn commit_refuses_like_android() {

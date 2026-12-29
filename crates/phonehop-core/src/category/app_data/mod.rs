@@ -1,4 +1,4 @@
-//! App data (spec §8.6), root on both phones: an app's four folders, without caches.
+//! App data, root on both phones: an app's four folders, without caches.
 
 use std::collections::BTreeMap;
 
@@ -6,6 +6,7 @@ use crate::device::cmd::Cmd;
 use crate::device::parse::{parse_du_k, parse_ls};
 use crate::device::root_shell::{root_cmd, run_ok};
 use crate::device::{Device, STORAGE_ROOT};
+use crate::error::one_line;
 use crate::{Error, Result};
 
 mod backup;
@@ -159,7 +160,7 @@ fn list_folder(dev: &dyn Device, folder: &str) -> Result<Option<Vec<String>>> {
 fn cannot_list(folder: &str, why: &str) -> Error {
     Error::Phone(format!(
         "the app's folder {folder} could not be listed: {}",
-        why.trim()
+        one_line(why)
     ))
 }
 
@@ -250,7 +251,7 @@ mod tests {
         );
     }
 
-    /// API 34: obb lives under /data/media/0/Android/obb (spike 2026-12-21, change 5a);
+    /// API 34: obb lives under /data/media/0/Android/obb (tried 2026-12-21);
     /// /data/media/obb is the place of Android 9 and some Android 10, and is not read on 30+.
     pub(super) fn seeded() -> FakeDevice {
         let d = rooted(34);

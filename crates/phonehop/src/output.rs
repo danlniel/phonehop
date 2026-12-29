@@ -1,7 +1,7 @@
 //! Everything the program writes goes through here (a lint in `main.rs` sees to it).
 //!
 //! - Names come from phones and backups, and a terminal acts on some characters in them. So a
-//!   line of text shows its control characters instead of sending them.
+//!   line of text shows such characters instead of sending them.
 //! - Whoever reads the output can leave at any time (`phonehop … | head`). That is no reason to
 //!   fail, and least of all to end a job in the middle.
 
@@ -9,19 +9,7 @@ use std::io::{ErrorKind, Write};
 
 use phonehop_core::Result;
 
-/// One line for a terminal: control characters, line breaks too, appear as `\u{1b}` or `\n`.
-/// The terminal UI draws its text through it too.
-pub fn clean(line: &str) -> String {
-    let mut s = String::with_capacity(line.len());
-    for c in line.chars() {
-        if c.is_control() {
-            s.extend(c.escape_default());
-        } else {
-            s.push(c);
-        }
-    }
-    s
-}
+use crate::clean::clean;
 
 /// Text for people, line by line.
 #[derive(Debug, Default)]
@@ -124,7 +112,7 @@ mod tests {
         t.line("  damaged: a\nBackup is OK.\r\u{1b}[2J\u{9b}K\t\u{8}");
         assert_eq!(
             t.to_string(),
-            "  damaged: a\\nBackup is OK.\\r\\u{1b}[2J\\u{9b}K\\t\\u{8}\n"
+            "  damaged: a<U+000A>Backup is OK.<U+000D><U+001B>[2J<U+009B>K<U+0009><U+0008>\n"
         );
         let mut t = Text::default();
         t.lines("Fotos é 写真 🎉\n\n  two");

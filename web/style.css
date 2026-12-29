@@ -85,6 +85,8 @@ ul.lines { margin: 0 0 1rem; padding: 0; list-style: none; }
 ul.lines li { padding-inline-start: 1rem; text-indent: -1rem; }
 .row + ul.lines { margin-top: 1rem; }
 .pre { white-space: pre-line; }
+/* Two names can differ in the number of their spaces only. */
+h1, button, label, strong, .lines li, .error, #item, #notes { white-space: pre-wrap; }
 .warning, .error { color: var(--bad); font-weight: 600; }
 
 progress { width: 100%; height: 1.25rem; accent-color: var(--main); }

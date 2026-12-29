@@ -1,4 +1,4 @@
-//! Which file a broken stream left cut short on the phone (spec §8.5).
+//! Which file a broken stream left cut short on the phone.
 //!
 //! The phone's `tar` writes one file after the other, each to its final name, and gives it
 //! the backup's date only after its last byte. So in a stream that broke, every file before

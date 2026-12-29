@@ -1,6 +1,6 @@
 //! A move shares its steps with a backup (reading the old phone into a temporary folder) and
 //! with a restore (writing the new phone). What those steps say names the move and the phone,
-//! not a backup or a restore (spec §8.3).
+//! not a backup or a restore.
 
 use std::path::Path;
 use std::time::Duration;

@@ -1,4 +1,4 @@
-//! Contacts: every account's in a backup, only the phone's own in a restore (spec §9).
+//! Contacts: every account's in a backup, only the phone's own in a restore.
 
 use std::collections::{HashMap, HashSet};
 

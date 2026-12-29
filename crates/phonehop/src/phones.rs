@@ -51,7 +51,7 @@ pub fn list_phones(cli: &Cli) -> Result<Vec<ListedDevice>> {
     adb_setup::adb(cli)?.devices()
 }
 
-/// The old and the new phone of a move. The direction is never guessed (spec §8.3): when
+/// The old and the new phone of a move. The direction is never guessed: when
 /// one is missing, the error lists the phones and a command to paste: `command` with both.
 pub fn open_pair(
     cli: &Cli,

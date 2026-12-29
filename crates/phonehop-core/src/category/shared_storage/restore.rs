@@ -16,6 +16,7 @@ use crate::device::cmd::Cmd;
 use crate::device::framework::{MEDIA_TIMEOUT, takes_files};
 use crate::device::quote::sh_quote;
 use crate::device::{Device, STORAGE_ROOT};
+use crate::error::one_line;
 use crate::format::SeriesKind;
 use crate::format::part_reader::SeriesReader;
 use crate::format::safe_path::safe_rel_path;
@@ -259,7 +260,7 @@ impl Entries<'_> {
 
 /// How much of a file name list goes on one command line, quoted: Android takes more, but a
 /// phone with a long environment may not, and Windows takes 32,767 characters for adb and all
-/// it is given (spec §8.3).
+/// it is given.
 const MAX_NAMES_BYTES: usize = 24_000;
 
 /// `tar -c` of the old phone's storage, to stdout.
@@ -520,7 +521,7 @@ impl Stream<'_, '_> {
 
     /// A folder of the old phone. Only the files the new phone lacks, or has in another
     /// version that it does not keep, are read: in one stream of the whole folder when the new
-    /// phone has none of it and nothing is left out, otherwise named in batches (spec §8.3).
+    /// phone has none of it and nothing is left out, otherwise named in batches.
     fn phone(&mut self, from: &PhoneFolder, top: &str) -> Result<()> {
         let mut wanted = Vec::new();
         // The listing has these names changed: tar cannot be given them.
@@ -827,7 +828,7 @@ impl Stream<'_, '_> {
         let Some(complaints) = complaints(stderr) else {
             self.stats.warnings.push(format!(
                 "some files in {top} could not be read on the old phone (tar exit {code}): {}",
-                stderr.trim()
+                one_line(stderr)
             ));
             return;
         };
@@ -1274,7 +1275,7 @@ mod tests {
     }
 
     /// The new phone went away in the middle of a folder: the old phone's stream is given up
-    /// on at once, not read to its end (adb would read all of it, spec §14 S20).
+    /// on at once, not read to its end (adb would read all of it).
     #[test]
     fn the_new_phone_going_away_abandons_the_old_phones_stream() {
         let old = old_phone();

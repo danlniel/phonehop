@@ -5,7 +5,7 @@ use crate::device::settings::{get_setting, put_setting};
 use crate::journal::{Change, Journal, undo_now};
 use crate::{Error, Result};
 
-/// Play Protect's "Verify apps over USB" (spec §8.6).
+/// Play Protect's "Verify apps over USB".
 pub const PLAY_PROTECT_KEY: &str = "verifier_verify_adb_installs";
 
 /// Pauses it until `resume_play_protect`; the old value is journaled first, and `entry` is

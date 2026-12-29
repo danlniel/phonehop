@@ -1,4 +1,4 @@
-//! Backs up photos and files, one top-level folder at a time (spec §8.1), and app media, one
+//! Backs up photos and files, one top-level folder at a time, and app media, one
 //! app at a time.
 
 use crate::Result;

@@ -1,6 +1,6 @@
 # shellcheck shell=bash
-# Sourced by helper.sh, personal.sh and transfer.sh: contacts, calls, messages and events of an
-# emulator. Every function takes the serial first. Needs ADB, and `set -euo pipefail`.
+# Sourced by the other scripts: waiting for an emulator, and its contacts, calls, messages and
+# events. Every function takes the serial first. Needs ADB, and `set -euo pipefail`.
 LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEX=/data/local/tmp/phonehop/helper.dex
 # The same line as in phonehop (category/phone_data/helper.rs).
@@ -15,9 +15,20 @@ only_emulator() {
 }
 sdk() { on "$1" "getprop ro.build.version.sdk"; }
 
-# The script before may have just restarted adbd (`adb unroot`). Not wait-for-device: it has no
-# time limit. The helper runs as adb's shell, uid 2000.
+# Waits until the emulator is online and booted, before the first command of a script. Not
+# wait-for-device: it has no time limit.
+wait_for_emulator() {
+  for _ in $(seq 0 120); do
+    [ "$(on "$1" "getprop sys.boot_completed" 2>/dev/null)" = 1 ] && return 0
+    sleep 1
+  done
+  fail "$1 is not online and booted within 120 s"
+}
+
+# The script before may have just restarted adbd (`adb unroot`). The helper runs as adb's shell,
+# uid 2000.
 wait_for_shell() {
+  wait_for_emulator "$1"
   for _ in $(seq 0 60); do
     [ "$(on "$1" "id -u" 2>/dev/null)" = 2000 ] && return 0
     sleep 1

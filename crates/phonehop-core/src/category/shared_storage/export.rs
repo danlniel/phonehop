@@ -118,6 +118,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::atomic_file::small_disk::{self, SmallDisk};
     use crate::format::part_writer::PartSeriesWriter;
     use crate::format::tar_entry::{EntryKind, EntryMeta};
     use crate::test_support::part_spec;
@@ -127,10 +128,11 @@ mod tests {
         export_after(entries, |_| {})
     }
 
-    /// The same, after something happened to the folder of the export.
-    fn export_after(
+    /// The same, after something happened to the folder of the export. What `happens` gives
+    /// lives until the export is done.
+    fn export_after<T>(
         entries: &[(&str, &str)],
-        happens: impl FnOnce(&Path),
+        happens: impl FnOnce(&Path) -> T,
     ) -> (tempfile::TempDir, Result<Exported>) {
         let tmp = tempfile::tempdir().unwrap();
         let spec = part_spec(tmp.path(), "media/DCIM", CategoryId::Photos);
@@ -156,7 +158,7 @@ mod tests {
         let parts = w.finish().unwrap();
         let series = SeriesReader::new(tmp.path(), &parts, None);
         let mut out = ExportDir::create(tmp.path(), "x_export").unwrap();
-        happens(out.root());
+        let _happened = happens(out.root());
         let zone = Zone::from_rule("UTC0");
         let done = export(
             &series,
@@ -200,6 +202,19 @@ mod tests {
             std::fs::remove_dir(out).unwrap();
         });
         assert!(matches!(done, Err(Error::Io(_))), "{done:?}");
+    }
+
+    /// A drive can be too full for even an empty file. That is no name's fault, and it ends the
+    /// job.
+    #[test]
+    fn a_full_disk_refuses_no_names() {
+        let (_tmp, done) = export_after(&[("DCIM/a.jpg", "x"), ("DCIM/b.jpg", "y")], |out| {
+            let disk = SmallDisk::new(out, u64::MAX);
+            small_disk::refuse_all(io::ErrorKind::StorageFull);
+            disk
+        });
+        let full = matches!(&done, Err(e) if e.ends_job());
+        assert!(full, "{done:?}");
     }
 
     /// A phone can have a file where most have the folder `DCIM`.

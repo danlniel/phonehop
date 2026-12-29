@@ -1,4 +1,4 @@
-//! Device IDs (SSAID, spec §8.6), root on both phones: each app's Settings.Secure.ANDROID_ID,
+//! Device IDs (SSAID), root on both phones: each app's Settings.Secure.ANDROID_ID,
 //! kept by the settings provider in settings_ssaid.xml under the app's uid.
 
 use std::collections::BTreeMap;
@@ -23,7 +23,7 @@ use crate::{Error, Result};
 
 pub const ENTRY: &str = "ssaid.json";
 
-/// One app's device ID. Its Debug output hides the value (spec §10).
+/// One app's device ID. Its Debug output hides the value.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ssaid {
     pub package: String,
@@ -155,7 +155,7 @@ pub struct Underway {
     pub android_may_be_stopped: bool,
 }
 
-/// First step (spec §8.6), while Android runs: writes the new file next to the old one. It
+/// First step, while Android runs: writes the new file next to the old one. It
 /// can be run again after a lost phone. When there is nothing to set (`restored` is 0), it
 /// changes nothing. `settle` passes before the old file is read: Android writes the installs
 /// and grants just made, and the IDs of new apps, some time later (see `SETTLE_BEFORE_STOP`).
@@ -301,7 +301,7 @@ mod tests {
     const E2E: &str = "org.phonehop.e2e";
     const GMS: &str = "com.google.android.gms";
 
-    /// Written by the spike (LF), with an entry for the e2e app.
+    /// Written on an emulator (LF), with an entry for the e2e app.
     fn e2e_file() -> String {
         fixture("settings-ssaid.xml")
     }
@@ -372,7 +372,7 @@ mod tests {
         assert_eq!(ids, vec![id(GMS, "7aa48a26d221c1ea")]);
     }
 
-    /// Spec §10: device IDs never reach a report, event or log, so not Debug either.
+    /// Device IDs never reach a report, event or log, so not Debug either.
     #[test]
     fn debug_output_never_shows_an_id() {
         let ids = vec![id(E2E, "0123456789abcdef")];
@@ -413,7 +413,7 @@ mod tests {
         assert!(text.contains("name=\"userkey\" value=\"K\""));
     }
 
-    /// Spike 2026-12-21 (change 7): the provider's own file keeps every line but the
+    /// Tried 2026-12-21: the provider's own file keeps every line but the
     /// edited and the added entry, including `<namespaceHashes />` after the root.
     #[test]
     fn the_providers_file_changes_only_in_the_edited_entries() {

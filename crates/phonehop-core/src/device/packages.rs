@@ -337,7 +337,7 @@ fn apk_files_of(dev: &dyn Device, packages: &[String]) -> Result<BTreeMap<String
     Ok(paths.into_iter().map(|(p, ps)| (p, files(ps))).collect())
 }
 
-/// Third-party apps of user 0 with their APK files, sorted by package (spec §8.6 listing).
+/// Third-party apps of user 0 with their APK files, sorted by package.
 pub fn list_apps(dev: &dyn Device) -> Result<Vec<PhoneApp>> {
     let listed = list(dev, &["-3", "-i", "-U", "--show-versioncode"])?;
     let names: Vec<String> = listed.iter().map(|a| a.package.clone()).collect();
@@ -453,7 +453,7 @@ mod tests {
     }
 
     /// API 37 prints the uid as `appId=` (no `userId=` line) and lists the permissions the
-    /// app asks for under `requested permissions:` (spike 2026-12-21).
+    /// app asks for under `requested permissions:` (tried 2026-12-21).
     #[test]
     fn parses_dumpsys_package_from_the_emulator() {
         let d =

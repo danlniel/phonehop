@@ -36,7 +36,7 @@ jobs:
       matrix:
         # Android 9 to 17, without 12L (32) and 15 (35). The emulators of 15 lose their adb
         # connection all the time: see "Emulator tests" in docs/development.md.
-        # 37 has no plain "android-37" image; 37.2 is the newest (slice 1b spike)
+        # 37 has no plain "android-37" image; 37.2 is the newest
         api: [28, 29, 30, 31, 33, 34, 36, '37.2']
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -62,8 +62,8 @@ jobs:
           script: |
             tests/emulator/run.sh emulator-5554 e2e/phonehop
             tests/emulator/apps.sh emulator-5554 e2e/phonehop
-            tests/emulator/helper.sh emulator-5554
-            tests/emulator/personal.sh emulator-5554 e2e/phonehop
+            tests/emulator/again.sh tests/emulator/helper.sh emulator-5554
+            tests/emulator/again.sh tests/emulator/personal.sh emulator-5554 e2e/phonehop
   transfer:
     needs: build
     runs-on: ubuntu-latest

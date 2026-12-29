@@ -1,4 +1,4 @@
-//! Stopping a job on the user's word (spec §6.6): between two files, an install that began
+//! Stopping a job on the user's word: between two files, an install that began
 //! is finished, and the same job run again goes on from there.
 
 use std::time::Duration;
@@ -121,7 +121,7 @@ fn a_stopped_backup_keeps_no_half_read_part() {
 }
 
 /// Stopped between two photos of a move: the old phone's stream is given up on at once, not
-/// read to its end (adb would read all of it, spec §14 S20).
+/// read to its end (adb would read all of it).
 #[test]
 fn a_stopped_move_abandons_the_old_phones_stream() {
     let tmp = tempfile::tempdir().unwrap();

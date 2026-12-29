@@ -1,4 +1,4 @@
-//! The files an interrupted restore was sending, for the next run (spec §8.5).
+//! The files an interrupted restore was sending, for the next run.
 
 use std::fs::File;
 use std::io::{ErrorKind, Write};
@@ -11,7 +11,7 @@ use crate::model::category::item_folder;
 use crate::{Result, private};
 
 /// What a restore sends to the phone, one JSON value per line, each line flushed before its
-/// file goes out (spec §8.5). Not fsynced: it only has to outlive phonehop.
+/// file goes out. Not fsynced: it only has to outlive phonehop.
 ///
 /// A line is one of: a new stream into the phone's `tar`, with the phone's time when it began
 /// (`{"stream": folder, "from": seconds}`); a file that

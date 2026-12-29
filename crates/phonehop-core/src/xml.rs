@@ -1,5 +1,5 @@
-//! A small XML reader and writer for the machine-written Android files slice 1b reads
-//! (`WifiConfigStore.xml`, `settings_ssaid.xml`). Spec §6.2: no XML dependency.
+//! A small XML reader and writer for the machine-written Android files that phonehop reads
+//! (`WifiConfigStore.xml`, `settings_ssaid.xml`). No crate for it: this is enough.
 
 use crate::{Error, Result};
 

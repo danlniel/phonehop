@@ -1,4 +1,4 @@
-//! Apps (spec §8.6): listing, APK backup, install sessions, Play Protect pause.
+//! Apps: listing, APK backup, install sessions, Play Protect pause.
 
 mod backup;
 mod install;

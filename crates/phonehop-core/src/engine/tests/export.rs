@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::Error;
 use crate::atomic_file::noise;
-use crate::atomic_file::small_disk::SmallDisk;
+use crate::atomic_file::small_disk::{self, SmallDisk};
 use crate::device::STORAGE_ROOT as R;
 use crate::engine::{ExportJob, Incomplete, offer_export, run_backup, run_export};
 use crate::fake_phone::{FakeDevice, PhoneData};
@@ -277,7 +277,14 @@ fn a_character_that_the_drive_refuses_changes_the_name() {
         assert!(changed[0].contains(&names), "{names}: {changed:?}");
     }
     assert!(changed[0].starts_with("4 name(s)"), "{changed:?}");
-    assert!(read("README.txt").contains(changed[0].as_str()));
+    // Those files are there.
+    let readme = read("README.txt");
+    let (_, after) = readme.split_once("\nWhat to know:\n").expect(&readme);
+    let (know, lacks) = after
+        .split_once("\nWhat is not here:\n")
+        .unwrap_or((after, ""));
+    assert!(know.contains(changed[0].as_str()), "{readme}");
+    assert!(!lacks.contains(" → "), "{readme}");
 }
 
 /// Nobody can give a file in a backup another name, and a plain one can be refused, too.
@@ -313,6 +320,60 @@ fn a_name_that_the_drive_refuses_costs_only_that_file() {
     );
     let readme = std::fs::read_to_string(dir.join("README.txt")).unwrap();
     assert!(readme.contains("DCIM/Camera/b.jpg"), "{readme}");
+}
+
+/// eCryptfs, in some encrypted folders of a NAS, takes names of up to 143 bytes: a long download
+/// and a calendar with a long name still come out, with shorter names.
+#[test]
+fn a_plain_name_that_is_too_long_for_the_drive_is_made_shorter() {
+    let dev = FakeDevice::android(34);
+    let (file, title) = ("x".repeat(180), "c".repeat(150));
+    dev.put_file(&format!("{R}/Download/{file}.pdf"), b"pdf", 1);
+    let calendar = json!({
+        "account_type": "LOCAL", "calendar_displayName": title,
+        "calendar_timezone": "Europe/Berlin",
+    });
+    let day = json!({
+        "_id": 1, "title": "All day", "start": {"text": "20260501"},
+        "end": {"text": "20260502"}, "reminders": [], "guests": [],
+    });
+    dev.set_phone_data(PhoneData {
+        calendars: vec![(calendar, vec![day])],
+        ..PhoneData::default()
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&dev, tmp.path(), None);
+    let to = tmp.path().join("out");
+    std::fs::create_dir(&to).unwrap();
+    let mut said = Vec::new();
+    let disk = SmallDisk::with_longest_name(&to, 143);
+    let (dir, report) = run_export(export_job(&backup, &to, None), &mut |e: &Event| {
+        if let Event::Notice { message } = e {
+            said.push(message.clone());
+        }
+    })
+    .unwrap();
+    drop(disk);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    let (short_file, short_title) = ("x".repeat(96), "c".repeat(96));
+    assert_eq!(
+        tree(&dir),
+        [
+            format!("Calendar/{short_title}.ics"),
+            format!("Files/Download/{short_file}.pdf"),
+            "README.txt".into()
+        ]
+    );
+    let changed: Vec<_> = said.iter().filter(|s| s.contains(" → ")).collect();
+    assert_eq!(changed.len(), 1, "once: {said:?}");
+    for names in [
+        format!("Calendar/{title}.ics → {short_title}.ics"),
+        format!("Files/Download/{file}.pdf → {short_file}.pdf"),
+    ] {
+        assert!(changed[0].contains(&names), "{names}: {changed:?}");
+    }
+    let readme = std::fs::read_to_string(dir.join("README.txt")).unwrap();
+    assert!(readme.contains(changed[0].as_str()), "{readme}");
 }
 
 /// A face shows this before the start: what can go, how much it is, and what stays.
@@ -414,6 +475,46 @@ fn a_damaged_part_costs_only_itself() {
     );
 }
 
+/// Its permissions are gone, for example after a copy as another user. That says nothing about the
+/// folder of the export.
+#[cfg(unix)]
+#[test]
+fn a_part_that_cannot_be_read_costs_only_its_item() {
+    use std::os::unix::fs::PermissionsExt;
+    let dev = FakeDevice::android(34);
+    dev.put_file(&format!("{R}/DCIM/a.jpg"), b"x", 1);
+    dev.put_file(&format!("{R}/Download/doc.pdf"), b"x", 1);
+    dev.put_file(&format!("{R}/Music/song.mp3"), b"x", 1);
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&dev, tmp.path(), None);
+    let part = backup.join("media/DCIM.0001.tar.zst");
+    std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&part).is_ok() {
+        return; // root reads everything
+    }
+    let (dir, report) = export(&backup, &tmp.path().join("out"), None);
+    assert_eq!(report.exit_code(), 2, "{report:?}");
+    assert_eq!(report.stopped, None);
+    let photos = says(&report, "photos:DCIM");
+    assert!(
+        photos.starts_with("FAILED: ") && !photos.contains("folder of the export"),
+        "{photos}"
+    );
+    assert_eq!(says(&report, "files:Download"), "1 file(s), 0.0 MB");
+    assert_eq!(says(&report, "files:Music"), "1 file(s), 0.0 MB");
+    let there = tree(&dir);
+    assert_eq!(
+        there,
+        [
+            "Files/Download/doc.pdf",
+            "Files/Music/song.mp3",
+            "README.txt"
+        ]
+    );
+    let readme = std::fs::read_to_string(dir.join("README.txt")).unwrap();
+    assert!(!readme.contains("folder of the export"), "{readme}");
+}
+
 #[test]
 fn a_full_disk_stops_it_and_leaves_no_readme() {
     let tmp = tempfile::tempdir().unwrap();
@@ -428,6 +529,98 @@ fn a_full_disk_stops_it_and_leaves_no_readme() {
     drop(disk);
     assert_eq!(report.exit_code(), 1, "{report:?}");
     assert_eq!(tree(&dir), Vec::<String>::new());
+}
+
+/// A drive can turn read-only part-way, or lose its permissions. That is no name's fault, and
+/// nothing after it can be written either.
+#[test]
+fn a_drive_that_cannot_be_written_to_any_more_stops_the_export() {
+    for kind in [ErrorKind::ReadOnlyFilesystem, ErrorKind::PermissionDenied] {
+        let dev = FakeDevice::android(34);
+        dev.put_file(&format!("{R}/DCIM/a.jpg"), b"x", 1);
+        dev.put_file(&format!("{R}/Download/doc.pdf"), b"x", 1);
+        dev.put_file(&format!("{R}/Music/song.mp3"), b"x", 1);
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = backup_of(&dev, tmp.path(), None);
+        let to = tmp.path().join("out");
+        std::fs::create_dir(&to).unwrap();
+        let disk = SmallDisk::new(&to, u64::MAX);
+        let (dir, report) = run_export(export_job(&backup, &to, None), &mut |e: &Event| {
+            if let Event::ItemFinished { report } = e
+                && matches!(report.outcome, Outcome::Done { .. })
+            {
+                small_disk::refuse_all(kind);
+            }
+        })
+        .unwrap();
+        drop(disk);
+        assert_eq!(report.exit_code(), 1, "{kind:?}: {report:?}");
+        let why = report.stopped.clone().unwrap();
+        assert!(
+            why.starts_with("phonehop can no longer write into the folder of the export")
+                && why.ends_with("then export again"),
+            "{kind:?}: {why}"
+        );
+        let outcomes: Vec<String> = report
+            .items
+            .iter()
+            .filter(|i| [CategoryId::Photos, CategoryId::Files].contains(&i.category))
+            .map(|i| says(&report, &i.item))
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                "1 file(s), 0.0 MB".to_string(),
+                format!("FAILED: {why}"),
+                "skipped: the job stopped before this item".into(),
+            ],
+            "{kind:?}"
+        );
+        assert!(!dir.join("README.txt").exists());
+    }
+}
+
+/// The last thing that an export writes is its README.txt.
+#[test]
+fn a_drive_that_turns_read_only_before_the_readme_stops_the_export() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&source_phone(), tmp.path(), None);
+    let to = tmp.path().join("out");
+    std::fs::create_dir(&to).unwrap();
+    let disk = SmallDisk::new(&to, u64::MAX);
+    let (dir, report) = run_export(export_job(&backup, &to, None), &mut |e: &Event| {
+        if matches!(e, Event::ItemFinished { report } if report.item == "files:Download") {
+            small_disk::refuse_all(ErrorKind::ReadOnlyFilesystem);
+        }
+    })
+    .unwrap();
+    drop(disk);
+    assert_eq!(says(&report, "files:Download"), "1 file(s), 0.0 MB");
+    let why = report.stopped.clone().unwrap_or_default();
+    assert!(
+        why.starts_with("phonehop can no longer write into the folder of the export"),
+        "{report:?}"
+    );
+    assert_eq!(report.exit_code(), 1);
+    assert!(!dir.join("README.txt").exists());
+}
+
+/// Those files are there.
+#[test]
+fn files_with_todays_date_are_not_listed_as_missing() {
+    let dev = FakeDevice::android(34);
+    // No drive takes this one.
+    dev.put_file(&format!("{R}/Download/doc.pdf"), b"x", u64::MAX);
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&dev, tmp.path(), None);
+    let (dir, report) = export(&backup, &tmp.path().join("out"), None);
+    assert_eq!(says(&report, "files:Download"), "1 file(s), 0.0 MB");
+    let readme = std::fs::read_to_string(dir.join("README.txt")).unwrap();
+    let (_, to_know) = readme.split_once("What to know:").unwrap_or_default();
+    let (to_know, _) = to_know
+        .split_once("What is not here:")
+        .unwrap_or((to_know, ""));
+    assert!(to_know.contains("1 file(s) have today's date"), "{readme}");
 }
 
 #[test]
@@ -702,6 +895,60 @@ fn many_messages_and_awkward_names() {
     assert_eq!(read("index - page 2.html").matches("<li class=").count(), 1);
     assert!(read("index (2).html").contains("href=\"index%20-%20page%202.html\""));
     assert!(read("index.html").contains("href=\"index%20%282%29.html\""));
+}
+
+/// Two people with one name, or one with two numbers, are two rows of the index: each says its
+/// number.
+#[test]
+fn two_people_with_one_name_are_told_apart_in_the_index() {
+    let dev = FakeDevice::android(34);
+    let kind = |k: &str| format!("vnd.android.cursor.item/{k}");
+    let person = |name: &str, number: &str| {
+        let card = json!({"account_type": null, "starred": 0, "groups": [], "data": [
+            {"mimetype": kind("name"), "data1": name, "data2": name},
+            {"mimetype": kind("phone_v2"), "data1": number, "data2": 2},
+        ]});
+        (card, Vec::new())
+    };
+    let numbers = [
+        "+491705551234",
+        "+491605559876",
+        "+4915112345678",
+        "+4915212345678",
+        "+4917612345678",
+    ];
+    let sms = |n: usize| json!({"address": numbers[n], "date": (n + 1) * 1000, "type": 1, "read": 1, "body": "hi"});
+    dev.set_phone_data(PhoneData {
+        contacts: vec![
+            person("Ada", numbers[0]),
+            person("Ada", numbers[1]),
+            person("Jos\u{e9}", numbers[2]),
+            // The same name in other characters: it looks the same.
+            person("Jose\u{301}", numbers[3]),
+            person("Bob", numbers[4]),
+        ],
+        sms: (0..5).map(sms).collect(),
+        ..PhoneData::default()
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let mut j = job(&dev, tmp.path());
+    j.only = Some(vec![CategoryId::Contacts, CategoryId::Messages]);
+    let backup = run_backup(j, &mut |_: &Event| {}).unwrap().0;
+    let (dir, report) = export(&backup, &tmp.path().join("out"), None);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    let index = std::fs::read_to_string(dir.join("Messages/index.html")).unwrap();
+    for (page, title, number) in [
+        ("Ada.html", "Ada", numbers[0]),
+        ("Ada%20%282%29.html", "Ada", numbers[1]),
+        ("Jos%C3%A9.html", "Jos\u{e9}", numbers[2]),
+        ("Jos%C3%A9%20%282%29.html", "Jose\u{301}", numbers[3]),
+    ] {
+        let row = format!(
+            "<a href=\"{page}\"><bdi>{title}</bdi></a> <span class=\"note\"><bdi>{number}</bdi></span></td>"
+        );
+        assert!(index.contains(&row), "{row}: {index}");
+    }
+    assert!(index.contains("<bdi>Bob</bdi></a></td>"), "{index}");
 }
 
 /// A picture and its message can be in two parts of the backup, and either can be damaged.

@@ -11,7 +11,7 @@ use super::folders::{self, Listing};
 use super::html;
 use super::http::{BAD_REQUEST, STALE, Status};
 use crate::flow::work::{Leave, Work};
-use crate::flow::{Ask, Command, Face, Flow, HOME, Message, Opt, Pick, Screen, all_or_none, words};
+use crate::flow::{Ask, Command, Face, Flow, HOME, Message, Opt, Pick, Screen, all_or_none};
 
 /// How often the phones are looked for while Home is in sight.
 const LOOK_EVERY: Duration = Duration::from_secs(3);
@@ -207,7 +207,7 @@ impl Page {
         let mut v = json!({
             "step": self.flow.step(),
             "draw": self.draw,
-            "title": words::title(&self.flow),
+            "title": html::title(&self.flow),
             "again_ms": again,
         });
         if self.flow.screen == Screen::Running {
@@ -988,6 +988,115 @@ mod tests {
             t.click("folder", &id);
             assert!(t.html().contains(inside), "{name:?}: {}", t.html());
         }
+    }
+
+    /// What the page shows, without its tags.
+    fn shown(html: &str) -> String {
+        let after = html
+            .split('<')
+            .map(|t| t.split_once('>').map_or(t, |(_, text)| text));
+        after.collect()
+    }
+
+    /// Names that differ only in what nobody sees look different, wherever a name can be.
+    #[test]
+    fn names_show_what_they_are() {
+        let odd = "a\u{202e}b\u{1}c\u{200b}d\ne";
+        let clear = "a&lt;U+202E&gt;b&lt;U+0001&gt;c&lt;U+200B&gt;d&lt;U+000A&gt;e";
+        let mut t = Test::new(&[odd, "B"]);
+        let mut seen = vec![("Home", t.html())];
+        t.click("begin", "backup");
+        seen.push(("the phones", t.html()));
+        t.click("phone", "B");
+        let mut o = offer();
+        o.title = odd.into();
+        o.warnings = vec![odd.into()];
+        o.folders[0].name = odd.into();
+        t.got(Message::Loaded(Ok(o)));
+        t.press("more", "", true, json!({}));
+        t.page.flow.spec.save_to = odd.into();
+        let title = t.page.view(0, t.now)["title"].to_string();
+        assert!(title.contains("a<U+202E>b"), "{title}");
+        let choose = t.html();
+        assert_eq!(shown(&choose).matches(clear).count(), 3, "{choose}");
+        seen.push(("Choose", choose));
+        t.click("edit", "");
+        let mut listing = crate::web::folders::sample();
+        listing.here = odd.into();
+        listing.folders[0].name = odd.into();
+        listing.error = Some(odd.into());
+        t.page.listing = Some(listing);
+        t.page.places = vec![(odd.into(), "x".into())];
+        let folders = t.html();
+        assert_eq!(shown(&folders).matches(clear).count(), 4, "{folders}");
+        t.click("back", "");
+        t.press("option", "encrypt", false, json!({}));
+        t.click("next", "");
+        seen.push(("Confirm", t.html()));
+        t.now += READ_CONFIRM;
+        t.click("start", "");
+        t.got(Message::Job(Event::Notice {
+            message: odd.into(),
+        }));
+        t.got(Message::Job(Event::Notice {
+            message: "two".into(),
+        }));
+        t.got(Message::Job(Event::ItemStarted {
+            item: odd.into(),
+            bytes_total: 1,
+        }));
+        let live = t.page.view(0, t.now)["live"].clone();
+        let as_text = "a<U+202E>b<U+0001>c<U+200B>d<U+000A>e";
+        assert_eq!(live["notes"], format!("{as_text}\ntwo"));
+        assert!(live["item"].as_str().unwrap().ends_with(as_text), "{live}");
+        t.got(Message::Ended(Err(odd.into())));
+        seen.push(("Done", t.html()));
+        for (screen, html) in seen {
+            assert!(shown(&html).contains(clear), "{screen}: {html}");
+        }
+    }
+
+    /// Letters that are read from right to left stay as they are. Each piece of them is isolated,
+    /// so the numbers and marks beside it, and the folders of a path, keep their places.
+    #[test]
+    fn a_name_cannot_turn_the_text_around_it() {
+        let mut o = offer();
+        o.folders[0].name = "صور العائلة 2024".into();
+        o.folders[1].name = "a/תמונות/גיבוי (2).jpg".into();
+        o.folders[2].name = "می\u{200c}خواهم".into();
+        o.title = "هاتف (Android 14)".into();
+        let mut t = Test::new(&["A"]);
+        t.click("begin", "backup");
+        t.got(Message::Loaded(Ok(o)));
+        t.press("more", "", true, json!({}));
+        let html = t.html();
+        for isolated in [
+            ">Back up: <bdi>هاتف</bdi> (Android 14)</h1>",
+            "><bdi>صور العائلة</bdi> 2024 <span",
+            ">a/<bdi>תמונות</bdi>/<bdi>גיבוי</bdi> (2).jpg <span",
+            "><bdi>می\u{200c}خواهم</bdi> <span",
+        ] {
+            assert!(html.contains(isolated), "{isolated}\n{html}");
+        }
+        // The press still means the folder by its real name.
+        t.press("dir", "می\u{200c}خواهم", false, json!({}));
+        assert!(!t.page.flow.offer.folders[2].on);
+
+        // Text that is no HTML gets marks that do the same.
+        let mut t = running();
+        t.got(Message::Job(Event::ItemStarted {
+            item: "photos:صور".into(),
+            bytes_total: 1,
+        }));
+        t.got(Message::Job(Event::Notice {
+            message: "صور, גיבוי: 2 files".into(),
+        }));
+        let live = t.page.view(0, t.now)["live"].clone();
+        let item = live["item"].as_str().unwrap();
+        assert!(item.ends_with("photos:\u{2068}صور\u{2069}"), "{item:?}");
+        let notes = live["notes"].as_str().unwrap();
+        let isolated = "\n\u{2068}صور\u{2069}, \u{2068}גיבוי\u{2069}: 2 files";
+        assert!(notes.ends_with(isolated), "{notes:?}");
     }
 
     /// Names come from phones and backups, and anybody can choose one.

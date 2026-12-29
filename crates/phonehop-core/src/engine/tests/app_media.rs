@@ -537,14 +537,16 @@ fn what_the_phone_could_not_show_makes_the_backup_incomplete() {
     let tmp = tempfile::tempdir().unwrap();
     let d = chat_phone(34);
     let path = format!("{R}/Android/media");
-    let says = format!("ls: {path}/com.odd: Permission denied\n");
+    let line = |name: &str| format!("ls: {path}/{name}: Permission denied\n");
+    let says = line("com.odd") + &line("com.new");
     d.answer_next(&format!("ls -1a {path}"), 1, "com.example.chat\n", &says);
     let (backup, report) = backed_up(job(&d, tmp.path()));
     assert_eq!(report.exit_code(), 2, "{report:?}");
     assert!(is_done(&report, CHAT_ITEM), "{report:?}");
     let error = &item(&report, "appmedia").outcome;
     assert!(
-        matches!(error, Outcome::Failed { error } if error.contains("com.odd")),
+        matches!(error, Outcome::Failed { error }
+            if error.contains("com.odd") && error.contains("com.new") && !error.contains('\n')),
         "{report:?}"
     );
     let dir = BackupDir::open(&backup, None).unwrap();

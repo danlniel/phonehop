@@ -192,7 +192,7 @@ impl<'a, 's> JobRun<'a, 's> {
         }
     }
 
-    /// Undoes what an earlier run left on this phone, and says so (spec §10). A phone that
+    /// Undoes what an earlier run left on this phone, and says so. A phone that
     /// is still starting or locked cannot put everything back.
     /// In a transfer both phones, the old one first; each notice then says which phone.
     pub fn recover(&mut self, journal: &Journal) -> Result<()> {
@@ -432,7 +432,7 @@ impl<'a, 's> JobRun<'a, 's> {
     }
 
     /// After a lost phone: waits for it, then for the other phone of a transfer, which a hub
-    /// or a restarted adb takes away too (spec §8.3), and for both to be usable.
+    /// or a restarted adb takes away too, and for both to be usable.
     fn wait_until_back(&mut self, serial: &str) -> Result<()> {
         let lost = self.phone(serial);
         lost.wait_until_back(self.reconnect_timeout)?;
@@ -496,7 +496,7 @@ impl<'a, 's> JobRun<'a, 's> {
     }
 
     /// Runs one step. After a disconnect it waits for the phone and runs the step again from
-    /// its start (spec §10), `MAX_TRIES_PER_ITEM` times in all.
+    /// its start, `MAX_TRIES_PER_ITEM` times in all.
     pub fn with_retry<T>(
         &mut self,
         item: &str,

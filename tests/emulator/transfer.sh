@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Phone → phone end-to-end on two emulators (spec §12). Usage: transfer.sh <old> <new> <phonehop>
+# Phone → phone end-to-end on two emulators. Usage: transfer.sh <old> <new> <phonehop>
 # Needs what apps.sh needs (ANDROID_HOME with build-tools, a JDK). The first part runs without
 # root; the phones get `adb root` for the app data part.
 # It DELETES the contacts, calls, messages and events of both emulators.
@@ -16,6 +16,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/personal_lib.sh"
 only_emulator "$OLD"
 only_emulator "$NEW"
+wait_for_emulator "$OLD"
+wait_for_emulator "$NEW"
 OUT="$(mktemp -d)"
 trap 'stop_helper "$OLD"; stop_helper "$NEW"; rm -rf "$OUT"' EXIT
 export PHONEHOP_STATE_DIR="$OUT/state"

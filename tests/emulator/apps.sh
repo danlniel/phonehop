@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Apps end-to-end (spec §12): a non-root, then a root round trip of the test app.
+# Apps end-to-end: a non-root, then a root round trip of the test app.
 # Usage: apps.sh <serial> <phonehop>   (ANDROID_HOME must point at an SDK with build-tools;
 # a JDK must be on PATH)
 set -euo pipefail
@@ -8,6 +8,9 @@ PH="$2"
 ADB="${ADB:-adb}"
 PKG=org.phonehop.e2e
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=tests/emulator/personal_lib.sh
+. "$HERE/personal_lib.sh"
+wait_for_emulator "$S"
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
 
@@ -24,7 +27,6 @@ remove() { # remove FOLDER…
   sh_phone "ls -laR $*" || true
   fail "could not remove $* from the phone in 5 tries"
 }
-fail() { echo "FAIL: $*" >&2; exit 1; }
 latest() { ls -d "$1"/phonehop_* | tail -1; }
 # Says what is not checked because phonehop does it wrong today. On GitHub also as a warning on
 # the run. Remove the call, and what it skips, together with the bug.
@@ -105,7 +107,7 @@ check_places() { # check_places REPORT PLACE…
   done
 }
 
-# Spec §8.6 / spike change 5d: a restored file has its folder's owner and SELinux label
+# A restored file has its folder's owner and SELinux label
 # (run-as cannot tell: it reads files even without the app's MCS categories).
 same_owner_and_label() {
   local dir="$1" file="$2" uid a b
@@ -262,7 +264,7 @@ if [ "$SDK" -ge 30 ]; then
     fail "Android lists networks in other words: $(sh_phone "cmd wifi list-networks")"
 fi
 if [ "$SDK" -ge 30 ]; then
-  # Android writes its Wi-Fi store 10–15 s after a change (spike 2026-12-21).
+  # Android writes its Wi-Fi store 10–15 s after a change (tried 2026-12-21).
   for i in $(seq 0 60); do
     sh_phone "grep -q phonehop-e2e $WIFI_STORE && echo saved" | grep -q saved && break
     [ "$i" = 60 ] && fail "the Wi-Fi network was not saved within 60 s"

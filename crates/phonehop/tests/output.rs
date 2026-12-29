@@ -178,7 +178,7 @@ fn names_from_a_phone_or_a_backup_cannot_drive_the_terminal() {
     let extra = tempfile::tempdir().unwrap();
     let dest = tempfile::tempdir().unwrap();
     let apps = apps_file(extra.path());
-    let odd = r"1.7\u001b]0;owned\u0007\u009b2J\u007f";
+    let odd = r"1.7\u001b]0;owned\u0007\u009b2J\u007f\u202e";
     let json = std::fs::read_to_string(&apps).unwrap().replace("1.7", odd);
     std::fs::write(&apps, json).unwrap();
     let run = |cmd: &mut Command| {
@@ -196,16 +196,19 @@ fn names_from_a_phone_or_a_backup_cannot_drive_the_terminal() {
     let t = run(bin()
         .args(["backup", "--no-encrypt", "--to"])
         .arg(dest.path()));
-    assert!(t.contains(r"1.7\u{1b}]0;owned"), "{t}");
+    assert!(t.contains("1.7<U+001B>]0;owned"), "{t}");
     let backup = only_entry(dest.path());
     let t = run(bin().arg("inspect").arg(&backup));
-    assert!(t.contains(r"1.7\u{1b}]0;owned\u{7}\u{9b}2J\u{7f}"), "{t}");
+    assert!(
+        t.contains("1.7<U+001B>]0;owned<U+0007><U+009B>2J<U+007F><U+202E>"),
+        "{t}"
+    );
     // JSON says the same as JSON does it.
     let t = run(bin().args(["inspect", "--json"]).arg(&backup));
     let v: serde_json::Value = serde_json::from_str(&t).unwrap();
     assert_eq!(
         v["manifest"]["apps"][0]["version_name"],
-        "1.7\u{1b}]0;owned\u{7}\u{9b}2J\u{7f}"
+        "1.7\u{1b}]0;owned\u{7}\u{9b}2J\u{7f}\u{202e}"
     );
     run(bin().arg("verify").arg(&backup));
     run(bin().arg("restore").arg(&backup));
@@ -225,7 +228,7 @@ fn a_question_cannot_drive_the_terminal() {
     );
     let t = text(&out);
     assert_eq!(out.status.code(), Some(1), "{t}");
-    assert!(t.contains(r"odd\u{1b}[2J"), "{t}");
+    assert!(t.contains("odd<U+001B>[2J"), "{t}");
     assert_eq!(control_bytes(&out.stderr), [], "{t:?}");
 }
 

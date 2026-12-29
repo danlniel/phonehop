@@ -46,11 +46,18 @@ impl Names {
         }
     }
 
-    /// The name; without one the number itself.
+    /// The name of the number that fits best, the first of those that fit as well; without one
+    /// the number itself.
     pub fn who(&self, number: &str) -> String {
         let same = self.0.get(&keys::number(number)).into_iter().flatten();
-        let mut names = same.filter(|(n, _)| keys::same_number(n, number));
-        match (names.next(), number.trim()) {
+        let mut best: Option<(usize, &String)> = None;
+        for (n, name) in same {
+            let fit = keys::fit(n, number);
+            if let Some(fit) = fit.filter(|fit| best.is_none_or(|(b, _)| *fit > b)) {
+                best = Some((fit, name));
+            }
+        }
+        match (best, number.trim()) {
             (Some((_, name)), _) => name.clone(),
             (None, "") => "Unknown".into(),
             (None, number) => number.into(),
@@ -83,6 +90,50 @@ mod tests {
         assert_eq!(names.who("01705551234"), "Ada");
         assert_eq!(names.who("+49 171 1"), "+49 171 1");
         assert_eq!(names.who("+491605551234"), "+491605551234");
+    }
+
+    /// A number that fits two contacts has the name of the one that fits it best.
+    #[test]
+    fn the_longest_fitting_number_gives_the_name() {
+        let mut names = Names::default();
+        names.add(&contact("Short", "5551234"));
+        names.add(&contact("Ada", "+49 170 5551234"));
+        names.add(&contact("Bob", "+49 160 5551234"));
+        assert_eq!(names.who("+491705551234"), "Ada");
+        assert_eq!(names.who("0160 5551234"), "Bob");
+        assert_eq!(names.who("5551234"), "Short");
+    }
+
+    /// The number itself comes before a longer one that ends with it, in whatever order.
+    #[test]
+    fn the_number_itself_gives_the_name() {
+        for order in [[0, 1], [1, 0]] {
+            let mut names = Names::default();
+            for n in order {
+                let (name, number) = [("Ada", "+49 170 5551234"), ("Shop", "555-1234")][n];
+                names.add(&contact(name, number));
+            }
+            assert_eq!(names.who("5551234"), "Shop", "{order:?}");
+            assert_eq!(names.who("+491705551234"), "Ada", "{order:?}");
+        }
+        let mut names = Names::default();
+        names.add(&contact("Ivan at home", "912 345-67-89"));
+        names.add(&contact("Ivan", "+7 912 345-67-89"));
+        assert_eq!(names.who("8 912 345-67-89"), "Ivan");
+    }
+
+    /// Calls and messages show the name, not the number.
+    #[test]
+    fn other_spellings_of_a_number_have_its_name() {
+        let mut names = Names::default();
+        names.add(&contact("Lena", "+49 (0)170 5551234"));
+        names.add(&contact("Juan", "+52 1 55 1234 5678"));
+        names.add(&contact("Sofía", "+54 11 1234 5678"));
+        names.add(&contact("Ivan", "8 912 345-67-89"));
+        assert_eq!(names.who("+491705551234"), "Lena");
+        assert_eq!(names.who("+525512345678"), "Juan");
+        assert_eq!(names.who("+5491112345678"), "Sofía");
+        assert_eq!(names.who("+79123456789"), "Ivan");
     }
 
     /// A contact can be saved with an empty number.

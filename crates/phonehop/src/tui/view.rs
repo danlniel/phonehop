@@ -11,8 +11,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::model::{App, Ask, HOME, Kind, Opt, Pick, Screen, Tab};
+use crate::clean::clean;
 use crate::flow::words;
-use crate::output::clean;
 
 pub const MIN_WIDTH: u16 = 40;
 pub const MIN_HEIGHT: u16 = 10;
@@ -693,6 +693,39 @@ mod tests {
         assert_eq!(cursor, Some((0, 2)));
     }
 
+    /// Two folders whose names differ only in what nobody sees, and one in Arabic.
+    #[test]
+    fn names_show_what_they_are() {
+        let mut o = super::super::model::tests::offer();
+        for (pick, name) in o.folders.iter_mut().zip(["a\u{202e}b", "a\u{200b}b", "ab"]) {
+            pick.name = name.into();
+        }
+        o.apps.truncate(1);
+        o.apps[0].name = "صور".into();
+        o.warnings = vec!["Not in it: photos:a\u{2066}b".into()];
+        let mut a = app(&["A"]);
+        keys(&mut a, "\n");
+        a.message(Message::Loaded(Ok(o)));
+        keys(&mut a, "a\t");
+        assert_eq!(frame(&a, 40, 10)[2], "> [x] صور · 1.0 MB");
+        keys(&mut a, "\t");
+        assert_eq!(
+            frame(&a, 40, 10)[2..5],
+            [
+                "> [x] a<U+202E>b · 1.0 MB",
+                "  [x] a<U+200B>b · 1.0 MB",
+                "  [x] ab · 1.0 MB",
+            ]
+        );
+        keys(&mut a, "\npw\npw\n");
+        assert_eq!(
+            frame(&a, 60, 10)[2],
+            "> Not in it: photos:a<U+2066>b",
+            "{:#?}",
+            frame(&a, 60, 10)
+        );
+    }
+
     #[test]
     fn choose_shows_locked_rows_with_their_reason() {
         assert_eq!(
@@ -1125,7 +1158,10 @@ mod tests {
             model: Some("X\u{1b}[2J\nY".into()),
         };
         let a = App::new(vec![phone], PathBuf::from("b"));
-        assert_eq!(frame(&a, 50, 10)[8], r"Phone: X\u{1b}[2J\nY (A) ready");
+        assert_eq!(
+            frame(&a, 50, 10)[8],
+            "Phone: X<U+001B>[2J<U+000A>Y (A) ready"
+        );
     }
 
     #[test]

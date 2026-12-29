@@ -125,6 +125,17 @@ fn list(names: &[String]) -> String {
     text
 }
 
+/// Why an item failed or the export stopped, in words that say what to do. `unwritable`: what
+/// `ExportDir::unwritable` says about the error.
+fn reason(e: &Error, unwritable: bool) -> String {
+    match unwritable {
+        true => format!(
+            "phonehop can no longer write into the folder of the export ({e}); check that its drive is still connected and not read-only, and that you may write there, then export again"
+        ),
+        false => e.to_string(),
+    }
+}
+
 fn report(planned: &Planned, done: Exported) -> ItemReport {
     let has = match planned.folder {
         Some(_) => format!("{} file(s), {}", done.count, megabytes(done.bytes)),
@@ -170,6 +181,8 @@ struct Run<'s> {
     sink: &'s mut dyn EventSink,
     items: Vec<ItemReport>,
     notices: Vec<String>,
+    /// Notices about files that are there.
+    to_know: Vec<String>,
     stopped: Option<String>,
     stop: StopFlag,
 }
@@ -188,10 +201,17 @@ impl Run<'_> {
         self.sink.emit(&Event::Notice { message });
     }
 
+    /// The same about files that are there, which the README.txt does not list as missing.
+    fn note(&mut self, message: String) {
+        self.to_know.push(message.clone());
+        self.sink.emit(&Event::Notice { message });
+    }
+
     fn export(
         &mut self,
         planned: &Planned,
-        body: impl FnOnce(&mut dyn FnMut(StepProgress)) -> Result<Exported>,
+        out: &mut ExportDir,
+        body: impl FnOnce(&mut ExportDir, &mut dyn FnMut(StepProgress)) -> Result<Exported>,
     ) {
         let (item, category) = (planned.item.as_str(), planned.category);
         if self.stop.is_set() {
@@ -208,15 +228,22 @@ impl Run<'_> {
         });
         let mut ticker = Ticker::new(item, bytes_total);
         let sink = &mut *self.sink;
-        let result = body(&mut |step| ticker.tell(step, &mut *sink));
+        let result = body(&mut *out, &mut |step| ticker.tell(step, &mut *sink));
         ticker.end(&mut *self.sink);
         let done = match result {
             Ok(done) => report(planned, done),
             Err(e) => {
-                if e.ends_job() {
-                    self.stopped = Some(e.to_string());
+                let unwritable = out.unwritable(&e);
+                let why = reason(&e, unwritable);
+                if e.ends_job() || unwritable {
+                    self.stopped = Some(why.clone());
                 }
-                ItemReport::failed(item, category, &e)
+                ItemReport {
+                    item: item.into(),
+                    category,
+                    outcome: Outcome::Failed { error: why },
+                    warnings: Vec::new(),
+                }
             }
         };
         self.finish(done);
@@ -266,6 +293,7 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
         sink,
         items: Vec::new(),
         notices: Vec::new(),
+        to_know: Vec::new(),
         stopped: None,
         stop: job.stop.clone(),
     };
@@ -298,14 +326,14 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
     };
     for planned in &plan.items {
         let series = dir.series(&planned.parts);
-        run.export(planned, |step| match &planned.folder {
+        run.export(planned, &mut out, |out, step| match &planned.folder {
             Some(folder) => {
                 let progress = &mut |n| step(StepProgress::Bytes(n));
                 shared_storage::export(
                     &series,
                     planned.category,
                     folder,
-                    &mut out,
+                    out,
                     &job.zone,
                     progress,
                     &job.stop,
@@ -316,18 +344,18 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
                     let total = planned.entries.max(done);
                     step(StepProgress::Count { done, total });
                 };
-                phone_data::export::export(planned.category, &series, &mut out, &pages, count)
+                phone_data::export::export(planned.category, &series, out, &pages, count)
             }
         });
     }
     if out.undated() > 0 {
-        run.notice(format!(
+        run.note(format!(
             "{} file(s) have today's date: this drive did not take theirs.",
             out.undated()
         ));
     }
     if !out.renamed().is_empty() {
-        run.notice(format!(
+        run.note(format!(
             "{} name(s) were changed, because this drive does not take them: {}.",
             out.renamed().len(),
             list(out.renamed())
@@ -340,11 +368,12 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
             &manifest,
             &job.zone,
             &out,
+            &run.to_know,
             &run.notices,
             &run.items,
         );
         if let Err(e) = out.put("README.txt", None, &mut text.as_bytes()) {
-            run.stopped = Some(e.to_string());
+            run.stopped = Some(reason(&e, out.unwritable(&e)));
         }
     }
     let report = Report {

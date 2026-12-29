@@ -1,4 +1,4 @@
-//! Replaces the data of the backup's apps (spec §8.2 step 3): root, confirmed.
+//! Replaces the data of the backup's apps: root, confirmed.
 
 use std::collections::BTreeMap;
 

@@ -7,6 +7,7 @@ use crate::category::app_data::DataFolder;
 use crate::category::phone_tar::{self, MAX_PATTERN_BYTES, pattern_bytes, tar_pattern};
 use crate::device::Device;
 use crate::device::cmd::Cmd;
+use crate::error::one_line;
 use crate::format::part_writer::PartSeriesWriter;
 use crate::format::safe_path::safe_rel_path;
 use crate::format::tar_entry::EntryMeta;
@@ -68,9 +69,11 @@ impl LongLinks {
         }
         let whole = (out.code == 0).then(|| records(&out.stdout)).flatten();
         let Some(links) = whole else {
-            found.unread = Some(match out.stderr.trim() {
-                "" => format!("the phone's answer is not whole (find exit {})", out.code),
-                why => why.into(),
+            found.unread = Some(match one_line(&out.stderr) {
+                why if why.is_empty() => {
+                    format!("the phone's answer is not whole (find exit {})", out.code)
+                }
+                why => why,
             });
             return Ok(found);
         };

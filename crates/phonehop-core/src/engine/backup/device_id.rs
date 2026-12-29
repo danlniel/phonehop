@@ -1,4 +1,4 @@
-//! Backs up the device ID of each app (spec §8.6).
+//! Backs up the device ID of each app.
 
 use crate::category::device_id;
 use crate::engine::backup::BackupRun;

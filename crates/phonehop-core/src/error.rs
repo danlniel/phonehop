@@ -60,6 +60,12 @@ impl Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// What a program said on several lines, as one line of a text for people.
+pub fn one_line(said: &str) -> String {
+    let lines = said.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines.collect::<Vec<_>>().join(" ")
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -74,7 +80,7 @@ impl fmt::Display for Error {
                 write!(
                     f,
                     "phone command `{cmd}` failed with code {code}: {}",
-                    stderr.trim()
+                    one_line(stderr)
                 )
             }
             Error::Parse(m) => write!(f, "could not understand phone output: {m}"),

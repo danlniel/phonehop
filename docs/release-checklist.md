@@ -62,6 +62,7 @@ Run on at least one non-rooted and one rooted phone, on macOS and Windows.
 - [ ] An export onto a USB stick with FAT32 or exFAT: names with umlauts and emoji are there, and a video over 4 GB is named as too large
 - [ ] The page (`phonehop gui`) on macOS in Safari, also with "Warn before connecting to a website over HTTP" on, in Chrome and in Firefox: a backup and its restore. Pick a folder in Documents and one on a USB drive, and answer the system's question once with no
 - [ ] The page on Windows in Edge, Chrome and Firefox: it opens by itself, with its code; note whether the firewall or other security software asks. A double click on `phonehop page.cmd` in the unpacked download opens it
+- [ ] The page on Windows while a network drive is offline: a folder screen can take long to appear. No job runs then, and Ctrl-C in the terminal works
 - [ ] The page on Linux in Firefox as a snap (Ubuntu) and in Chrome. On a computer without a display, phonehop only prints the link, and the link works through `ssh -L`
 - [ ] The page with a real phone: a backup with a password, its restore, and once the cable pulled in the middle
 - [ ] The page with the keyboard alone, for a whole backup. With VoiceOver (macOS) or NVDA (Windows): each new title, each error and new notices are read, but not the numbers while a job runs

@@ -360,7 +360,7 @@ pub(super) fn run(dev: &FakeDevice, cmd: &Cmd, a: &[&str]) -> Option<CmdOutput> 
     Some(out)
 }
 
-/// `cmd wifi add-network` and `cmd wifi list-networks` like API 37 (spike 2026-12-21):
+/// `cmd wifi add-network` and `cmd wifi list-networks` like API 37 (tried 2026-12-21):
 /// a network Android refuses (passphrase not 8–63 characters, unknown type) gives exit 0
 /// and no output, and is simply not added. Android 11 differs (`WifiShellCommand` in its
 /// source): it has no hidden networks, its list has other names for the types, and no rows

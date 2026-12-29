@@ -1,4 +1,4 @@
-//! Backs up the Wi-Fi networks (spec §8.6).
+//! Backs up the Wi-Fi networks.
 
 use crate::category::wifi;
 use crate::engine::backup::BackupRun;

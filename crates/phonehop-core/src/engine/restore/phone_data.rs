@@ -1,5 +1,5 @@
 //! Puts contacts, call history, calendar and messages on the phone: only what it does not have
-//! yet (spec §9).
+//! yet.
 
 use crate::Error;
 use crate::category::phone_data::count::contacts_go_to_an_account;

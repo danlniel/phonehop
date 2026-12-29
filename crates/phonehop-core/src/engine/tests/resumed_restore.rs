@@ -1,5 +1,5 @@
 //! A restore that was cut short, run again: only what the phone's tar was writing is
-//! phonehop's to finish; every other file is the user's (spec §8.5).
+//! phonehop's to finish; every other file is the user's.
 
 use std::path::Path;
 

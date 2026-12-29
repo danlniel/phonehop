@@ -37,7 +37,7 @@ pub struct AtomicFile {
 impl AtomicFile {
     pub fn create(path: &Path) -> Result<AtomicFile> {
         #[cfg(test)]
-        small_disk::takes_name(path)?;
+        small_disk::takes_name(&partial_path(path))?;
         Ok(AtomicFile {
             path: path.into(),
             file: Some(
@@ -190,6 +190,10 @@ pub(crate) mod small_disk {
         too_large: io::ErrorKind,
         /// It takes no name with this text in it.
         refused: Option<String>,
+        /// It takes no name longer than this, in bytes.
+        longest_name: usize,
+        /// It takes no new file or folder any more, with this error.
+        refuses_all: Option<io::ErrorKind>,
     }
 
     /// While this lives, the files below `folder` have room for `bytes` in all, as on a disk
@@ -224,6 +228,18 @@ pub(crate) mod small_disk {
             disk
         }
 
+        /// A drive that takes names of up to `bytes`, as eCryptfs takes 143 in some encrypted
+        /// folders of a NAS.
+        pub fn with_longest_name(folder: &Path, bytes: usize) -> SmallDisk {
+            let disk = SmallDisk::new(folder, u64::MAX);
+            DISK.with_borrow_mut(|d| {
+                if let Some(d) = d {
+                    d.longest_name = bytes;
+                }
+            });
+            disk
+        }
+
         pub fn with_both(
             folder: &Path,
             bytes: u64,
@@ -236,6 +252,8 @@ pub(crate) mod small_disk {
                 largest_file,
                 too_large,
                 refused: None,
+                longest_name: usize::MAX,
+                refuses_all: None,
             }));
             SmallDisk
         }
@@ -247,12 +265,28 @@ pub(crate) mod small_disk {
         }
     }
 
+    /// From now on the disk takes no new file or folder, with the error `kind`: as a drive that
+    /// turned read-only (`ReadOnlyFilesystem`), lost its permissions (`PermissionDenied`) or is
+    /// full (`StorageFull`).
+    pub fn refuse_all(kind: io::ErrorKind) {
+        DISK.with_borrow_mut(|d| {
+            if let Some(d) = d {
+                d.refuses_all = Some(kind);
+            }
+        });
+    }
+
     /// The error of such a disk when it does not take the name of `path`.
     pub fn takes_name(path: &Path) -> io::Result<()> {
+        let refuses_all = |d: &Disk| d.refuses_all.filter(|_| path.starts_with(&d.folder));
+        if let Some(kind) = DISK.with_borrow(|disk| disk.as_ref().and_then(refuses_all)) {
+            return Err(kind.into());
+        }
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let refuses = |d: &Disk| {
             let text = d.refused.as_ref();
-            path.starts_with(&d.folder) && text.is_some_and(|text| name.contains(text))
+            let refused = text.is_some_and(|text| name.contains(text));
+            path.starts_with(&d.folder) && (refused || name.len() > d.longest_name)
         };
         match DISK.with_borrow(|disk| disk.as_ref().is_some_and(refuses)) {
             true => Err(io::ErrorKind::InvalidFilename.into()),

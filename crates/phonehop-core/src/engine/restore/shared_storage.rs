@@ -1,4 +1,4 @@
-//! Restores photos, files and app media, one folder at a time (spec §8.2 step 4, §8.5).
+//! Restores photos, files and app media, one folder at a time.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -348,7 +348,7 @@ impl Folders {
 }
 
 /// A file found not whole on the phone goes into this run's log at once, as a stream of its
-/// own: whether this run ends well or not, the next one replaces it (spec §8.5).
+/// own: whether this run ends well or not, the next one replaces it.
 fn remember_broken(
     run: &mut JobRun,
     written: &mut ThisRun,
@@ -442,7 +442,7 @@ struct EarlierLogs {
     entries: Vec<(u64, String)>,
     streams: Vec<LoggedStream>,
     /// What they left cut short in the folders of this run, by `storage_key`: ours to
-    /// replace (spec §8.5).
+    /// replace.
     cut_short: HashSet<String>,
     /// The same by path, sorted.
     cut_paths: Vec<String>,
@@ -496,7 +496,7 @@ impl EarlierLogs {
 }
 
 /// This run's log, made when its first file goes out: a run that sends nothing leaves no
-/// entry behind (spec §8.5).
+/// entry behind.
 struct ThisRun<'a> {
     journal: &'a Journal,
     serial: String,

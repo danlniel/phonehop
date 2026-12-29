@@ -354,7 +354,7 @@ mod tests {
         let said = "* daemon not running\r\nerror: cannot connect\u{1b}[2J\r\n";
         assert_eq!(
             error_text(&Error::AdbFailed(said.into())).to_string(),
-            "error: adb failed: * daemon not running\nerror: cannot connect\\u{1b}[2J\n"
+            "error: adb failed: * daemon not running\nerror: cannot connect<U+001B>[2J\n"
         );
         // A name in another error cannot start a line of its own.
         let e = Error::UnsafePath("a\nBackup is OK.".into());

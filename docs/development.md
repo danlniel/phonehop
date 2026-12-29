@@ -303,7 +303,7 @@ It also sends a file of more than 2 GiB, on Android 9 and 10 too, whose `tar` ca
 | Android 16 | 10 of 10 | 1 of 80 |
 | Android 11, 12, 13, 14 and 17 | 0 of 50 | 0 of 400 |
 
-The older connection of the emulator (`-feature -VirtioVsockPipe`) does not help: Android 15, 16 and 17 never connect with it. We do not know the cause. Android 16 stays in CI because it depends on the machine there: most runs lose nothing. The same goes for Android 12: none of these reads broke, but CI has seen its emulator lose the connection. If one of these jobs fails with "was disconnected", run it again.
+The older connection of the emulator (`-feature -VirtioVsockPipe`) does not help: Android 15, 16 and 17 never connect with it. We do not know the cause. Android 16 stays in CI because it depends on the machine there: most runs lose nothing. The same goes for Android 12: none of these reads broke, but CI has seen its emulator lose the connection. In CI, `again.sh` starts `helper.sh` and `personal.sh` over when adb itself lost the connection, up to three times in all, and the run shows a warning. If a job still fails with "was disconnected", run it again.
 
 The library's own tests with a real Android are ignored elsewhere. One of them sends the same difficult archives to a real `tar` and to the fake phone's, and compares what they leave behind. CI does not run them. They need `adb root`:
 

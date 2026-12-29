@@ -7,6 +7,7 @@ use crate::counting_reader::CountingReader;
 use crate::device::cmd::Cmd;
 use crate::device::packages::OWNER;
 use crate::device::{CmdOutput, Device};
+use crate::error::one_line;
 use crate::format::AppRecord;
 use crate::format::part_reader::SeriesReader;
 use crate::journal::{Change, Journal, undo_now};
@@ -22,7 +23,7 @@ pub enum InstallDecision {
     NeedsNewerAndroid,
 }
 
-/// Skip same or newer installed versions; never downgrade (spec §8.6).
+/// Skip same or newer installed versions; never downgrade.
 pub fn decide(rec: &AppRecord, installed: Option<u64>, target_sdk: u32) -> InstallDecision {
     if rec.min_sdk > target_sdk {
         return InstallDecision::NeedsNewerAndroid;
@@ -58,11 +59,7 @@ pub fn install_failure_message(text: &str) -> String {
         }
         _ => "",
     };
-    let detail = text
-        .lines()
-        .find(|l| l.contains("Failure"))
-        .unwrap_or(text)
-        .trim();
+    let detail = one_line(text.lines().find(|l| l.contains("Failure")).unwrap_or(text));
     if plain.is_empty() {
         format!("install failed: {detail}")
     } else {
@@ -192,7 +189,7 @@ fn close_earlier_sessions(dev: &dyn Device, journal: &Journal) -> Result<()> {
     Ok(())
 }
 
-/// Installs one app from its APK series in one session (spec §8.6 steps 3–6). The session
+/// Installs one app from its APK series in one session. The session
 /// is journaled; on any failure it is abandoned, after a lost phone the retry or the next
 /// run does it.
 pub fn install(
@@ -296,7 +293,7 @@ mod tests {
         assert!(!old.log().iter().any(|c| c.contains("bypass")));
     }
 
-    /// The phone prints the refusal on stdout (spike 2026-12-21); the words come from it.
+    /// The phone prints the refusal on stdout (tried 2026-12-21); the words come from it.
     #[test]
     fn a_refused_install_is_abandoned_and_explained() {
         let tmp = tempfile::tempdir().unwrap();
@@ -446,6 +443,11 @@ mod tests {
         assert_eq!(
             m,
             "install failed: Failure [INSTALL_FAILED_SOMETHING_NEW: x]"
+        );
+        let m = install_failure_message("Error: no such session\r\n    at com.android.Pm\n");
+        assert_eq!(
+            m,
+            "install failed: Error: no such session at com.android.Pm"
         );
         let fixture = fixture("install-commit-fail.stdout");
         let m = install_failure_message(&fixture);

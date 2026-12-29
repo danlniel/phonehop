@@ -267,7 +267,7 @@ mod tests {
                 continue;
             };
             let api: u32 = api.parse().unwrap();
-            // 1b spike folders (api37) hold only app/system captures, not the 1a set.
+            // Some folders (api37) hold only app and system captures, not those of the storage.
             if !dir.join("getprop.txt").exists() {
                 continue;
             }

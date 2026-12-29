@@ -1,4 +1,4 @@
-//! Adds the backup's Wi-Fi networks to the phone (spec §8.6): Android 11 or later.
+//! Adds the backup's Wi-Fi networks to the phone: Android 11 or later.
 
 use crate::category::wifi;
 use crate::engine::job_run::JobRun;

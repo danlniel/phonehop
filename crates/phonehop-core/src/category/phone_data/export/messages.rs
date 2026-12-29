@@ -12,7 +12,7 @@ use crate::category::phone_data::text_files::{each_sound_file, is_ours, read_all
 use crate::category::phone_data::{Count, Row, keys, number, text};
 use crate::export_dir::{ExportDir, Exported, OpenFile, safe_name};
 use crate::format::part_reader::SeriesReader;
-use crate::html::escape;
+use crate::html::{escape, text_of_html};
 
 /// More on one page makes a browser slow.
 const PER_PAGE: usize = 5000;
@@ -29,6 +29,8 @@ struct Message {
     /// Who wrote it, where that is not plain from the conversation.
     from: String,
     text: String,
+    /// Its text was HTML with nothing in it but markup.
+    formatting_only: bool,
     files: Vec<Attachment>,
 }
 
@@ -81,22 +83,40 @@ impl Conversations {
         members.sort_by_cached_key(|m| keys::number(m));
         let digits: Vec<String> = members.iter().map(|m| keys::number(m)).collect();
         let alike = self.alike.entry(digits.join(",")).or_default();
-        let same = |c: &Conversation| {
-            c.members.len() == members.len()
-                && c.members
-                    .iter()
-                    .zip(&members)
-                    .all(|(a, b)| keys::same_number(a, b))
+        // A number with few digits fits several people: it goes to the one that fits best.
+        let fit = |c: &Conversation| -> Option<usize> {
+            let fits = c.members.iter().zip(&members).map(|(a, b)| keys::fit(a, b));
+            fits.sum::<Option<usize>>()
+                .filter(|_| c.members.len() == members.len())
         };
-        let found = alike.iter().copied().find(|i| same(&self.all[*i]));
-        let at = found.unwrap_or(self.all.len());
-        if found.is_none() {
-            alike.push(at);
-            self.all.push(Conversation {
-                members,
-                messages: Vec::new(),
-            });
+        let mut found: Option<(usize, usize)> = None;
+        for &i in alike.iter() {
+            let f = fit(&self.all[i]);
+            if let Some(f) = f.filter(|f| found.is_none_or(|(best, _)| *f > best)) {
+                found = Some((f, i));
+            }
         }
+        let at = match found {
+            Some((_, at)) => {
+                // Each keeps its spelling with the most digits, so that a short one does not let
+                // a second person in.
+                let kept = self.all[at].members.iter_mut().zip(&members);
+                for (kept, new) in kept {
+                    if keys::length(new) > keys::length(kept) {
+                        kept.clone_from(new);
+                    }
+                }
+                at
+            }
+            None => {
+                alike.push(self.all.len());
+                self.all.push(Conversation {
+                    members,
+                    messages: Vec::new(),
+                });
+                self.all.len() - 1
+            }
+        };
         let messages = &mut self.all[at].messages;
         messages.push(message);
         (at, messages.len() - 1)
@@ -108,6 +128,7 @@ impl Conversations {
             sent: number(row, "type") != RECEIVED,
             from: String::new(),
             text: joined([text(row, "subject"), text(row, "body")]),
+            formatting_only: false,
             files: Vec::new(),
         };
         self.add(vec![text(row, "address")], message);
@@ -122,18 +143,34 @@ impl Conversations {
         }
         let sender = m.addrs.iter().find(|a| number(a, "type") == SENDER);
         let sender = sender.map(|a| text(a, "address")).filter(others);
-        let words = m
+        let of_kind = |kind: fn(&str) -> bool| -> Vec<String> {
+            let parts = m.parts.iter().filter(|p| kind(&text(&p.columns, "ct")));
+            parts.map(|p| text(&p.columns, "text")).collect()
+        };
+        let mut words = of_kind(|ct| ct == "text/plain");
+        // Some gateways send the text of a mail as HTML. When it comes as plain text too, that
+        // is the same text, unless the plain one is blank.
+        let html = of_kind(|ct| {
+            let kind = ct.split(';').next().unwrap_or_default();
+            kind.trim().eq_ignore_ascii_case("text/html")
+        });
+        if words.iter().all(|w| w.trim().is_empty()) {
+            words = html.iter().map(|h| text_of_html(h)).collect();
+        }
+        let text = joined([subject(&m.mms)].into_iter().chain(words));
+        let files: Vec<Attachment> = m
             .parts
             .iter()
-            .filter(|p| text(&p.columns, "ct") == "text/plain");
-        let words = words.map(|p| text(&p.columns, "text"));
-        let files = m.parts.iter().filter_map(|p| p.file.clone());
+            .filter_map(|p| p.file.clone())
+            .map(|name| Attachment { name, path: None })
+            .collect();
         let message = Message {
             date: number(&m.mms, "date"),
             sent: number(&m.mms, "msg_box") != RECEIVED,
             from: sender.unwrap_or_default(),
-            text: joined([subject(&m.mms)].into_iter().chain(words)),
-            files: files.map(|name| Attachment { name, path: None }).collect(),
+            formatting_only: !html.is_empty() && text.is_empty() && files.is_empty(),
+            text,
+            files,
         };
         self.add(members, message)
     }
@@ -184,6 +221,9 @@ fn message_item(m: &Message, c: &Conversation, pages: &Pages) -> String {
     );
     if !m.text.is_empty() {
         item.push_str(&format!("<p dir=\"auto\">{}</p>", escape(&m.text)));
+    }
+    if m.formatting_only {
+        item.push_str("<p class=\"note\">This message held only formatting, and no text.</p>");
     }
     item.extend(m.files.iter().map(attachment));
     item.push_str("</li>\n");
@@ -243,8 +283,14 @@ fn navigation(names: &[String], days: &[String], here: usize) -> String {
     nav
 }
 
-/// Writes the pages of a conversation. Gives its latest date and its row in the index.
-fn write_pages(c: &Conversation, out: &mut ExportDir, pages: &Pages) -> Result<(i64, String)> {
+/// Writes the pages of a conversation. Gives its latest date and its row in the index, which
+/// also shows the numbers when `with_numbers`.
+fn write_pages(
+    c: &Conversation,
+    out: &mut ExportDir,
+    pages: &Pages,
+    with_numbers: bool,
+) -> Result<(i64, String)> {
     let title = c.title(pages);
     let name = safe_name(&title.chars().take(TITLE).collect::<String>());
     let chunks: Vec<&[Message]> = c.messages.chunks(PER_PAGE).collect();
@@ -263,8 +309,16 @@ fn write_pages(c: &Conversation, out: &mut ExportDir, pages: &Pages) -> Result<(
         file.write_all(conversation_page(c, messages, &nav, pages).as_bytes())?;
         out.finish(file, None)?;
     }
+    let numbers = c.members.join(", ");
+    let numbers = match with_numbers && !numbers.trim().is_empty() {
+        true => format!(
+            " <span class=\"note\"><bdi>{}</bdi></span>",
+            escape(&numbers)
+        ),
+        false => String::new(),
+    };
     let row = format!(
-        "<tr><td><a href=\"{}\"><bdi>{}</bdi></a></td><td>{}</td><td>{}</td></tr>\n",
+        "<tr><td><a href=\"{}\"><bdi>{}</bdi></a>{numbers}</td><td>{}</td><td>{}</td></tr>\n",
         link(names.first().map_or("", String::as_str)),
         escape(&title),
         c.messages.len(),
@@ -318,10 +372,20 @@ pub fn export(
         }
         Ok(())
     })?;
+    // Two people with one name, or one with two numbers, would look the same in the index.
+    let titles: Vec<String> = book
+        .all
+        .iter()
+        .map(|c| keys::words(&c.title(pages)))
+        .collect();
+    let mut times: HashMap<&str, usize> = HashMap::new();
+    for title in &titles {
+        *times.entry(title).or_default() += 1;
+    }
     let mut rows = Vec::new();
-    for c in &mut book.all {
+    for (c, title) in book.all.iter_mut().zip(&titles) {
         c.messages.sort_by_key(|m| m.date);
-        rows.push(write_pages(c, out, pages)?);
+        rows.push(write_pages(c, out, pages, times[title.as_str()] > 1)?);
     }
     rows.sort_by_key(|(last, _)| Reverse(*last));
     let rows: String = rows.into_iter().map(|(_, row)| row).collect();
@@ -403,6 +467,7 @@ mod tests {
             sent: true,
             from: String::new(),
             text: String::new(),
+            formatting_only: false,
             files: files.into(),
         };
         book.add(vec![ADA.into()], last);
@@ -419,6 +484,63 @@ mod tests {
         let mut book = Conversations::default();
         sms(&mut book, "+491705551234", 1, 1, "from one");
         sms(&mut book, "+491605551234", 2, 1, "from another");
+        assert_eq!(book.all.len(), 2);
+    }
+
+    /// A sender with only seven digits fits two people. It joins one of them, in whatever order
+    /// the messages come, and the two stay apart.
+    #[test]
+    fn a_short_number_does_not_join_two_people() {
+        let numbers = ["5557777", "+491705557777", "+491605557777"];
+        for order in [[0, 1, 2], [1, 0, 2], [1, 2, 0], [2, 0, 1]] {
+            let mut book = Conversations::default();
+            for (date, n) in order.iter().enumerate() {
+                sms(&mut book, numbers[*n], date as i64, 1, "x");
+            }
+            let mut members: Vec<&str> = book.all.iter().map(|c| c.members[0].as_str()).collect();
+            members.sort();
+            assert_eq!(members, ["+491605557777", "+491705557777"], "{order:?}");
+            let sizes: Vec<usize> = book.all.iter().map(|c| c.messages.len()).collect();
+            assert_eq!(sizes.iter().sum::<usize>(), 3, "{order:?}");
+        }
+    }
+
+    /// The shorter is the end of the longer, but both say which country they are of.
+    #[test]
+    fn two_countries_are_two_conversations() {
+        let mut book = Conversations::default();
+        sms(&mut book, "+49 1555 1234567", 1, 1, "from Germany");
+        sms(&mut book, "+1 555 1234567", 2, 1, "from America");
+        assert_eq!(book.all.len(), 2);
+    }
+
+    /// The first number of the group fits both, the second one of them better.
+    #[test]
+    fn a_message_joins_the_conversation_that_fits_best() {
+        let mut book = Conversations::default();
+        let mut add = |members: [&str; 2]| {
+            let message = Message {
+                date: 1,
+                sent: false,
+                from: String::new(),
+                text: String::new(),
+                formatting_only: false,
+                files: Vec::new(),
+            };
+            book.add(members.map(String::from).into(), message).0
+        };
+        assert_eq!(add(["+491705557777", "5551234"]), 0);
+        assert_eq!(add(["+491605557777", "01715551234"]), 1);
+        assert_eq!(add(["5557777", "+491715551234"]), 1);
+    }
+
+    #[test]
+    fn other_spellings_of_a_number_are_one_conversation() {
+        let mut book = Conversations::default();
+        sms(&mut book, "+49 (0)170 5551234", 1, 1, "one");
+        sms(&mut book, "+491705551234", 2, 1, "two");
+        sms(&mut book, "+52 1 55 1234 5678", 3, 1, "uno");
+        sms(&mut book, "+52 55 1234 5678", 4, 1, "dos");
         assert_eq!(book.all.len(), 2);
     }
 
@@ -442,6 +564,55 @@ mod tests {
         assert_eq!((m.from.as_str(), m.sent, m.date), (ADA, false, 5));
         assert_eq!(m.text, "Größe\nlook");
         assert_eq!(m.files.len(), 1);
+    }
+
+    /// Some gateways send the text of a mail as HTML. A page shows its text, never its markup.
+    #[test]
+    fn the_text_of_a_picture_message_in_html_is_shown_as_text() {
+        let (zone, names) = (Zone::from_rule("UTC0"), names());
+        let pages = Pages {
+            zone: &zone,
+            names: &names,
+        };
+        let mut book = Conversations::default();
+        let html = "<html><head><title>Mail</title><style>p{color:red}</style><script>alert(1)</script></head>\
+            <body><p onclick=\"alert(2)\">Hello <b>Ada</b> &amp; &lt;Bob&gt;</p><img src=x onerror=alert(3)>\
+            <br>Bye&nbsp;now</body></html>";
+        for parts in [
+            json!([{"ct": "text/html; charset=utf-8", "text": html}]),
+            json!([{"ct": "text/html", "text": "<div><br><style>b{}</style></div>"}]),
+            json!([{"ct": "text/plain", "text": "plain"}, {"ct": "text/html", "text": "<p>plain</p>"}]),
+            // Some gateways put a blank text beside it.
+            json!([{"ct": "text/plain", "text": " \r\n"}, {"ct": "text/html", "text": "<p>only here</p>"}]),
+        ] {
+            let mms = json!({
+                "mms": {"date": 5, "msg_box": 1}, "thread": [ADA],
+                "addrs": [{"address": ADA, "type": 137}], "parts": parts,
+            });
+            book.mms(&serde_json::from_value(mms).unwrap());
+        }
+        let c = &book.all[0];
+        let texts: Vec<&str> = c.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["Hello Ada & <Bob>\nBye now", "", "plain", "only here"]
+        );
+        let page = conversation_page(c, &c.messages, "", &pages);
+        let shown = "<p dir=\"auto\">Hello Ada &amp; &lt;Bob&gt;\nBye now</p>";
+        assert!(page.contains(shown), "{page}");
+        for markup in [
+            "alert",
+            "color:red",
+            "onclick",
+            "onerror",
+            "<b>",
+            "<img",
+            "Mail",
+        ] {
+            assert!(!page.contains(markup), "{markup}: {page}");
+        }
+        let note = "<p class=\"note\">This message held only formatting, and no text.</p>";
+        assert_eq!(page.matches(note).count(), 1, "{page}");
     }
 
     #[test]

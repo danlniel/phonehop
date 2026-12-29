@@ -11,6 +11,7 @@ use crate::device::framework::{MEDIA_TIMEOUT, takes_files};
 use crate::device::parse::{parse_du_k, parse_stat_listing};
 use crate::device::root_shell::{root_cmd, run_ok};
 use crate::device::storage::{RESTORE_RESERVE_BYTES, free_space_if_told};
+use crate::error::one_line;
 use crate::format::part_reader::SeriesReader;
 use crate::format::safe_path::safe_rel_path;
 use crate::format::tar_entry::{EntryKind, EntryMeta};
@@ -38,9 +39,8 @@ fn owner_of(dev: &dyn Device, path: &str) -> Result<Option<(u32, u32)>> {
     match (st.code, it.next(), it.next(), it.next()) {
         (0, Some(Ok(u)), Some(Ok(g)), None) => Ok(Some((u, g))),
         _ => Err(Error::Phone(format!(
-            "the owner of {path} could not be read: {}{}",
-            text.trim(),
-            st.stderr.trim()
+            "the owner of {path} could not be read: {}",
+            one_line(&format!("{text}{}", st.stderr))
         ))),
     }
 }
@@ -67,8 +67,8 @@ fn start_location<'a>(
         run_ok(dev, &root_cmd("mkdir", &["-p", &view]))?;
     }
     let folder = loc.find(dev, pkg)?;
-    // A folder that root made through the storage view belongs to root (spike 2026-12-21,
-    // change 5b): it gets the app's uid with the folder's group, as Android sets it up.
+    // A folder that root made through the storage view belongs to root (tried
+    // 2026-12-21): it gets the app's uid with the folder's group, as Android sets it up.
     let owner = match owner_of(dev, &folder)? {
         Some((0, g)) => format!("{app_uid}:{g}"),
         Some((u, g)) => format!("{u}:{g}"),
@@ -153,7 +153,7 @@ fn finish_location(dev: &dyn Device, t: OpenFolder) -> Result<()> {
             .root(),
     )?;
     // -D: without it files under /data/data and /data/user_de lose the app's SELinux
-    // categories (spike 2026-12-21, change 5c); it changes nothing under /data/media.
+    // categories (tried 2026-12-21); it changes nothing under /data/media.
     run_ok(dev, &root_cmd("restorecon", &["-RFD", &folder]))?;
     Ok(())
 }
@@ -337,7 +337,7 @@ fn check_space(dev: &dyn Device, pkg: &str, needed: u64, locations: &[DataFolder
     )))
 }
 
-/// Replaces the app's data with the backup's (spec §8.6). Nothing is changed unless the
+/// Replaces the app's data with the backup's. Nothing is changed unless the
 /// phone has root and the app is installed. Journaled; the entry is cleared only when
 /// every location is done, so a half-replaced app is reported by the next run.
 pub fn restore(
@@ -454,6 +454,14 @@ mod tests {
         dev.root_ends_after(0);
         let err = owner_of(&dev, "/data/data/com.a.b").unwrap_err();
         assert!(err.to_string().contains("Permission denied"), "{err}");
+        // What it says is one line.
+        let dev = rooted(34);
+        dev.fail_next("stat", 1, "su: not now\nsu: ask again\n");
+        let err = owner_of(&dev, "/data/data/com.a.b").unwrap_err();
+        assert!(
+            err.to_string().ends_with("su: not now su: ask again"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -755,7 +763,7 @@ mod tests {
     }
 
     /// The write fails with a broken pipe first; what adb says afterwards tells that the
-    /// phone is gone, so the engine waits for it and tries again (spec §10).
+    /// phone is gone, so the engine waits for it and tries again.
     #[test]
     fn a_pulled_cable_is_reported_as_a_lost_phone() {
         let tmp = tempfile::tempdir().unwrap();

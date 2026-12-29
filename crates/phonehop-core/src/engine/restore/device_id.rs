@@ -1,4 +1,4 @@
-//! Restores the device ID of each app (spec §8.6): root, confirmed. It restarts the Android
+//! Restores the device ID of each app: root, confirmed. It restarts the Android
 //! framework.
 
 use std::collections::BTreeSet;

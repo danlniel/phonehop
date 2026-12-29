@@ -1,4 +1,4 @@
-//! The call history (spec §9). Android 12 or newer.
+//! The call history. Android 12 or newer.
 
 use std::collections::HashSet;
 
