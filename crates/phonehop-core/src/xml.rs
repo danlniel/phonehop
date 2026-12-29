@@ -92,9 +92,13 @@ impl Element {
     }
 }
 
+/// Elements in elements. A file may come from anyone, and each level takes room on the stack.
+const MAX_DEPTH: usize = 128;
+
 struct Parser<'a> {
     s: &'a str,
     i: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -144,6 +148,16 @@ impl<'a> Parser<'a> {
     }
 
     fn element(&mut self) -> Result<Element> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(self.err("too many elements in each other"));
+        }
+        let element = self.element_inside();
+        self.depth -= 1;
+        element
+    }
+
+    fn element_inside(&mut self) -> Result<Element> {
         if !self.eat("<") {
             return Err(self.err("expected `<`"));
         }
@@ -212,6 +226,7 @@ pub fn parse(text: &str) -> Result<Document> {
     let mut p = Parser {
         s: text.strip_prefix('\u{feff}').unwrap_or(text),
         i: 0,
+        depth: 0,
     };
     let mut declaration = None;
     let mut root = None;
@@ -415,6 +430,15 @@ mod tests {
             assert!(parse(bad).is_err(), "{bad}");
         }
         assert!(parse("<!-- c --><a><!-- d --><b/></a>").is_ok());
+    }
+
+    /// Each level takes room on the stack, and a file may come from anyone.
+    #[test]
+    fn refuses_elements_without_end() {
+        let nested = |levels: usize| "<a>".repeat(levels) + &"</a>".repeat(levels);
+        assert!(parse(&nested(128)).is_ok());
+        let err = parse(&nested(100_000)).unwrap_err().to_string();
+        assert!(err.contains("too many elements"), "{err}");
     }
 
     #[test]

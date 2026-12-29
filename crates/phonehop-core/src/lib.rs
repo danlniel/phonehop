@@ -16,6 +16,7 @@ pub mod html;
 pub mod journal;
 pub mod local_time;
 pub mod model;
+pub mod plist;
 pub mod private;
 pub mod secret;
 pub mod state_dir;
