@@ -41,6 +41,7 @@ Every test keeps its state in a temporary folder of its own, so several checkout
 | `crates/phonehop/tests/` | The program. `cli.rs`: commands from start to end. `options.rs`: options and exit codes. `questions.rs`, `passwords.rs`, `output.rs`: what the names say | `cargo test -p phonehop --features fake --test cli` |
 | `crates/phonehop/tests/backup_checks.rs` | What the program says about old, newer and swapped backups | `cargo test -p phonehop --test backup_checks` |
 | `crates/phonehop/tests/gui.rs` | `phonehop gui`, spoken to as a browser would, and with bad requests | `cargo test -p phonehop --features fake --test gui` |
+| `crates/phonehop/tests/iphone.rs` | Backups of an iPhone on the command line | `cargo test -p phonehop --features fake --test iphone` |
 | `crates/phonehop-core/tests/compat.rs` | A backup made by 0.1.0 still opens | `cargo test -p phonehop-core --all-features --test compat` |
 | `crates/phonehop-core/tests/layers.rs` | The layer rules | `cargo test -p phonehop-core --test layers` |
 | `tests/by-hand.sh` | An encrypted backup opens with `age`, `zstd` and `tar` alone | see below |
@@ -53,7 +54,7 @@ The tests of the program share `crates/phonehop/tests/support/mod.rs`. `answerin
 
 `crates/phonehop-core/tests/fixtures/api28` to `api37` hold what Android really answered, recorded from emulators. The backup that `compat.rs` opens was made by 0.1.0. Never make it again with a newer version: that would remove the point of the test.
 
-Some tests are ignored on purpose. `work_factor_22_opens` needs about 4 GB of memory; run it by hand after a change to the encryption. `make_v010_fixtures` made the 0.1.0 backup. `the_pinned_downloads_are_still_there` downloads adb for all three systems; CI runs it once a week. The tests named `real_device_…` need an emulator, [see below](#emulator-tests).
+Some tests are ignored on purpose. `work_factor_22_opens` needs about 4 GB of memory; run it by hand after a change to the encryption. `make_v010_fixtures` made the 0.1.0 backup. `the_pinned_downloads_are_still_there` downloads adb for all three systems; CI runs it once a week. `the_public_backup_converts` and `a_simulator_has_the_columns` need [files that Apple's programs wrote](#backups-of-an-iphone). The tests named `real_device_…` need an emulator, [see below](#emulator-tests).
 
 A backup must open without phonehop. After a change to the format or the encryption, open one with the standard tools. You need `age`, `zstd` and Python 3:
 
@@ -61,6 +62,19 @@ A backup must open without phonehop. After a change to the format or the encrypt
 cargo build -p phonehop --features fake
 tests/by-hand.sh target/debug/phonehop
 ```
+
+### Backups of an iPhone
+
+The tests make their own: `TestBackup` in `iphone/test_backup.rs` writes a backup from SQL statements and files, encrypted or not, and `iphone/made_up.rs` has a whole iPhone with as many entries as you want. They show that phonehop reads what we think an iPhone writes. Two ignored tests look at what Apple's programs really wrote; the workflow `iphone.yml` runs them:
+
+- `the_public_backup_converts` reads an encrypted backup of iOS 15.3.1 that [Digital Corpora](https://digitalcorpora.org) publishes for tests, and compares the counts. The address, the checksum and the password are in the workflow. It is 500 MB; unpack it outside the repository.
+- `a_simulator_has_the_columns` looks whether the databases of an iPhone simulator have every table and column that phonehop reads. On a Mac with Xcode, `xcrun simctl list devices -j` says where a simulator has its `data` folder.
+
+```bash
+PHONEHOP_SIMULATOR=/path/to/data cargo test -p phonehop-core --lib a_simulator_has_the_columns -- --ignored --nocapture
+```
+
+Never put a backup of a real person's iPhone into a test, an issue or the repository.
 
 ### The layer test
 
@@ -280,10 +294,14 @@ tests/emulator/run.sh emulator-5554 ./target/release/phonehop    # files
 tests/emulator/apps.sh emulator-5554 ./target/release/phonehop   # apps; set ANDROID_HOME first
 tests/emulator/helper.sh emulator-5554                           # the phone helper alone
 tests/emulator/personal.sh emulator-5554 ./target/release/phonehop   # contacts, calls, calendar and messages
+cargo build --release -p phonehop-core --features fake --example made_up_iphone
+tests/emulator/iphone.sh emulator-5554 ./target/release/phonehop ./target/release/examples/made_up_iphone   # the backup of an iPhone
 tests/emulator/transfer.sh emulator-5556 emulator-5554 ./target/release/phonehop   # a move, old phone first
 ```
 
 `helper.sh` reads and writes the four kinds with the helper alone, and looks at what only Android can answer, such as the permission to write messages. `personal.sh` makes up contacts, calls, events and messages (`personal_data.py`), then checks the counts, backs up, exports the backup and counts what is in the files, wipes, restores, and restores again: the second time adds nothing. It also kills a restore and starts it again at once: every entry must be there once. What both share is in `personal_lib.sh`. All of this deletes the contacts, calls, events and messages of the emulator.
+
+`iphone.sh` restores the backup of a made-up iPhone twice: the second time adds nothing, photos keep their dates, and hidden photos are not in the gallery.
 
 `transfer.sh` moves everything without root, with contacts, calls, events and messages if the old phone gives them, moves again, sends single files, replaces one, is killed in the middle and finishes, keeps a copy, and moves app data with `adb root`. In CI, `second-emulator.sh` starts the old phone beside the new one.
 
@@ -303,7 +321,7 @@ It also sends a file of more than 2 GiB, on Android 9 and 10 too, whose `tar` ca
 | Android 16 | 10 of 10 | 1 of 80 |
 | Android 11, 12, 13, 14 and 17 | 0 of 50 | 0 of 400 |
 
-The older connection of the emulator (`-feature -VirtioVsockPipe`) does not help: Android 15, 16 and 17 never connect with it. We do not know the cause. Android 16 stays in CI because it depends on the machine there: most runs lose nothing. The same goes for Android 12: none of these reads broke, but CI has seen its emulator lose the connection. In CI, `again.sh` starts `helper.sh` and `personal.sh` over when adb itself lost the connection, up to three times in all, and the run shows a warning. If a job still fails with "was disconnected", run it again.
+The older connection of the emulator (`-feature -VirtioVsockPipe`) does not help: Android 15, 16 and 17 never connect with it. We do not know the cause. Android 16 stays in CI because it depends on the machine there: most runs lose nothing. The same goes for Android 12: none of these reads broke, but CI has seen its emulator lose the connection. In CI, `again.sh` starts `helper.sh`, `personal.sh` and `iphone.sh` over when adb itself lost the connection, up to three times in all, and the run shows a warning. If a job still fails with "was disconnected", run it again.
 
 The library's own tests with a real Android are ignored elsewhere. One of them sends the same difficult archives to a real `tar` and to the fake phone's, and compares what they leave behind. CI does not run them. They need `adb root`:
 
@@ -321,7 +339,8 @@ PHONEHOP_TEST_SERIAL=emulator-5554 cargo test -p phonehop-core --lib real_device
 |---|---|---|
 | `ci.yml` | Every pull request, and every push to `main` | The three checks and a release build on Linux, Windows and macOS, the tests with Rust 1.89, `tests/by-hand.sh`, and the page in Chrome and Firefox. Builds the phone helper again and compares it with the committed one |
 | `advisories.yml` | Every Monday, and a pull request that changes `Cargo.lock` | Known security problems in the crates phonehop uses. Whether Google still has the pinned downloads of adb |
-| `emulator.yml` | Every pull request | `run.sh`, `apps.sh`, `helper.sh` and `personal.sh` on Android 9 to 17 (all but 12L and 15), with a program built like the Linux download; and `transfer.sh`, a move between two emulators, from Android 9 to 14 and from 14 to 16 |
+| `emulator.yml` | Every pull request | `run.sh`, `apps.sh`, `helper.sh`, `personal.sh` and `iphone.sh` on Android 9 to 17 (all but 12L and 15), with a program built like the Linux download; and `transfer.sh`, a move between two emulators, from Android 9 to 14 and from 14 to 16 |
+| `iphone.yml` | Every Monday, and by hand | Every Monday, the databases of the newest iPhone simulator on GitHub's Mac. By hand also the public backup of a real iPhone |
 | `release.yml` | A version tag, or a pull request that changes the build | Runs the tests and builds every download; a tag also adds them to its release |
 
 A push to a branch without a pull request runs nothing. Open a draft pull request to see the checks early. If a macOS job finds no runner, run it again.

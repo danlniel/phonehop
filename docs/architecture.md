@@ -1,6 +1,6 @@
 # Architecture
 
-phonehop backs up an Android phone to a computer and restores the backup to a phone, over a cable or Wi-Fi. It also turns a backup into files that other programs open.
+phonehop backs up an Android phone to a computer and restores the backup to a phone, over a cable or Wi-Fi. It also turns a backup into files that other programs open. Both can start from the backup of an iPhone, too.
 It is one program for the computer. It talks to the phone through `adb` and installs nothing on it; for personal data it runs [a small helper](#the-phone-helper) from a temporary file.
 
 This page is for people who want to change the code. It says where things are, what may use what, and where new code goes.
@@ -27,7 +27,8 @@ A module uses only modules below it.
           |
       category                how photos, apps, Wi-Fi … are read and written
       /      \
- journal    format,           what to undo after a crash | the backup on disk,
+ journal    iphone            what to undo after a crash | the backup of an iPhone,
+     |      format,             the backup on disk,
      |      export_dir          the folder of an export
      |         |
   device       |              the phone: commands, adb, what it answers
@@ -39,8 +40,8 @@ A module uses only modules below it.
 
 The rules:
 
-1. `format` and `export_dir` never use `device`. A backup can be read, checked and exported with no phone connected.
-2. `journal`, `format` and `export_dir` do not know each other.
+1. `format`, `iphone` and `export_dir` never use `device`. A backup can be read, checked and exported with no phone connected.
+2. `journal`, `format` and `export_dir` do not know each other. `iphone` uses only `format`, for its passwords.
 3. `model` holds data and simple rules. It opens no file and sends no command.
 4. Only `device`, `journal` and `category` build phone commands. `engine` calls them.
 5. A category never uses another category. What two of them need goes one layer down.
@@ -66,6 +67,8 @@ crates/phonehop-core/src/
   secret.rs           random keys
   html.rs             text for a page
   xml.rs              a small XML reader and writer
+  plist.rs            Apple's property lists, as XML and binary
+  base64.rs           base64
   export_dir.rs       the folder of an export: names that every system takes, no file over another
 
   model/
@@ -106,6 +109,17 @@ crates/phonehop-core/src/
     safe_path.rs      refuses paths that leave their folder
     verify.rs         is a backup undamaged and complete?
 
+  iphone/             the backup of an iPhone, which is only read. Everything in it can be made up by
+                      somebody else: each reader has limits, and nothing in it names a file here
+    mod.rs            what the backup is, and its files by domain and path
+    places.rs         where Finder, iTunes and the Apple Devices app keep backups
+    keys.rs           from the password to the key of each file
+    stored_file.rs    reads a file of the backup and decrypts it on the way
+    record.rs         what the backup says of one file
+    database.rs       reads an SQLite database from memory, never from a file
+    wal.rs            what SQLite had not yet put into the database
+    test_backup.rs, made_up.rs   write a backup, only in tests
+
   journal/
     mod.rs            the journal: changes on a phone that must be undone
     phone_lock.rs     one job per phone, and one page, at a time
@@ -115,14 +129,17 @@ crates/phonehop-core/src/
   category/
     phone_tar/        the phone's tar: copy (reading), send (writing), check (sizes afterwards), names (as stored), pattern (--exclude)
     shared_storage/   photos, files and app media (one folder of Android/media per app);
-                      export: the same as plain files, photos by month
+                      export: the same as plain files, photos by month;
+                      iphone: which photos of an iPhone go where
     apps/             APK files, installing, Play Protect
     app_data/         app data (root); long_links reads what tar on Android 9 and 10 cannot;
                       kept_settings puts back what Android switches off when it stops an app
     phone_data/       contacts, calls, calendar and messages: helper (runs it), one file per kind,
                       vcard and ical (the files in a backup), keys (what is there already),
                       count (how many, without the helper); export/ (.vcf and .ics files, and
-                      pages of calls and messages with the names from the contacts)
+                      pages of calls and messages with the names from the contacts);
+                      from_iphone/ (the databases of an iPhone, one file per kind, written as
+                      the files of a backup)
     permissions.rs
     wifi.rs
     device_id.rs
@@ -130,10 +147,14 @@ crates/phonehop-core/src/
   engine/
     job_run.rs        a running job: items, events, retries, waiting for the phone
     ticker.rs         the progress events of one item, not too many of them
+    any_backup.rs     opens what a restore or an export reads: a backup of phonehop or of an iPhone
+    iphone_source.rs  the backup of an iPhone as the source of the same steps
+    temp_parts.rs     parts that pass through this computer, encrypted, one series at a time
     selection.rs      which categories run
     backup/           run_backup, one file per category
     restore/          plan_restore and run_restore, one file per category;
-                      parts.rs: where the steps get their parts, a backup or the old phone
+                      parts.rs: where the steps get their parts: a backup, the old phone, or the
+                      backup of an iPhone
     transfer.rs       plan_transfer and run_transfer: phone to phone, through the restore steps
     export/           run_export: a backup as files for other programs. It has no phone, so it
                       does not use job_run; plan.rs decides what is exported, readme.rs writes
@@ -263,6 +284,24 @@ part file → format/part_reader (checksum, decrypt, unpack) → category/…/ex
 ```
 
 A damaged part costs what it held. The item fails and names the part, and the others are exported: the phone may be gone, so what is left counts. A restore sends nothing of such a folder instead.
+
+## How the backup of an iPhone is read
+
+Restore and export run the steps above. Only where the parts come from is different:
+
+| Step | Module |
+|---|---|
+| 1. Find the backup: the folder itself, or the only one in Finder's folder | `iphone/places`, `engine/any_backup` |
+| 2. Make the keys from the password. A wrong one is known here | `iphone/keys` |
+| 3. Read the list of files, and count what each category has | `iphone`, `engine/iphone_source` |
+| 4. Contacts, calls, calendar: read their database from memory, write the same series that a backup has | `category/phone_data/from_iphone`, `engine/temp_parts` |
+| 5. Photos go straight from the backup to the phone or into the export | `category/shared_storage` |
+
+```
+database in the backup → decrypt → memory → SQLite → vCards, iCalendar, JSON → an encrypted part → the restore steps
+```
+
+A restore cannot tell these parts from those of a phone. So what is there already, what belongs to an account and what fails is decided in one place.
 
 ## How a move runs
 

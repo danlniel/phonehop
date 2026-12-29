@@ -68,3 +68,11 @@ Run on at least one non-rooted and one rooted phone, on macOS and Windows.
 - [ ] The page with the keyboard alone, for a whole backup. With VoiceOver (macOS) or NVDA (Windows): each new title, each error and new notices are read, but not the numbers while a job runs
 - [ ] The page in dark mode, at 200 % zoom and in a narrow window: everything is readable, and nothing needs scrolling sideways
 - [ ] Close the page's tab during a job and open the terminal's link again: the job goes on, and the page is where it was. Let the computer sleep for a minute during a job: the page goes on afterwards
+- [ ] iPhone: a backup with "Encrypt local backup" from Finder, and one from the Apple Devices app on Windows: `phonehop iphone` lists it with its model, iOS and date. On macOS without Full Disk Access it says which switch to set; with it, or with a copy of the folder, the backup opens
+- [ ] iPhone: note the size of the backup, the time until the first question, and the time of the restore
+- [ ] iPhone, restored to a Pixel and to a Samsung: the numbers of contacts, events and calls are those that the iPhone shows, less what phonehop names; umlauts, birthdays, pictures of contacts, and weekly events with a moved and a cancelled date are right
+- [ ] iPhone: the photos show in the gallery by the day they were taken; HEIC photos and HEVC videos open; an edited photo shows the edit, and the original is in `Pictures/iPhone originals`; a Live Photo is a photo and a short video
+- [ ] iPhone with iCloud Photos and "Optimize iPhone Storage": phonehop says how many photos are only in iCloud
+- [ ] iPhone with a Google account and with iCloud: Google's contacts and events are not added, iCloud's are
+- [ ] iPhone: a second restore, and one from a newer backup of the same iPhone: nothing is there twice
+- [ ] iPhone: a wrong password says so within seconds, and says which password it wants
