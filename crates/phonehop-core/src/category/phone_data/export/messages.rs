@@ -149,12 +149,12 @@ impl Conversations {
         };
         let mut words = of_kind(|ct| ct == "text/plain");
         // Some gateways send the text of a mail as HTML. When it comes as plain text too, that
-        // is the same text.
+        // is the same text, unless the plain one is blank.
         let html = of_kind(|ct| {
             let kind = ct.split(';').next().unwrap_or_default();
             kind.trim().eq_ignore_ascii_case("text/html")
         });
-        if words.iter().all(String::is_empty) {
+        if words.iter().all(|w| w.trim().is_empty()) {
             words = html.iter().map(|h| text_of_html(h)).collect();
         }
         let text = joined([subject(&m.mms)].into_iter().chain(words));
@@ -550,7 +550,7 @@ mod tests {
             <body><p onclick=\"alert(2)\">Hello <b>Ada</b> &amp; &lt;Bob&gt;</p><img src=x onerror=alert(3)>\
             <br>Bye&nbsp;now</body></html>";
         for parts in [
-            json!([{"ct": "text/html", "text": html}]),
+            json!([{"ct": "text/html; charset=utf-8", "text": html}]),
             json!([{"ct": "text/html", "text": "<div><br><style>b{}</style></div>"}]),
             json!([{"ct": "text/plain", "text": "plain"}, {"ct": "text/html", "text": "<p>plain</p>"}]),
         ] {
@@ -562,7 +562,10 @@ mod tests {
         }
         let c = &book.all[0];
         let texts: Vec<&str> = c.messages.iter().map(|m| m.text.as_str()).collect();
-        assert_eq!(texts, ["Hello Ada & <Bob>\nBye now", "", "plain"]);
+        assert_eq!(
+            texts,
+            ["Hello Ada & <Bob>\nBye now", "", "plain", "only here"]
+        );
         let page = conversation_page(c, &c.messages, "", &pages);
         let shown = "<p dir=\"auto\">Hello Ada &amp; &lt;Bob&gt;\nBye now</p>";
         assert!(page.contains(shown), "{page}");
@@ -582,6 +585,8 @@ mod tests {
     }
 
     #[test]
+            // Some gateways put a blank text beside it.
+            json!([{"ct": "text/plain", "text": " \r\n"}, {"ct": "text/html", "text": "<p>only here</p>"}]),
     fn the_ending_of_an_attachment_is_never_the_senders() {
         assert_eq!(safe_ending("1.jpg"), "1.jpg");
         assert_eq!(safe_ending("1.html"), "1.html.bin");

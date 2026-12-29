@@ -48,10 +48,15 @@ const LINES: [&str; 21] = [
 const CELLS: [&str; 2] = ["td", "th"];
 
 /// The text of HTML, as a mail program would show it, without any of its markup: what it would
-/// run or apply is left out with its tags. The answer is text: it still needs `escape`.
+/// run or apply is left out with its tags. What follows a tag or a comment that never ends is
+/// text, too: a mail program drops it, but then nobody would know. The answer is text: it still
+/// needs `escape`.
 pub fn text_of_html(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
+    // Until a quote in a tag never ends: from then on, a tag ends at the next `>`. Looking for
+    // the end of quotes again and again would take too long.
+    let mut quotes = true;
     while let Some(at) = rest.find('<') {
         push_text(&mut out, &rest[..at]);
         rest = &rest[at..];
@@ -63,12 +68,15 @@ pub fn text_of_html(html: &str) -> String {
             continue;
         }
         if let Some(comment) = rest.strip_prefix("<!--") {
-            rest = comment.find("-->").map_or("", |end| &comment[end + 3..]);
+            let Some(end) = comment.find("-->") else {
+                break;
+            };
+            rest = &comment[end + 3..];
             continue;
         }
-        // A tag that never ends is not shown.
-        let Some(end) = tag_end(rest) else {
-            rest = "";
+        let end = if quotes { tag_end(rest) } else { None };
+        quotes = end.is_some();
+        let Some(end) = end.or_else(|| rest.find('>')) else {
             break;
         };
         let tag = &rest[1..end];
@@ -146,7 +154,7 @@ fn push_text(out: &mut String, raw: &str) {
         push_spaced(out, &rest[..at]);
         rest = &rest[at..];
         // The longest name is short: no need to look further.
-        let name = rest[1..].find(';').filter(|end| *end <= 32);
+        let name = rest.bytes().skip(1).take(33).position(|b| b == b';');
         let name = name.map(|end| &rest[1..=end]);
         match name.and_then(entity) {
             Some(c) => {
@@ -169,6 +177,57 @@ fn push_spaced(out: &mut String, text: &str) {
     );
 }
 
+/// The names of the characters from U+00A0 to U+00FF, in their order.
+const LATIN: [&str; 96] = [
+    "nbsp", "iexcl", "cent", "pound", "curren", "yen", "brvbar", "sect", "uml", "copy", "ordf",
+    "laquo", "not", "shy", "reg", "macr", "deg", "plusmn", "sup2", "sup3", "acute", "micro",
+    "para", "middot", "cedil", "sup1", "ordm", "raquo", "frac14", "frac12", "frac34", "iquest",
+    "Agrave", "Aacute", "Acirc", "Atilde", "Auml", "Aring", "AElig", "Ccedil", "Egrave", "Eacute",
+    "Ecirc", "Euml", "Igrave", "Iacute", "Icirc", "Iuml", "ETH", "Ntilde", "Ograve", "Oacute",
+    "Ocirc", "Otilde", "Ouml", "times", "Oslash", "Ugrave", "Uacute", "Ucirc", "Uuml", "Yacute",
+    "THORN", "szlig", "agrave", "aacute", "acirc", "atilde", "auml", "aring", "aelig", "ccedil",
+    "egrave", "eacute", "ecirc", "euml", "igrave", "iacute", "icirc", "iuml", "eth", "ntilde",
+    "ograve", "oacute", "ocirc", "otilde", "ouml", "divide", "oslash", "ugrave", "uacute", "ucirc",
+    "uuml", "yacute", "thorn", "yuml",
+];
+
+/// The characters that Windows has from 128 to 159, with their names. Browsers read those
+/// numbers so. It has none at five of them.
+const WINDOWS: [(char, &str); 32] = [
+    ('€', "euro"),
+    ('\u{81}', ""),
+    ('‚', "sbquo"),
+    ('ƒ', "fnof"),
+    ('„', "bdquo"),
+    ('…', "hellip"),
+    ('†', "dagger"),
+    ('‡', "Dagger"),
+    ('ˆ', "circ"),
+    ('‰', "permil"),
+    ('Š', "Scaron"),
+    ('‹', "lsaquo"),
+    ('Œ', "OElig"),
+    ('\u{8d}', ""),
+    ('Ž', "Zcaron"),
+    ('\u{8f}', ""),
+    ('\u{90}', ""),
+    ('‘', "lsquo"),
+    ('’', "rsquo"),
+    ('“', "ldquo"),
+    ('”', "rdquo"),
+    ('•', "bull"),
+    ('–', "ndash"),
+    ('—', "mdash"),
+    ('˜', "tilde"),
+    ('™', "trade"),
+    ('š', "scaron"),
+    ('›', "rsaquo"),
+    ('œ', "oelig"),
+    ('\u{9d}', ""),
+    ('ž', "zcaron"),
+    ('Ÿ', "Yuml"),
+];
+
 /// The character of `&name;`: the usual names, and numbers.
 fn entity(name: &str) -> Option<char> {
     if let Some(number) = name.strip_prefix('#') {
@@ -176,42 +235,27 @@ fn entity(name: &str) -> Option<char> {
             Some(hex) => u32::from_str_radix(hex, 16),
             None => number.parse(),
         };
-        return Some(
-            n.ok()
-                .filter(|n| *n != 0)
-                .and_then(char::from_u32)
-                .unwrap_or('\u{fffd}'),
-        );
+        let n = n.ok().filter(|n| *n != 0);
+        return n
+            .and_then(|n| match n {
+                128..=159 => Some(WINDOWS[n as usize - 128].0),
+                n => char::from_u32(n),
+            })
+            .or(Some('\u{fffd}'));
     }
     Some(match name {
+        "" => return None,
         "amp" => '&',
         "lt" => '<',
         "gt" => '>',
         "quot" => '"',
         "apos" => '\'',
         "nbsp" => ' ',
-        "shy" => '\u{ad}',
-        "copy" => '©',
-        "reg" => '®',
-        "trade" => '™',
-        "euro" => '€',
-        "pound" => '£',
-        "cent" => '¢',
-        "yen" => '¥',
-        "deg" => '°',
-        "times" => '×',
-        "middot" => '·',
-        "bull" => '•',
-        "hellip" => '…',
-        "ndash" => '–',
-        "mdash" => '—',
-        "lsquo" => '‘',
-        "rsquo" => '’',
-        "ldquo" => '“',
-        "rdquo" => '”',
-        "laquo" => '«',
-        "raquo" => '»',
-        _ => return None,
+        name => {
+            let latin = ('\u{a0}'..='\u{ff}').zip(LATIN);
+            let mut all = latin.chain(WINDOWS);
+            all.find(|(_, n)| *n == name)?.0
+        }
     })
 }
 
@@ -251,7 +295,6 @@ mod tests {
             ),
             ("1 < 2 and 3 > 2", "1 < 2 and 3 > 2"),
             ("<a href=\"x\" title='>'>link</a>", "link"),
-            ("text <unfinished", "text"),
         ] {
             assert_eq!(text_of_html(html), text, "{html}");
         }
@@ -263,12 +306,76 @@ mod tests {
         let html = "<!DOCTYPE html><html><head><title>Mail</title><style>p{color:red}</style>\
             <script>alert(1)</script></head><body><p onclick=\"alert(2)\">Hi</p>\
             <SCRIPT type=x>if (a</b) alert(3)</SCRIPT ><img src=x onerror=alert(4)>\
-            <!-- <p>hidden</p> --><style>b{}</styles></style>there<script>never closed";
+            <!-- <p>hidden</p> --><style>b{}</styles>i{}</style>there<script>never closed";
         assert_eq!(text_of_html(html), "Hi\nthere");
         let many = "<style></style>".repeat(100_000);
         let started = std::time::Instant::now();
         assert_eq!(text_of_html(&format!("{many}ok")), "ok");
         assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
         assert_eq!(text_of_html("<div><br><style>b{}</style></div>"), "");
+    }
+
+    /// Whoever can send a message could make an export seem to hang.
+    #[test]
+    fn hostile_html_takes_no_longer_than_other_text() {
+        for (part, times, text) in [
+            ("&", 1_000_000, "&"),
+            ("a&b ", 250_000, "a&b "),
+            ("&#1", 300_000, "&#1"),
+            // Never ends, with a `>` in quotes or without one.
+            ("<a", 500_000, "<a"),
+            ("<a=\">\"", 150_000, "\""),
+            ("<!--", 250_000, "<!--"),
+        ] {
+            let started = std::time::Instant::now();
+            let shown = text_of_html(&part.repeat(times));
+            assert_eq!(shown, text.repeat(times).trim_end(), "{part}");
+            let took = started.elapsed();
+            assert!(took.as_secs() < 5, "{part}: {took:?}");
+        }
+    }
+
+    /// A browser drops what follows. An export would lose it without a word.
+    #[test]
+    fn what_follows_a_tag_that_never_ends_is_text() {
+        for (html, text) in [
+            ("text <unfinished", "text <unfinished"),
+            ("if a<b then c, says Bob", "if a<b then c, says Bob"),
+            (
+                "<p title=\"never closed>Hello Ada</p><p>Second line</p>",
+                "Hello Ada\nSecond line",
+            ),
+            ("<p title='x>a</p> 1<2 &amp; more", "a\n1<2 & more"),
+            ("<b>Hi</b> <!-- never closed", "Hi <!-- never closed"),
+        ] {
+            assert_eq!(text_of_html(html), text, "{html}");
+        }
+    }
+
+    /// Old gateways write every letter that is not ASCII as one of these.
+    #[test]
+    fn letters_and_signs_have_names_and_numbers() {
+        for (html, text) in [
+            (
+                "Gr&uuml;&szlig;e, M&uuml;ller &Auml;&Ouml;&Uuml;",
+                "Grüße, Müller ÄÖÜ",
+            ),
+            (
+                "&auml;&ouml;&eacute;&egrave;&agrave;&ccedil;&ntilde;",
+                "äöéèàçñ",
+            ),
+            ("&iexcl;&Agrave;&times;&Oslash;&divide;&yuml;", "¡À×Ø÷ÿ"),
+            ("&bdquo;Ja&ldquo; &Scaron;&zcaron;&oelig;", "„Ja“ Šžœ"),
+            // Browsers read 128 to 159 as Windows writes them.
+            (
+                "I don&#146;t &#x93;know&#x94; &#128;5 &#150; &#133;",
+                "I don’t “know” €5 – …",
+            ),
+            ("&#159;&#160;&#255;", "Ÿ ÿ"),
+            // Windows has nothing at 129; and no name is empty.
+            ("a&#129;b &;", "a\u{81}b &;"),
+        ] {
+            assert_eq!(text_of_html(html), text, "{html}");
+        }
     }
 }
