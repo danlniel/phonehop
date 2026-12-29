@@ -201,7 +201,7 @@ impl Run<'_> {
     }
 
     /// The same about files that are there, which the README.txt does not list as missing.
-    fn to_know(&mut self, message: String) {
+    fn note(&mut self, message: String) {
         self.to_know.push(message.clone());
         self.sink.emit(&Event::Notice { message });
     }
@@ -352,7 +352,7 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
         ));
     }
     if !out.renamed().is_empty() {
-        run.to_know(format!(
+        run.note(format!(
             "{} name(s) were changed, because this drive does not take them: {}.",
             out.renamed().len(),
             list(out.renamed())

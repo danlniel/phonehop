@@ -21,16 +21,11 @@ pub fn number(raw: &str) -> String {
         .collect()
 }
 
-/// Whether two numbers with the same `number` can be one: the shorter spelling is the end of the
-/// longer one. By their last digits alone, two people could end up in one conversation. For the
-/// names and conversations of an export; a restore compares `number`.
-pub fn same_number(a: &str, b: &str) -> bool {
-    fit(a, b).is_some()
-}
-
-/// How many digits of two spellings of one number agree, from the end; None when they are not
-/// one number. A number that fits two others fits the one with more digits better. Only
-/// spellings that are certain count, so the rules only ever add a match.
+/// Whether two numbers with the same `number` can be one, and how many of their digits agree,
+/// from the end: the shorter spelling is the end of the longer one. By their last digits alone,
+/// two people could end up in one conversation. A number that fits two others fits the one with
+/// more digits better. Only spellings that are certain count, so the rules only ever add a
+/// match. For the names and conversations of an export; a restore compares `number`.
 pub fn fit(a: &str, b: &str) -> Option<usize> {
     if number(a) != number(b) {
         return None;
@@ -105,6 +100,10 @@ pub fn words(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn same_number(a: &str, b: &str) -> bool {
+        fit(a, b).is_some()
+    }
 
     #[test]
     fn numbers_are_the_same_when_their_last_seven_digits_are() {
