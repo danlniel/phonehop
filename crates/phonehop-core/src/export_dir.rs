@@ -124,6 +124,10 @@ pub struct ExportDir {
     /// What is in it, by how the loosest drive compares names: the path it got, and whether it
     /// is a folder.
     names: HashMap<String, (String, bool)>,
+    /// The first number of a name that can be free, and the folder that it stands for. Nothing
+    /// leaves `names`, so nobody has to count from 1 again.
+    next: HashMap<String, u32>,
+    folders: HashMap<String, String>,
     /// `Photos`, `Calls.html`: what lies directly in it and has at least one whole file.
     filled: HashSet<String>,
     undated: u64,
@@ -181,6 +185,8 @@ impl ExportDir {
                     return Ok(ExportDir {
                         root,
                         names: HashMap::new(),
+                        next: HashMap::new(),
+                        folders: HashMap::new(),
                         filled: HashSet::new(),
                         undated: 0,
                         renamed: Vec::new(),
@@ -242,15 +248,16 @@ impl ExportDir {
     }
 
     /// The next free path for `name` in `folder`, and its key in `names`.
-    fn free(&self, folder: &str, name: &str) -> (String, String) {
-        let mut n = 1;
+    fn free(&mut self, folder: &str, name: &str) -> (String, String) {
+        let all = storage_key(&within(folder, name), u32::MAX);
+        let n = self.next.entry(all).or_insert(1);
         loop {
-            let path = within(folder, &numbered(name, n));
+            let path = within(folder, &numbered(name, *n));
             let key = storage_key(&path, u32::MAX);
             if !self.names.contains_key(&key) {
                 return (path, key);
             }
-            n += 1;
+            *n += 1;
         }
     }
 
@@ -291,17 +298,30 @@ impl ExportDir {
     /// The path of the folder `name` in `folder`. One that is there is used again.
     fn folder(&mut self, folder: &str, name: &str) -> Result<String> {
         let name = safe_name(name);
-        // A file can have the name: then the folder has a number.
+        let all = storage_key(&within(folder, &name), u32::MAX);
+        if let Some(there) = self.folders.get(&all) {
+            return Ok(there.clone());
+        }
+        let there = match self.numbered_folder(folder, &name) {
+            Some(there) => there,
+            None => {
+                let make = |path: &Path| Ok(private::create_dir(path)?);
+                self.make(folder, &name, true, make)?.0
+            }
+        };
+        self.folders.insert(all, there.clone());
+        Ok(there)
+    }
+
+    /// A file can have the name of a folder: then the folder has a number.
+    fn numbered_folder(&self, folder: &str, name: &str) -> Option<String> {
         for n in 1.. {
-            let key = storage_key(&within(folder, &numbered(&name, n)), u32::MAX);
-            match self.names.get(&key) {
-                Some((there, true)) => return Ok(there.clone()),
-                Some(_) => {}
-                None => break,
+            let key = storage_key(&within(folder, &numbered(name, n)), u32::MAX);
+            if let (there, true) = self.names.get(&key)? {
+                return Some(there.clone());
             }
         }
-        let made = self.make(folder, &name, true, |path| Ok(private::create_dir(path)?))?;
-        Ok(made.0)
+        None
     }
 
     /// Begins the file `wanted`, such as `Contacts/Phone.vcf`, and makes the folders it needs.
@@ -405,6 +425,31 @@ mod tests {
         let read = |name: &str| std::fs::read_to_string(out.root().join(name)).unwrap();
         assert_eq!(read("Photos/a.jpg"), "1");
         assert_eq!(read("Photos/A (2).jpg"), "2");
+    }
+
+    /// Names can come from anyone: a crafted backup has any number of calendars with one name.
+    #[test]
+    fn many_files_with_one_name_are_named_soon() {
+        const ALL: usize = 8000;
+        let (_tmp, mut out) = new();
+        let started = std::time::Instant::now();
+        let mut names = Vec::new();
+        for i in 0..=ALL {
+            let wanted = match i {
+                0 => "c (3).ics",
+                i => ["c.ics", "C.ics"][i % 2],
+            };
+            let made = out.make("", wanted, false, |_| Ok(()));
+            names.push(made.unwrap().0);
+        }
+        let first = ["c (3).ics", "C.ics", "c (2).ics", "C (4).ics", "c (5).ics"];
+        assert_eq!(names[..5], first);
+        // Each file of a folder asks for the folder, too.
+        for _ in 0..ALL {
+            assert_eq!(out.folder("", "c.ics").unwrap(), "c (8002).ics");
+        }
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
     }
 
     #[test]
