@@ -56,6 +56,7 @@ pub fn offer() -> Offer {
         contacts_to_account: false,
         slow_messages: None,
         stays: vec![],
+        hidden_photos: 0,
         password: None,
     }
 }

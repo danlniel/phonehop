@@ -9,12 +9,13 @@ use std::sync::mpsc::{Receiver, Sender};
 use phonehop_core::device::Device;
 use phonehop_core::device::parse::ListedDevice;
 use phonehop_core::engine::{
-    BackupJob, Conflict, Event, ExportJob, ExportKind, Incomplete, Report, RestoreJob, RestorePlan,
-    TransferJob, contacts_go_to_an_account, exact_rule, offer_export, plan_restore, plan_transfer,
-    run_backup, run_export, run_restore, run_transfer, run_transfer_with_copy, wait_for_phones,
+    AnyBackup, BackupJob, Conflict, Event, ExportJob, ExportKind, Report, RestoreJob, RestorePlan,
+    TransferJob, contacts_go_to_an_account, exact_rule, look, offer_export, plan_restore,
+    plan_transfer, run_backup, run_export, run_restore, run_transfer, run_transfer_with_copy,
+    wait_for_phones,
 };
 use phonehop_core::error::one_line;
-use phonehop_core::format::{BackupDir, Manifest, Password, SeriesKind};
+use phonehop_core::format::{Manifest, Password, SeriesKind};
 use phonehop_core::journal::Journal;
 use phonehop_core::model::capability::{Availability, CategoryState};
 use phonehop_core::model::category::{APP_MEDIA_DIR, CategoryId};
@@ -165,9 +166,9 @@ impl<'a> Worker<'a> {
     }
 
     fn offer_restore(&self, s: &Spec) -> std::result::Result<Offer, LoadError> {
-        let (dir, manifest, password) = open_backup(s)?;
-        let encrypted = dir.header().encrypted;
-        let lacks = Incomplete::of(&dir).map_err(other)?.sentence();
+        let (backup, manifest, password) = open_backup(s, &self.journal)?;
+        let encrypted = backup.encrypted();
+        let lacks = backup.incomplete().map_err(other)?.sentence();
         let phone = self.phones.open(&s.phone).map_err(other)?;
         let dev = phone.device();
         let target = dev.info();
@@ -180,6 +181,8 @@ impl<'a> Worker<'a> {
             offer.warnings.push("This backup is NOT encrypted.".into());
         }
         offer.warnings.extend(lacks);
+        offer.notes = backup.photo_notes();
+        offer.hidden_photos = backup.hidden_photos();
         Ok(offer)
     }
 
@@ -211,8 +214,8 @@ impl<'a> Worker<'a> {
     }
 
     fn offer_export(&self, s: &Spec) -> std::result::Result<Offer, LoadError> {
-        let (dir, manifest, password) = open_backup(s)?;
-        let lacks = Incomplete::of(&dir).map_err(other)?;
+        let (backup, manifest, password) = open_backup(s, &self.journal)?;
+        let lacks = backup.incomplete().map_err(other)?;
         let found = offer_export(&manifest, &lacks).map_err(other)?;
         if found.kinds.is_empty() {
             let why = "This backup holds nothing that other programs can open.";
@@ -237,6 +240,8 @@ impl<'a> Worker<'a> {
                 .map(|(c, why)| format!("{}: {why}", c.label()))
                 .collect(),
             warnings: lacks.sentence().into_iter().collect(),
+            notes: backup.photo_notes(),
+            hidden_photos: backup.hidden_photos(),
             password,
             ..Offer::default()
         })
@@ -260,7 +265,8 @@ impl<'a> Worker<'a> {
             }
             Kind::Restore => {
                 let phone = self.phones.open(&s.phone)?;
-                let job = self.restore_job(phone.device(), s.backup.clone(), s, &stop);
+                let mut job = self.restore_job(phone.device(), s.backup.clone(), s, &stop);
+                job.hidden_photos = s.hidden_photos;
                 let result = run_restore(job, &mut sink);
                 save_fake_phone(&phone)?;
                 result.map(|report| vec![report])
@@ -297,6 +303,8 @@ impl<'a> Worker<'a> {
                 // Without a choice, the export also says what stays in the backup.
                 job.only = (!s.all_rows).then(|| s.only.clone());
                 job.stop = stop.clone();
+                job.journal = self.journal.clone();
+                job.hidden_photos = s.hidden_photos;
                 run_export(job, &mut sink).map(|(_, report)| vec![report])
             }
         }
@@ -345,26 +353,26 @@ impl<'a> Worker<'a> {
     }
 }
 
-type Opened = (BackupDir, Manifest, Option<Password>);
+type Opened = (AnyBackup, Manifest, Option<Password>);
 
 /// Opens the backup of `s`. As `password::open_backup`: each reading of the typed password in
 /// turn.
-fn open_backup(s: &Spec) -> std::result::Result<Opened, LoadError> {
-    let plain = BackupDir::open(&s.backup, None).map_err(other)?;
-    if !plain.header().encrypted {
-        let manifest = plain.manifest().map_err(other)?;
-        return Ok((plain, manifest, None));
-    }
-    let read = |p: &Password| -> Result<Opened> {
-        let dir = BackupDir::open(&s.backup, Some(p.clone()))?;
-        let manifest = dir.manifest()?;
-        Ok((dir, manifest, Some(p.clone())))
+fn open_backup(s: &Spec, journal: &Journal) -> std::result::Result<Opened, LoadError> {
+    let found = look(&s.backup).map_err(other)?;
+    let read = |p: Option<&Password>| -> Result<Opened> {
+        let backup = AnyBackup::open(&found.folder, p, false, journal, &StopFlag::default())?;
+        let manifest = backup.manifest()?;
+        Ok((backup, manifest, p.cloned()))
     };
-    let mut tried = s.open_with.iter().map(read);
+    if !found.encrypted {
+        return read(None).map_err(other);
+    }
+    let mut tried = s.open_with.iter().map(|p| read(Some(p)));
     match tried.find(|r| !matches!(r, Err(Error::WrongPassword))) {
         Some(opened) => opened.map_err(other),
         None => Err(LoadError::NeedsPassword {
             wrong: !s.open_with.is_empty(),
+            iphone: found.iphone.is_some(),
         }),
     }
 }
@@ -503,9 +511,10 @@ mod tests {
     use phonehop_core::device::{Device, STORAGE_ROOT as R};
     use phonehop_core::engine::Outcome;
     use phonehop_core::fake_phone::{FakeApp, FakeDevice};
+    use phonehop_core::iphone::made_up::iphone;
 
     use super::*;
-    use crate::flow::{Ask, Screen, Tab};
+    use crate::flow::{Ask, Opt, Screen, Tab};
     use crate::tui::model::tests::keys;
     use crate::tui::model::{App, Key};
 
@@ -712,6 +721,52 @@ mod tests {
         assert!(new.exists(&format!("{R}/DCIM/a.jpg")));
         assert!(!new.exists(&format!("{R}/{CHAT}")));
         assert_eq!(new.apps().len(), 1);
+    }
+
+    /// Its password is the one for local backups, and hidden photos are a tick.
+    #[test]
+    fn restores_and_exports_the_backup_of_an_iphone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        let stop = Mutex::default();
+        let w = worker(&phones, tmp.path(), &stop);
+        let made = tmp.path().join("iphone");
+        std::fs::create_dir(&made).unwrap();
+        iphone(3, 0).password(Some("pw")).write(&made);
+        let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+        keys(&mut app, "v\nv\n");
+        type_in(&mut app, made.to_str().unwrap());
+        drive(&mut app, &w, &["\n"]);
+        assert_eq!(app.screen, Screen::Text(Ask::OpenPassword));
+        assert!(crate::flow::words::title(&app).contains("Encrypt local backup"));
+        drive(&mut app, &w, &["nope\n"]);
+        assert!(app.error.as_deref().unwrap().contains("not the passcode"));
+        drive(&mut app, &w, &["pw\n"]);
+        assert_eq!(app.screen, Screen::Choose(Tab::What), "{:?}", app.error);
+        assert_eq!(folder_names(&app), ["DCIM"]);
+        let notes = &app.offer.notes;
+        assert!(
+            notes.iter().any(|n| n.contains("Hidden album")),
+            "{notes:?}"
+        );
+        assert_eq!(app.options(), [Opt::Overwrite, Opt::HiddenPhotos]);
+        app.set_option(Opt::HiddenPhotos, true);
+        drive(&mut app, &w, &["\n\n"]);
+        all_fine(&app);
+        assert!(done(&app, "contacts") && done(&app, "calls") && done(&app, "calendar"));
+        let new = &phones.0[1];
+        assert!(new.exists(&format!("{R}/DCIM/100APPLE/IMG_0001.PNG")));
+        assert!(new.exists(&format!("{R}/Pictures/iPhone hidden/100APPLE/IMG_0004.PNG")));
+
+        let mut app = App::new(Vec::new(), tmp.path().join("exports"));
+        keys(&mut app, "vvv\n");
+        type_in(&mut app, made.to_str().unwrap());
+        drive(&mut app, &w, &["\n", "pw\n"]);
+        assert_eq!(app.options(), [Opt::SaveTo, Opt::HiddenPhotos]);
+        drive(&mut app, &w, &["\n\n"]);
+        all_fine(&app);
+        let folder = app.exported_to.clone().unwrap();
+        assert!(Path::new(&folder).join("Calls.html").is_file(), "{folder}");
     }
 
     /// Up to 0.2.1 a backup took the first line of a password file as it was, with the byte

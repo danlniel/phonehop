@@ -51,6 +51,8 @@ pub struct Offer {
     pub slow_messages: Option<String>,
     /// For an export: what stays in the backup, and why.
     pub stays: Vec<String>,
+    /// How many photos an iPhone backup has in the Hidden album.
+    pub hidden_photos: u64,
     /// The reading of the typed password that opened the backup (`Spec::open_with`).
     pub password: Option<Password>,
 }
@@ -105,6 +107,7 @@ pub struct Spec {
     pub replace_app_data: bool,
     pub restart_for_device_id: bool,
     pub contacts_to_google: bool,
+    pub hidden_photos: bool,
 }
 
 impl Spec {
@@ -130,6 +133,7 @@ impl Spec {
             replace_app_data: false,
             restart_for_device_id: false,
             contacts_to_google: false,
+            hidden_photos: false,
         }
     }
 
@@ -168,9 +172,11 @@ pub enum Message {
 
 #[derive(Debug)]
 pub enum LoadError {
-    /// The backup is encrypted; `wrong`: the password given does not open it.
+    /// The backup is encrypted; `wrong`: the password given does not open it. `iphone`: it is
+    /// the backup of an iPhone, whose password was set in Finder or the like.
     NeedsPassword {
         wrong: bool,
+        iphone: bool,
     },
     Other(String),
 }
@@ -205,6 +211,7 @@ pub enum Opt {
     Level,
     Excludes,
     Overwrite,
+    HiddenPhotos,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,6 +267,8 @@ pub struct Flow {
     pub spec: Spec,
     pub offer: Offer,
     pub advanced: bool,
+    /// The password that is asked for is that of an iPhone backup.
+    pub of_an_iphone: bool,
     first_password: String,
     /// Why the last action did nothing, or what went wrong.
     pub error: Option<String>,
@@ -295,6 +304,7 @@ impl Flow {
             spec: Spec::new(Kind::Backup, save_to.clone()),
             offer: Offer::default(),
             advanced: false,
+            of_an_iphone: false,
             first_password: String::new(),
             error: None,
             progress: Progress::default(),
@@ -537,6 +547,7 @@ impl Flow {
             Opt::KeepCopy => Some(self.spec.keep_copy),
             Opt::Encrypt => Some(self.spec.encrypt),
             Opt::Overwrite => Some(self.spec.overwrite),
+            Opt::HiddenPhotos => Some(self.spec.hidden_photos),
             Opt::SaveTo | Opt::Level | Opt::Excludes => None,
         }
     }
@@ -546,6 +557,7 @@ impl Flow {
             Opt::KeepCopy => self.spec.keep_copy = on,
             Opt::Encrypt => self.spec.encrypt = on,
             Opt::Overwrite => self.spec.overwrite = on,
+            Opt::HiddenPhotos => self.spec.hidden_photos = on,
             Opt::SaveTo | Opt::Level | Opt::Excludes => return,
         }
         // Turning the password off unticks what holds logins and passwords.
@@ -662,6 +674,7 @@ impl Flow {
             Message::Phones(Err(e)) => self.error = Some(e),
             Message::Loaded(Ok(offer)) => {
                 self.offer = offer;
+                self.spec.hidden_photos = false;
                 if let Some(p) = self.offer.password.take() {
                     self.spec.password = Some(p);
                 }
@@ -673,10 +686,14 @@ impl Flow {
                 picks.for_each(|p| p.on = true);
                 self.go(Screen::Choose(Tab::What));
             }
-            Message::Loaded(Err(LoadError::NeedsPassword { wrong })) => {
+            Message::Loaded(Err(LoadError::NeedsPassword { wrong, iphone })) => {
+                self.of_an_iphone = iphone;
                 self.go(Screen::Text(Ask::OpenPassword));
                 if wrong {
-                    self.error = Some("Wrong password. Try again.".into());
+                    self.error = Some(match iphone {
+                        true => "Wrong password. It is the one that was set in Finder, iTunes or the Apple Devices app, not the passcode of the iPhone.".into(),
+                        false => "Wrong password. Try again.".into(),
+                    });
                 }
             }
             Message::Loaded(Err(LoadError::Other(e))) => {
@@ -738,8 +755,9 @@ impl Flow {
 
     pub fn options(&self) -> Vec<Opt> {
         let s = &self.spec;
+        let hidden = (self.offer.hidden_photos > 0).then_some(Opt::HiddenPhotos);
         if s.kind == Kind::Export {
-            return vec![Opt::SaveTo];
+            return [Opt::SaveTo].into_iter().chain(hidden).collect();
         }
         let mut v = Vec::new();
         if s.kind == Kind::Transfer {
@@ -754,6 +772,7 @@ impl Flow {
         if s.writes() {
             v.push(Opt::Overwrite);
         }
+        v.extend(hidden);
         v
     }
 
@@ -1133,6 +1152,7 @@ mod tests {
         f.answer("backup".into());
         f.message(Message::Loaded(Err(LoadError::NeedsPassword {
             wrong: false,
+            iphone: false,
         })));
         f.answer("s3cret".into());
         let mut o = offer();

@@ -608,10 +608,12 @@ mod tests {
         t.press("answer", "", false, json!({"path": "b"}));
         t.got(Message::Loaded(Err(LoadError::NeedsPassword {
             wrong: false,
+            iphone: false,
         })));
         t.press("answer", "", false, json!({"password": "s3cret"}));
         t.got(Message::Loaded(Err(LoadError::NeedsPassword {
             wrong: true,
+            iphone: false,
         })));
         assert!(t.html().contains("Wrong password") && !t.all().contains("s3cret"));
     }

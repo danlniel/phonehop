@@ -31,6 +31,9 @@ pub fn title(f: &Flow) -> String {
             "Folder of the backup to export".into()
         }
         Screen::Text(Ask::BackupPath) => "Folder of the backup to restore".into(),
+        Screen::Text(Ask::OpenPassword) if f.of_an_iphone => {
+            "Password set for \"Encrypt local backup\" (not the passcode)".into()
+        }
         Screen::Text(Ask::OpenPassword) => "Password of this backup".into(),
         Screen::Text(Ask::SaveTo) if f.spec.kind == Kind::Export => {
             "Folder to put the export in".into()
@@ -65,6 +68,7 @@ pub fn option(o: Opt) -> &'static str {
         Opt::Level => "Compression",
         Opt::Excludes => "Skip paths",
         Opt::Overwrite => "Replace files the phone already has",
+        Opt::HiddenPhotos => "Also copy the photos of the Hidden album",
     }
 }
 
