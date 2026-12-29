@@ -76,3 +76,6 @@ Run on at least one non-rooted and one rooted phone, on macOS and Windows.
 - [ ] iPhone with a Google account and with iCloud: Google's contacts and events are not added, iCloud's are
 - [ ] iPhone: a second restore, and one from a newer backup of the same iPhone: nothing is there twice
 - [ ] iPhone: a wrong password says so within seconds, and says which password it wants
+- [ ] iPhone: messages in Google Messages and in Samsung Messages: a conversation with one person, a group, one with an e-mail address, pictures (HEIC), a video and a voice message; the numbers match less what phonehop names; a second restore adds nothing
+- [ ] iPhone with Messages in iCloud on: note whether the backup has messages, and what phonehop says when it has none
+- [ ] iPhone, exported: the page of a group has the group's name, HEIC files open from their link where the browser cannot show them

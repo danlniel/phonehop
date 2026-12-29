@@ -119,6 +119,7 @@ crates/phonehop-core/src/
     record.rs         what the backup says of one file
     database.rs       reads an SQLite database from memory, never from a file
     wal.rs            what SQLite had not yet put into the database
+    styled_text.rs    the text of a message and the places of its files, as newer iPhones keep them
     test_backup.rs, made_up.rs   write a backup, only in tests
 
   journal/
@@ -294,7 +295,7 @@ Restore and export run the steps above. Only where the parts come from is differ
 | 1. Find the backup: the folder itself, or the only one in Finder's folder. With several, or one that cannot be read, phonehop lists them and asks | `iphone/places`, `engine/any_backup` |
 | 2. Make the keys from the password. A wrong one is known here | `iphone/keys` |
 | 3. Read the list of files, and count what each category has | `iphone`, `engine/iphone_source` |
-| 4. Contacts, calls, calendar: read their database from memory, write the same series that a backup has | `category/phone_data/from_iphone`, `engine/temp_parts` |
+| 4. Contacts, calls, calendar, messages: read their database from memory, write the same series that a backup has | `category/phone_data/from_iphone`, `engine/temp_parts` |
 | 5. Photos go straight from the backup to the phone or into the export | `category/shared_storage` |
 
 ```

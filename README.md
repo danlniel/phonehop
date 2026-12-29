@@ -17,7 +17,7 @@
 
 </div>
 
-phonehop is one small program for macOS, Linux and Windows, with a page in your browser, a full-screen terminal interface and commands. It copies your photos, files, contacts, messages, apps and more from an Android phone to a folder on your computer, and puts them back on the same phone or another one. With both phones plugged in, it can also copy straight from the old one to the new one. It is for anyone who is changing phones, resetting one, or wants a copy of their data that they control.
+phonehop is one small program for macOS, Linux and Windows, with a page in your browser, a full-screen terminal interface and commands. It copies your photos, files, contacts, messages, apps and more from an Android phone to a folder on your computer, and puts them back on the same phone or another one. With both phones plugged in, it can also copy straight from the old one to the new one. From an [iPhone](#coming-from-an-iphone) it takes contacts, messages, photos and more, out of a backup that Finder or the Apple Devices app made. It is for anyone who is changing phones, resetting one, or wants a copy of their data that they control.
 
 - **No root needed.** Before it starts, phonehop shows what it can copy from your phone, and the reason for anything it cannot.
 - **Nothing to install on the phone.** It works over USB with Android's own debugging connection. For contacts, messages, calls and the calendar it puts one small file on the phone, and deletes it right after.
@@ -30,7 +30,7 @@ phonehop is one small program for macOS, Linux and Windows, with a page in your 
 > [!WARNING]
 > **phonehop is in pre-release. Do not use it as your only backup yet.**
 >
-> - **It needs more tests on real phones.** Version 0.2.1 was tested on one, shortly before its last fixes: Android 16, not rooted, from macOS. It backed up real WhatsApp media, and brought a deleted photo and voice note back to the same phone. The page in the browser (0.5), everything new in 0.4 (contacts, messages, call history, calendar, and exporting a backup) and in 0.3 (moving from phone to phone, the full-screen interface), the last fixes of 0.2.1, restoring to another phone, locked phones, all root features, Linux and Windows have had only automated tests, with simulated phones and emulators of Android 9 to 14, 16 and 17. The page has run only in Chrome and Firefox on macOS and Linux, not yet in Safari or Edge, on Windows, or with a screen reader. So compare the numbers of contacts and messages on both phones before you wipe one. Please [report](https://github.com/danlniel/phonehop/issues/new/choose) how it works on your phone.
+> - **It needs more tests on real phones.** Version 0.2.1 was tested on one, shortly before its last fixes: Android 16, not rooted, from macOS. It backed up real WhatsApp media, and brought a deleted photo and voice note back to the same phone. Reading the backup of an iPhone (0.6), the page in the browser (0.5), everything new in 0.4 (contacts, messages, call history, calendar, and exporting a backup) and in 0.3 (moving from phone to phone, the full-screen interface), the last fixes of 0.2.1, restoring to another phone, locked phones, all root features, Linux and Windows have had only automated tests, with simulated phones and emulators of Android 9 to 14, 16 and 17. The backup of an iPhone was tested with made-up ones and with one real, encrypted backup of iOS 15 that is published for tests, not yet with a newer iOS. The page has run only in Chrome and Firefox on macOS and Linux, not yet in Safari or Edge, on Windows, or with a screen reader. So compare the numbers of contacts and messages on both phones before you wipe one. Please [report](https://github.com/danlniel/phonehop/issues/new/choose) how it works on your phone.
 > - **In rare cases a restore replaces a file it should keep,** for example one that an app saves while its folder is being sent. So leave the phone alone while a restore runs. [All known gaps](docs/how-phonehop-keeps-data-safe.md#known-gaps)
 
 ## Quick start
@@ -99,6 +99,7 @@ phonehop backup --to ~/PhoneBackups    # back up everything available; asks for 
 phonehop restore ~/PhoneBackups/phonehop_20261221-143000Z_Pixel-7
 phonehop devices                       # with both phones plugged in: shows their serials
 phonehop transfer --from OLD_SERIAL --to NEW_SERIAL
+phonehop iphone                        # the iPhone backups on this computer
 ```
 
 phonehop uses `adb`, Google's tool for talking to Android phones. If you don't have it, phonehop offers to download Google's official platform-tools, in a fixed version with a verified checksum. On ARM Linux, install `adb` from your distribution instead, because Google's Linux version is only for Intel and AMD.
@@ -175,6 +176,7 @@ RCS chats are the messages that Google Messages sends over the internet. Only th
 | `phonehop export BACKUP --to FOLDER` | Writes what is in a backup as files for other programs, inside the folder; needs no phone |
 | `phonehop transfer --from OLD --to NEW` | Copies straight from one phone to another; the old phone is only read |
 | `phonehop check --from OLD --to NEW` | Shows what a move would copy, with sizes and reasons, and moves nothing |
+| `phonehop iphone [FOLDER]` | Lists the iPhone backups on this computer, or in a folder. `restore`, `export` and `inspect` take the folder of one as BACKUP |
 | `phonehop verify BACKUP` | Checks that a backup is undamaged and that it finished |
 | `phonehop inspect BACKUP` | Shows what is inside a backup |
 
@@ -194,6 +196,7 @@ With more than one phone connected, choose one with `-d SERIAL`. phonehop runs o
 | `--skip-folder Movies` | restore | Leaves out one folder: a top-level one, or `Android/media/APP` for one app's media; can be repeated |
 | `--overwrite` | restore, transfer | Replaces files the phone already has. Without a terminal, or with `--json`, it also needs `--yes` |
 | `--contacts-to-google` | restore, transfer | On Android 16 or newer, when new contacts go to an account such as Google: puts the phone's own contacts there too, which uploads them. phonehop asks first; `--yes` does not include it. Without a yes, the contacts are skipped. When `--only` names them and nobody could be asked, as in a script or with `--yes`, they count as failed: exit code 2 |
+| `--hidden-photos` | restore, export | From the backup of an iPhone: also the photos of the Hidden album. On the phone they go to `Pictures/iPhone hidden`, which the gallery does not show |
 | `--keep-copy FOLDER` | transfer | Also keeps a normal backup on this computer. It is made first, then restored, so the move takes longer |
 
 ### Scripts
@@ -236,6 +239,29 @@ Plug both phones into the computer and run `phonehop gui` or `phonehop`, or `pho
 The full-screen interface works with the keyboard only. Every state is a word or a mark, so it also reads without colour (`NO_COLOR=1`). It puts the cursor on the selected row and draws no spinner. With a screen reader, the commands are easier to follow, and they can do everything that the screens can.
 
 The page works with the keyboard alone, and each field and button has a name that a screen reader can read. Nobody has tried it with one yet.
+
+## Coming from an iPhone
+
+phonehop reads a backup that Finder, iTunes, the Apple Devices app or `idevicebackup2` made of an iPhone, and puts what is in it on an Android phone. It can also [export](#your-data-stays-readable-without-phonehop) it to files. It only reads the backup, and it does not talk to the iPhone.
+
+1. Connect the iPhone to this computer. Open it in Finder on a Mac, or in the Apple Devices app or iTunes on Windows.
+2. Choose to back up everything on the iPhone to this computer. Switch on **Encrypt local backup** and set a password: only an encrypted backup has the call history. Then press **Back Up Now**.
+3. Run `phonehop iphone`. It lists the backups with their folders. On a Mac, macOS first wants "Full Disk Access" for your terminal, or a copy of the backup's folder in another place; phonehop says so.
+4. Connect the Android phone and run `phonehop restore FOLDER`, or pick the folder in `phonehop gui`.
+
+| From the iPhone | On the Android phone |
+|---|---|
+| Photos and videos | As they are, HEIC and HEVC too, with their dates. An edited photo comes as you see it, with the original in `Pictures/iPhone originals`. A Live Photo becomes a photo and a short video |
+| Contacts | Those of iCloud and of the iPhone itself, with pictures and groups. Those of Google come back when you sign in |
+| Calendars | The same. Subscribed calendars are named, so that you can subscribe again |
+| Call history | From an encrypted backup, with FaceTime calls that have a phone number |
+| Messages | iMessage, SMS and MMS, with pictures and files. Android 10 or newer. Reactions and effects are left out |
+| Apps, their data, Wi-Fi, passwords, notes, health | No |
+
+- **What is only in iCloud is not in the backup.** With "Optimize iPhone Storage" most photos are only there. phonehop says how many are missing. To get them: Settings, your name, iCloud, Photos, Download and Keep Originals, then back up again.
+- **Turn off iMessage before you move the SIM,** and FaceTime too. Otherwise texts from other iPhones may still go to the iPhone.
+- **WhatsApp and other apps move their chats themselves.** Look in the app before you wipe the iPhone.
+- **Nothing comes twice,** also from a newer backup of the same iPhone. [What is left out, and why](docs/how-phonehop-keeps-data-safe.md#from-an-iphone)
 
 ## Apps
 
