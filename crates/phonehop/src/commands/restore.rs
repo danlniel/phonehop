@@ -1,10 +1,9 @@
 use phonehop_core::engine::{AnyBackup, Conflict, RestoreJob, describe, plan_restore, run_restore};
-use phonehop_core::model::category::CategoryId;
 use phonehop_core::{Error, Result};
 
 use crate::awake::KeepAwake;
 use crate::cli::{Cli, RestoreArgs, parse_categories, parse_packages};
-use crate::commands::{ask_about_contacts, confirm};
+use crate::commands::{ask_about_contacts, confirm, hidden_photos_stay};
 use crate::fake_setup::save_fake_phone;
 use crate::output;
 use crate::password::{Missing, open_backup};
@@ -33,6 +32,7 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
     let file = a.password_file.as_deref();
     let ((pw, manifest, incomplete), name, hidden) =
         open_backup(cli, &a.backup, file, Missing::Stop, a.hidden_photos, read)?;
+    let hidden = hidden_photos_stay(hidden, only.as_deref());
     let encrypted = pw.is_some();
     let phone = open_phone(cli, a.device.as_deref())?;
     let dev = phone.device();
@@ -60,10 +60,9 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
             q.push(' ');
             q.push_str(&slow);
         }
-        if hidden > 0 && plan.wants(CategoryId::Photos) {
-            q.push_str(&format!(
-                " {hidden} photo(s) of the Hidden album stay out; --hidden-photos copies them, too."
-            ));
+        if let Some(stay) = &hidden {
+            q.push(' ');
+            q.push_str(stay);
         }
         if a.overwrite {
             q.push_str(" Files the phone already has will be REPLACED.");
@@ -73,6 +72,8 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
             output::say("Cancelled.");
             return Ok(1);
         }
+    } else if let (Some(stay), false) = (&hidden, cli.json) {
+        output::say(format!("note: {stay}"));
     }
     let confirm_app_data = match plan.data_apps() {
         0 => None,

@@ -10,6 +10,7 @@ use crate::format::{BackupDir, Manifest, Password};
 use crate::iphone::Facts;
 use crate::iphone::places::{self, Found};
 use crate::journal::Journal;
+use crate::model::category::CategoryId;
 use crate::stop::StopFlag;
 use crate::time::{utc_iso, utc_stamp};
 use crate::{Error, Result};
@@ -157,6 +158,15 @@ impl AnyBackup {
                 let notes = i.photos().notes.iter();
                 notes.map(|n| format!("Photos: {n}.")).collect()
             }
+        }
+    }
+
+    /// The same for a job that was asked for `only` these (None: for everything). Also when no
+    /// photo comes: then somebody has to know it most.
+    pub(super) fn photo_notes_for(&self, only: Option<&[CategoryId]>) -> Vec<String> {
+        match only.is_none_or(|only| only.contains(&CategoryId::Photos)) {
+            true => self.photo_notes(),
+            false => Vec::new(),
         }
     }
 

@@ -43,6 +43,11 @@ pub enum Reason {
     NeedsEncryptedIphoneBackup,
     /// Not in this backup of an iPhone. Never written.
     NotInIphoneBackup,
+    /// The backup of an iPhone: photos that are only in iCloud. Never written.
+    OnlyInIcloud,
+    /// The backup of an iPhone: the photos in it are in the Hidden album, and nobody chose those.
+    /// Never written.
+    OnlyInTheHiddenAlbum,
     /// phonehop cannot take this from an iPhone yet. Never written.
     NotYetFromAnIphone,
     /// Any other value: a newer phonehop wrote it. Never written.
@@ -80,6 +85,10 @@ impl Reason {
                 "Only an encrypted iPhone backup has it: switch on \"Encrypt local backup\" and back up again"
             }
             Reason::NotInIphoneBackup => "Not in this iPhone backup",
+            Reason::OnlyInIcloud => "Not in this iPhone backup: the photos are only in iCloud",
+            Reason::OnlyInTheHiddenAlbum => {
+                "The only photos in this iPhone backup are in the Hidden album, and those come only when you choose them"
+            }
             Reason::NotYetFromAnIphone => "Coming in a later version of phonehop",
         }
     }
@@ -90,6 +99,8 @@ impl Reason {
             Reason::NotOnAnIphone
                 | Reason::NeedsEncryptedIphoneBackup
                 | Reason::NotInIphoneBackup
+                | Reason::OnlyInIcloud
+                | Reason::OnlyInTheHiddenAlbum
                 | Reason::NotYetFromAnIphone
         )
     }

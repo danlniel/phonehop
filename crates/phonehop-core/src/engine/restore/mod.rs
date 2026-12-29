@@ -208,10 +208,8 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
             run.notice(note.into());
         }
     }
-    if plan.wants(CategoryId::Photos) {
-        for note in backup.photo_notes() {
-            run.notice(note);
-        }
+    for note in backup.photo_notes_for(job.only.as_deref()) {
+        run.notice(note);
     }
     // What this restore would have done, had the backup held it.
     let planned: Vec<String> = plan.items().into_iter().map(|(item, _)| item).collect();

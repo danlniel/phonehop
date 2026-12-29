@@ -97,9 +97,11 @@ impl IphoneSource {
 }
 
 /// Why this backup has none of `category`.
-fn missing(category: CategoryId, facts: &Facts) -> Reason {
+fn missing(category: CategoryId, facts: &Facts, photos: &Photos) -> Reason {
     match category {
         CategoryId::Calls if !facts.encrypted => Reason::NeedsEncryptedIphoneBackup,
+        CategoryId::Photos if photos.hidden > 0 => Reason::OnlyInTheHiddenAlbum,
+        CategoryId::Photos if photos.in_icloud > 0 => Reason::OnlyInIcloud,
         _ => Reason::NotInIphoneBackup,
     }
 }
@@ -115,7 +117,7 @@ fn manifest(b: &IphoneBackup, photos: &Photos, here: &str) -> Result<Manifest> {
             CategoryId::Contacts | CategoryId::Calls | CategoryId::Calendar => {
                 match from_iphone::count(category, b, here) {
                     Err(Error::Stopped) => return Err(Error::Stopped),
-                    Ok(None) => lacks = Some(missing(category, facts)),
+                    Ok(None) => lacks = Some(missing(category, facts, photos)),
                     // What is wrong with a damaged one is said when it is read.
                     found => {
                         count = found.ok().flatten();
@@ -138,7 +140,7 @@ fn manifest(b: &IphoneBackup, photos: &Photos, here: &str) -> Result<Manifest> {
                     }
                 }
                 if photos.files.is_empty() {
-                    lacks = Some(missing(category, facts));
+                    lacks = Some(missing(category, facts, photos));
                 }
             }
             CategoryId::Messages => lacks = Some(Reason::NotYetFromAnIphone),

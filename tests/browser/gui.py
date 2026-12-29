@@ -3,13 +3,17 @@
 
 Usage: gui.py PHONEHOP chrome|firefox   (PHONEHOP built with --features fake)
 It needs chromedriver or geckodriver: on PATH, or in the folder that CHROMEWEBDRIVER or
-GECKOWEBDRIVER names, as on GitHub's runners. Only a fake phone is used.
+GECKOWEBDRIVER names, as on GitHub's runners. Only a fake phone and a made-up iPhone are used.
 """
+import contextlib
+import datetime
 import json
 import os
 import pathlib
+import plistlib
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -117,6 +121,66 @@ def free_port():
         return s.getsockname()[1]
 
 
+def iphone(folder):
+    """The backup of an iPhone, as Finder makes one, whose only photo is in the Hidden album."""
+    library = folder.with_suffix(".sqlite")
+    with contextlib.closing(sqlite3.connect(library)) as db:
+        db.execute("CREATE TABLE ZASSET (ZDIRECTORY, ZFILENAME, ZHIDDEN)")
+        db.execute("INSERT INTO ZASSET VALUES ('DCIM/100APPLE', 'IMG_0001.JPG', 1)")
+        db.commit()
+    files = {"Media/PhotoData/Photos.sqlite": library.read_bytes(),
+             "Media/DCIM/100APPLE/IMG_0001.JPG": b"a photo"}
+    folder.mkdir()
+    with contextlib.closing(sqlite3.connect(folder / "Manifest.db")) as db:
+        db.execute("CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT,"
+                   " flags INTEGER, file BLOB)")
+        for i, (path, content) in enumerate(files.items()):
+            name = f"{i:040x}"
+            about = {"$archiver": "NSKeyedArchiver", "$top": {"root": plistlib.UID(1)},
+                     "$objects": ["$null", {"LastModified": 1_700_000_000, "Size": len(content)}]}
+            about = plistlib.dumps(about, fmt=plistlib.FMT_BINARY)
+            row = (name, "CameraRollDomain", path, 1, about)
+            db.execute("INSERT INTO Files VALUES (?, ?, ?, ?, ?)", row)
+            (folder / name[:2]).mkdir(exist_ok=True)
+            (folder / name[:2] / name).write_bytes(content)
+        db.commit()
+    lists = {
+        "Manifest": {"IsEncrypted": False, "Lockdown": {"ProductVersion": "18.5"}},
+        "Status": {"SnapshotState": "finished"},
+        "Info": {"Product Name": "iPhone 8", "Last Backup Date": datetime.datetime(2026, 12, 29)},
+    }
+    for name, content in lists.items():
+        (folder / f"{name}.plist").write_bytes(plistlib.dumps(content))
+
+
+def hidden_photos(b, work):
+    """An iPhone whose photos are all hidden: they are left out, and the page can choose them."""
+    folder = work / "iphone"
+    iphone(folder)
+    b.click("back")
+    b.wait("document.getElementById('begin-export')", "no way back to Home")
+    b.click("begin-export")
+    b.wait("document.getElementById('path')", "no field for a folder")
+    b.type("path", str(folder) + ENTER)
+    b.wait_title("Export: ")
+    row = "document.querySelector('[data-act=row][data-id=photos]')"
+    check(b.run(f"return {row} && !{row}.disabled && !{row}.checked"),
+          "photos that are all hidden can be chosen, and are not at first")
+    b.type("more", " ")
+    option = "document.querySelector('[data-id=hidden_photos]')"
+    b.wait(option, "no choice for the Hidden album")
+    b.type(b.run(f"return {option}.id"), " ")
+    b.wait(f"{option}.checked && {row}.checked", "the choice does not tick the photos")
+    check(True, "the choice for the Hidden album ticks the photos")
+    b.type(b.run(f"return {row}.id"), " ")
+    b.wait(f"!{option}.checked && !{row}.checked", "the photos do not untick the choice")
+    b.type(b.run(f"return {row}.id"), " ")
+    b.wait(f"{option}.checked && {row}.checked", "the photos do not tick the choice")
+    job(b)
+    photo = "*_export/Photos/Pictures/iPhone hidden/100APPLE/*/IMG_0001.JPG"
+    check([p.read_bytes() for p in work.glob(photo)] == [b"a photo"], "the hidden photo is there")
+
+
 def job(b, password=None):
     """From Choose to Done."""
     b.click("next")
@@ -216,6 +280,7 @@ def drive(b, name, link, work):
     job(b)
     export = work / (backups[0].name + "_export")
     check((export / "README.txt").is_file(), "an export is there")
+    hidden_photos(b, work)
 
     # A tab without a code, and one with a wrong code: neither gets in.
     page = link.split("#")[0]

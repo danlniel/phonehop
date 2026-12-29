@@ -46,8 +46,10 @@ pub struct Photo {
 pub struct Photos {
     /// In the order of their names.
     pub files: Vec<Photo>,
-    /// How many are in the Hidden album and were left out.
+    /// How many are in the Hidden album and were left out: the choice for it brings them.
     pub hidden: u64,
+    /// How many are only in iCloud.
+    pub in_icloud: u64,
     /// What people are told about.
     pub notes: Vec<String>,
 }
@@ -192,6 +194,7 @@ pub fn list(b: &IphoneBackup, hidden: bool) -> Result<Photos> {
     }
     l.photos.notes.extend(l.left.notes());
     l.photos.hidden = l.left.hidden;
+    l.photos.in_icloud = l.left.in_icloud;
     Ok(l.photos)
 }
 
@@ -256,11 +259,6 @@ fn from_library(b: &IphoneBackup, hidden: bool) -> Result<Option<List<'_>>> {
             l.left.of_a_burst += 1;
             return Ok(());
         }
-        let is_hidden = n("ZHIDDEN") != 0;
-        if is_hidden && !hidden {
-            l.left.hidden += 1;
-            return Ok(());
-        }
         let (folder, name) = (r.text("ZDIRECTORY"), r.text("ZFILENAME"));
         let from = format!("{MEDIA}{folder}/{name}");
         let of_more = more.get(&n("ZADDITIONALATTRIBUTES"));
@@ -282,6 +280,12 @@ fn from_library(b: &IphoneBackup, hidden: bool) -> Result<Option<List<'_>>> {
             } else {
                 l.left.missing += 1;
             }
+            return Ok(());
+        }
+        // Counted only when the choice would bring it.
+        let is_hidden = n("ZHIDDEN") != 0;
+        if is_hidden && !hidden {
+            l.left.hidden += 1;
             return Ok(());
         }
         let taken = r.real("ZDATECREATED").and_then(unix);
@@ -490,6 +494,18 @@ mod tests {
             ]
         );
         assert_eq!(p.hidden, 0, "none was left out");
+    }
+
+    /// The choice for the Hidden album brings only what is in the backup.
+    #[test]
+    fn a_hidden_photo_without_its_file_is_not_waiting_for_a_choice() {
+        let sql = format!(
+            "{SQL} INSERT INTO ZASSET (Z_PK, ZDIRECTORY, ZFILENAME, ZHIDDEN, ZCLOUDLOCALSTATE) VALUES (20, 'DCIM/100APPLE', 'IMG_0020.JPG', 1, 1);"
+        );
+        for hidden in [false, true] {
+            let p = photos(backup().database(CAMERA_ROLL, LIBRARY, &sql), hidden);
+            assert_eq!((p.hidden, p.in_icloud), (u64::from(!hidden), 2));
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@ mod support;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use phonehop_core::iphone::CAMERA_ROLL;
 use phonehop_core::iphone::made_up::iphone;
 use support::*;
 
@@ -157,4 +158,44 @@ fn hidden_photos_are_a_choice() {
     };
     assert!(!export("without", &[]));
     assert!(export("with", &["--hidden-photos"]));
+}
+
+/// The library does not know what a choice is called here.
+#[test]
+fn the_option_for_hidden_photos_is_named_when_there_are_no_others() {
+    let tmp = tempfile::tempdir().unwrap();
+    let phone = phone_dir();
+    let backup = tmp.path().join("one");
+    std::fs::create_dir(&backup).unwrap();
+    let sql = "CREATE TABLE ZASSET (ZDIRECTORY, ZFILENAME, ZHIDDEN);
+               INSERT INTO ZASSET VALUES ('DCIM/100APPLE', 'IMG_0001.PNG', 1);";
+    iphone(3, 0)
+        .database(CAMERA_ROLL, "Media/PhotoData/Photos.sqlite", sql)
+        .write(&backup);
+    let hint = "1 photo of the Hidden album stays out; --hidden-photos copies it, too.";
+
+    // Asked, and told without a question; not when photos are not wanted, or chosen.
+    let told = |c: &mut Command, more: &[&str]| {
+        let o = within_time(fake(c, phone.path()).arg("restore").arg(&backup).args(more));
+        text(&o).contains(hint)
+    };
+    assert!(told(&mut answering(&["n"]), &[]));
+    assert!(told(&mut bin(), &["--yes"]));
+    assert!(told(&mut bin(), &["--yes", "--only", "photos"]));
+    assert!(!told(&mut bin(), &["--yes", "--only", "contacts"]));
+    assert!(!told(&mut bin(), &["--yes", "--hidden-photos"]));
+
+    let export = |to: &str, more: &[&str]| {
+        let mut c = bin();
+        c.arg("export").arg(&backup).args(more);
+        let o = within_time(c.arg("--to").arg(tmp.path().join(to)));
+        text(&o)
+    };
+    assert!(export("all", &[]).contains(hint));
+    let nothing = export("photos", &["--only", "photos"]);
+    assert!(
+        nothing.contains(hint) && nothing.contains("Nothing to export"),
+        "{nothing}"
+    );
+    assert!(!export("chosen", &["--hidden-photos"]).contains(hint));
 }

@@ -62,8 +62,17 @@ pub struct Row {
     pub state: CategoryState,
     /// Size and counts of an available row.
     pub note: String,
-    /// Ticked. `Flow` sets it when the offer arrives: every available row but device IDs.
+    /// Ticked. `Flow` sets it when the offer arrives: every available row but device IDs, and
+    /// photos that are all hidden.
     pub on: bool,
+}
+
+impl Row {
+    /// Photos of an iPhone that are all in its Hidden album: the row and the choice for that
+    /// album are one tick.
+    pub fn only_hidden(&self) -> bool {
+        self.state.availability == Availability::NotInBackup(Reason::OnlyInTheHiddenAlbum)
+    }
 }
 
 /// One app (name: the package) or one folder. All are on when the offer arrives.
@@ -535,9 +544,15 @@ impl Flow {
         let Some(row) = self.offer.rows.get(at) else {
             return;
         };
+        let hidden = row.only_hidden();
         match self.availability(row).reason() {
             Some(why) => self.error = Some(why.message().into()),
-            None => self.offer.rows[at].on = on,
+            None => {
+                self.offer.rows[at].on = on;
+                if hidden {
+                    self.spec.hidden_photos = on;
+                }
+            }
         }
     }
 
@@ -557,7 +572,11 @@ impl Flow {
             Opt::KeepCopy => self.spec.keep_copy = on,
             Opt::Encrypt => self.spec.encrypt = on,
             Opt::Overwrite => self.spec.overwrite = on,
-            Opt::HiddenPhotos => self.spec.hidden_photos = on,
+            Opt::HiddenPhotos => {
+                self.spec.hidden_photos = on;
+                let rows = self.offer.rows.iter_mut();
+                rows.filter(|r| r.only_hidden()).for_each(|r| r.on = on);
+            }
             Opt::SaveTo | Opt::Level | Opt::Excludes => return,
         }
         // Turning the password off unticks what holds logins and passwords.
@@ -598,7 +617,8 @@ impl Flow {
             return None;
         }
         self.spec.only = only;
-        self.spec.all_rows = self.offer.rows.iter().all(|r| r.on);
+        // Hidden photos are nobody's row unless they are chosen.
+        self.spec.all_rows = self.offer.rows.iter().all(|r| r.on || r.only_hidden());
         let on: Vec<String> = names(&self.offer.apps, true);
         self.spec.apps = (on.len() < self.offer.apps.len()).then_some(on);
         self.spec.skip_folders = names(&self.offer.folders, false);
@@ -787,6 +807,9 @@ impl Flow {
         {
             return Availability::Locked(Reason::NeedsPassword);
         }
+        if r.only_hidden() {
+            return Availability::Available;
+        }
         r.state.availability
     }
 
@@ -852,8 +875,9 @@ impl Flow {
                 // The sentence below names them.
                 Some(Reason::NotYetSupported) => continue,
                 Some(why) => why.message(),
-                None if !r.on => "left out",
-                None => continue,
+                None if r.on => continue,
+                None if r.only_hidden() => Reason::OnlyInTheHiddenAlbum.message(),
+                None => "left out",
             };
             v.push(format!("{}: {why}", r.state.category.label()));
         }

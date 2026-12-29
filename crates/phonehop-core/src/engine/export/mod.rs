@@ -298,7 +298,11 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
     let manifest = backup.manifest()?;
     let incomplete = backup.incomplete()?;
     let plan = ExportPlan::of(&manifest, job.only.as_deref(), &incomplete)?;
+    let photo_notes = backup.photo_notes_for(job.only.as_deref());
     if plan.items.is_empty() {
+        for message in photo_notes {
+            sink.emit(&Event::Notice { message });
+        }
         return Err(nothing_to_do("export", &plan.left_out));
     }
     if real_path(&job.to)?.starts_with(fs::canonicalize(backup.folder())?) {
@@ -336,10 +340,8 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
     if let Some(sentence) = incomplete.sentence() {
         run.notice(sentence);
     }
-    if plan.items.iter().any(|i| i.category == CategoryId::Photos) {
-        for note in backup.photo_notes() {
-            run.notice(note);
-        }
+    for note in photo_notes {
+        run.notice(note);
     }
     for report in plan.left_out {
         run.finish(report);

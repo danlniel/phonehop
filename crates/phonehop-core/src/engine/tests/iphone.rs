@@ -142,6 +142,103 @@ fn a_restore_says_what_the_iphone_lacks() {
     assert!(!r.items.iter().any(|i| i.item == "apps"), "{r:?}");
 }
 
+/// A contact, and a library with these photos: `ZTRASHEDSTATE`, `ZHIDDEN`, `ZCLOUDLOCALSTATE` of
+/// each. Only those that are not in iCloud have a file.
+fn with_photos(photos: &[(u8, u8, u8)]) -> TestBackup {
+    let mut sql = String::from(
+        "CREATE TABLE ZASSET (Z_PK INTEGER PRIMARY KEY, ZDIRECTORY, ZFILENAME, ZDATECREATED, ZTRASHEDSTATE, ZHIDDEN, ZCLOUDLOCALSTATE, ZADDITIONALATTRIBUTES);
+         CREATE TABLE ZADDITIONALASSETATTRIBUTES (Z_PK INTEGER PRIMARY KEY, ZORIGINALFILESIZE);
+         INSERT INTO ZADDITIONALASSETATTRIBUTES VALUES (1, 2500000000);",
+    );
+    let person = "CREATE TABLE ABPerson (First); INSERT INTO ABPerson VALUES ('Ada');";
+    let mut b = TestBackup::new().database(HOME, BOOK, person);
+    for (i, (deleted, hidden, in_icloud)) in photos.iter().enumerate() {
+        let name = format!("IMG_{i:04}.JPG");
+        sql += &format!(
+            "INSERT INTO ZASSET VALUES (NULL, 'DCIM/100APPLE', '{name}', 800000000, {deleted}, {hidden}, {in_icloud}, 1);"
+        );
+        if *in_icloud == 0 {
+            b = b.file(CAMERA_ROLL, &format!("Media/DCIM/100APPLE/{name}"), b"x", 1);
+        }
+    }
+    b.database(CAMERA_ROLL, "Media/PhotoData/Photos.sqlite", &sql)
+}
+
+/// What a job says, also one that ends with "Nothing to …": its notices, then its error.
+fn said<T>(run: impl FnOnce(&mut dyn FnMut(&Event)) -> crate::Result<T>) -> (Vec<String>, String) {
+    let mut notices = Vec::new();
+    let result = run(&mut |e: &Event| {
+        if let Event::Notice { message } = e {
+            notices.push(message.clone());
+        }
+    });
+    (
+        notices,
+        result.err().map_or(String::new(), |e| e.to_string()),
+    )
+}
+
+/// With "Optimize iPhone Storage" that is most of them, and nobody would miss them before the
+/// iPhone is gone.
+#[test]
+fn photos_that_are_only_in_icloud_are_told_with_the_way_to_get_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = written(with_photos(&[(0, 0, 1), (0, 0, 1)]), tmp.path());
+    let dev = FakeDevice::android(34);
+    let why = "Not in this iPhone backup: the photos are only in iCloud";
+    let how = "2 photos only in iCloud, about 5.0 GB: on the iPhone, open Settings, your name, iCloud, Photos and choose Download and Keep Originals, then make a new backup";
+    let tells = |notices: &[String]| notices.iter().any(|n| n.contains(how));
+
+    let (r, notices) = restore(restore_job(&dev, &backup, None));
+    assert_eq!(says(&r, "photos"), format!("skipped: {why}"));
+    assert!(tells(&notices), "{notices:?}");
+    let only = |c: CategoryId| {
+        let mut j = restore_job(&dev, &backup, None);
+        j.only = Some(vec![c]);
+        said(|sink| run_restore(j, &mut |e: &Event| sink(e)))
+    };
+    let (notices, error) = only(CategoryId::Photos);
+    assert_eq!(error, format!("Nothing to restore. photos: {why}"));
+    assert!(tells(&notices), "{notices:?}");
+    let (notices, error) = only(CategoryId::Contacts);
+    assert!(error.is_empty() && !tells(&notices), "{error} {notices:?}");
+
+    let (dir, r) = run_export(export_job(&backup, tmp.path(), None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(says(&r, "photos"), format!("skipped: {why}"));
+    let readme = std::fs::read_to_string(dir.join("README.txt")).unwrap();
+    assert!(readme.contains(how) && readme.contains(why), "{readme}");
+    let mut j = export_job(&backup, tmp.path(), None);
+    j.only = Some(vec![CategoryId::Photos]);
+    let (notices, error) = said(|sink| run_export(j, &mut |e: &Event| sink(e)));
+    assert_eq!(error, format!("Nothing to export. photos: {why}"));
+    assert!(tells(&notices), "{notices:?}");
+}
+
+/// The way to get them is the choice of whoever restores, not a new backup.
+#[test]
+fn photos_that_are_only_in_the_hidden_album_say_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    // One is deleted, and one hidden one is only in iCloud: no choice brings those.
+    let photos = [(0, 1, 0), (1, 0, 0), (0, 1, 1)];
+    let backup = written(with_photos(&photos), tmp.path());
+    let dev = FakeDevice::android(34);
+    let why = "The only photos in this iPhone backup are in the Hidden album, and those come only when you choose them";
+    let (r, notices) = restore(restore_job(&dev, &backup, None));
+    assert_eq!(says(&r, "photos"), format!("skipped: {why}"));
+    let has = |part: &str| notices.iter().any(|n| n.contains(part));
+    assert!(has("left out: 1 photo in the Hidden album"), "{notices:?}");
+    assert!(has("left out: 1 photo only in iCloud"), "{notices:?}");
+    let (dir, r) = run_export(export_job(&backup, tmp.path(), None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(says(&r, "photos"), format!("skipped: {why}"));
+    let readme = std::fs::read_to_string(dir.join("README.txt")).unwrap();
+    assert!(readme.contains("1 photo in the Hidden album"), "{readme}");
+
+    let mut j = restore_job(&dev, &backup, None);
+    j.hidden_photos = true;
+    let (r, _) = restore(j);
+    assert!(says(&r, "photos:Pictures").starts_with("2 files restored"));
+}
+
 /// The photos come without the library, and the other categories as always.
 #[test]
 fn a_damaged_photo_library_stops_nothing_else() {
