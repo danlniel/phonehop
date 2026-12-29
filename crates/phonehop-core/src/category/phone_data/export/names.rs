@@ -104,6 +104,24 @@ mod tests {
         assert_eq!(names.who("5551234"), "Short");
     }
 
+    /// The number itself comes before a longer one that ends with it, in whatever order.
+    #[test]
+    fn the_number_itself_gives_the_name() {
+        for order in [[0, 1], [1, 0]] {
+            let mut names = Names::default();
+            for n in order {
+                let (name, number) = [("Ada", "+49 170 5551234"), ("Shop", "555-1234")][n];
+                names.add(&contact(name, number));
+            }
+            assert_eq!(names.who("5551234"), "Shop", "{order:?}");
+            assert_eq!(names.who("+491705551234"), "Ada", "{order:?}");
+        }
+        let mut names = Names::default();
+        names.add(&contact("Ivan at home", "912 345-67-89"));
+        names.add(&contact("Ivan", "+7 912 345-67-89"));
+        assert_eq!(names.who("8 912 345-67-89"), "Ivan");
+    }
+
     /// Calls and messages show the name, not the number.
     #[test]
     fn other_spellings_of_a_number_have_its_name() {

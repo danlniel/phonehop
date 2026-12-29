@@ -505,6 +505,35 @@ mod tests {
         }
     }
 
+    /// The shorter is the end of the longer, but both say which country they are of.
+    #[test]
+    fn two_countries_are_two_conversations() {
+        let mut book = Conversations::default();
+        sms(&mut book, "+49 1555 1234567", 1, 1, "from Germany");
+        sms(&mut book, "+1 555 1234567", 2, 1, "from America");
+        assert_eq!(book.all.len(), 2);
+    }
+
+    /// The first number of the group fits both, the second one of them better.
+    #[test]
+    fn a_message_joins_the_conversation_that_fits_best() {
+        let mut book = Conversations::default();
+        let mut add = |members: [&str; 2]| {
+            let message = Message {
+                date: 1,
+                sent: false,
+                from: String::new(),
+                text: String::new(),
+                formatting_only: false,
+                files: Vec::new(),
+            };
+            book.add(members.map(String::from).into(), message).0
+        };
+        assert_eq!(add(["+491705557777", "5551234"]), 0);
+        assert_eq!(add(["+491605557777", "01715551234"]), 1);
+        assert_eq!(add(["5557777", "+491715551234"]), 1);
+    }
+
     #[test]
     fn other_spellings_of_a_number_are_one_conversation() {
         let mut book = Conversations::default();
@@ -553,6 +582,8 @@ mod tests {
             json!([{"ct": "text/html; charset=utf-8", "text": html}]),
             json!([{"ct": "text/html", "text": "<div><br><style>b{}</style></div>"}]),
             json!([{"ct": "text/plain", "text": "plain"}, {"ct": "text/html", "text": "<p>plain</p>"}]),
+            // Some gateways put a blank text beside it.
+            json!([{"ct": "text/plain", "text": " \r\n"}, {"ct": "text/html", "text": "<p>only here</p>"}]),
         ] {
             let mms = json!({
                 "mms": {"date": 5, "msg_box": 1}, "thread": [ADA],
@@ -585,8 +616,6 @@ mod tests {
     }
 
     #[test]
-            // Some gateways put a blank text beside it.
-            json!([{"ct": "text/plain", "text": " \r\n"}, {"ct": "text/html", "text": "<p>only here</p>"}]),
     fn the_ending_of_an_attachment_is_never_the_senders() {
         assert_eq!(safe_ending("1.jpg"), "1.jpg");
         assert_eq!(safe_ending("1.html"), "1.html.bin");

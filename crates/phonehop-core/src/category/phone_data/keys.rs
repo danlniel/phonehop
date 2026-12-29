@@ -21,20 +21,30 @@ pub fn number(raw: &str) -> String {
         .collect()
 }
 
-/// Whether two numbers with the same `number` can be one, and how many of their digits agree,
-/// from the end: the shorter spelling is the end of the longer one. By their last digits alone,
-/// two people could end up in one conversation. A number that fits two others fits the one with
-/// more digits better. Only spellings that are certain count, so the rules only ever add a
-/// match. For the names and conversations of an export; a restore compares `number`.
+/// What the same number counts more than any number of digits that agree.
+const SAME: usize = 1000;
+
+/// Whether two numbers with the same `number` can be one, and how well they fit: by how many of
+/// their digits agree, and best when they are the same number. The shorter spelling is the end of
+/// the longer one; by their last digits alone, two people could end up in one conversation. Two
+/// that both have a country code are whole, so they must be the same. Only spellings that are
+/// certain count. For the names and conversations of an export; a restore compares `number`.
 pub fn fit(a: &str, b: &str) -> Option<usize> {
     if number(a) != number(b) {
         return None;
     }
     let (of_a, of_b) = (spellings(a), spellings(b));
+    let whole = digits_of(a).1 && digits_of(b).1;
     let pairs = of_a.iter().flat_map(|x| of_b.iter().map(move |y| (x, y)));
-    let ends = pairs.filter(|(x, y)| x.ends_with(y.as_str()) || y.ends_with(x.as_str()));
-    let fit = ends.map(|(x, y)| x.len().min(y.len())).max();
-    fit.or_else(|| trunk_eight(a, b).then_some(10))
+    let fits = pairs.filter_map(|(x, y)| {
+        if x == y {
+            return Some(SAME + x.len());
+        }
+        let ends = x.ends_with(y.as_str()) || y.ends_with(x.as_str());
+        (ends && !whole).then(|| x.len().min(y.len()))
+    });
+    fits.max()
+        .or_else(|| trunk_eight(a, b).then_some(SAME + 10))
 }
 
 /// How many digits a number has as it is dialled today: the more, the more it says.
@@ -176,6 +186,17 @@ mod tests {
             ("+52 1 55 1234 5678", "+54 55 1234 5678"),
             ("+54 9 11 1234 5678", "+54 11 1234 5679"),
             ("+54 9 11 1234 5678", "+52 11 1234 5678"),
+            // With a country code each, one being the end of the other says nothing.
+            ("+49 1555 1234567", "+1 555 1234567"),
+            ("0049 1555 1234567", "+1 555 1234567"),
+            // The old digit of Mexico and Argentina: only after a country code, and only in a
+            // number of that length.
+            ("5215512345678", "+52 55 1234 5678"),
+            ("5491112345678", "+54 11 1234 5678"),
+            ("+52 155 123 4567", "+52 55 123 4567"),
+            ("+54 911 123 4567", "+54 11 123 4567"),
+            // An 8 is Russia's only without a country code.
+            ("+86 912 345 678", "+76 912 345 678"),
             // Argentina's mobiles at home: 15 after the area code. Kept apart.
             ("011 15 1234 5678", "+54 9 11 1234 5678"),
         ] {
