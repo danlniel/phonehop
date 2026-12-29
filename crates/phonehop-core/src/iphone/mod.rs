@@ -25,6 +25,7 @@ pub mod made_up;
 pub mod places;
 mod record;
 pub mod stored_file;
+pub mod styled_text;
 #[cfg(any(test, feature = "fake"))]
 pub mod test_backup;
 mod wal;
