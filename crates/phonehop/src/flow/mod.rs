@@ -863,7 +863,7 @@ impl Flow {
     }
 
     /// What this job leaves behind and why: locked rows, rows left out, and what phonehop
-    /// never copies from an Android phone.
+    /// never copies from an Android phone. Begins with an empty line; empty when all of it comes.
     pub fn staying_behind(&self) -> Vec<String> {
         let head = match self.spec.kind {
             Kind::Backup => "Not in this backup:",
@@ -871,7 +871,7 @@ impl Flow {
             Kind::Transfer => "Not moved:",
             Kind::Export => "Not exported:",
         };
-        let mut v = vec![head.to_string()];
+        let mut v = Vec::new();
         for r in &self.offer.rows {
             let why = match self.availability(r).reason() {
                 // The sentence below names them.
@@ -889,6 +889,9 @@ impl Flow {
             Kind::Export => v.extend(self.offer.stays.iter().cloned()),
             _ if self.offer.from_iphone => {}
             _ => v.extend(not_copied_in_two()),
+        }
+        if !v.is_empty() {
+            v.splice(0..0, [String::new(), head.into()]);
         }
         v
     }
@@ -981,7 +984,6 @@ impl Flow {
                 v.extend(self.offer.slow_messages.clone());
             }
         }
-        v.push(String::new());
         v.extend(self.staying_behind());
         v
     }
@@ -1043,7 +1045,6 @@ impl Flow {
             let stopped = self.reports.iter().any(|r| r.stopped.is_some());
             v.push(crate::render::export_line(folder, stopped));
         }
-        v.push(String::new());
         v.extend(self.staying_behind());
         let now = self.what_to_do_now();
         if !now.is_empty() {

@@ -799,13 +799,17 @@ mod tests {
         };
         let none: [String; 0] = [];
         assert_eq!(of_android(app.confirm_lines()), none);
-        let messages = |lines: Vec<String>| lines.iter().any(|l| l.starts_with("Messages"));
-        assert!(messages(app.confirm_lines()));
+        // All of it comes, so nothing stands below such a heading.
+        let heading = |lines: Vec<String>| lines.iter().any(|l| l.starts_with("Not "));
+        assert!(!heading(app.confirm_lines()), "{:#?}", app.confirm_lines());
+        assert_ne!(app.confirm_lines().last().unwrap(), "");
         drive(&mut app, &w, &["\n\n"]);
         all_fine(&app);
         assert_eq!(of_android(app.summary()), none);
-        assert!(messages(app.summary()), "{:#?}", app.summary());
+        assert!(!heading(app.summary()), "{:#?}", app.summary());
+        assert_ne!(app.summary().last().unwrap(), "");
         assert!(done(&app, "contacts") && done(&app, "calls") && done(&app, "calendar"));
+        assert!(done(&app, "messages"));
         let new = &phones.0[1];
         assert!(new.exists(&format!("{R}/DCIM/100APPLE/IMG_0001.PNG")));
         assert!(new.exists(&format!("{R}/Pictures/iPhone hidden/100APPLE/IMG_0004.PNG")));
@@ -816,11 +820,15 @@ mod tests {
         drive(&mut app, &w, &["\n", "pw\n"]);
         assert_eq!(app.options(), [Opt::SaveTo, Opt::HiddenPhotos]);
         assert_eq!(of_android(app.confirm_lines()), none);
+        app.set_option(Opt::HiddenPhotos, true);
+        assert!(!heading(app.confirm_lines()), "{:#?}", app.confirm_lines());
         drive(&mut app, &w, &["\n\n"]);
         all_fine(&app);
         assert_eq!(of_android(app.summary()), none);
+        assert!(!heading(app.summary()), "{:#?}", app.summary());
         let folder = app.exported_to.clone().unwrap();
         assert!(Path::new(&folder).join("Calls.html").is_file(), "{folder}");
+        assert!(Path::new(&folder).join("Messages/index.html").is_file());
     }
 
     /// A made-up iPhone whose photos all have these values of `ZHIDDEN` and `ZCLOUDLOCALSTATE`.
@@ -893,10 +901,24 @@ mod tests {
         let phones = old_and_new();
         let stop = Mutex::default();
         let w = worker(&phones, tmp.path(), &stop);
-        let made = iphone_with_photos(&tmp.path().join("iphone"), 1, 0);
+        // One contact and one hidden photo: no messages, calls or calendars.
+        let dir = tmp.path().join("iphone");
+        std::fs::create_dir(&dir).unwrap();
+        let contacts = "CREATE TABLE ABPerson (ROWID INTEGER PRIMARY KEY, First TEXT); CREATE TABLE ABMultiValue (x); INSERT INTO ABPerson VALUES (1, 'Ana');";
+        let photos = "CREATE TABLE ZASSET (ZDIRECTORY, ZFILENAME, ZHIDDEN); INSERT INTO ZASSET VALUES ('DCIM/100APPLE', 'IMG_0001.PNG', 1);";
+        let rolls = phonehop_core::iphone::CAMERA_ROLL;
+        phonehop_core::iphone::test_backup::TestBackup::new()
+            .database(
+                phonehop_core::iphone::HOME,
+                "Library/AddressBook/AddressBook.sqlitedb",
+                contacts,
+            )
+            .database(rolls, "Media/PhotoData/Photos.sqlite", photos)
+            .file(rolls, "Media/DCIM/100APPLE/IMG_0001.PNG", b"png", 1)
+            .write(&dir);
         let mut app = App::new(Vec::new(), tmp.path().join("out"));
         keys(&mut app, "vvv\n");
-        type_in(&mut app, &made);
+        type_in(&mut app, dir.to_str().unwrap());
         drive(&mut app, &w, &["\n"]);
         // Back and forth is as never.
         app.set_option(Opt::HiddenPhotos, true);

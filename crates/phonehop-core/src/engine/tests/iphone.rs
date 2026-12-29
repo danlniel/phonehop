@@ -59,11 +59,13 @@ fn an_iphone_goes_to_the_new_phone_once() {
         assert_eq!(says(&r, "contacts"), "40 contacts added");
         assert_eq!(says(&r, "calls"), "40 calls added");
         assert_eq!(says(&r, "calendar"), "40 events added");
+        assert_eq!(says(&r, "messages"), "50 messages added");
         let photos = says(&r, "photos:DCIM");
         assert!(photos.starts_with("40 files restored"), "{photos}");
         let has = |part: &str| notices.iter().any(|n| n.contains(part));
         assert!(has("1 photo in the Hidden album"), "{notices:?}");
         assert!(has("1 photo in Recently Deleted"), "{notices:?}");
+        assert!(has("turn off iMessage"), "{notices:?}");
         assert!(dev.exists(&format!("{R}/DCIM/100APPLE/IMG_0001.PNG")));
 
         let (r, _) = restore(restore_job(&dev, &backup, pw));
@@ -75,6 +77,10 @@ fn an_iphone_goes_to_the_new_phone_once() {
         assert_eq!(
             says(&r, "calendar"),
             "0 events added, 40 already on the phone"
+        );
+        assert_eq!(
+            says(&r, "messages"),
+            "0 messages added, 50 already on the phone"
         );
         assert!(says(&r, "photos:DCIM").starts_with("0 files restored (0.0 MB), 40 already"));
         let passed = tmp.path().join(".state/iphone");
@@ -120,6 +126,7 @@ fn what_an_iphone_does_not_have_is_said() {
         "Only an encrypted iPhone backup has it: switch on \"Encrypt local backup\" and back up again"
     );
     assert_eq!(of(CategoryId::Contacts), "Not in this iPhone backup");
+    assert_eq!(of(CategoryId::Messages), "Not in this iPhone backup");
     assert_eq!(of(CategoryId::Photos), "Not in this iPhone backup");
 }
 
@@ -432,6 +439,21 @@ fn a_damaged_database_fails_alone() {
     assert!(says(&r, "photos:DCIM").starts_with("3 files restored"));
 }
 
+/// The words about iMessage are for those who get messages.
+#[test]
+fn a_restore_without_messages_does_not_speak_of_imessage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = written(iphone(2, 0), tmp.path());
+    let dev = FakeDevice::android(34);
+    let mut j = restore_job(&dev, &backup, None);
+    j.only = Some(vec![CategoryId::Contacts]);
+    let (_, notices) = restore(j);
+    assert!(
+        !notices.iter().any(|n| n.contains("iMessage")),
+        "{notices:?}"
+    );
+}
+
 #[test]
 fn hidden_photos_come_only_when_chosen() {
     let tmp = tempfile::tempdir().unwrap();
@@ -560,10 +582,14 @@ fn an_iphone_is_exported_like_a_phone() {
         assert_eq!(says(&r, "contacts"), "3 contacts");
         assert_eq!(says(&r, "calls"), "3 calls");
         assert_eq!(says(&r, "calendar"), "3 events");
+        assert_eq!(says(&r, "messages"), "5 messages");
         assert!(says(&r, "photos:DCIM").starts_with("3 file(s)"));
         let text = |path: &str| std::fs::read_to_string(dir.join(path)).unwrap();
         assert_eq!(text("Contacts/Phone.vcf").matches("BEGIN:VCARD").count(), 3);
         assert!(text("Calls.html").contains("Person 0001"));
+        assert!(text("Messages/index.html").contains("Person 0001"));
+        let files = std::fs::read_dir(dir.join("Messages/files")).unwrap();
+        assert_eq!(files.count(), 2);
         assert!(
             dir.join("Photos/DCIM/100APPLE/2026-01/IMG_0001.PNG")
                 .is_file()

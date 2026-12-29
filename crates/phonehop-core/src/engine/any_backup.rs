@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::engine::iphone_source::IphoneSource;
+use crate::engine::iphone_source::{IMESSAGE, IphoneSource};
 use crate::engine::restore::incomplete::Incomplete;
 use crate::engine::restore::parts::Parts;
 use crate::format::{BackupDir, Manifest, Password};
@@ -201,6 +201,11 @@ impl AnyBackup {
             true => self.photo_notes(),
             false => Vec::new(),
         }
+    }
+
+    /// Said once when messages go to the phone.
+    pub(super) fn before_messages(&self) -> Option<&'static str> {
+        self.iphone().map(|_| IMESSAGE)
     }
 
     pub(super) fn parts(&self) -> &dyn Parts {
