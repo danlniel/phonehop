@@ -109,6 +109,10 @@ fn place(path: &str) -> Option<String> {
 /// For files without a usable type: by how their name ends.
 fn mime(of_file: &str, name: &str) -> String {
     let is_type = |c: char| c.is_ascii_alphanumeric() || "/.+-_".contains(c);
+    // A place on the map is a vCard with a link. Android does not know Apple's name for it.
+    if of_file == "text/x-vlocation" {
+        return "text/x-vcard".into();
+    }
     if of_file.contains('/') && of_file.len() <= 100 && of_file.chars().all(is_type) {
         return of_file.to_lowercase();
     }
@@ -1249,6 +1253,7 @@ mod tests {
     fn a_type_is_one_or_goes_by_the_name() {
         assert_eq!(mime("Image/PNG", "a.jpg"), "image/png");
         assert_eq!(mime("image", "a.jpg"), "image/jpeg");
+        assert_eq!(mime("text/x-vlocation", "CL.loc.vcf"), "text/x-vcard");
         assert_eq!(mime("a/\n", "a"), "application/octet-stream");
         assert_eq!(
             mime(&format!("a/{}", "b".repeat(100)), "a.heif"),

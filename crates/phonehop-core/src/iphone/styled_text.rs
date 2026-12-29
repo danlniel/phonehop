@@ -115,10 +115,14 @@ impl<'a> Reader<'a> {
         let Object::Is(class, values) = self.objects.get(attributes)? else {
             return None;
         };
-        let mut pairs = values.chunks_exact(2).filter_map(|pair| match pair {
-            [Value::Object(name), Value::Object(value)] => Some((*name, *value)),
-            _ => None,
-        });
+        let mut pairs = values
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter_map(|pair| match pair {
+                [Value::Object(name), Value::Object(value)] => Some((*name, *value)),
+                _ => None,
+            });
         let is_of_file = |at: usize| {
             let name = self.objects.get(at).and_then(Object::text);
             name == Some(FILE_NAME.as_bytes())
