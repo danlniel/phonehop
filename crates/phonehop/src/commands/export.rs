@@ -1,6 +1,5 @@
 use phonehop_core::Result;
-use phonehop_core::engine::{ExportJob, run_export};
-use phonehop_core::format::BackupDir;
+use phonehop_core::engine::{AnyBackup, ExportJob, run_export};
 
 use crate::cli::{Cli, ExportArgs, parse_categories};
 use crate::password::{Missing, open_backup};
@@ -8,13 +7,14 @@ use crate::render::{JsonEvents, NOT_ENCRYPTED, TextProgress};
 
 pub fn run(cli: &Cli, a: &ExportArgs) -> Result<i32> {
     let only = a.only.as_deref().map(parse_categories).transpose()?;
-    let read = |dir: &BackupDir| {
-        dir.manifest()?; // shows whether the password is right
-        Ok(dir.password().cloned())
+    let read = |b: &AnyBackup| {
+        b.manifest()?; // shows whether the password is right
+        Ok(b.password().cloned())
     };
     let file = a.password_file.as_deref();
     let mut job = ExportJob::new(a.backup.clone(), a.to.clone());
-    job.password = open_backup(cli, &a.backup, file, Missing::Stop, read)?;
+    job.hidden_photos = a.hidden_photos;
+    job.password = open_backup(cli, &a.backup, file, Missing::Stop, a.hidden_photos, read)?;
     job.only = only;
     let (_, report) = if cli.json {
         run_export(job, &mut JsonEvents::default())?

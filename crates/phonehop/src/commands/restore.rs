@@ -1,5 +1,5 @@
-use phonehop_core::engine::{Conflict, Incomplete, RestoreJob, plan_restore, run_restore};
-use phonehop_core::format::BackupDir;
+use phonehop_core::engine::{AnyBackup, Conflict, RestoreJob, describe, plan_restore, run_restore};
+use phonehop_core::model::category::CategoryId;
 use phonehop_core::{Error, Result};
 
 use crate::awake::KeepAwake;
@@ -22,12 +22,17 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
     }
     let only = a.only.as_deref().map(parse_categories).transpose()?;
     let apps = a.apps.as_deref().map(parse_packages).transpose()?;
-    let read = |dir: &BackupDir| {
-        let manifest = dir.manifest()?;
-        Ok((dir.password().cloned(), manifest, Incomplete::of(dir)?))
+    let read = |b: &AnyBackup| {
+        let name = match b.iphone() {
+            Some(facts) => describe(facts),
+            None => a.backup.display().to_string(),
+        };
+        let about = (b.password().cloned(), b.manifest()?, b.incomplete()?);
+        Ok((about, name, b.hidden_photos()))
     };
     let file = a.password_file.as_deref();
-    let (pw, manifest, incomplete) = open_backup(cli, &a.backup, file, Missing::Stop, read)?;
+    let ((pw, manifest, incomplete), name, hidden) =
+        open_backup(cli, &a.backup, file, Missing::Stop, a.hidden_photos, read)?;
     let encrypted = pw.is_some();
     let phone = open_phone(cli, a.device.as_deref())?;
     let dev = phone.device();
@@ -40,8 +45,7 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
     )?;
     if !a.yes && interactive {
         let mut q = format!(
-            "Restore {} to {} ({})?",
-            a.backup.display(),
+            "Restore {name} to {} ({})?",
             dev.info().display_name(),
             dev.info().serial
         );
@@ -55,6 +59,11 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
         if let Some(slow) = plan.slow_messages() {
             q.push(' ');
             q.push_str(&slow);
+        }
+        if hidden > 0 && plan.wants(CategoryId::Photos) {
+            q.push_str(&format!(
+                " {hidden} photo(s) of the Hidden album stay out; --hidden-photos copies them, too."
+            ));
         }
         if a.overwrite {
             q.push_str(" Files the phone already has will be REPLACED.");
@@ -106,6 +115,7 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
     job.confirm_device_id = confirm_device_id;
     job.contacts_to_google = contacts_to_google;
     job.skip_folders = a.skip_folder.clone();
+    job.hidden_photos = a.hidden_photos;
     let (awake, says) = KeepAwake::start();
     let result = if cli.json {
         run_restore(job, &mut JsonEvents::default())

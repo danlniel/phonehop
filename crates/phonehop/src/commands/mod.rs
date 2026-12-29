@@ -3,6 +3,7 @@ pub mod check;
 pub mod devices;
 pub mod export;
 pub mod inspect;
+pub mod iphone;
 pub mod restore;
 pub mod transfer;
 pub mod verify;
@@ -55,6 +56,7 @@ pub fn dispatch(cli: &Cli) -> Result<i32> {
     };
     match command {
         Command::Devices => devices::run(cli),
+        Command::Iphone { folder } => iphone::run(cli, folder.as_deref()),
         Command::Check {
             from: None,
             to: None,

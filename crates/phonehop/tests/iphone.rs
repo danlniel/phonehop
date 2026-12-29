@@ -1,0 +1,160 @@
+//! Backups of an iPhone on the command line.
+#![cfg(feature = "fake")]
+
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use phonehop_core::iphone::made_up::iphone;
+use support::*;
+
+fn made(dir: &Path, name: &str, password: Option<&str>) -> PathBuf {
+    let folder = dir.join(name);
+    std::fs::create_dir(&folder).unwrap();
+    iphone(3, 0).password(password).write(&folder);
+    folder
+}
+
+fn run(args: &[&str], folder: &Path) -> Output {
+    within_time(bin().args(args).arg(folder))
+}
+
+fn restore<'a>(cmd: &'a mut Command, backup: &Path, phone: &Path) -> &'a mut Command {
+    fake(cmd, phone)
+        .args(["--json", "restore", "--yes"])
+        .arg(backup)
+}
+
+#[test]
+fn the_list_says_what_each_backup_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    made(tmp.path(), "one", None);
+    made(tmp.path(), "two", Some("pw"));
+    let o = run(&["iphone"], tmp.path());
+    let said = text(&o);
+    assert!(o.status.success(), "{said}");
+    assert_eq!(said.matches("iPhone 8 · iOS 18.5 · 2026-12-29").count(), 2);
+    assert!(
+        said.contains("not encrypted") && said.contains("two"),
+        "{said}"
+    );
+
+    let v = json(&run(&["--json", "iphone"], tmp.path()));
+    let all = v["backups"].as_array().unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0]["model"], "iPhone 8");
+    assert_eq!(all[0]["ios"], "18.5");
+    assert_eq!(all[0]["finished"], true);
+    assert_eq!(all[0]["made_at"], "2026-12-29T08:00:00Z");
+    let encrypted: Vec<_> = all.iter().map(|b| b["encrypted"].clone()).collect();
+    assert_eq!(encrypted, [false, true]);
+    assert!(all[1]["folder"].as_str().unwrap().ends_with("two"));
+
+    let none = tempfile::tempdir().unwrap();
+    let o = run(&["iphone"], none.path());
+    assert!(o.status.success());
+    assert!(text(&o).contains("Encrypt local backup"), "{}", text(&o));
+}
+
+#[test]
+fn a_restore_brings_what_the_iphone_has() {
+    let tmp = tempfile::tempdir().unwrap();
+    let phone = phone_dir();
+    let backup = made(tmp.path(), "one", Some("pw"));
+    let mut c = bin();
+    c.env("PHONEHOP_PASSWORD", "pw");
+    let o = within_time(restore(&mut c, &backup, phone.path()));
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let items = outcomes(&o);
+    for item in ["contacts", "calls", "calendar", "photos:DCIM"] {
+        assert_eq!(items[item], "done", "{items:?}");
+    }
+    assert_eq!(items["messages"], "skipped", "{items:?}");
+    assert!(!items.contains_key("apps"), "{items:?}");
+}
+
+/// The words for the password of an iPhone backup are its own, and no output repeats it.
+#[test]
+fn the_password_is_the_one_for_local_backups() {
+    let tmp = tempfile::tempdir().unwrap();
+    let phone = phone_dir();
+    let locked = made(tmp.path(), "locked", Some("s3cret"));
+    let open = made(tmp.path(), "open", None);
+
+    let mut c = bin();
+    c.env("PHONEHOP_PASSWORD", "wr0ng");
+    let wrong = within_time(restore(&mut c, &locked, phone.path()));
+    let said = text(&wrong);
+    assert_ne!(wrong.status.code(), Some(0));
+    assert!(said.contains("wrong password"), "{said}");
+    assert!(said.contains("Encrypt local backup"), "{said}");
+    assert!(!said.contains("wr0ng"), "{said}");
+
+    let o = within_time(answering(&["s3cret"]).arg("inspect").arg(&locked));
+    let said = text(&o);
+    assert!(o.status.success(), "{said}");
+    assert!(said.contains("not the passcode"), "{said}");
+    assert!(!said.contains("s3cret"), "{said}");
+
+    let file = tmp.path().join("pw.txt");
+    std::fs::write(&file, "pw").unwrap();
+    let mut c = bin();
+    let o = within_time(
+        c.arg("inspect")
+            .arg(&open)
+            .arg("--password-file")
+            .arg(&file),
+    );
+    assert_eq!(o.status.code(), Some(64));
+    let said = text(&o);
+    assert!(
+        said.contains("iPhone") && said.contains("not encrypted"),
+        "{said}"
+    );
+}
+
+#[test]
+fn inspect_shows_an_iphone_backup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = made(tmp.path(), "one", None);
+    let said = text(&run(&["inspect"], &backup));
+    for part in [
+        "Backup of iPhone 8 · iOS 18.5",
+        "3 contacts",
+        "3 files",
+        "1 photo in the Hidden album",
+        "nothing that Android can use here",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    let v = json(&run(&["--json", "inspect"], &backup));
+    assert_eq!(v["iphone"]["model"], "iPhone 8");
+    assert!(v.get("header").is_none());
+    assert!(v["manifest"]["categories"].is_array());
+}
+
+#[test]
+fn verify_is_for_the_backups_of_phonehop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = made(tmp.path(), "one", Some("pw"));
+    let o = run(&["verify"], &backup);
+    assert_eq!(o.status.code(), Some(64));
+    assert!(text(&o).contains("phonehop inspect"), "{}", text(&o));
+}
+
+#[test]
+fn hidden_photos_are_a_choice() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = made(tmp.path(), "one", None);
+    let export = |to: &str, more: &[&str]| {
+        let to = tmp.path().join(to);
+        let mut c = bin();
+        c.arg("export").arg(&backup).arg("--to").arg(&to).args(more);
+        let o = within_time(&mut c);
+        assert!(o.status.success(), "{}", text(&o));
+        only_entry(&to).join("Photos/Pictures").exists()
+    };
+    assert!(!export("without", &[]));
+    assert!(export("with", &["--hidden-photos"]));
+}

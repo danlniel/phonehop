@@ -1,18 +1,32 @@
 use std::path::Path;
 
-use phonehop_core::Result;
-use phonehop_core::engine::Outcome;
-use phonehop_core::format::BackupDir;
+use phonehop_core::engine::{AnyBackup, Outcome, look};
 use phonehop_core::format::verify::{VerifyReport, verify};
+use phonehop_core::{Error, Result};
 
 use crate::cli::Cli;
 use crate::output::{Text, print_json};
 use crate::password::{Missing, open_backup};
 use crate::render::not_everything;
 
+/// An iPhone backup has no checksums of what is in it.
+fn of_an_iphone(backup: &Path) -> Error {
+    Error::Usage(format!(
+        "{} is the backup of an iPhone, which has no checksums to verify. `phonehop inspect` shows whether it can be read.",
+        backup.display()
+    ))
+}
+
 pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32> {
-    let read = |dir: &BackupDir| Ok((dir.header().encrypted, verify(dir)?));
-    let (encrypted, r) = open_backup(cli, backup, password_file, Missing::Go, read)?;
+    // Before anybody is asked for a password.
+    if look(backup)?.iphone.is_some() {
+        return Err(of_an_iphone(backup));
+    }
+    let read = |b: &AnyBackup| match b {
+        AnyBackup::Phonehop(dir) => Ok((dir.header().encrypted, verify(dir)?)),
+        AnyBackup::Iphone(_) => Err(of_an_iphone(backup)),
+    };
+    let (encrypted, r) = open_backup(cli, backup, password_file, Missing::Go, false, read)?;
     if cli.json {
         print_json(&serde_json::to_string(&r)?)?;
     } else {

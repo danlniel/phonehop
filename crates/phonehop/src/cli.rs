@@ -32,6 +32,11 @@ pub struct Cli {
 pub enum Command {
     /// List connected phones
     Devices,
+    /// List the backups of iPhones on this computer. Restore and export can read them
+    Iphone {
+        /// Look in this folder, not where Finder, iTunes and the Apple Devices app keep them
+        folder: Option<PathBuf>,
+    },
     /// Show what can be backed up from a phone, or moved from one to another, with sizes and reasons
     Check {
         /// Phone serial (see `phonehop devices`); needed when several phones are connected
@@ -73,7 +78,8 @@ pub enum Command {
     },
     /// Show what is inside a backup
     Inspect {
-        /// The backup: the folder that `phonehop backup` made
+        /// The backup: the folder that `phonehop backup` made, or the backup of an iPhone (see
+        /// `phonehop iphone`)
         backup: PathBuf,
         /// Read the password from the first line of this file (UTF-8)
         #[arg(long)]
@@ -114,7 +120,8 @@ pub struct BackupArgs {
 
 #[derive(Args, Debug)]
 pub struct RestoreArgs {
-    /// The backup: the folder that `phonehop backup` made
+    /// The backup: the folder that `phonehop backup` made, or the backup of an iPhone (see
+    /// `phonehop iphone`)
     pub backup: PathBuf,
     /// Phone serial (see `phonehop devices`); needed when several phones are connected
     #[arg(short = 'd', long)]
@@ -147,11 +154,16 @@ pub struct RestoreArgs {
     /// --skip-folder Android/media/com.example.chat
     #[arg(long = "skip-folder", value_name = "FOLDER")]
     pub skip_folder: Vec<String>,
+    /// From the backup of an iPhone: also the photos of its Hidden album. They go into a folder
+    /// that the gallery does not show
+    #[arg(long)]
+    pub hidden_photos: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct ExportArgs {
-    /// The backup: the folder that `phonehop backup` made
+    /// The backup: the folder that `phonehop backup` made, or the backup of an iPhone (see
+    /// `phonehop iphone`)
     pub backup: PathBuf,
     /// Folder to create the export in. It is not encrypted, also when the backup is
     #[arg(long)]
@@ -163,6 +175,10 @@ pub struct ExportArgs {
     /// Read the password from the first line of this file (UTF-8)
     #[arg(long)]
     pub password_file: Option<PathBuf>,
+    /// From the backup of an iPhone: also the photos of its Hidden album. They go into a folder
+    /// that the gallery does not show
+    #[arg(long)]
+    pub hidden_photos: bool,
 }
 
 #[derive(Args, Debug)]
