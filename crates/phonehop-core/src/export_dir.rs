@@ -13,6 +13,9 @@ use crate::{Error, Result, private};
 
 /// Drives take 255 bytes. A number and `.partial` still have to fit.
 const LONGEST: usize = 230;
+/// A name that a drive refused is tried once more with at most this many bytes: eCryptfs, in
+/// some encrypted folders of a NAS, takes 143.
+const SHORTER: usize = 100;
 /// A longer one is no ending, but a name with a dot in it.
 const LONGEST_ENDING: usize = 16;
 
@@ -40,7 +43,7 @@ pub fn safe_name(raw: &str) -> String {
             || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
     };
     let clean: String = raw.nfc().map(|c| if bad(c) { '_' } else { c }).collect();
-    let mut name = shortened(&clean);
+    let mut name = shortened(&clean, LONGEST);
     while name.ends_with(['.', ' ']) {
         name.pop();
         name.push('_');
@@ -54,10 +57,12 @@ pub fn safe_name(raw: &str) -> String {
     name
 }
 
-/// The same with `_` for every character that is not plain ASCII.
+/// The name to try when a drive refused `name`: `_` for every character that is not plain
+/// ASCII, and short. The drive does not say whether a character or the length was wrong.
 fn plain_name(name: &str) -> String {
     let plain = |c: char| if c.is_ascii() { c } else { '_' };
-    safe_name(&name.chars().map(plain).collect::<String>())
+    let plain = safe_name(&name.chars().map(plain).collect::<String>());
+    safe_name(&shortened(&plain, SHORTER))
 }
 
 /// `("a", ".jpg")`. A name without an ending has an empty one.
@@ -68,12 +73,12 @@ fn split_ending(name: &str) -> (&str, &str) {
     }
 }
 
-fn shortened(name: &str) -> String {
-    if name.len() <= LONGEST {
+fn shortened(name: &str, longest: usize) -> String {
+    if name.len() <= longest {
         return name.into();
     }
     let (stem, ending) = split_ending(name);
-    let mut end = LONGEST - ending.len();
+    let mut end = longest - ending.len();
     while !stem.is_char_boundary(end) {
         end -= 1;
     }
@@ -235,8 +240,8 @@ impl ExportDir {
     }
 
     /// Makes a file or a folder called `name` in `folder` with `make`, and gives its path. No
-    /// drive takes every name: macOS refuses characters that it does not know. Such a name gets
-    /// plain characters.
+    /// drive takes every name: macOS refuses characters that it does not know, and eCryptfs long
+    /// names. Such a name gets plain characters, and fewer of them.
     fn make<T>(
         &mut self,
         folder: &str,
@@ -250,8 +255,12 @@ impl ExportDir {
                 self.names.insert(key, (path.clone(), is_folder));
                 Ok((path, made))
             }
-            Err(e) if self.refused(&e) && !name.is_ascii() => {
-                let (plain, plain_key) = self.free(folder, &plain_name(name));
+            Err(e) if self.refused(&e) => {
+                let other = plain_name(name);
+                if other == name {
+                    return Err(e);
+                }
+                let (plain, plain_key) = self.free(folder, &other);
                 let made = make(&self.on_disk(&plain))?;
                 let new = plain.rsplit('/').next().unwrap_or_default();
                 self.renamed.push(format!("{path} → {new}"));
@@ -320,6 +329,7 @@ impl ExportDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::atomic_file::small_disk::SmallDisk;
 
     fn new() -> (tempfile::TempDir, ExportDir) {
         let tmp = tempfile::tempdir().unwrap();
@@ -434,6 +444,48 @@ mod tests {
         assert_eq!(mode(""), 0o700);
         assert_eq!(mode("Contacts"), 0o700);
         assert_eq!(mode("Contacts/Phone.vcf"), 0o600);
+    }
+
+    /// eCryptfs takes names of up to 143 bytes, and a long name of plain letters gets no shorter
+    /// as plain letters.
+    #[test]
+    fn a_plain_name_that_the_drive_refuses_is_made_shorter() {
+        let (_tmp, mut out) = new();
+        let _disk = SmallDisk::with_longest_name(out.root(), 143);
+        let (x, y) = ("x".repeat(180), "y".repeat(150));
+        let (short_x, short_y) = ("x".repeat(96), "y".repeat(100));
+        let first = put(&mut out, &format!("Files/{x}.pdf"), "1");
+        let second = put(&mut out, &format!("Files/{x}.pdf"), "2");
+        assert_eq!(first, format!("Files/{short_x}.pdf"));
+        assert_eq!(second, format!("Files/{short_x} (2).pdf"));
+        // A folder, and what comes next for it goes into the same one.
+        let a = put(&mut out, &format!("Files/{y}/a.txt"), "a");
+        let b = put(&mut out, &format!("Files/{y}/b.txt"), "b");
+        assert_eq!(
+            [a, b],
+            [0, 1].map(|n| format!("Files/{short_y}/{}.txt", ["a", "b"][n]))
+        );
+        let read = |name: &str| std::fs::read_to_string(out.root().join(name)).unwrap();
+        assert_eq!(read(&first), "1");
+        assert_eq!(read(&second), "2");
+        assert_eq!(
+            out.renamed(),
+            [
+                format!("Files/{x}.pdf → {short_x}.pdf"),
+                format!("Files/{x} (2).pdf → {short_x} (2).pdf"),
+                format!("Files/{y} → {short_y}"),
+            ]
+        );
+    }
+
+    /// A name that the drive refuses whatever its length is still refused, and costs only itself.
+    #[test]
+    fn a_short_plain_name_that_the_drive_refuses_stays_refused() {
+        let (_tmp, mut out) = new();
+        let _disk = SmallDisk::with_refused_name(out.root(), "b");
+        assert!(out.begin("Files/b.txt").is_err());
+        assert_eq!(put(&mut out, "Files/a.txt", "a"), "Files/a.txt");
+        assert!(out.renamed().is_empty());
     }
 
     #[test]

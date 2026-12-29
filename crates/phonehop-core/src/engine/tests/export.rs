@@ -315,6 +315,60 @@ fn a_name_that_the_drive_refuses_costs_only_that_file() {
     assert!(readme.contains("DCIM/Camera/b.jpg"), "{readme}");
 }
 
+/// eCryptfs, in some encrypted folders of a NAS, takes names of up to 143 bytes: a long download
+/// and a calendar with a long name still come out, with shorter names.
+#[test]
+fn a_plain_name_that_is_too_long_for_the_drive_is_made_shorter() {
+    let dev = FakeDevice::android(34);
+    let (file, title) = ("x".repeat(180), "c".repeat(150));
+    dev.put_file(&format!("{R}/Download/{file}.pdf"), b"pdf", 1);
+    let calendar = json!({
+        "account_type": "LOCAL", "calendar_displayName": title,
+        "calendar_timezone": "Europe/Berlin",
+    });
+    let day = json!({
+        "_id": 1, "title": "All day", "start": {"text": "20260501"},
+        "end": {"text": "20260502"}, "reminders": [], "guests": [],
+    });
+    dev.set_phone_data(PhoneData {
+        calendars: vec![(calendar, vec![day])],
+        ..PhoneData::default()
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&dev, tmp.path(), None);
+    let to = tmp.path().join("out");
+    std::fs::create_dir(&to).unwrap();
+    let mut said = Vec::new();
+    let disk = SmallDisk::with_longest_name(&to, 143);
+    let (dir, report) = run_export(export_job(&backup, &to, None), &mut |e: &Event| {
+        if let Event::Notice { message } = e {
+            said.push(message.clone());
+        }
+    })
+    .unwrap();
+    drop(disk);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    let (short_file, short_title) = ("x".repeat(96), "c".repeat(96));
+    assert_eq!(
+        tree(&dir),
+        [
+            format!("Calendar/{short_title}.ics"),
+            format!("Files/Download/{short_file}.pdf"),
+            "README.txt".into()
+        ]
+    );
+    let changed: Vec<_> = said.iter().filter(|s| s.contains(" → ")).collect();
+    assert_eq!(changed.len(), 1, "once: {said:?}");
+    for names in [
+        format!("Calendar/{title}.ics → {short_title}.ics"),
+        format!("Files/Download/{file}.pdf → {short_file}.pdf"),
+    ] {
+        assert!(changed[0].contains(&names), "{names}: {changed:?}");
+    }
+    let readme = std::fs::read_to_string(dir.join("README.txt")).unwrap();
+    assert!(readme.contains(changed[0].as_str()), "{readme}");
+}
+
 /// A face shows this before the start: what can go, how much it is, and what stays.
 #[test]
 fn an_export_can_be_offered_before_it_starts() {
