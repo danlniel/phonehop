@@ -8,6 +8,13 @@
 
 [![CI](https://github.com/danlniel/phonehop/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/danlniel/phonehop/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/danlniel/phonehop?include_prereleases&label=release)](https://github.com/danlniel/phonehop/releases) [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE) [![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](#quick-start)
 
+<p>
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/page-home-dark.png">
+<img src="assets/screenshots/page-home-light.png" alt="The start of phonehop's page: Back up a phone, Restore a backup to a phone, Move to a new phone, Export a backup to files. Below it, two connected phones, both ready." width="700">
+</picture>
+</p>
+
 </div>
 
 phonehop is one small program for macOS, Linux and Windows, with a page in your browser, a full-screen terminal interface and commands. It copies your photos, files, contacts, messages, apps and more from an Android phone to a folder on your computer, and puts them back on the same phone or another one. With both phones plugged in, it can also copy straight from the old one to the new one. It is for anyone who is changing phones, resetting one, or wants a copy of their data that they control.
@@ -67,9 +74,22 @@ Samsung: turn off Auto Blocker first. Xiaomi: also turn on **Install via USB** a
 
 Run `phonehop gui`. It opens a page in your browser: pick what to do and follow it. Leave the terminal open meanwhile.
 
+<p>
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/page-choose-dark.png">
+<img src="assets/screenshots/page-choose-light.png" alt="The page with what to back up: photos, files, app media, apps, permissions, contacts, messages, call history and calendar are ticked, each with its size or number. App data, Wi-Fi networks and device ID need a rooted phone." width="49%" align="top">
+</picture>
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/page-running-dark.png">
+<img src="assets/screenshots/page-running-light.png" alt="The page during a backup: a progress bar, how much is copied, the speed, the time left, and a Stop button." width="49%" align="top">
+</picture>
+</p>
+
 The page is only for this computer and for you. Nothing goes to the internet, and phonehop prints a link with a secret code: do not share it. If no browser opens, open that link yourself.
 
 Prefer the terminal? Run `phonehop` on its own and pick with the arrow keys, Space and Enter. Press `a` for single apps, folders and options, and `?` for every key of a screen.
+
+<img src="assets/screenshots/terminal-choose.png" alt="The same choices in the terminal, as a list with [x] for what is ticked. The last line names the keys." width="49%"> <img src="assets/screenshots/terminal-running.png" alt="A backup in the terminal: a progress bar, how much is copied, the speed and the time left." width="49%">
 
 Or use the commands:
 
@@ -263,28 +283,6 @@ An encrypted backup cannot be opened without its password, and phonehop cannot r
 
 A restore keeps the files' original dates and refreshes the gallery when it is done.
 
-## How phonehop compares
-
-Two other good open-source tools, as of December 2026:
-
-| | phonehop 0.5 | [DataBackup](https://github.com/XayahSuSuSu/Android-DataBackup) 2.0.12 | [Open Android Backup](https://github.com/mrrfv/open-android-backup) 1.2.4 |
-|---|---|---|---|
-| Runs on | Computer | The phone itself | Computer |
-| Systems | macOS, Linux, Windows | Android | Linux, macOS, Windows (with WSL) |
-| Root | Optional, adds more | Required | Not needed |
-| Installs on the phone | Nothing | It is an app | A helper app, removed afterwards |
-| Photos and files | Yes | Yes | Yes |
-| Apps | Yes | Yes | Yes |
-| App data | With root | Yes | No |
-| App permissions | Yes | Yes | No |
-| Contacts | Yes | No | Yes |
-| Messages and call history | Yes, both ways (messages from Android 10, calls from Android 12), and as pages to read | No | Saved to read, not restored |
-| Encrypted backups | Yes, with age | No | Yes, with 7-Zip |
-| Cloud or network storage | No | Yes: WebDAV, SMB, FTP, SFTP | Not documented |
-| After the cable is pulled | Waits; a stopped restore carries on when run again | No cable needed | Can also work over Wi-Fi; resuming is not documented |
-
-Choose DataBackup if your phone is rooted and you want backups without a computer, or to a cloud. Something wrong or out of date here? Please [open an issue](https://github.com/danlniel/phonehop/issues/new/choose).
-
 ## Troubleshooting
 
 **"No phone found", or the phone is "unauthorized".** Unlock the phone and tap **Allow** when it asks about USB debugging. If it doesn't ask, open Developer options, choose **Revoke USB debugging authorizations**, and plug the cable in again. Some cables only charge, so try another one.
@@ -323,22 +321,9 @@ Choose DataBackup if your phone is rooted and you want backups without a compute
 
 **The page says "This page is closed".** The link that phonehop gives the browser works only once, and only for a minute, and its tab is closed when you open the link that the terminal shows. A tab from an earlier start of phonehop is closed too. Open the terminal's link: it opens the page again, where it was.
 
-## Roadmap
-
-| Version | What it adds | Status |
-|---|---|---|
-| 0.1 | Photos, videos and files, encrypted backups | Done |
-| 0.2 | Apps and permissions; with root also app data, Wi-Fi networks and device IDs; ready-made downloads (from 0.2.1 on) | Done |
-| 0.3 | Moving straight from one phone to another, and a terminal interface with an easy and an advanced mode | Done |
-| 0.4 | Contacts, messages, call history and calendar; exporting a backup to files for other programs (from 0.4.2 on) | Done |
-| 0.5 | A page in your browser to back up, restore, move and export | Pre-release |
-| 0.6 | iPhone to Android: photos, contacts, messages, call history and calendar | Next |
-
-Plans can change. Ideas are welcome as [issues](https://github.com/danlniel/phonehop/issues/new/choose).
-
 ## Contributing
 
-Bug reports, phone test results and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build and test phonehop, and what personal data to remove from a report.
+Bug reports, phone test results and pull requests are welcome. Ideas are welcome as [issues](https://github.com/danlniel/phonehop/issues/new/choose). [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build and test phonehop, and what personal data to remove from a report.
 
 ## Security
 
