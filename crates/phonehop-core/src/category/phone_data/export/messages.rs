@@ -12,7 +12,7 @@ use crate::category::phone_data::text_files::{each_sound_file, is_ours, read_all
 use crate::category::phone_data::{Count, Row, keys, number, text};
 use crate::export_dir::{ExportDir, Exported, OpenFile, safe_name};
 use crate::format::part_reader::SeriesReader;
-use crate::html::escape;
+use crate::html::{escape, text_of_html};
 
 /// More on one page makes a browser slow.
 const PER_PAGE: usize = 5000;
@@ -29,6 +29,8 @@ struct Message {
     /// Who wrote it, where that is not plain from the conversation.
     from: String,
     text: String,
+    /// Its text was HTML with nothing in it but markup.
+    formatting_only: bool,
     files: Vec<Attachment>,
 }
 
@@ -108,6 +110,7 @@ impl Conversations {
             sent: number(row, "type") != RECEIVED,
             from: String::new(),
             text: joined([text(row, "subject"), text(row, "body")]),
+            formatting_only: false,
             files: Vec::new(),
         };
         self.add(vec![text(row, "address")], message);
@@ -122,18 +125,34 @@ impl Conversations {
         }
         let sender = m.addrs.iter().find(|a| number(a, "type") == SENDER);
         let sender = sender.map(|a| text(a, "address")).filter(others);
-        let words = m
+        let of_kind = |kind: fn(&str) -> bool| -> Vec<String> {
+            let parts = m.parts.iter().filter(|p| kind(&text(&p.columns, "ct")));
+            parts.map(|p| text(&p.columns, "text")).collect()
+        };
+        let mut words = of_kind(|ct| ct == "text/plain");
+        // Some gateways send the text of a mail as HTML. When it comes as plain text too, that
+        // is the same text.
+        let html = of_kind(|ct| {
+            let kind = ct.split(';').next().unwrap_or_default();
+            kind.trim().eq_ignore_ascii_case("text/html")
+        });
+        if words.iter().all(String::is_empty) {
+            words = html.iter().map(|h| text_of_html(h)).collect();
+        }
+        let text = joined([subject(&m.mms)].into_iter().chain(words));
+        let files: Vec<Attachment> = m
             .parts
             .iter()
-            .filter(|p| text(&p.columns, "ct") == "text/plain");
-        let words = words.map(|p| text(&p.columns, "text"));
-        let files = m.parts.iter().filter_map(|p| p.file.clone());
+            .filter_map(|p| p.file.clone())
+            .map(|name| Attachment { name, path: None })
+            .collect();
         let message = Message {
             date: number(&m.mms, "date"),
             sent: number(&m.mms, "msg_box") != RECEIVED,
             from: sender.unwrap_or_default(),
-            text: joined([subject(&m.mms)].into_iter().chain(words)),
-            files: files.map(|name| Attachment { name, path: None }).collect(),
+            formatting_only: !html.is_empty() && text.is_empty() && files.is_empty(),
+            text,
+            files,
         };
         self.add(members, message)
     }
@@ -184,6 +203,9 @@ fn message_item(m: &Message, c: &Conversation, pages: &Pages) -> String {
     );
     if !m.text.is_empty() {
         item.push_str(&format!("<p dir=\"auto\">{}</p>", escape(&m.text)));
+    }
+    if m.formatting_only {
+        item.push_str("<p class=\"note\">This message held only formatting, and no text.</p>");
     }
     item.extend(m.files.iter().map(attachment));
     item.push_str("</li>\n");
@@ -403,6 +425,7 @@ mod tests {
             sent: true,
             from: String::new(),
             text: String::new(),
+            formatting_only: false,
             files: files.into(),
         };
         book.add(vec![ADA.into()], last);
@@ -442,6 +465,50 @@ mod tests {
         assert_eq!((m.from.as_str(), m.sent, m.date), (ADA, false, 5));
         assert_eq!(m.text, "Größe\nlook");
         assert_eq!(m.files.len(), 1);
+    }
+
+    /// Some gateways send the text of a mail as HTML. A page shows its text, never its markup.
+    #[test]
+    fn the_text_of_a_picture_message_in_html_is_shown_as_text() {
+        let (zone, names) = (Zone::from_rule("UTC0"), names());
+        let pages = Pages {
+            zone: &zone,
+            names: &names,
+        };
+        let mut book = Conversations::default();
+        let html = "<html><head><title>Mail</title><style>p{color:red}</style><script>alert(1)</script></head>\
+            <body><p onclick=\"alert(2)\">Hello <b>Ada</b> &amp; &lt;Bob&gt;</p><img src=x onerror=alert(3)>\
+            <br>Bye&nbsp;now</body></html>";
+        for parts in [
+            json!([{"ct": "text/html", "text": html}]),
+            json!([{"ct": "text/html", "text": "<div><br><style>b{}</style></div>"}]),
+            json!([{"ct": "text/plain", "text": "plain"}, {"ct": "text/html", "text": "<p>plain</p>"}]),
+        ] {
+            let mms = json!({
+                "mms": {"date": 5, "msg_box": 1}, "thread": [ADA],
+                "addrs": [{"address": ADA, "type": 137}], "parts": parts,
+            });
+            book.mms(&serde_json::from_value(mms).unwrap());
+        }
+        let c = &book.all[0];
+        let texts: Vec<&str> = c.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["Hello Ada & <Bob>\nBye now", "", "plain"]);
+        let page = conversation_page(c, &c.messages, "", &pages);
+        let shown = "<p dir=\"auto\">Hello Ada &amp; &lt;Bob&gt;\nBye now</p>";
+        assert!(page.contains(shown), "{page}");
+        for markup in [
+            "alert",
+            "color:red",
+            "onclick",
+            "onerror",
+            "<b>",
+            "<img",
+            "Mail",
+        ] {
+            assert!(!page.contains(markup), "{markup}: {page}");
+        }
+        let note = "<p class=\"note\">This message held only formatting, and no text.</p>";
+        assert_eq!(page.matches(note).count(), 1, "{page}");
     }
 
     #[test]
