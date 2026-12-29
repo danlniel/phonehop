@@ -814,6 +814,60 @@ fn many_messages_and_awkward_names() {
     assert!(read("index.html").contains("href=\"index%20%282%29.html\""));
 }
 
+/// Two people with one name, or one with two numbers, are two rows of the index: each says its
+/// number.
+#[test]
+fn two_people_with_one_name_are_told_apart_in_the_index() {
+    let dev = FakeDevice::android(34);
+    let kind = |k: &str| format!("vnd.android.cursor.item/{k}");
+    let person = |name: &str, number: &str| {
+        let card = json!({"account_type": null, "starred": 0, "groups": [], "data": [
+            {"mimetype": kind("name"), "data1": name, "data2": name},
+            {"mimetype": kind("phone_v2"), "data1": number, "data2": 2},
+        ]});
+        (card, Vec::new())
+    };
+    let numbers = [
+        "+491705551234",
+        "+491605559876",
+        "+4915112345678",
+        "+4915212345678",
+        "+4917612345678",
+    ];
+    let sms = |n: usize| json!({"address": numbers[n], "date": (n + 1) * 1000, "type": 1, "read": 1, "body": "hi"});
+    dev.set_phone_data(PhoneData {
+        contacts: vec![
+            person("Ada", numbers[0]),
+            person("Ada", numbers[1]),
+            person("Jos\u{e9}", numbers[2]),
+            // The same name in other characters: it looks the same.
+            person("Jose\u{301}", numbers[3]),
+            person("Bob", numbers[4]),
+        ],
+        sms: (0..5).map(sms).collect(),
+        ..PhoneData::default()
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let mut j = job(&dev, tmp.path());
+    j.only = Some(vec![CategoryId::Contacts, CategoryId::Messages]);
+    let backup = run_backup(j, &mut |_: &Event| {}).unwrap().0;
+    let (dir, report) = export(&backup, &tmp.path().join("out"), None);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    let index = std::fs::read_to_string(dir.join("Messages/index.html")).unwrap();
+    for (page, title, number) in [
+        ("Ada.html", "Ada", numbers[0]),
+        ("Ada%20%282%29.html", "Ada", numbers[1]),
+        ("Jos%C3%A9.html", "Jos\u{e9}", numbers[2]),
+        ("Jos%C3%A9%20%282%29.html", "Jose\u{301}", numbers[3]),
+    ] {
+        let row = format!(
+            "<a href=\"{page}\"><bdi>{title}</bdi></a> <span class=\"note\"><bdi>{number}</bdi></span></td>"
+        );
+        assert!(index.contains(&row), "{row}: {index}");
+    }
+    assert!(index.contains("<bdi>Bob</bdi></a></td>"), "{index}");
+}
+
 /// A picture and its message can be in two parts of the backup, and either can be damaged.
 #[test]
 fn a_picture_and_its_message_do_not_need_each_other() {

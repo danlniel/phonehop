@@ -283,8 +283,14 @@ fn navigation(names: &[String], days: &[String], here: usize) -> String {
     nav
 }
 
-/// Writes the pages of a conversation. Gives its latest date and its row in the index.
-fn write_pages(c: &Conversation, out: &mut ExportDir, pages: &Pages) -> Result<(i64, String)> {
+/// Writes the pages of a conversation. Gives its latest date and its row in the index, which
+/// also shows the numbers when `with_numbers`.
+fn write_pages(
+    c: &Conversation,
+    out: &mut ExportDir,
+    pages: &Pages,
+    with_numbers: bool,
+) -> Result<(i64, String)> {
     let title = c.title(pages);
     let name = safe_name(&title.chars().take(TITLE).collect::<String>());
     let chunks: Vec<&[Message]> = c.messages.chunks(PER_PAGE).collect();
@@ -303,8 +309,16 @@ fn write_pages(c: &Conversation, out: &mut ExportDir, pages: &Pages) -> Result<(
         file.write_all(conversation_page(c, messages, &nav, pages).as_bytes())?;
         out.finish(file, None)?;
     }
+    let numbers = c.members.join(", ");
+    let numbers = match with_numbers && !numbers.trim().is_empty() {
+        true => format!(
+            " <span class=\"note\"><bdi>{}</bdi></span>",
+            escape(&numbers)
+        ),
+        false => String::new(),
+    };
     let row = format!(
-        "<tr><td><a href=\"{}\"><bdi>{}</bdi></a></td><td>{}</td><td>{}</td></tr>\n",
+        "<tr><td><a href=\"{}\"><bdi>{}</bdi></a>{numbers}</td><td>{}</td><td>{}</td></tr>\n",
         link(names.first().map_or("", String::as_str)),
         escape(&title),
         c.messages.len(),
@@ -358,10 +372,20 @@ pub fn export(
         }
         Ok(())
     })?;
+    // Two people with one name, or one with two numbers, would look the same in the index.
+    let titles: Vec<String> = book
+        .all
+        .iter()
+        .map(|c| keys::words(&c.title(pages)))
+        .collect();
+    let mut times: HashMap<&str, usize> = HashMap::new();
+    for title in &titles {
+        *times.entry(title).or_default() += 1;
+    }
     let mut rows = Vec::new();
-    for c in &mut book.all {
+    for (c, title) in book.all.iter_mut().zip(&titles) {
         c.messages.sort_by_key(|m| m.date);
-        rows.push(write_pages(c, out, pages)?);
+        rows.push(write_pages(c, out, pages, times[title.as_str()] > 1)?);
     }
     rows.sort_by_key(|(last, _)| Reverse(*last));
     let rows: String = rows.into_iter().map(|(_, row)| row).collect();
