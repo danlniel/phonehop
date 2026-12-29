@@ -5,6 +5,7 @@
 //! the hash of where it was on the iPhone. The layout is the same from iOS 10.2 on.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::checksum::sha256;
@@ -54,17 +55,25 @@ pub struct Facts {
 /// A small list of the folder. They hold at most a few MB: the icons of apps.
 const MOST_IN_A_LIST: u64 = 64 * 1024 * 1024;
 
+/// Never through a link, as every file of a backup, and never from a pipe, which could wait or
+/// write for ever.
 fn list(folder: &Path, name: &str) -> Result<Value> {
     let path = folder.join(name);
     let problem = |problem: String| Error::File {
         path: path.clone(),
         problem,
     };
-    let about = std::fs::metadata(&path).map_err(|e| problem(e.to_string()))?;
-    if about.len() > MOST_IN_A_LIST {
+    let about = std::fs::symlink_metadata(&path).map_err(|e| problem(e.to_string()))?;
+    if !about.is_file() {
+        return Err(problem("it is not a file".into()));
+    }
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(&path).map_err(|e| problem(e.to_string()))?;
+    let read = file.take(MOST_IN_A_LIST + 1).read_to_end(&mut bytes);
+    read.map_err(|e| problem(e.to_string()))?;
+    if bytes.len() as u64 > MOST_IN_A_LIST {
         return Err(problem("it is too large for what it should be".into()));
     }
-    let bytes = std::fs::read(&path).map_err(|e| problem(e.to_string()))?;
     plist::read(&bytes).map_err(|e| problem(e.to_string()))
 }
 
@@ -263,7 +272,6 @@ impl IphoneBackup {
 mod tests {
     use super::test_backup::TestBackup;
     use super::*;
-    use std::io::Read;
 
     const PHOTO: &str = "Media/DCIM/100APPLE/IMG_0001.HEIC";
 
@@ -338,6 +346,55 @@ mod tests {
             Err(Error::WrongPassword)
         ));
         assert!(matches!(open(tmp.path(), None), Err(Error::Usage(_))));
+    }
+
+    /// Looking for backups in a folder is enough to read these lists.
+    #[cfg(unix)]
+    #[test]
+    fn a_list_that_is_a_link_is_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (one, other) = (tmp.path().join("one"), tmp.path().join("other"));
+        for folder in [&one, &other] {
+            std::fs::create_dir(folder).unwrap();
+            backup().write(folder);
+        }
+        let info = one.join("Info.plist");
+        std::fs::remove_file(&info).unwrap();
+        std::os::unix::fs::symlink(other.join("Info.plist"), &info).unwrap();
+        assert_eq!(Facts::read(&one).unwrap().model, "iPhone");
+        let manifest = one.join("Manifest.plist");
+        std::fs::remove_file(&manifest).unwrap();
+        std::os::unix::fs::symlink(other.join("Manifest.plist"), &manifest).unwrap();
+        let e = Facts::read(&one).unwrap_err().to_string();
+        assert!(e.contains("not a file"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_list_that_is_a_pipe_does_not_hold_phonehop_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup().write(tmp.path());
+        let info = tmp.path().join("Info.plist");
+        std::fs::remove_file(&info).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&info).status();
+        assert!(made.unwrap().success());
+        let (send, facts) = std::sync::mpsc::channel();
+        let folder = tmp.path().to_path_buf();
+        std::thread::spawn(move || send.send(Facts::read(&folder)));
+        let soon = std::time::Duration::from_secs(5);
+        let facts = facts.recv_timeout(soon).expect("it waits for the pipe");
+        assert_eq!(facts.unwrap().model, "iPhone");
+    }
+
+    #[test]
+    fn a_list_that_is_too_large_is_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup().write(tmp.path());
+        let manifest = tmp.path().join("Manifest.plist");
+        let file = std::fs::OpenOptions::new().write(true).open(manifest);
+        file.unwrap().set_len(MOST_IN_A_LIST + 1).unwrap();
+        let e = Facts::read(tmp.path()).unwrap_err().to_string();
+        assert!(e.contains("too large"), "{e}");
     }
 
     /// The names of files come from the backup: they never lead out of it.
