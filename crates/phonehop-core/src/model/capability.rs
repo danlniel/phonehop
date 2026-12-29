@@ -37,6 +37,14 @@ pub enum Reason {
     OldPhoneNeedsAndroid12,
     /// A transfer: the same about the new phone. Never written.
     NewPhoneNeedsAndroid12,
+    /// The backup of an iPhone: Android has no use for what it has here. Never written.
+    NotOnAnIphone,
+    /// The backup of an iPhone without a password lacks this. Never written.
+    NeedsEncryptedIphoneBackup,
+    /// Not in this backup of an iPhone. Never written.
+    NotInIphoneBackup,
+    /// phonehop cannot take this from an iPhone yet. Never written.
+    NotYetFromAnIphone,
     /// Any other value: a newer phonehop wrote it. Never written.
     #[serde(other)]
     Other,
@@ -67,7 +75,23 @@ impl Reason {
             Reason::NeedsAndroid12 => "Needs Android 12 or newer on this phone",
             Reason::OldPhoneNeedsAndroid12 => "The old phone needs Android 12 or newer for this",
             Reason::NewPhoneNeedsAndroid12 => "The new phone needs Android 12 or newer for this",
+            Reason::NotOnAnIphone => "An iPhone backup has nothing that Android can use here",
+            Reason::NeedsEncryptedIphoneBackup => {
+                "Only an encrypted iPhone backup has it: switch on \"Encrypt local backup\" and back up again"
+            }
+            Reason::NotInIphoneBackup => "Not in this iPhone backup",
+            Reason::NotYetFromAnIphone => "Coming in a later version of phonehop",
         }
+    }
+
+    pub fn is_about_an_iphone(self) -> bool {
+        matches!(
+            self,
+            Reason::NotOnAnIphone
+                | Reason::NeedsEncryptedIphoneBackup
+                | Reason::NotInIphoneBackup
+                | Reason::NotYetFromAnIphone
+        )
     }
 
     /// phonehop 0.1.0 can parse this value in a manifest's `reason` field.
@@ -201,6 +225,8 @@ pub struct BackupFacts {
     pub unknown_to_maker: Vec<CategoryId>,
     /// Categories that the Android of the phone it was made of does not show.
     pub phone_too_old: Vec<CategoryId>,
+    /// What the backup of an iPhone lacks, and why. Empty for a backup that phonehop made.
+    pub iphone_lacks: Vec<(CategoryId, Reason)>,
 }
 
 pub fn restore_states(facts: &BackupFacts, target: &DeviceInfo) -> Vec<CategoryState> {
@@ -215,7 +241,10 @@ pub fn restore_states_with(
     CategoryId::ALL
         .into_iter()
         .map(|c| {
-            let availability = if !ready(c) {
+            let lacks = facts.iphone_lacks.iter().find(|(l, _)| *l == c);
+            let availability = if let Some((_, why)) = lacks {
+                Availability::NotInBackup(*why)
+            } else if !ready(c) {
                 Availability::Locked(Reason::NotYetSupported)
             } else if !facts.contents.contains(&c) {
                 if facts.unknown_to_maker.contains(&c) {
@@ -341,6 +370,7 @@ mod tests {
             encrypted,
             unknown_to_maker: Vec::new(),
             phone_too_old: Vec::new(),
+            iphone_lacks: Vec::new(),
         }
     }
 
@@ -580,6 +610,24 @@ mod tests {
         let why = |c| state(&s, c).reason();
         assert_eq!(why(CategoryId::Calls), Some(Reason::OldPhoneNeedsAndroid12));
         assert_eq!(why(CategoryId::Messages), Some(Reason::NotSelectedAtBackup));
+    }
+
+    /// The backup of an iPhone gives its own reason, before any about root or passwords.
+    #[test]
+    fn an_iphone_says_what_it_lacks() {
+        let mut f = facts(&[CategoryId::Contacts], false, false);
+        f.iphone_lacks = vec![
+            (CategoryId::Calls, Reason::NeedsEncryptedIphoneBackup),
+            (CategoryId::AppData, Reason::NotOnAnIphone),
+            (CategoryId::Wifi, Reason::NotOnAnIphone),
+        ];
+        let s = restore_states(&f, &p14(RootMode::None));
+        let state = |c| state(&s, c);
+        assert_eq!(state(CategoryId::Contacts), Availability::Available);
+        for (c, why) in &f.iphone_lacks {
+            assert_eq!(state(*c), Availability::NotInBackup(*why));
+            assert!(why.is_about_an_iphone() && !why.known_to_v010());
+        }
     }
 
     #[test]

@@ -23,7 +23,32 @@ impl Drop for Lock {
     }
 }
 
+/// How many jobs may read an iPhone backup at the same time.
+const PASS_THROUGH: u32 = 4;
+
 impl Journal {
+    /// The path of a folder for what passes through this computer, which is not there yet. It
+    /// is the caller's as long as the lock is held. What a killed phonehop left is deleted.
+    pub(crate) fn pass_through(&self) -> Result<(PathBuf, Lock)> {
+        let all = self.dir.join("iphone");
+        let mut mine = None;
+        for n in 1..=PASS_THROUGH {
+            let folder = all.join(n.to_string());
+            let Some(lock) = lock(&all.join(format!("{n}.lock")))? else {
+                continue;
+            };
+            if folder.exists() {
+                std::fs::remove_dir_all(&folder)?;
+            }
+            mine.get_or_insert((folder, lock));
+        }
+        mine.ok_or_else(|| {
+            Error::Usage(format!(
+                "{PASS_THROUGH} other phonehop jobs are reading iPhone backups; wait until one is done"
+            ))
+        })
+    }
+
     /// The lock of one phone; None while another phonehop holds it. Not the journal's own
     /// lock, which is only ever held for a moment while the file is read or written.
     pub fn lock_phone(&self, serial: &str) -> Result<Option<Lock>> {
@@ -124,6 +149,26 @@ mod tests {
         assert!(journal.lock_phone("S1").unwrap().is_some());
         drop(held);
         assert!(journal.lock_page().unwrap().is_some());
+    }
+
+    /// Two restores from an iPhone may run at once, for two phones. What a killed one left goes.
+    #[test]
+    fn each_job_has_its_own_folder_to_pass_through() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = Journal::new(tmp.path());
+        let left = tmp.path().join("iphone/2/x");
+        std::fs::create_dir_all(&left).unwrap();
+        let (one, _held) = journal.pass_through().unwrap();
+        assert!(!left.exists() && !one.exists());
+        std::fs::create_dir(&one).unwrap();
+        let (two, other) = journal.pass_through().unwrap();
+        assert_ne!(one, two);
+        assert!(one.exists(), "it is in use");
+        let more = [journal.pass_through(), journal.pass_through()];
+        assert!(more.iter().all(Result::is_ok));
+        assert!(journal.pass_through().is_err());
+        drop(other);
+        assert_eq!(journal.pass_through().unwrap().0, two);
     }
 
     #[test]

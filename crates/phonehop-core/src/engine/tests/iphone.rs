@@ -1,0 +1,230 @@
+//! Whole jobs from the backup of an iPhone.
+
+use std::path::{Path, PathBuf};
+
+use crate::Error;
+use crate::device::STORAGE_ROOT as R;
+use crate::engine::{AnyBackup, look, run_restore};
+use crate::fake_phone::FakeDevice;
+use crate::format::Password;
+use crate::iphone::HOME;
+use crate::iphone::made_up::iphone;
+use crate::iphone::test_backup::TestBackup;
+use crate::journal::Journal;
+use crate::model::category::CategoryId;
+use crate::model::event::Event;
+use crate::model::report::{Outcome, Report};
+use crate::stop::StopFlag;
+use crate::test_support::{backup_of, restore_job, source_phone};
+
+const BOOK: &str = "Library/AddressBook/AddressBook.sqlitedb";
+
+fn written(backup: TestBackup, dir: &Path) -> PathBuf {
+    let folder = dir.join("00008030-001A");
+    std::fs::create_dir(&folder).unwrap();
+    backup.write(&folder);
+    folder
+}
+
+fn restore(job: crate::engine::RestoreJob<'_>) -> (Report, Vec<String>) {
+    let mut notices = Vec::new();
+    let report = run_restore(job, &mut |e: &Event| {
+        if let Event::Notice { message } = e {
+            notices.push(message.clone());
+        }
+    });
+    (report.unwrap(), notices)
+}
+
+fn says(r: &Report, item: &str) -> String {
+    let found = r.items.iter().find(|i| i.item == item);
+    match &found.unwrap_or_else(|| panic!("{item}: {r:?}")).outcome {
+        Outcome::Done { detail } => detail.clone(),
+        Outcome::Skipped { reason } => format!("skipped: {reason}"),
+        Outcome::Failed { error } => format!("FAILED: {error}"),
+    }
+}
+
+/// A second restore adds nothing, and nothing of the iPhone stays on the computer.
+#[test]
+fn an_iphone_goes_to_the_new_phone_once() {
+    for pw in [None, Some("pw")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = written(iphone(40, 10).password(pw), tmp.path());
+        let dev = FakeDevice::android(34);
+        let (r, notices) = restore(restore_job(&dev, &backup, pw));
+        assert_eq!(r.exit_code(), 0, "{r:?}");
+        assert_eq!(says(&r, "contacts"), "40 contacts added");
+        assert_eq!(says(&r, "calls"), "40 calls added");
+        assert_eq!(says(&r, "calendar"), "40 events added");
+        let photos = says(&r, "photos:DCIM");
+        assert!(photos.starts_with("40 files restored"), "{photos}");
+        let has = |part: &str| notices.iter().any(|n| n.contains(part));
+        assert!(has("1 photo in the Hidden album"), "{notices:?}");
+        assert!(has("1 photo in Recently Deleted"), "{notices:?}");
+        assert!(dev.exists(&format!("{R}/DCIM/100APPLE/IMG_0001.PNG")));
+
+        let (r, _) = restore(restore_job(&dev, &backup, pw));
+        assert_eq!(
+            says(&r, "contacts"),
+            "0 contacts added, 40 already on the phone"
+        );
+        assert_eq!(says(&r, "calls"), "0 calls added, 40 already on the phone");
+        assert_eq!(
+            says(&r, "calendar"),
+            "0 events added, 40 already on the phone"
+        );
+        assert!(says(&r, "photos:DCIM").starts_with("0 files restored (0.0 MB), 40 already"));
+        let passed = tmp.path().join(".state/iphone");
+        let left = std::fs::read_dir(passed).unwrap().map(|e| e.unwrap());
+        let left: Vec<_> = left.filter(|e| e.path().is_dir()).collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+}
+
+/// Each category says why it is not there; asked for alone, the restore says it, too.
+#[test]
+fn what_an_iphone_does_not_have_is_said() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = written(iphone(2, 0), tmp.path());
+    let dev = FakeDevice::android(34);
+    let only = |c: CategoryId| {
+        let mut j = restore_job(&dev, &backup, None);
+        j.only = Some(vec![c]);
+        run_restore(j, &mut |_: &Event| {}).unwrap_err().to_string()
+    };
+    for c in [
+        CategoryId::Apps,
+        CategoryId::Files,
+        CategoryId::Wifi,
+        CategoryId::AppData,
+    ] {
+        let why = only(c);
+        assert!(why.contains("nothing that Android can use here"), "{why}");
+    }
+    let few = tempfile::tempdir().unwrap();
+    let few = written(
+        TestBackup::new().file(HOME, "Library/x", b"x", 1),
+        few.path(),
+    );
+    let of = |c: CategoryId| {
+        let journal = Journal::new(tmp.path().join(".state"));
+        let b = AnyBackup::open(&few, None, false, &journal, &StopFlag::default()).unwrap();
+        let lacks = b.manifest().unwrap().iphone_lacks();
+        lacks.iter().find(|(l, _)| *l == c).unwrap().1.message()
+    };
+    assert_eq!(
+        of(CategoryId::Calls),
+        "Only an encrypted iPhone backup has it: switch on \"Encrypt local backup\" and back up again"
+    );
+    assert_eq!(of(CategoryId::Contacts), "Not in this iPhone backup");
+    assert_eq!(of(CategoryId::Photos), "Not in this iPhone backup");
+}
+
+/// The other categories come all the same.
+#[test]
+fn a_damaged_database_fails_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = iphone(3, 0).file(HOME, BOOK, b"not a database", 1);
+    let backup = written(backup, tmp.path());
+    let dev = FakeDevice::android(34);
+    let (r, _) = restore(restore_job(&dev, &backup, None));
+    assert_ne!(r.exit_code(), 0);
+    let contacts = says(&r, "contacts");
+    assert!(contacts.starts_with("FAILED: "), "{contacts}");
+    assert_eq!(says(&r, "calls"), "3 calls added");
+    assert!(says(&r, "photos:DCIM").starts_with("3 files restored"));
+}
+
+#[test]
+fn hidden_photos_come_only_when_chosen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = written(iphone(3, 0), tmp.path());
+    let dev = FakeDevice::android(34);
+    let mut j = restore_job(&dev, &backup, None);
+    j.only = Some(vec![CategoryId::Photos]);
+    j.hidden_photos = true;
+    let (r, notices) = restore(j);
+    assert_eq!(r.exit_code(), 0, "{r:?}");
+    assert!(!notices.iter().any(|n| n.contains("Hidden")), "{notices:?}");
+    let items = r.items.iter().map(|i| i.item.as_str());
+    let folders: Vec<&str> = items.filter(|i| i.starts_with("photos:")).collect();
+    let none = |item: &&str| says(&r, item).starts_with("0 files");
+    assert!(folders.len() == 2 && !folders.iter().any(none), "{r:?}");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ours = backup_of(&source_phone(), tmp.path(), None);
+    let mut j = restore_job(&dev, &ours, None);
+    j.hidden_photos = true;
+    let e = run_restore(j, &mut |_: &Event| {}).unwrap_err();
+    assert!(matches!(e, Error::Usage(_)), "{e}");
+}
+
+#[test]
+fn an_unfinished_backup_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = written(iphone(1, 0).interrupted(), tmp.path());
+    let dev = FakeDevice::android(34);
+    let (_, notices) = restore(restore_job(&dev, &backup, None));
+    let said = |n: &String| n.starts_with("The iPhone had not finished this backup");
+    assert!(notices.iter().any(said), "{notices:?}");
+}
+
+/// Finder's own folder holds one backup for each iPhone.
+#[test]
+fn a_folder_with_one_backup_is_that_backup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let one = written(iphone(1, 0).password(Some("pw")), tmp.path());
+    let found = look(tmp.path()).unwrap();
+    assert_eq!((&found.folder, found.encrypted), (&one, true));
+    assert!(found.iphone.is_some());
+    let journal = Journal::new(tmp.path().join(".state"));
+    let open = |pw: Option<&str>| {
+        let pw = pw.map(Password::new);
+        AnyBackup::open(
+            tmp.path(),
+            pw.as_ref(),
+            false,
+            &journal,
+            &StopFlag::default(),
+        )
+    };
+    assert!(matches!(open(Some("no")), Err(Error::WrongPassword)));
+    assert!(matches!(open(None), Err(Error::Usage(_))));
+    assert_eq!(open(Some("pw")).unwrap().folder(), one);
+
+    let two = tmp.path().join("00008030-002B");
+    std::fs::create_dir(&two).unwrap();
+    iphone(1, 0).write(&two);
+    let why = look(tmp.path()).unwrap_err().to_string();
+    assert!(
+        why.contains("001A") && why.contains("002B") && why.contains("choose one"),
+        "{why}"
+    );
+
+    let none = tempfile::tempdir().unwrap();
+    let why = look(none.path()).unwrap_err().to_string();
+    assert!(why.contains("not a phonehop backup"), "{why}");
+}
+
+/// A crash can leave parts behind: nobody can read them.
+#[test]
+fn what_passes_through_is_encrypted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = written(iphone(5, 0), tmp.path());
+    let state = tmp.path().join(".state");
+    let journal = Journal::new(&state);
+    let b = AnyBackup::open(&backup, None, false, &journal, &StopFlag::default()).unwrap();
+    let planned = b.manifest().unwrap().parts_of("contacts");
+    let parts = b.parts().get(&planned, &mut |_| {}).unwrap();
+    assert_eq!(b.parts().reader(&parts).parts().len(), 1);
+    let folder = state.join("iphone/1");
+    let inside = std::fs::read_dir(&folder).unwrap().next().unwrap();
+    let part = inside.unwrap().path().join(&parts[0].path);
+    let bytes = std::fs::read(&part).unwrap();
+    assert!(bytes.starts_with(b"age-encryption.org/"), "{part:?}");
+    b.parts().done_with(&parts);
+    assert!(!part.exists());
+    drop(b);
+    assert!(!folder.exists());
+}

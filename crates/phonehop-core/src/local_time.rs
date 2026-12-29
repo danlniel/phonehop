@@ -30,6 +30,11 @@ impl Zone {
         self.0.iana_name().unwrap_or("this computer's time zone")
     }
 
+    /// `Asia/Jakarta`, also for programs: UTC when it has no name.
+    pub fn id(&self) -> &str {
+        self.0.iana_name().unwrap_or("UTC")
+    }
+
     /// Seconds east of UTC at that moment.
     fn offset(&self, secs: i64) -> i64 {
         Timestamp::from_second(secs).map_or(0, |t| i64::from(self.0.to_offset(t).seconds()))

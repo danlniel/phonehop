@@ -2,11 +2,14 @@
 
 use std::time::Duration;
 
+mod any_backup;
 mod backup;
 mod export;
+mod iphone_source;
 mod job_run;
 mod restore;
 mod selection;
+mod temp_parts;
 mod ticker;
 mod transfer;
 
@@ -14,6 +17,7 @@ pub use crate::category::phone_data::count::{Counted, contacts_go_to_an_account}
 pub use crate::category::shared_storage::{Conflict, exact_rule};
 pub use crate::model::event::{Event, EventSink};
 pub use crate::model::report::{ItemReport, Outcome, Report};
+pub use any_backup::{AnyBackup, Look, describe, look};
 pub use backup::{BackupJob, disk_free, run_backup};
 pub use export::{
     EXPORT_RESERVE_BYTES, ExportJob, ExportKind, ExportOffer, offer_export, run_export,
