@@ -93,6 +93,8 @@ pub struct Page {
     work: Work,
     /// On the two screens that ask for a folder.
     listing: Option<Listing>,
+    /// Home, the terminal's folder and connected drives.
+    find_places: fn() -> Vec<(String, PathBuf)>,
     places: Vec<(String, PathBuf)>,
     /// The HTML of the screen, and how many there were: a page that has it does not get it again.
     html: String,
@@ -112,11 +114,8 @@ impl Page {
             flow: Flow::new(Face::Page, phones, save_to),
             work: Work::default(),
             listing: None,
-            places: if cfg!(test) {
-                Vec::new()
-            } else {
-                folders::places()
-            },
+            find_places: folders::places,
+            places: Vec::new(),
             html: String::new(),
             draw: 0,
             looked: now,
@@ -191,6 +190,8 @@ impl Page {
         } else if self.listing.is_none() {
             // Where backups are saved: the one to restore is probably there.
             self.listing = Some(folders::list(&self.flow.spec.save_to));
+            // A drive may have been plugged in since the last time.
+            self.places = (self.find_places)();
         }
         let html = html::screen(&self.flow, self.listing.as_ref(), &self.places);
         if html != self.html {
@@ -376,10 +377,10 @@ mod tests {
         fn new(serials: &[&str]) -> Self {
             let now = Instant::now();
             let phones = serials.iter().map(|s| listed(s, "device")).collect();
-            Test {
-                page: Page::new(phones, "backups".into(), now),
-                now,
-            }
+            let mut page = Page::new(phones, "backups".into(), now);
+            // Those of this computer are in no golden file.
+            page.find_places = Vec::new;
+            Test { page, now }
         }
 
         /// As the page's script sends it.
@@ -631,6 +632,22 @@ mod tests {
         assert!(t.html().contains("Pick a folder"));
         assert!(matches!(t.click("use", path), Some(Command::Load(s)) if s.backup == tmp.path()));
         assert!(!t.html().contains("inside"));
+    }
+
+    /// The page may have been open for hours when somebody plugs one in.
+    #[test]
+    fn drives_are_looked_for_each_time_a_folder_is_asked_for() {
+        let mut t = Test::new(&["A"]);
+        t.click("begin", "restore");
+        assert!(!t.html().contains("USB stick"));
+        t.click("back", "");
+        t.page.find_places = || vec![("USB stick".into(), "/Volumes/USB stick".into())];
+        t.click("begin", "restore");
+        assert!(t.html().contains(">USB stick</button>"), "{}", t.html());
+        t.click("back", "");
+        t.page.find_places = Vec::new;
+        t.click("begin", "restore");
+        assert!(!t.html().contains("USB stick"), "and it is gone again");
     }
 
     #[test]
