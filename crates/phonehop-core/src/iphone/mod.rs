@@ -4,8 +4,357 @@
 //! `Manifest.db` lists the files. Each lies in a folder of two hex digits under a name of 40,
 //! the hash of where it was on the iPhone. The layout is the same from iOS 10.2 on.
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use crate::checksum::sha256;
+use crate::format::Password;
+use crate::iphone::database::Database;
+use crate::iphone::keys::ClassKeys;
+use crate::iphone::record::Record;
+use crate::iphone::stored_file::StoredFile;
+use crate::plist::{self, Value};
+use crate::stop::StopFlag;
+use crate::{Error, Result};
+
 pub mod database;
 mod keys;
+pub mod places;
 mod record;
 pub mod stored_file;
+#[cfg(any(test, feature = "fake"))]
+pub mod test_backup;
 mod wal;
+
+/// Where contacts, messages, calls and calendars are.
+pub const HOME: &str = "HomeDomain";
+/// Where the photos are.
+pub const CAMERA_ROLL: &str = "CameraRollDomain";
+/// Where the files of messages are.
+pub const MEDIA: &str = "MediaDomain";
+
+/// What anybody can read without the password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Facts {
+    pub encrypted: bool,
+    /// "iPhone 8"; "iPhone" when the backup does not say it.
+    pub model: String,
+    /// The version of iOS: "15.3.1".
+    pub ios: String,
+    /// Seconds since 1970.
+    pub made_at: Option<u64>,
+    /// False: it was interrupted.
+    pub finished: bool,
+    /// Tells this backup from others. Not the number of the iPhone, which is personal.
+    pub id: String,
+}
+
+/// A small list of the folder. They hold at most a few MB: the icons of apps.
+const MOST_IN_A_LIST: u64 = 64 * 1024 * 1024;
+
+fn list(folder: &Path, name: &str) -> Result<Value> {
+    let path = folder.join(name);
+    let problem = |problem: String| Error::File {
+        path: path.clone(),
+        problem,
+    };
+    let about = std::fs::metadata(&path).map_err(|e| problem(e.to_string()))?;
+    if about.len() > MOST_IN_A_LIST {
+        return Err(problem("it is too large for what it should be".into()));
+    }
+    let bytes = std::fs::read(&path).map_err(|e| problem(e.to_string()))?;
+    plist::read(&bytes).map_err(|e| problem(e.to_string()))
+}
+
+/// Whether this folder is the backup of an iPhone. False also when it cannot be looked into.
+pub fn is_backup(folder: &Path) -> bool {
+    let has = |name: &str| folder.join(name).is_file();
+    has("Manifest.db") && has("Manifest.plist")
+}
+
+impl Facts {
+    fn of(folder: &Path, manifest: &Value) -> Facts {
+        // The computer writes these two; without them the backup can still be read.
+        let info = list(folder, "Info.plist").unwrap_or(Value::Null);
+        let status = list(folder, "Status.plist").unwrap_or(Value::Null);
+        let phone = manifest.get("Lockdown").unwrap_or(&Value::Null);
+        let text = |of: &Value, name: &str| {
+            let text = of.get(name).and_then(Value::text);
+            text.filter(|t| !t.is_empty()).map(str::to_string)
+        };
+        let date = |of: &Value, name: &str| match of.get(name) {
+            Some(Value::Date(secs)) => u64::try_from(*secs).ok(),
+            _ => None,
+        };
+        let made_at = date(&info, "Last Backup Date").or_else(|| date(&status, "Date"));
+        let number = text(phone, "UniqueDeviceID").unwrap_or_default();
+        let state = text(&status, "SnapshotState");
+        Facts {
+            encrypted: manifest.get("IsEncrypted") == Some(&Value::Bool(true)),
+            model: text(&info, "Product Name").unwrap_or_else(|| "iPhone".into()),
+            ios: text(phone, "ProductVersion").unwrap_or_default(),
+            made_at,
+            finished: state.is_none_or(|s| s == "finished"),
+            id: sha256(format!("{number}|{}", made_at.unwrap_or(0)).as_bytes())[..32].into(),
+        }
+    }
+
+    pub fn read(folder: &Path) -> Result<Facts> {
+        Ok(Facts::of(folder, &list(folder, "Manifest.plist")?))
+    }
+}
+
+struct Entry {
+    /// Its name in the backup: 40 hex digits.
+    name: String,
+    /// None: damaged.
+    record: Option<Record>,
+}
+
+pub struct IphoneBackup {
+    folder: PathBuf,
+    facts: Facts,
+    keys: Option<ClassKeys>,
+    /// By domain and path: only those that phonehop may need.
+    files: BTreeMap<(String, String), Entry>,
+    stop: StopFlag,
+}
+
+/// A backup has some 100,000 files, most of them of apps.
+fn may_need(domain: &str, path: &str) -> bool {
+    match domain {
+        HOME => [
+            "Library/AddressBook/",
+            "Library/CallHistoryDB/",
+            "Library/Calendar/",
+            "Library/SMS/",
+            "Library/Accounts/",
+        ]
+        .iter()
+        .any(|folder| path.starts_with(folder)),
+        CAMERA_ROLL => path.starts_with("Media/"),
+        MEDIA => path.starts_with("Library/SMS/"),
+        _ => false,
+    }
+}
+
+impl IphoneBackup {
+    /// With a wrong password this is `WrongPassword`, before any file is read.
+    pub fn open(
+        folder: &Path,
+        password: Option<&Password>,
+        stop: &StopFlag,
+    ) -> Result<IphoneBackup> {
+        let manifest = list(folder, "Manifest.plist")?;
+        let mut backup = IphoneBackup {
+            folder: folder.into(),
+            facts: Facts::of(folder, &manifest),
+            keys: None,
+            files: BTreeMap::new(),
+            stop: stop.clone(),
+        };
+        let mut key = None;
+        if backup.facts.encrypted {
+            let password = password.ok_or_else(|| {
+                Error::Usage("this iPhone backup is encrypted; a password is needed".into())
+            })?;
+            let of = |name: &str| manifest.get(name).and_then(Value::data);
+            let keys = ClassKeys::unlock(of("BackupKeyBag").unwrap_or_default(), password)?;
+            key = of("ManifestKey").map(|k| keys.file_key(k)).transpose()?;
+            backup.keys = Some(keys);
+        }
+        let index = StoredFile::open(&folder.join("Manifest.db"), key.as_ref())?;
+        let index = Database::read("the list of files", index, None, stop)?;
+        let columns = ["fileID", "domain", "relativePath", "flags", "file"];
+        index.each("Files", &columns, |row| {
+            const FILE: i64 = 1;
+            let (name, domain, path) = (
+                row.text("fileID"),
+                row.text("domain"),
+                row.text("relativePath"),
+            );
+            // The name becomes a path of this computer.
+            let is_name = name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit());
+            if row.int("flags") == Some(FILE) && is_name && may_need(&domain, &path) {
+                let record = record::read(row.bytes("file"));
+                backup.files.insert((domain, path), Entry { name, record });
+            }
+            Ok(())
+        })?;
+        Ok(backup)
+    }
+
+    pub fn facts(&self) -> &Facts {
+        &self.facts
+    }
+
+    fn entry(&self, domain: &str, path: &str) -> Option<&Entry> {
+        self.files.get(&(domain.to_string(), path.to_string()))
+    }
+
+    pub fn has(&self, domain: &str, path: &str) -> bool {
+        self.entry(domain, path).is_some()
+    }
+
+    /// The paths in this folder and below, in order.
+    pub fn below<'a>(&'a self, domain: &str, folder: &'a str) -> impl Iterator<Item = &'a str> {
+        let from = (domain.to_string(), folder.to_string());
+        let domain = domain.to_string();
+        let files = self.files.range(from..);
+        files
+            .map(|((d, path), _)| (d, path.as_str()))
+            .take_while(move |(d, path)| **d == domain && path.starts_with(folder))
+            .map(|(_, path)| path)
+    }
+
+    /// When the iPhone last changed it; 0: unknown.
+    pub fn modified(&self, domain: &str, path: &str) -> u64 {
+        let record = self.entry(domain, path).and_then(|e| e.record.as_ref());
+        record.map_or(0, |r| r.modified)
+    }
+
+    fn place(&self, entry: &Entry) -> PathBuf {
+        self.folder.join(&entry.name[..2]).join(&entry.name)
+    }
+
+    /// About how large a file is, without opening it; None when it is not there.
+    pub fn stored_bytes(&self, domain: &str, path: &str) -> Option<u64> {
+        let place = self.place(self.entry(domain, path)?);
+        let about = std::fs::symlink_metadata(place).ok()?;
+        about.is_file().then_some(about.len())
+    }
+
+    pub fn open_file(&self, domain: &str, path: &str) -> Result<StoredFile> {
+        let missing = || Error::Format("a file of the iPhone backup is missing".into());
+        let entry = self.entry(domain, path).ok_or_else(missing)?;
+        let wrapped = match (&self.keys, &entry.record) {
+            (None, _) => None,
+            (Some(_), Some(record)) => record.key.as_deref(),
+            (Some(_), None) => {
+                let why = "what the iPhone backup says about a file is damaged";
+                return Err(Error::Format(why.into()));
+            }
+        };
+        let key = match (&self.keys, wrapped) {
+            (Some(keys), Some(wrapped)) => Some(keys.file_key(wrapped)?),
+            _ => None,
+        };
+        StoredFile::open(&self.place(entry), key.as_ref())
+    }
+
+    /// None when the backup has no such file. `name`: what it holds, for messages.
+    pub fn database(&self, name: &str, domain: &str, path: &str) -> Result<Option<Database>> {
+        if !self.has(domain, path) {
+            return Ok(None);
+        }
+        let log = format!("{path}-wal");
+        let log = match self.has(domain, &log) {
+            true => Some(self.open_file(domain, &log)?),
+            false => None,
+        };
+        let file = self.open_file(domain, path)?;
+        Database::read(name, file, log, &self.stop).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_backup::TestBackup;
+    use super::*;
+    use std::io::Read;
+
+    const PHOTO: &str = "Media/DCIM/100APPLE/IMG_0001.HEIC";
+
+    fn backup() -> TestBackup {
+        TestBackup::new()
+            .file(CAMERA_ROLL, PHOTO, b"photo", 1_700_000_000)
+            .file(CAMERA_ROLL, "Media/DCIM/101APPLE/IMG_0002.MOV", b"", 5)
+            .file("AppDomain-com.example", "Documents/x", b"x", 1)
+            .database(
+                HOME,
+                "Library/SMS/sms.db",
+                "CREATE TABLE message(text); INSERT INTO message VALUES ('hi');",
+            )
+    }
+
+    fn open(folder: &Path, password: Option<&str>) -> Result<IphoneBackup> {
+        let password = password.map(Password::new);
+        IphoneBackup::open(folder, password.as_ref(), &StopFlag::default())
+    }
+
+    #[test]
+    fn a_plain_and_an_encrypted_backup_read_the_same() {
+        for password in [None, Some("pw")] {
+            let tmp = tempfile::tempdir().unwrap();
+            backup().password(password).write(tmp.path());
+            assert!(is_backup(tmp.path()));
+            let facts = Facts::read(tmp.path()).unwrap();
+            assert_eq!(
+                (facts.ios.as_str(), facts.model.as_str()),
+                ("18.5", "iPhone 8")
+            );
+            assert_eq!(
+                (facts.encrypted, facts.finished),
+                (password.is_some(), true)
+            );
+            let b = open(tmp.path(), password).unwrap();
+            let mut photo = Vec::new();
+            b.open_file(CAMERA_ROLL, PHOTO)
+                .unwrap()
+                .read_to_end(&mut photo)
+                .unwrap();
+            assert_eq!(photo, b"photo");
+            assert_eq!(b.modified(CAMERA_ROLL, PHOTO), 1_700_000_000);
+            assert_eq!(b.below(CAMERA_ROLL, "Media/DCIM/").count(), 2);
+            assert!(!b.has("AppDomain-com.example", "Documents/x"));
+            let messages = b
+                .database("the messages", HOME, "Library/SMS/sms.db")
+                .unwrap();
+            let mut texts = Vec::new();
+            messages
+                .unwrap()
+                .each("message", &["text"], |r| {
+                    texts.push(r.text("text"));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(texts, ["hi"]);
+            assert!(
+                b.database("x", HOME, "Library/SMS/none.db")
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn a_wrong_or_missing_password() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup().password(Some("pw")).write(tmp.path());
+        assert!(matches!(
+            open(tmp.path(), Some("PW")),
+            Err(Error::WrongPassword)
+        ));
+        assert!(matches!(open(tmp.path(), None), Err(Error::Usage(_))));
+    }
+
+    /// The names of files come from the backup: they never lead out of it.
+    #[test]
+    fn a_name_that_leads_elsewhere_is_no_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup().write(tmp.path());
+        let index = rusqlite::Connection::open(tmp.path().join("Manifest.db")).unwrap();
+        for (i, bad) in ["../../../../../../etc/passwd", "/etc/passwd", "", "zz"]
+            .iter()
+            .enumerate()
+        {
+            let sql = "INSERT INTO Files VALUES (?1, 'CameraRollDomain', ?2, 1, NULL)";
+            index
+                .execute(sql, (bad, format!("Media/DCIM/{i}")))
+                .unwrap();
+        }
+        drop(index);
+        let b = open(tmp.path(), None).unwrap();
+        assert_eq!(b.below(CAMERA_ROLL, "Media/DCIM/").count(), 2);
+    }
+}
