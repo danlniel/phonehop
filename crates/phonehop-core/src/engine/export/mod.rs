@@ -11,7 +11,7 @@ use crate::engine::job_run::megabytes;
 use crate::engine::restore::incomplete::Incomplete;
 use crate::engine::selection::nothing_to_do;
 use crate::engine::ticker::Ticker;
-use crate::export_dir::{ExportDir, Exported, unwritable};
+use crate::export_dir::{ExportDir, Exported};
 use crate::format::{BackupDir, Manifest, Password, SeriesKind};
 use crate::local_time::Zone;
 use crate::model::category::CategoryId;
@@ -125,9 +125,10 @@ fn list(names: &[String]) -> String {
     text
 }
 
-/// Why the export stopped, in words that say what to do.
-fn stop_reason(e: &Error) -> String {
-    match unwritable(e) {
+/// Why an item failed or the export stopped, in words that say what to do. `unwritable`: what
+/// `ExportDir::unwritable` says about the error.
+fn reason(e: &Error, unwritable: bool) -> String {
+    match unwritable {
         true => format!(
             "phonehop can no longer write into the folder of the export ({e}); check that its drive is still connected and not read-only, and that you may write there, then export again"
         ),
@@ -209,7 +210,8 @@ impl Run<'_> {
     fn export(
         &mut self,
         planned: &Planned,
-        body: impl FnOnce(&mut dyn FnMut(StepProgress)) -> Result<Exported>,
+        out: &mut ExportDir,
+        body: impl FnOnce(&mut ExportDir, &mut dyn FnMut(StepProgress)) -> Result<Exported>,
     ) {
         let (item, category) = (planned.item.as_str(), planned.category);
         if self.stop.is_set() {
@@ -226,13 +228,14 @@ impl Run<'_> {
         });
         let mut ticker = Ticker::new(item, bytes_total);
         let sink = &mut *self.sink;
-        let result = body(&mut |step| ticker.tell(step, &mut *sink));
+        let result = body(&mut *out, &mut |step| ticker.tell(step, &mut *sink));
         ticker.end(&mut *self.sink);
         let done = match result {
             Ok(done) => report(planned, done),
             Err(e) => {
-                let why = stop_reason(&e);
-                if e.ends_job() || unwritable(&e) {
+                let unwritable = out.unwritable(&e);
+                let why = reason(&e, unwritable);
+                if e.ends_job() || unwritable {
                     self.stopped = Some(why.clone());
                 }
                 ItemReport {
@@ -323,14 +326,14 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
     };
     for planned in &plan.items {
         let series = dir.series(&planned.parts);
-        run.export(planned, |step| match &planned.folder {
+        run.export(planned, &mut out, |out, step| match &planned.folder {
             Some(folder) => {
                 let progress = &mut |n| step(StepProgress::Bytes(n));
                 shared_storage::export(
                     &series,
                     planned.category,
                     folder,
-                    &mut out,
+                    out,
                     &job.zone,
                     progress,
                     &job.stop,
@@ -341,7 +344,7 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
                     let total = planned.entries.max(done);
                     step(StepProgress::Count { done, total });
                 };
-                phone_data::export::export(planned.category, &series, &mut out, &pages, count)
+                phone_data::export::export(planned.category, &series, out, &pages, count)
             }
         });
     }
@@ -370,7 +373,7 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
             &run.items,
         );
         if let Err(e) = out.put("README.txt", None, &mut text.as_bytes()) {
-            run.stopped = Some(stop_reason(&e));
+            run.stopped = Some(reason(&e, out.unwritable(&e)));
         }
     }
     let report = Report {

@@ -475,6 +475,46 @@ fn a_damaged_part_costs_only_itself() {
     );
 }
 
+/// Its permissions are gone, for example after a copy as another user. That says nothing about the
+/// folder of the export.
+#[cfg(unix)]
+#[test]
+fn a_part_that_cannot_be_read_costs_only_its_item() {
+    use std::os::unix::fs::PermissionsExt;
+    let dev = FakeDevice::android(34);
+    dev.put_file(&format!("{R}/DCIM/a.jpg"), b"x", 1);
+    dev.put_file(&format!("{R}/Download/doc.pdf"), b"x", 1);
+    dev.put_file(&format!("{R}/Music/song.mp3"), b"x", 1);
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&dev, tmp.path(), None);
+    let part = backup.join("media/DCIM.0001.tar.zst");
+    std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&part).is_ok() {
+        return; // root reads everything
+    }
+    let (dir, report) = export(&backup, &tmp.path().join("out"), None);
+    assert_eq!(report.exit_code(), 2, "{report:?}");
+    assert_eq!(report.stopped, None);
+    let photos = says(&report, "photos:DCIM");
+    assert!(
+        photos.starts_with("FAILED: ") && !photos.contains("folder of the export"),
+        "{photos}"
+    );
+    assert_eq!(says(&report, "files:Download"), "1 file(s), 0.0 MB");
+    assert_eq!(says(&report, "files:Music"), "1 file(s), 0.0 MB");
+    let there = tree(&dir);
+    assert_eq!(
+        there,
+        [
+            "Files/Download/doc.pdf",
+            "Files/Music/song.mp3",
+            "README.txt"
+        ]
+    );
+    let readme = std::fs::read_to_string(dir.join("README.txt")).unwrap();
+    assert!(!readme.contains("folder of the export"), "{readme}");
+}
+
 #[test]
 fn a_full_disk_stops_it_and_leaves_no_readme() {
     let tmp = tempfile::tempdir().unwrap();

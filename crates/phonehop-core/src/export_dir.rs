@@ -34,16 +34,6 @@ pub struct Exported {
     pub warnings: Vec<String>,
 }
 
-/// Whether nothing can be written any more: the drive turned read-only, or the folder lost its
-/// permissions. Then no later file can be written either.
-pub fn unwritable(e: &Error) -> bool {
-    let kinds = [
-        io::ErrorKind::PermissionDenied,
-        io::ErrorKind::ReadOnlyFilesystem,
-    ];
-    matches!(e, Error::Io(e) if kinds.contains(&e.kind()))
-}
-
 /// One file or folder name that Windows, macOS and Linux take.
 pub fn safe_name(raw: &str) -> String {
     // The marks that turn the reading direction can hide an ending such as `.exe`.
@@ -224,10 +214,22 @@ impl ExportDir {
         &self.renamed
     }
 
+    /// Whether nothing can be written any more: the drive turned read-only, or the folder lost its
+    /// permissions. Reading the backup and a single file can give the same errors, so this tries
+    /// to begin a file.
+    pub fn unwritable(&self, e: &Error) -> bool {
+        let kinds = [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::ReadOnlyFilesystem,
+        ];
+        matches!(e, Error::Io(e) if kinds.contains(&e.kind()))
+            && AtomicFile::create(&self.root.join("phonehop")).is_err()
+    }
+
     /// Whether an error is about the name of a file. A drive that is gone takes no name at all,
     /// and neither does one that cannot be written to any more.
     pub fn refused(&self, e: &Error) -> bool {
-        matches!(e, Error::Io(_)) && !e.ends_job() && !unwritable(e) && self.root.is_dir()
+        matches!(e, Error::Io(_)) && !e.ends_job() && !self.unwritable(e) && self.root.is_dir()
     }
 
     /// Name by name: Windows does not take `/` in every kind of path.
@@ -497,6 +499,28 @@ mod tests {
         assert!(out.begin("Files/b.txt").is_err());
         assert_eq!(put(&mut out, "Files/a.txt", "a"), "Files/a.txt");
         assert!(out.renamed().is_empty());
+    }
+
+    /// The same error for one file only, as from a virus scanner that holds it, is no drive that
+    /// turned read-only.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_without_permission_costs_only_itself() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, mut out) = new();
+        put(&mut out, "Files/locked/a.txt", "a");
+        let locked = out.root().join("Files/locked");
+        let mode = |mode| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode));
+        mode(0o500).unwrap();
+        let result = out.begin("Files/locked/b.txt").map(|_| ());
+        mode(0o700).unwrap();
+        let Err(e) = result else {
+            return; // root writes everywhere
+        };
+        assert!(matches!(&e, Error::Io(e) if e.kind() == io::ErrorKind::PermissionDenied));
+        assert!(out.refused(&e), "{e}");
+        let left = std::fs::read_dir(out.root()).unwrap().count();
+        assert_eq!(left, 1, "only `Files`");
     }
 
     #[test]
