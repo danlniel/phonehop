@@ -250,7 +250,9 @@ fn from_library(b: &IphoneBackup, hidden: bool) -> Result<Option<List<'_>>> {
         }
         let (folder, name) = (r.text("ZDIRECTORY"), r.text("ZFILENAME"));
         let from = format!("{MEDIA}{folder}/{name}");
-        let (first_name, size) = n_of(&more, n("ZADDITIONALATTRIBUTES"));
+        let of_more = more.get(&n("ZADDITIONALATTRIBUTES"));
+        let (first_name, size) = of_more.map_or(("", 0), |(name, size)| (name.as_str(), *size));
+        let first_name = d.shared(first_name)?;
         let stem = cut(&name).0;
         let is_edited = n("ZADJUSTMENTSSTATE") != 0 || n("ZHASADJUSTMENTS") != 0;
         let edits = match is_edited {
@@ -278,7 +280,7 @@ fn from_library(b: &IphoneBackup, hidden: bool) -> Result<Option<List<'_>>> {
         let is_name = !first_name.is_empty() && !first_name.contains(['/', '\\', '\0']);
         let (to_folder, to_name) = match (in_dcim, is_name) {
             (true, _) => (folder.as_str(), name.as_str()),
-            (false, true) => (OTHERS, first_name),
+            (false, true) => (OTHERS, first_name.as_str()),
             (false, false) => (OTHERS, name.as_str()),
         };
         let below = to_folder.strip_prefix("DCIM/").unwrap_or(to_folder);
@@ -313,10 +315,6 @@ fn from_library(b: &IphoneBackup, hidden: bool) -> Result<Option<List<'_>>> {
         Ok(())
     })?;
     Ok(Some(l))
-}
-
-fn n_of(more: &HashMap<i64, (String, u64)>, id: i64) -> (&str, u64) {
-    more.get(&id).map_or(("", 0), |(name, size)| (name, *size))
 }
 
 impl Left {
@@ -538,6 +536,17 @@ mod tests {
         let p = photos(more.database(CAMERA_ROLL, LIBRARY, SQL), false);
         let edits = names(&p).into_iter().filter(|n| n.contains("IMG_E0002"));
         assert_eq!(edits.count(), MOST_EDITS);
+    }
+
+    /// A small library could fill the memory with it.
+    #[test]
+    fn a_long_name_that_many_photos_share_is_damage() {
+        let sql = format!(
+            "{SQL} UPDATE ZADDITIONALASSETATTRIBUTES SET ZORIGINALFILENAME = '{}' WHERE Z_PK = 1; WITH RECURSIVE r(n) AS (SELECT 100 UNION ALL SELECT n + 1 FROM r LIMIT 200) INSERT INTO ZASSET (Z_PK, ZDIRECTORY, ZFILENAME, ZADDITIONALATTRIBUTES) SELECT n, 'PhotoData/CPLAssets/group1', '11AA.HEIC', 1 FROM r;",
+            "x".repeat(1_000_000)
+        );
+        let p = photos(backup().database(CAMERA_ROLL, LIBRARY, &sql), false);
+        assert_eq!(names(&p), names(&photos(backup(), false)));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! A database may come from anyone. phonehop only reads whole tables, column by column, and puts
 //! them together itself: so no statement can take longer than its tables are long.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::rc::Rc;
@@ -36,6 +36,7 @@ const LOOK_EVERY: i32 = 10_000;
 const LEAST_BYTES_OF_A_ROW: u64 = 4;
 /// How many bytes of texts and pictures the rows of one table may have together. Each is in the
 /// file once, but for the value of a column that was added later; and UTF-16 can grow by half.
+/// As many again for the texts that rows of other tables name.
 const FREE_BYTES: u64 = 64 * 1024 * 1024;
 const BYTES_PER_BYTE: u64 = 2;
 /// The names of the number of a row, unless a column of the table has the same.
@@ -50,6 +51,8 @@ pub struct Database {
     stop: StopFlag,
     /// By the name of the table.
     columns: RefCell<HashMap<String, Rc<HashSet<String>>>>,
+    /// How many bytes `shared` gave.
+    shared: Cell<u64>,
 }
 
 /// One row, with the columns that were asked for. One that this iOS does not have is empty.
@@ -161,6 +164,7 @@ impl Database {
             steps,
             stop: stop.clone(),
             columns: RefCell::default(),
+            shared: Cell::default(),
         })
     }
 
@@ -219,6 +223,20 @@ impl Database {
         )))
     }
 
+    /// A copy of a text that rows of another table name, such as a label: for each of them. A
+    /// long one that many name would fill the memory.
+    pub fn shared(&self, text: &str) -> Result<String> {
+        self.shared.set(self.shared.get() + text.len() as u64);
+        match self.shared.get() > self.most_bytes() {
+            true => Err(damaged(&self.name)),
+            false => Ok(text.into()),
+        }
+    }
+
+    fn most_bytes(&self) -> u64 {
+        FREE_BYTES + BYTES_PER_BYTE * self.size
+    }
+
     /// The row with this number, if there is one: for what is too large to keep of every row.
     pub fn at(
         &self,
@@ -275,9 +293,7 @@ impl Database {
             }
             count += 1;
             bytes += (1..=wanted.len()).map(|i| length(row, i)).sum::<u64>();
-            if count > self.size / LEAST_BYTES_OF_A_ROW
-                || bytes > FREE_BYTES + BYTES_PER_BYTE * self.size
-            {
+            if count > self.size / LEAST_BYTES_OF_A_ROW || bytes > self.most_bytes() {
                 return Err(damaged(&self.name));
             }
             let id = row.get(0).map_err(failed)?;

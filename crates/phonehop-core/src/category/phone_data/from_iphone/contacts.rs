@@ -229,7 +229,7 @@ fn labelled(d: &Database) -> Result<HashMap<i64, Vec<Row>>> {
         let name = r.int("key").and_then(|k| names.get(&k));
         if let (Some(of), Some(name)) = (r.int("parent_id"), name) {
             let parts = parts.entry(of).or_default();
-            parts.insert(name.clone(), r.text("value"));
+            parts.insert(d.shared(name)?, r.text("value"));
         }
         Ok(())
     })?;
@@ -240,10 +240,10 @@ fn labelled(d: &Database) -> Result<HashMap<i64, Vec<Row>>> {
             return Ok(());
         };
         let label = r.int("label").and_then(|l| labels.get(&l));
-        let label = label.map_or("", |l| plain(l));
+        let label = d.shared(label.map_or("", |l| plain(l)))?;
         let empty = BTreeMap::new();
         let parts = parts.get(&r.id).unwrap_or(&empty);
-        if let Some(row) = value(property, label, &r.text("value"), parts) {
+        if let Some(row) = value(property, &label, &r.text("value"), parts) {
             all.entry(of).or_default().push(row);
         }
         Ok(())
@@ -310,7 +310,7 @@ fn groups(d: &Database) -> Result<HashMap<i64, Vec<String>>> {
         if let (Some(PERSON), Some(who), Some(name)) =
             (r.int("member_type"), r.int("member_id"), name)
         {
-            of.entry(who).or_default().push(name.clone());
+            of.entry(who).or_default().push(d.shared(name)?);
         }
         Ok(())
     })?;
@@ -387,9 +387,9 @@ fn stores(b: &IphoneBackup, d: &Database) -> Result<Stores> {
     let (mut stores, mut others) = (HashMap::new(), Vec::new());
     d.each("ABStore", &["Name", "Type", "AccountID"], |r| {
         let of = r.int("AccountID").and_then(|a| identifiers.get(&a));
-        let of = of.map_or("", String::as_str);
-        let account = accounts.of(r.int("Type").unwrap_or(0), of, &r.text("Name"));
-        if accounts.is_other_server(of) {
+        let of = d.shared(of.map_or("", String::as_str))?;
+        let account = accounts.of(r.int("Type").unwrap_or(0), &of, &r.text("Name"));
+        if accounts.is_other_server(&of) {
             others.push(r.text("Name"));
         }
         stores.insert(r.id, account);

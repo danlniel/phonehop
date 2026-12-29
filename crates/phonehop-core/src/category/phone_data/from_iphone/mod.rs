@@ -304,6 +304,75 @@ mod tests {
         }
     }
 
+    /// One long text that many rows name would be there once for each of them: a small file
+    /// could fill the memory.
+    #[test]
+    fn a_text_that_many_rows_name_cannot_fill_the_memory() {
+        let long = "zeroblob(1000000)";
+        let many = |row: &str| {
+            format!(
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 200) INSERT INTO {row} FROM r;"
+            )
+        };
+        let people = "CREATE TABLE ABPerson (First); INSERT INTO ABPerson VALUES ('Ada'); CREATE TABLE ABMultiValueLabel (value); CREATE TABLE ABMultiValue (record_id, property, label, value);";
+        let events = "CREATE TABLE Calendar (title); INSERT INTO Calendar VALUES ('x'); CREATE TABLE CalendarItem (start_date, calendar_id, entity_type, location_id);";
+        for (what, kind, sql) in [
+            (
+                "a label",
+                CategoryId::Contacts,
+                format!(
+                    "{people} INSERT INTO ABMultiValueLabel VALUES ({long}); {}",
+                    many("ABMultiValue SELECT 1, 3, 1, n")
+                ),
+            ),
+            (
+                "a part of an address",
+                CategoryId::Contacts,
+                format!(
+                    "{people} CREATE TABLE ABMultiValueEntryKey (value); INSERT INTO ABMultiValueEntryKey VALUES ({long}); CREATE TABLE ABMultiValueEntry (parent_id, key, value); {}",
+                    many("ABMultiValueEntry SELECT n, 1, 'x'")
+                ),
+            ),
+            (
+                "a group",
+                CategoryId::Contacts,
+                format!(
+                    "{people} CREATE TABLE ABGroup (Name); INSERT INTO ABGroup VALUES ({long}); CREATE TABLE ABGroupMembers (group_id, member_type, member_id); {}",
+                    many("ABGroupMembers SELECT 1, 0, 1")
+                ),
+            ),
+            (
+                "a place",
+                CategoryId::Calendar,
+                format!(
+                    "{events} CREATE TABLE Location (title); INSERT INTO Location VALUES ({long}); {}",
+                    many("CalendarItem SELECT 0, 1, 2, 1")
+                ),
+            ),
+            (
+                "a guest",
+                CategoryId::Calendar,
+                format!(
+                    "{events} CREATE TABLE Identity (display_name); INSERT INTO Identity VALUES ({long}); CREATE TABLE Participant (owner_id, email, identity_id); {}",
+                    many("Participant SELECT 1, 'a@example.com', 1")
+                ),
+            ),
+        ] {
+            let path = match kind {
+                CategoryId::Contacts => contacts::BOOK,
+                _ => calendar::CALENDARS,
+            };
+            let tmp = tempfile::tempdir().unwrap();
+            TestBackup::new()
+                .database(HOME, path, &sql)
+                .write(tmp.path());
+            let b = IphoneBackup::open(tmp.path(), None, &StopFlag::default()).unwrap();
+            let mut w = PartSeriesWriter::new(part_spec(tmp.path(), kind.id(), kind));
+            let copied = copy(kind, &b, &mut w, &mut |_| {}, "UTC");
+            assert!(copied.is_err(), "{what}");
+        }
+    }
+
     /// A real encrypted backup of an iPhone 8 with iOS 15.3.1, which Digital Corpora publishes
     /// for tests: `PHONEHOP_IPHONE_BACKUP` is its folder, `PHONEHOP_PASSWORD` its password.
     #[test]

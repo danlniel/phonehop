@@ -56,11 +56,15 @@ impl Accounts {
                 }
             }
             let kind = all.get(&id).and_then(|(_, kind, _)| *kind);
-            kind.and_then(|k| types.get(&k)).cloned()
+            kind.and_then(|k| types.get(&k))
         };
-        let named = all.iter().filter(|(_, (name, ..))| !name.is_empty());
-        let found = named.filter_map(|(id, (name, ..))| Some((name.clone(), top(*id)?)));
-        Ok(Accounts(found.collect()))
+        let mut found = HashMap::new();
+        for (id, (name, ..)) in &all {
+            if let (false, Some(kind)) = (name.is_empty(), top(*id)) {
+                found.insert(name.clone(), d.shared(kind)?);
+            }
+        }
+        Ok(Accounts(found))
     }
 
     /// The type of the account that brings a list back. None: it is the phone's own. When

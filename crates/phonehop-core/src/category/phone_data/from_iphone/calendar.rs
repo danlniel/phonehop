@@ -286,7 +286,8 @@ impl Of {
         })?;
         d.each("Participant", &["owner_id", "email", "identity_id"], |r| {
             let identity = r.int("identity_id").and_then(|i| names.get(&i));
-            let (name, address) = identity.cloned().unwrap_or_default();
+            let (name, address) = identity.map_or(("", ""), |(n, a)| (n.as_str(), a.as_str()));
+            let (name, address) = (d.shared(name)?, d.shared(address)?);
             let email = match r.text("email") {
                 e if e.is_empty() => address.strip_prefix("mailto:").unwrap_or("").into(),
                 e => e,
@@ -321,8 +322,8 @@ struct Notes {
     more_rules: u64,
 }
 
-/// None: one of its times is missing or impossible.
-fn event(r: &db::Row, of: &Of, zones: &mut Zones, notes: &mut Notes) -> Option<Row> {
+/// `place`: where it is. None: one of its times is missing or impossible.
+fn event(r: &db::Row, place: String, of: &Of, zones: &mut Zones, notes: &mut Notes) -> Option<Row> {
     let whole_days = r.int("all_day") == Some(1);
     let start = unix(r.real("start_date")?);
     let end = r.real("end_date").map_or(start, unix).max(start);
@@ -361,7 +362,6 @@ fn event(r: &db::Row, of: &Of, zones: &mut Zones, notes: &mut Notes) -> Option<R
         "reminders": of.reminders.get(&r.id).cloned().unwrap_or_default(),
         "guests": of.guests.get(&r.id).cloned().unwrap_or_default(),
     });
-    let place = r.int("location_id").and_then(|l| of.places.get(&l));
     // Android has no field for them, and a link to a meeting is often all that an event is for.
     let mut about = r.text("description");
     for link in [r.text("url"), r.text("conference_url")] {
@@ -369,7 +369,6 @@ fn event(r: &db::Row, of: &Of, zones: &mut Zones, notes: &mut Notes) -> Option<R
             about = format!("{about}\n{link}").trim_start().to_string();
         }
     }
-    let place = place.cloned().unwrap_or_default();
     for (column, text) in [("eventLocation", place), ("description", about)] {
         if !text.is_empty() {
             e[column] = text.into();
@@ -499,7 +498,9 @@ fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
             notes.without_calendar += 1;
             return Ok(());
         };
-        match event(r, &of, &mut zones, &mut notes) {
+        let place = r.int("location_id").and_then(|l| of.places.get(&l));
+        let place = d.shared(place.map_or("", String::as_str))?;
+        match event(r, place, &of, &mut zones, &mut notes) {
             Some(event) => {
                 notes.more_rules += of.more_rules.get(&r.id).copied().unwrap_or(0);
                 calendar.events.push(Value::Object(event));
@@ -511,14 +512,16 @@ fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
     let now = utc_iso(now_secs()).replace(['-', ':'], "");
     let filled = calendars.values().filter(|c| !c.events.is_empty());
     let files = filled.map(|c| {
+        // No database is read here, and a crafted one can have any number of calendars.
+        b.look_for_a_stop()?;
         let text = ical::write(&c.columns, &used(c, &mut zones), &c.events, &now);
-        File {
+        Ok(File {
             events: text.matches("\r\nBEGIN:VEVENT\r\n").count() as u64,
             text,
             in_account: c.columns["account_type"] != LOCAL,
-        }
+        })
     });
-    let files = files.collect();
+    let files = files.collect::<Result<_>>()?;
     let mut told: Vec<String> = of_other_servers(&others, "the calendars")
         .into_iter()
         .collect();
