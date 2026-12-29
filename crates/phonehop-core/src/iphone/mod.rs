@@ -4,6 +4,8 @@
 //! `Manifest.db` lists the files. Each lies in a folder of two hex digits under a name of 40,
 //! the hash of where it was on the iPhone. The layout is the same from iOS 10.2 on.
 
+pub mod database;
 mod keys;
 mod record;
 pub mod stored_file;
+mod wal;
