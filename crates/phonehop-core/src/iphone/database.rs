@@ -520,6 +520,41 @@ mod tests {
         assert_eq!(d.steps.load(Ordering::Relaxed), 0);
     }
 
+    /// phonehop's own statements end with their table; whatever makes one longer has a limit.
+    #[test]
+    fn a_statement_that_never_ends_is_ended() {
+        let (send, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let d = made_with("CREATE TABLE t(a);");
+            let endless = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT count(*) FROM r";
+            send.send(d.conn.query_row(endless, [], |_| Ok(())).is_err())
+        });
+        let soon = std::time::Duration::from_secs(30);
+        assert_eq!(ended.recv_timeout(soon), Ok(true));
+    }
+
+    #[test]
+    fn sqlite_does_not_trust_the_file() {
+        let d = made_with("CREATE TABLE t(a);");
+        let is_on = |what| d.conn.db_config(what).unwrap();
+        assert!(is_on(DbConfig::SQLITE_DBCONFIG_DEFENSIVE));
+        assert!(!is_on(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA));
+        assert!(d.conn.execute_batch("ATTACH ':memory:' AS b").is_err());
+        let large = format!("SELECT zeroblob({})", MOST_IN_A_COLUMN + 1);
+        assert!(d.conn.query_row(&large, [], |_| Ok(())).is_err());
+    }
+
+    /// The file has no content: only its size is looked at.
+    #[cfg(unix)]
+    #[test]
+    fn a_database_that_sqlite_cannot_take_is_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create(tmp.path().join("db")).unwrap();
+        file.set_len(MOST_BYTES + 1).unwrap();
+        let e = open(tmp.path(), "db").err().unwrap().to_string();
+        assert!(e.contains("more than 2 GB"), "{e}");
+    }
+
     /// What is sorted there is somebody's data, in the clear.
     #[test]
     fn sqlite_makes_no_temporary_file() {

@@ -106,29 +106,64 @@ mod tests {
         assert!(merge(&mut small, &log, 10_000).is_ok());
     }
 
-    /// A log of finished changes with one page each: its number, its content, and how many pages
-    /// the database has after it.
-    fn log_of(changes: impl Iterator<Item = (u32, u8, u32)>) -> Vec<u8> {
+    const SALTS: [u32; 2] = [7, 7];
+
+    /// A log of changed pages: the number of each, its content, how many pages the database has
+    /// after it (0: the change goes on), and the salts.
+    fn log_of(pages: &[(u32, u8, u32, [u32; 2])]) -> Vec<u8> {
         let numbers = |all: &[u32]| {
             let bytes = all.iter().flat_map(|n| n.to_be_bytes());
             bytes.collect::<Vec<u8>>()
         };
-        let mut log = numbers(&[0x377f_0683, 3_007_000, 512, 0, 7, 7]);
+        let mut log = numbers(&[0x377f_0683, 3_007_000, 512, 0, SALTS[0], SALTS[1]]);
         let mut check = sum(true, &log, (0, 0));
         log.extend(numbers(&[check.0, check.1]));
-        for (number, content, pages) in changes {
-            let (head, page) = (numbers(&[number, pages]), [content; 512]);
+        for (number, content, pages, salts) in pages {
+            let (head, page) = (numbers(&[*number, *pages]), [*content; 512]);
             check = sum(true, &page, sum(true, &head, check));
-            log.extend([head, numbers(&[7, 7, check.0, check.1]), page.to_vec()].concat());
+            let rest = numbers(&[salts[0], salts[1], check.0, check.1]);
+            log.extend([head, rest, page.to_vec()].concat());
         }
         log
+    }
+
+    /// The first byte of a database of one page after this log.
+    fn merged(log: &[u8]) -> u8 {
+        let mut database = vec![0x11; 512];
+        merge(&mut database, log, 10_000).unwrap();
+        database[0]
+    }
+
+    /// The iPhone was still writing when it was backed up.
+    #[test]
+    fn a_change_that_was_not_finished_counts_for_nothing() {
+        let finished = (1, 0xbb, 1, SALTS);
+        assert_eq!(merged(&log_of(&[finished])), 0xbb);
+        assert_eq!(merged(&log_of(&[finished, (1, 0xcc, 0, SALTS)])), 0xbb);
+        assert_eq!(merged(&log_of(&[(1, 0xcc, 0, SALTS)])), 0x11);
+    }
+
+    /// SQLite writes a new log over the old one: what is behind its end is of an older time.
+    #[test]
+    fn what_is_left_of_an_older_log_counts_for_nothing() {
+        let (new, old) = ((1, 0xbb, 1, SALTS), (1, 0xcc, 1, [6, 7]));
+        assert_eq!(merged(&log_of(&[new, old])), 0xbb);
+        assert_eq!(merged(&log_of(&[old])), 0x11);
+    }
+
+    #[test]
+    fn a_log_with_a_damaged_beginning_counts_for_nothing() {
+        let mut log = log_of(&[(1, 0xbb, 1, SALTS)]);
+        log[24] ^= 1; // the checksum itself: those of the pages stay right
+        assert_eq!(merged(&log), 0x11);
     }
 
     /// "The last valid instance of page P that is followed by a commit frame" counts, whatever
     /// the size of the database was in between.
     #[test]
     fn a_page_survives_a_database_that_shrinks_and_grows() {
-        let log = log_of([(3, 0xaa, 3), (1, 0xbb, 1), (1, 0xcc, 3)].into_iter());
+        let changes = [(3, 0xaa, 3), (1, 0xbb, 1), (1, 0xcc, 3)];
+        let log = log_of(&changes.map(|(page, content, pages)| (page, content, pages, SALTS)));
         let mut database = vec![0x11; 2 * 512];
         merge(&mut database, &log, 10_000).unwrap();
         let first = |page: usize| database[page * 512];
