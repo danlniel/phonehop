@@ -20,7 +20,7 @@ HIDDEN="/sdcard/Pictures/iPhone hidden"
 
 wait_for_shell "$S"
 KINDS=()
-while read -r kind; do KINDS+=("$kind"); done <<<"$(kinds "$S" | grep -v messages)"
+while read -r kind; do KINDS+=("$kind"); done <<<"$(kinds "$S")"
 
 (umask 077 && printf 'e2e password\n' > "$OUT/pw")
 "$MAKE" "$OUT/iphone" "$COUNT" "$PICTURES" 'e2e password'
@@ -31,7 +31,7 @@ echo "== the iPhone backup goes to the empty phone"
 "$PH" --json restore -d "$S" --yes --password-file "$OUT/pw" "$OUT/iphone" > "$OUT/first.json"
 nothing_left "$S"
 for kind in "${KINDS[@]}"; do
-  expect "$OUT/first.json" "$kind" "$(entries "$kind" "$COUNT") added"
+  expect "$OUT/first.json" "$kind" "$(entries "$kind" "$(made "$kind")") added"
 done
 photos="$(answer "$OUT/first.json" photos:DCIM)"
 grep -q "^$COUNT files restored" <<<"$photos" || fail "photos: $photos"
@@ -48,7 +48,7 @@ echo "== again: nothing new"
 "$PH" --json restore -d "$S" --yes --password-file "$OUT/pw" "$OUT/iphone" > "$OUT/again.json"
 nothing_left "$S"
 for kind in "${KINDS[@]}"; do
-  expect "$OUT/again.json" "$kind" "$(entries "$kind" 0) added, $(entries "$kind" "$COUNT" | cut -d ' ' -f 1) already on the phone"
+  expect "$OUT/again.json" "$kind" "$(entries "$kind" 0) added, $(made "$kind") already on the phone"
 done
 photos="$(answer "$OUT/again.json" photos:DCIM)"
 grep -q "^0 files restored (0.0 MB), $COUNT already there" <<<"$photos" || fail "photos: $photos"

@@ -137,3 +137,7 @@ expect() { # expect EVENTS.json KIND TEXT: a restore says exactly this about a k
 }
 # The words of the reports: "40 contacts", "1 call".
 entries() { case "$1" in calendar) echo "$2 events" ;; *) echo "$2 $1" ;; esac; }
+
+# How many of a kind `seed_personal` makes, with COUNT and PICTURES of the script. The cancelled
+# dates of the weekly event are not events of their own, but its moved date is.
+made() { if [ "$1" = messages ]; then echo $((COUNT + PICTURES)); else echo "$COUNT"; fi; }
