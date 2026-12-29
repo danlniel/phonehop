@@ -1,5 +1,6 @@
 //! The calendars of an iPhone.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use jiff::Timestamp;
@@ -196,6 +197,8 @@ const EVENT: i64 = 2;
 struct Of {
     places: HashMap<i64, String>,
     repeats: HashMap<i64, (Repeat, Option<f64>)>,
+    /// How many rules an event has beside the one in `repeats`.
+    more_rules: HashMap<i64, u64>,
     left_out: HashMap<i64, Vec<i64>>,
     reminders: HashMap<i64, Vec<i64>>,
     guests: HashMap<i64, Vec<Value>>,
@@ -208,6 +211,7 @@ impl Of {
         let mut of = Of {
             places: HashMap::new(),
             repeats: HashMap::new(),
+            more_rules: HashMap::new(),
             left_out: HashMap::new(),
             reminders: HashMap::new(),
             guests: HashMap::new(),
@@ -242,8 +246,13 @@ impl Of {
                 week_start: n("week_start"),
                 days: r.text("specifier"),
             };
-            of.repeats
-                .insert(n("owner_id"), (repeat, r.real("end_date")));
+            // Rows come by their number, and Android takes one rule for each event.
+            match of.repeats.entry(n("owner_id")) {
+                Entry::Vacant(first) => {
+                    first.insert((repeat, r.real("end_date")));
+                }
+                Entry::Occupied(_) => *of.more_rules.entry(n("owner_id")).or_default() += 1,
+            }
             Ok(())
         })?;
         d.each("ExceptionDate", &["owner_id", "date"], |r| {
@@ -309,6 +318,7 @@ struct Notes {
     /// The iPhone keeps them, but its calendar does not show them.
     not_shown: u64,
     without_calendar: u64,
+    more_rules: u64,
 }
 
 /// None: one of its times is missing or impossible.
@@ -490,7 +500,10 @@ fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
             return Ok(());
         };
         match event(r, &of, &mut zones, &mut notes) {
-            Some(event) => calendar.events.push(Value::Object(event)),
+            Some(event) => {
+                notes.more_rules += of.more_rules.get(&r.id).copied().unwrap_or(0);
+                calendar.events.push(Value::Object(event));
+            }
             None => notes.without_date += 1,
         }
         Ok(())
@@ -536,6 +549,11 @@ fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
     ] {
         told.extend(left_out(n, ["event", "events"], why));
     }
+    told.extend(left_out(
+        notes.more_rules,
+        ["more rule", "more rules"],
+        "of events that repeat by several (Android takes one)",
+    ));
     Ok((files, told))
 }
 
@@ -701,6 +719,25 @@ mod tests {
                 "left out: 1 event of a calendar that is not in this backup",
             ]
         );
+    }
+
+    #[test]
+    fn of_several_rules_the_first_comes_and_the_others_are_counted() {
+        let (before, _) = copied();
+        let (copied, files) = copied_with(
+            "INSERT INTO Recurrence VALUES (5, 1, 1, 1, 0, NULL, NULL, 1), (3, 3, 1, 1, 0, NULL, 'M=1', 1), (4, 1, 1, 1, 0, NULL, NULL, 6);",
+        );
+        let rules = files[0].lines().filter(|l| l.starts_with("RRULE:"));
+        let rules: Vec<&str> = rules.collect();
+        let first = "RRULE:FREQ=WEEKLY;UNTIL=20261122T002640Z;BYDAY=SA;WKST=MO";
+        assert_eq!(rules, [first], "the rule with the lowest number");
+        assert_eq!(copied.count, before.count);
+        let more = copied.warnings.last().unwrap();
+        assert_eq!(
+            more,
+            "left out: 2 more rules of events that repeat by several (Android takes one)"
+        );
+        assert_eq!(copied.warnings.len(), before.warnings.len() + 1);
     }
 
     #[test]
