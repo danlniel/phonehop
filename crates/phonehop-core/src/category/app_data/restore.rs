@@ -11,6 +11,7 @@ use crate::device::framework::{MEDIA_TIMEOUT, takes_files};
 use crate::device::parse::{parse_du_k, parse_stat_listing};
 use crate::device::root_shell::{root_cmd, run_ok};
 use crate::device::storage::{RESTORE_RESERVE_BYTES, free_space_if_told};
+use crate::error::one_line;
 use crate::format::part_reader::SeriesReader;
 use crate::format::safe_path::safe_rel_path;
 use crate::format::tar_entry::{EntryKind, EntryMeta};
@@ -38,9 +39,8 @@ fn owner_of(dev: &dyn Device, path: &str) -> Result<Option<(u32, u32)>> {
     match (st.code, it.next(), it.next(), it.next()) {
         (0, Some(Ok(u)), Some(Ok(g)), None) => Ok(Some((u, g))),
         _ => Err(Error::Phone(format!(
-            "the owner of {path} could not be read: {}{}",
-            text.trim(),
-            st.stderr.trim()
+            "the owner of {path} could not be read: {}",
+            one_line(&format!("{text}{}", st.stderr))
         ))),
     }
 }
@@ -454,6 +454,14 @@ mod tests {
         dev.root_ends_after(0);
         let err = owner_of(&dev, "/data/data/com.a.b").unwrap_err();
         assert!(err.to_string().contains("Permission denied"), "{err}");
+        // What it says is one line.
+        let dev = rooted(34);
+        dev.fail_next("stat", 1, "su: not now\nsu: ask again\n");
+        let err = owner_of(&dev, "/data/data/com.a.b").unwrap_err();
+        assert!(
+            err.to_string().ends_with("su: not now su: ask again"),
+            "{err}"
+        );
     }
 
     #[test]

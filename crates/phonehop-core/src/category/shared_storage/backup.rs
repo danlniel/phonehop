@@ -7,6 +7,7 @@ use crate::category::shared_storage::TopFolder;
 use crate::category::shared_storage::exclude::{PhoneSkips, is_excluded};
 use crate::device::cmd::Cmd;
 use crate::device::{CmdOutput, Device, STORAGE_ROOT};
+use crate::error::one_line;
 use crate::format::part_writer::PartSeriesWriter;
 use crate::format::safe_path::safe_rel_path;
 use crate::format::tar_entry::{EntryKind, EntryMeta};
@@ -80,7 +81,7 @@ pub fn backup(
                 "some files in {} could not be read (tar exit {}): {}",
                 top.name,
                 out.code,
-                out.stderr.trim()
+                one_line(&out.stderr)
             ));
         }
         return Ok(stats);
@@ -99,10 +100,10 @@ fn why_nothing_came(
     let mut named = unreadable.to_vec();
     match phone_tar::unread(&out.stderr) {
         Some(files) => named.extend(files),
-        None => return Some(out.stderr.trim().to_string()),
+        None => return Some(one_line(&out.stderr)),
     }
     if named.is_empty() {
-        return (out.code != 0 && excluded == 0).then(|| out.stderr.trim().to_string());
+        return (out.code != 0 && excluded == 0).then(|| one_line(&out.stderr));
     }
     named.retain(|file| safe_rel_path(file).is_ok_and(|rel| !is_excluded(&rel, excludes)));
     (!named.is_empty()).then(|| phone_tar::name_some(&named))
@@ -336,6 +337,38 @@ mod tests {
         dev.set_tar_exit(1);
         let stats = try_backup(&dev, "Music").unwrap();
         assert_eq!((stats.files, stats.warnings.len()), (1, 1), "{stats:?}");
+    }
+
+    /// A line for each file, and a text for people is one line.
+    #[test]
+    fn what_tar_says_on_several_lines_is_one_line() {
+        let dev = with_files(&["Music/a.mp3", "Music/b.mp3", "Music/c.mp3"]);
+        dev.tar_cannot_open(&format!("{R}/Music/a.mp3"));
+        dev.tar_cannot_open(&format!("{R}/Music/b.mp3"));
+        let stats = try_backup(&dev, "Music").unwrap();
+        let said = stats.warnings.concat();
+        assert!(said.contains("a.mp3") && said.contains("b.mp3"), "{said}");
+        assert!(!said.contains('\n'), "{said:?}");
+        // It names a file whose name has two lines: then all it said is in the text.
+        for sdk in [28, 34] {
+            let dev = FakeDevice::android(sdk);
+            for name in ["a.jpg", "c\nd.jpg"] {
+                dev.put_file(&format!("{R}/DCIM/{name}"), &[1; 700], 1);
+                dev.tar_cannot_open(&format!("{R}/DCIM/{name}"));
+            }
+            let error = try_backup(&dev, "DCIM").unwrap_err().to_string();
+            assert!(error.contains("c d.jpg"), "{sdk}: {error:?}");
+            assert!(!error.contains('\n'), "{sdk}: {error:?}");
+        }
+        let error = Error::Command {
+            cmd: "tar -c".into(),
+            code: 1,
+            stderr: "tar: a: Permission denied\r\n\n  tar: b: I/O error\n".into(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "phone command `tar -c` failed with code 1: tar: a: Permission denied tar: b: I/O error"
+        );
     }
 
     /// Three photos; tar finds the one in the middle but cannot open it. On Android 9 and 10

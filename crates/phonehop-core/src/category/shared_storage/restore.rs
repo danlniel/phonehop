@@ -16,6 +16,7 @@ use crate::device::cmd::Cmd;
 use crate::device::framework::{MEDIA_TIMEOUT, takes_files};
 use crate::device::quote::sh_quote;
 use crate::device::{Device, STORAGE_ROOT};
+use crate::error::one_line;
 use crate::format::SeriesKind;
 use crate::format::part_reader::SeriesReader;
 use crate::format::safe_path::safe_rel_path;
@@ -827,7 +828,7 @@ impl Stream<'_, '_> {
         let Some(complaints) = complaints(stderr) else {
             self.stats.warnings.push(format!(
                 "some files in {top} could not be read on the old phone (tar exit {code}): {}",
-                stderr.trim()
+                one_line(stderr)
             ));
             return;
         };

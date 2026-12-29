@@ -7,6 +7,7 @@ use crate::counting_reader::CountingReader;
 use crate::device::cmd::Cmd;
 use crate::device::packages::OWNER;
 use crate::device::{CmdOutput, Device};
+use crate::error::one_line;
 use crate::format::AppRecord;
 use crate::format::part_reader::SeriesReader;
 use crate::journal::{Change, Journal, undo_now};
@@ -58,11 +59,7 @@ pub fn install_failure_message(text: &str) -> String {
         }
         _ => "",
     };
-    let detail = text
-        .lines()
-        .find(|l| l.contains("Failure"))
-        .unwrap_or(text)
-        .trim();
+    let detail = one_line(text.lines().find(|l| l.contains("Failure")).unwrap_or(text));
     if plain.is_empty() {
         format!("install failed: {detail}")
     } else {
@@ -446,6 +443,11 @@ mod tests {
         assert_eq!(
             m,
             "install failed: Failure [INSTALL_FAILED_SOMETHING_NEW: x]"
+        );
+        let m = install_failure_message("Error: no such session\r\n    at com.android.Pm\n");
+        assert_eq!(
+            m,
+            "install failed: Error: no such session at com.android.Pm"
         );
         let fixture = fixture("install-commit-fail.stdout");
         let m = install_failure_message(&fixture);

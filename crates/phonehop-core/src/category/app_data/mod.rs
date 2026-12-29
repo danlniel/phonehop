@@ -6,6 +6,7 @@ use crate::device::cmd::Cmd;
 use crate::device::parse::{parse_du_k, parse_ls};
 use crate::device::root_shell::{root_cmd, run_ok};
 use crate::device::{Device, STORAGE_ROOT};
+use crate::error::one_line;
 use crate::{Error, Result};
 
 mod backup;
@@ -159,7 +160,7 @@ fn list_folder(dev: &dyn Device, folder: &str) -> Result<Option<Vec<String>>> {
 fn cannot_list(folder: &str, why: &str) -> Error {
     Error::Phone(format!(
         "the app's folder {folder} could not be listed: {}",
-        why.trim()
+        one_line(why)
     ))
 }
 

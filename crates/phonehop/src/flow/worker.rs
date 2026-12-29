@@ -13,6 +13,7 @@ use phonehop_core::engine::{
     TransferJob, contacts_go_to_an_account, exact_rule, offer_export, plan_restore, plan_transfer,
     run_backup, run_export, run_restore, run_transfer, run_transfer_with_copy, wait_for_phones,
 };
+use phonehop_core::error::one_line;
 use phonehop_core::format::{BackupDir, Manifest, Password, SeriesKind};
 use phonehop_core::journal::Journal;
 use phonehop_core::model::capability::{Availability, CategoryState};
@@ -386,13 +387,9 @@ fn excludes(s: &Spec) -> Vec<String> {
 
 /// An error as one line. Our own words can have several, and those of adb.
 fn text(e: Error) -> String {
-    let said = e.to_string();
     match e {
-        Error::Usage(_) | Error::AdbFailed(_) => {
-            let lines = said.lines().map(str::trim).filter(|l| !l.is_empty());
-            lines.collect::<Vec<_>>().join(" ")
-        }
-        _ => said,
+        Error::Usage(_) | Error::AdbFailed(_) => one_line(&e.to_string()),
+        _ => e.to_string(),
     }
 }
 

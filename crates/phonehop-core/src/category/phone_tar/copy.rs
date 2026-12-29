@@ -6,6 +6,7 @@ use crate::counting_reader::CountingReader;
 use crate::device::cmd::Cmd;
 use crate::device::framework::is_usable;
 use crate::device::{CmdOutput, Device};
+use crate::error::one_line;
 use crate::format::part_writer::PartSeriesWriter;
 use crate::format::tar_entry::EntryMeta;
 use crate::{Error, Result};
@@ -236,7 +237,7 @@ pub fn read_entries(
     let end = match (copied, finished) {
         (_, Err(e @ Error::DeviceGone(_))) => Err(e),
         (_, Ok(out)) if unopened.is_none() && !not_written => {
-            Err(garbled(&format!("one of them: {}", out.stderr.trim())))
+            Err(garbled(&format!("one of them: {}", one_line(&out.stderr))))
         }
         (_, Ok(_)) if unopened.as_ref().is_some_and(|u| !u.is_empty()) && !not_written => {
             Err(garbled(
@@ -257,7 +258,7 @@ pub fn read_entries(
             stopped_at_link = true;
             Err(Error::Phone(format!(
                 "tar on Android 9 and 10 cannot store a link to a name of 100 bytes or more, and stops there: {}",
-                out.stderr.trim()
+                one_line(&out.stderr)
             )))
         }
         (_, Ok(out)) => Err(failed(cmd, out)),

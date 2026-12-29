@@ -534,6 +534,21 @@ fn a_file_the_old_phone_cannot_open_is_named() {
     }
 }
 
+/// Its name has two lines, so what tar says cannot be told apart. The report has all of it, on
+/// one line.
+#[test]
+fn what_the_old_phones_tar_says_is_one_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = photo_phone(30);
+    old.put_file(&format!("{R}/DCIM/c\nd.jpg"), b"x", 1);
+    old.tar_cannot_open(&format!("{R}/DCIM/c\nd.jpg"));
+    let (report, _) = photos(&old, &new_phone(true), tmp.path());
+    let mut warnings = report.items.iter().flat_map(|i| &i.warnings);
+    let said = warnings.find(|w| w.contains("could not be read on the old phone"));
+    let said = said.unwrap_or_else(|| panic!("{report:?}"));
+    assert!(said.contains("c d.jpg") && !said.contains('\n'), "{said:?}");
+}
+
 /// Android 9 and 10: tar sends a file's header, then cannot open the file, and what comes
 /// next (the next file) would be taken for its data. Nothing of it stays on the new phone,
 /// the rest of the folder still comes, and the next move does the same, not "already there".

@@ -7,6 +7,7 @@ use crate::category::app_data::{
 use crate::category::phone_tar::{self, StoredNames};
 use crate::device::cmd::Cmd;
 use crate::device::{Device, STORAGE_ROOT};
+use crate::error::one_line;
 use crate::format::part_writer::PartSeriesWriter;
 use crate::format::safe_path::safe_rel_path;
 use crate::format::tar_entry::{EntryKind, EntryMeta};
@@ -97,13 +98,13 @@ pub fn backup(
         if out.code != 0 {
             match phone_tar::unread(&out.stderr) {
                 Some(files) => unreadable.extend(files),
-                None => unreadable.push(out.stderr.trim().to_string()),
+                None => unreadable.push(one_line(&out.stderr)),
             }
             stats.warnings.push(format!(
                 "some {} files could not be read (tar exit {}): {}",
                 loc.prefix(),
                 out.code,
-                out.stderr.trim()
+                one_line(&out.stderr)
             ));
         }
     }
@@ -248,11 +249,12 @@ mod tests {
             d.fail_next(
                 &format!("ls -1a {folder}"),
                 1,
-                &format!("ls: {folder}: Permission denied"),
+                &format!("ls: {folder}: Permission denied\nls: .: I/O error\n"),
             );
             let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
             let err = backup(&d, P, &mut w, &mut |_| {}).unwrap_err().to_string();
-            assert!(err.contains("Permission denied"), "{folder}: {err}");
+            let said = "Permission denied ls: .: I/O error";
+            assert!(err.ends_with(said), "one line: {folder}: {err:?}");
         }
     }
 
@@ -321,8 +323,10 @@ mod tests {
             };
             let error = phone(&["a", "b", "c\nd"]).unwrap_err().to_string();
             assert!(error.contains("could not read any file"), "{sdk}: {error}");
+            assert!(!error.contains('\n'), "one line: {error:?}");
             let stats = phone(&["a", "b"]).unwrap();
             assert_eq!((stats.files, stats.warnings.len()), (1, 1), "{stats:?}");
+            assert!(!stats.warnings[0].contains('\n'), "one line: {stats:?}");
         }
         // A folder can hold nothing but a socket: an error for tar, but no file is missing.
         let dev = rooted(34);
@@ -350,7 +354,9 @@ mod tests {
                 };
                 let error = result().unwrap_err().to_string();
                 assert!(error.contains("could not read any file"), "{sdk}: {error}");
-                assert!(error.contains(&format!("./{folder}")), "{sdk}: {error}");
+                // What tar says is one line, also where a name has two.
+                let named = format!("./{folder}").replace('\n', " ");
+                assert!(error.contains(&named), "{sdk}: {error}");
                 dev.put_file(&format!("{app}/shared_prefs/p.xml"), b"<map/>", 1);
                 let stats = result().unwrap();
                 assert_eq!((stats.files, stats.warnings.len()), (1, 1), "{stats:?}");
@@ -482,7 +488,7 @@ mod tests {
                 seed(&dev);
                 dev.put_link(&format!("/data/data/{P}/files/link"), target);
                 dev.tar_cannot_open(&format!("/data/data/{P}/files/{unreadable}"));
-                dev.fail_next("find", 1, "find: no memory");
+                dev.fail_next("find", 1, "find: no memory\nfind: stopped\n");
                 let tmp = tempfile::tempdir().unwrap();
                 let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
                 backup(&dev, P, &mut w, &mut |_| {})
@@ -490,7 +496,7 @@ mod tests {
             let stats = result("hello.txt", "").unwrap();
             assert_eq!((stats.files, stats.warnings.len()), (4, 0), "{stats:?}");
             let error = result(&"t".repeat(100), "").unwrap_err().to_string();
-            for part in ["cannot store a link", "find: no memory"] {
+            for part in ["cannot store a link", "find: no memory find: stopped"] {
                 assert!(error.contains(part), "{sdk}: {error}");
             }
             // It is not to blame for other errors.

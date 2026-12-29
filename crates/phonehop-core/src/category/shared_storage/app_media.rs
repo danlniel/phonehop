@@ -12,6 +12,7 @@ use crate::category::shared_storage::{LIST_FILES, TopFolder, measure, no_storage
 use crate::device::cmd::Cmd;
 use crate::device::parse::{parse_ls, parse_stat_listing};
 use crate::device::{CmdOutput, Device, STORAGE_ROOT};
+use crate::error::one_line;
 use crate::model::category::{APP_MEDIA_DIR, CategoryId};
 use crate::{Error, Result};
 
@@ -74,7 +75,7 @@ fn names_in(dev: &dyn Device, folder: &str) -> Result<Names> {
     }
     let says = |why: &str| out.stderr.contains(why);
     if !names.is_empty() {
-        let unseen = out.stderr.trim().to_string();
+        let unseen = one_line(&out.stderr);
         Ok(Names::Listed(names, Some(unseen)))
     } else if says("No such file or directory") {
         Ok(Names::Absent)
