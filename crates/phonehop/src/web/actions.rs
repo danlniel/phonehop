@@ -81,7 +81,7 @@ impl Press {
             seen: o["seen"].as_u64()?,
             step: o["step"].as_u64()?,
             act: text(&o["act"])?,
-            id: text(&o["id"])?,
+            id: html::name_in(o["id"].as_str()?)?,
             on: o["on"].as_bool()?,
             fields,
         })
@@ -916,6 +916,66 @@ mod tests {
                 let (_, mut t) = screens().remove(at);
                 t.press(act, id, false, json!({}));
             }
+        }
+    }
+
+    /// The `data-id` of the control that has this `id`.
+    fn id_of(html: &str, control: &str) -> String {
+        let has = format!(" id=\"{control}\"");
+        let tag = html.split('<').find(|t| t.contains(&has)).unwrap();
+        attributes(tag, "data-id")[0].to_string()
+    }
+
+    /// Some names differ only in characters that nobody sees.
+    #[test]
+    fn a_press_means_one_name_and_no_other() {
+        let names = [
+            "ab", "a\u{1}b", "a\rb", "a\nb", "a\u{7f}b", "a\u{9f}b", "a%01b", "a%2501b", "a%b",
+            "100%", "ä%C3",
+        ];
+        let mut o = offer();
+        let pick = |name: &str| Pick {
+            name: name.into(),
+            note: String::new(),
+            on: false,
+        };
+        o.folders = names.map(pick).into();
+        let mut t = Test::new(&["A"]);
+        t.click("begin", "backup");
+        t.got(Message::Loaded(Ok(o)));
+        t.press("more", "", true, json!({}));
+        for (at, name) in names.iter().enumerate() {
+            let id = id_of(&t.html(), &format!("dir-{at}"));
+            assert!(!id.contains(char::is_control), "{name:?}: {id:?}");
+            t.press("dir", &id, false, json!({}));
+            let folders = t.page.flow.offer.folders.iter();
+            let off: Vec<&str> = folders.filter(|f| !f.on).map(|f| f.name.as_str()).collect();
+            assert_eq!(off, [*name], "{id}");
+            t.press("dir", &id, true, json!({}));
+        }
+        // Nothing that the page would send.
+        for bad in ["%", "a%0", "%zz", "%+1", "%é1"] {
+            assert!(matches!(t.send_act("dir", bad), Err(BAD_REQUEST)), "{bad}");
+        }
+    }
+
+    /// The same for the folders of this computer. Windows has no such names.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_opens_itself_and_not_its_double() {
+        let tmp = tempfile::tempdir().unwrap();
+        let doubles = [("a\u{1}b", "inside-1"), ("ab", "inside-2")];
+        for (name, inside) in doubles {
+            std::fs::create_dir_all(tmp.path().join(name).join(inside)).unwrap();
+        }
+        let path = tmp.path().to_str().unwrap();
+        let mut t = Test::new(&["A"]);
+        t.click("begin", "restore");
+        for (at, (name, inside)) in doubles.iter().enumerate() {
+            t.click("folder", path);
+            let id = id_of(&t.html(), &format!("folder-{at}"));
+            t.click("folder", &id);
+            assert!(t.html().contains(inside), "{name:?}: {}", t.html());
         }
     }
 

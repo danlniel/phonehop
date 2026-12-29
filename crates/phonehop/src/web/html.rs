@@ -44,8 +44,38 @@ pub fn consent_id(c: Consent) -> &'static str {
     }
 }
 
+/// A name as a `data-id`: each one has its own. `escape` leaves control characters out, and two
+/// names may differ in nothing else, so `%` and two digits stand for each, and for `%` itself.
+fn data_id(name: &str) -> String {
+    let mut id = String::with_capacity(name.len());
+    for c in name.chars() {
+        if c.is_control() || c == '%' {
+            id += &format!("%{:02x}", u32::from(c));
+        } else {
+            id.push(c);
+        }
+    }
+    escape(&id)
+}
+
+/// The name that such an id stands for. None: no page sends this.
+pub fn name_in(id: &str) -> Option<String> {
+    let mut parts = id.split('%');
+    let mut name = parts.next()?.to_string();
+    for part in parts {
+        let (digits, rest) = part.split_at_checked(2)?;
+        // The number alone would take a sign, too.
+        if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        name.push(u8::from_str_radix(digits, 16).ok()?.into());
+        name += rest;
+    }
+    Some(name)
+}
+
 fn button(id: &str, act: &str, data: &str, label: &str, more: &str) -> String {
-    let (data, label) = (escape(data), escape(label));
+    let (data, label) = (data_id(data), escape(label));
     format!(
         "<button type=\"button\" id=\"{id}\" data-act=\"{act}\" data-id=\"{data}\"{more}>{label}</button>\n"
     )
@@ -58,7 +88,7 @@ fn check(id: &str, act: &str, data: &str, on: bool, label: &str, note: &str) -> 
     let on = if on { " checked" } else { "" };
     let input = format!(
         "<input type=\"checkbox\" id=\"{id}\" data-act=\"{act}\" data-id=\"{}\"{on}>",
-        escape(data)
+        data_id(data)
     );
     row(id, &input, label, note)
 }
