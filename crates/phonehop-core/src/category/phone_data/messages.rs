@@ -70,7 +70,7 @@ const PART: &[&str] = &[
 /// The boxes of a message, the same numbers for SMS (`type`) and MMS (`msg_box`). The others
 /// hold drafts and what was never sent.
 pub(super) const RECEIVED: i64 = 1;
-const SENT: i64 = 2;
+pub(super) const SENT: i64 = 2;
 /// An MMS that was announced and never downloaded: its address works for the old SIM only.
 const NOT_DOWNLOADED: i64 = 130;
 /// Stands for the phone's own number in an MMS.
@@ -94,6 +94,9 @@ pub(super) struct Mms {
     pub(super) addrs: Vec<Row>,
     #[serde(default)]
     pub(super) parts: Vec<Part>,
+    /// What an iPhone calls the group. Android has no place for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) group_name: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -106,16 +109,19 @@ pub(super) struct Part {
 }
 
 /// Endings for the files of a backup that somebody unpacks. Never from the sender's name.
-fn ending(kind: &str) -> &str {
+pub(super) fn ending(kind: &str) -> &str {
     match kind {
         "image/jpeg" | "image/jpg" => "jpg",
         "image/png" => "png",
         "image/gif" => "gif",
         "image/webp" => "webp",
+        "image/heic" | "image/heif" => "heic",
         "video/mp4" => "mp4",
         "video/3gpp" => "3gp",
+        "video/quicktime" => "mov",
         "audio/amr" => "amr",
-        "audio/mp4" => "m4a",
+        "audio/mp4" | "audio/x-m4a" => "m4a",
+        "audio/x-caf" => "caf",
         "text/x-vcard" | "text/vcard" => "vcf",
         "application/pdf" => "pdf",
         _ => "bin",
@@ -123,8 +129,9 @@ fn ending(kind: &str) -> &str {
 }
 
 /// Every ending that `ending` gives.
-pub(super) const ENDINGS: [&str; 11] = [
-    "jpg", "png", "gif", "webp", "mp4", "3gp", "amr", "m4a", "vcf", "pdf", "bin",
+pub(super) const ENDINGS: [&str; 14] = [
+    "jpg", "png", "gif", "webp", "heic", "mp4", "3gp", "mov", "amr", "m4a", "caf", "vcf", "pdf",
+    "bin",
 ];
 
 fn sms_key(row: &Row) -> String {
@@ -250,6 +257,7 @@ fn read_mms(line: &Value, lines: &mut Lines, unread: &mut u64) -> Result<(Mms, F
             .collect(),
         addrs: rows("addrs").iter().map(|a| keep(a, ADDRESS)).collect(),
         parts: Vec::new(),
+        group_name: None,
     };
     let mut files = BTreeMap::new();
     for _ in 0..line["files"].as_u64().unwrap_or(0) {
@@ -311,6 +319,7 @@ impl Mms {
                 .insert("tr_id".into(), format!("phonehop-{rest}").into());
         }
         for_any_sim(&mut self.mms);
+        self.group_name = None;
         if self.thread.is_empty() {
             let others = self.addrs.iter().map(|a| text(a, "address"));
             self.thread = others.filter(|a| a != OWN_NUMBER).collect();

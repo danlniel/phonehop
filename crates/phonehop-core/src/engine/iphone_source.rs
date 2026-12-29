@@ -120,7 +120,7 @@ fn manifest(b: &IphoneBackup, photos: &Photos, here: &str) -> Result<Manifest> {
                     Ok(None) => lacks = Some(missing(category, facts, photos)),
                     // What is wrong with a damaged one is said when it is read.
                     found => {
-                        count = found.ok().flatten();
+                        count = found.ok().flatten().map(|c| c.all);
                         parts.extend(stand_in(category.id(), category, 0));
                     }
                 }

@@ -44,11 +44,16 @@ struct Attachment {
 struct Conversation {
     /// The numbers of the others.
     members: Vec<String>,
+    /// What an iPhone called the group last, and when.
+    name: Option<(i64, String)>,
     messages: Vec<Message>,
 }
 
 impl Conversation {
     fn title(&self, pages: &Pages) -> String {
+        if let Some((_, name)) = &self.name {
+            return name.clone();
+        }
         let names: Vec<String> = self.members.iter().map(|m| pages.names.who(m)).collect();
         match names.is_empty() {
             true => "Unknown".into(),
@@ -112,6 +117,7 @@ impl Conversations {
                 alike.push(self.all.len());
                 self.all.push(Conversation {
                     members,
+                    name: None,
                     messages: Vec::new(),
                 });
                 self.all.len() - 1
@@ -172,7 +178,14 @@ impl Conversations {
             text,
             files,
         };
-        self.add(members, message)
+        let date = message.date;
+        let at = self.add(members, message);
+        let name = m.group_name.as_ref().filter(|n| !n.trim().is_empty());
+        let known = &mut self.all[at.0].name;
+        if let Some(name) = name.filter(|_| known.as_ref().is_none_or(|(d, _)| *d <= date)) {
+            *known = Some((date, name.clone()));
+        }
+        at
     }
 }
 
@@ -440,6 +453,31 @@ mod tests {
             ..Contact::default()
         });
         names
+    }
+
+    /// Only an iPhone knows the names of groups.
+    #[test]
+    fn a_group_with_a_name_has_it_as_its_title() {
+        let (zone, names) = (Zone::from_rule("UTC0"), names());
+        let pages = Pages {
+            zone: &zone,
+            names: &names,
+        };
+        let mut book = Conversations::default();
+        for (date, name) in [(2, Some("Hiking <3")), (1, Some("Old")), (3, None)] {
+            let mut m: Mms = serde_json::from_value(json!({
+                "mms": {"date": date, "msg_box": 2}, "thread": [ADA, "bo@example.com"],
+            }))
+            .unwrap();
+            m.group_name = name.map(str::to_string);
+            book.mms(&m);
+        }
+        assert_eq!(book.all.len(), 1);
+        let c = &book.all[0];
+        assert_eq!(c.title(&pages), "Hiking <3");
+        let page = conversation_page(c, &c.messages, "", &pages);
+        assert!(page.contains("<h1><bdi>Hiking &lt;3</bdi></h1>"), "{page}");
+        assert!(page.contains("bo@example.com"), "{page}");
     }
 
     #[test]
