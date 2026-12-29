@@ -168,6 +168,20 @@ def drive(b, name, link, work):
         b.wait("(row => row && !row.dataset.old && row.checked)(document.getElementById('row-0'))",
                f"the page keeps a choice whose press {what}")
         check(True, f"the box goes back when its press {what}")
+    # Two clicks at once: the answer to the first one changes the screen before the second one is
+    # sent. That one was not made on the new screen, and must not say so: it could be Start.
+    b.run("""const real = window.fetch, row = document.getElementById("row-0");
+        window.sent = [];
+        window.fetch = (path, request) => {
+            window.sent.push(JSON.parse(request.body).seen);
+            return real(path, request);
+        };
+        row.click();
+        row.click();""")
+    b.wait("window.sent.length >= 2", "two clicks are not two presses")
+    first, second = b.run("return window.sent")[:2]
+    check(second <= first, "a press does not name a screen that came after its click")
+    b.wait("document.getElementById('row-0').checked", "two clicks do not end where they began")
     width = b.narrow(name)
     if name == "chrome":
         check(width == NARROW, f"the page is {NARROW} pixels wide")

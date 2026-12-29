@@ -6,6 +6,7 @@ const main = document.querySelector("main");
 // Of this tab only. A cookie would go to every other server on this computer, too.
 let key = sessionStorage.getItem("key");
 let seen = 0; // the HTML that is shown
+let drawn = 0; // how often it was replaced
 let step = -1; // the screen that it belongs to
 let again = 1000;
 let missed = 0;
@@ -49,6 +50,7 @@ function draw(data) {
   const news = data.html !== undefined;
   if (news) {
     seen = data.draw;
+    drawn += 1;
     main.innerHTML = data.html; // phonehop has escaped every name in it
   }
   for (const [id, text] of Object.entries(data.live || {})) {
@@ -75,12 +77,14 @@ function forget() {
   again = 1000;
 }
 
-async function ask(path, body) {
+// `at`: what `drawn` was at the click. The answer to an earlier request may have replaced the HTML
+// since then, and nobody has pressed anything on the new one: such a press has seen nothing.
+async function ask(path, body, at = drawn) {
   if (over) return;
   clearTimeout(timer);
   const pressed = path === "/api/do";
   try {
-    const { status, data } = await post(path, { seen, ...body });
+    const { status, data } = await post(path, { seen: at === drawn ? seen : 0, ...body });
     missed = 0;
     if (status === 403) {
       sessionStorage.removeItem("key");
@@ -111,8 +115,8 @@ async function ask(path, body) {
 }
 
 // One after the other, in the order of the presses.
-function queue(path, body) {
-  last = last.then(() => ask(path, body));
+function queue(path, body, at) {
+  last = last.then(() => ask(path, body, at));
 }
 
 function look() {
@@ -124,7 +128,7 @@ function press(element, on) {
   for (const field of main.querySelectorAll("[name]")) fields[field.name] = field.value;
   const { act, id = "" } = element.dataset;
   // The step of now: a second click on the same button is meant for this screen, not the next.
-  queue("/api/do", { step, act, id, on, fields });
+  queue("/api/do", { step, act, id, on, fields }, drawn);
 }
 
 main.addEventListener("click", (event) => {
