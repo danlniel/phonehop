@@ -164,6 +164,7 @@ Android has to stop, and the screen goes black for about a minute. The new IDs a
 | Another user of the computer, who guesses or reads the link | Each link holds a code of 256 random bits. phonehop shows the link with the terminal's code only in the terminal. A browser that opens it keeps it in its history, code included; the code is worthless once phonehop ends. Others can see the arguments of a program, so the browser gets a link of its own, which works once, within a minute. If it is used twice, the page that it opened is closed too: somebody else may have been first. The same happens when no browser could be started, and when you open the terminal's link |
 | Another program of the computer that serves pages too | phonehop sets no cookie, because a browser sends cookies to every server on 127.0.0.1, whatever its port. The key stays in the tab |
 | A name from a phone or a backup that is written like HTML or a script | It is shown as text. The page runs no script but its own |
+| A name with hidden characters, which can make `photoexe.jpg` out of a program | They are shown as their code point: `photo<U+202E>gpj.exe`. The terminal shows names the same way |
 | Requests that are huge, slow or malformed | At most 32 KB of headers and 64 KB of body, and 5 seconds for a whole request. Who sends it is checked before its body is read |
 | Another program that takes the port after phonehop has ended | After three requests in a row that fail, the page says that phonehop has ended and asks nothing more |
 
@@ -232,6 +233,7 @@ Where each part is, and tests that show it. Paths are below `crates/phonehop-cor
 | Damaged parts and full disks in an export | `engine/export/` | `engine/tests/export.rs` |
 | A phone that still writes for an earlier try or run | `device/helper_process.rs`, called in `engine/job_run.rs` and `journal/undo.rs` | `engine/tests/phone_data.rs` |
 | The page: limits of a request, who may use it | `crates/phonehop/src/web/http.rs`, `crates/phonehop/src/web/door.rs` | in the same files, and `crates/phonehop/tests/gui.rs` with the real program |
+| Hidden characters in names | `crates/phonehop/src/clean.rs` | in the same file, `crates/phonehop/src/web/actions.rs`, `crates/phonehop/src/tui/view.rs` |
 | The page in a real browser | `web/` at the top of the repository | `tests/browser/gui.py`, in Chrome and Firefox |
 
 The rule for changes that must be undone is in [architecture.md](architecture.md#changes-that-must-be-undone). What a reader of a backup must refuse is in [backup-format.md](backup-format.md#reading-a-backup-safely).

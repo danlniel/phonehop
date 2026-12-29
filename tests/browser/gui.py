@@ -19,6 +19,7 @@ import urllib.request
 
 ELEMENT = "element-6066-11e4-a52e-4f735466cecf"  # the name that the WebDriver standard gives it
 ENTER = "\ue007"
+ARABIC = "\u0635\u0648\u0631"  # "pictures"
 # The width of a small phone, in CSS pixels: the page works from there on.
 NARROW = 320
 BROWSERS = {
@@ -145,6 +146,19 @@ def drive(b, name, link, work):
     b.type("more", " ")
     b.wait("document.getElementById('excludes')", "no more choices")
     check(b.run("return document.activeElement.id") == "more", "the focus stays where it was")
+    # The label of each folder, and where its pieces are drawn, from left to right.
+    folders = b.run("""return [...document.querySelectorAll("[data-act=dir]")].map((box) => {
+        const label = box.parentElement.querySelector("label");
+        const left = (element) => element.getBoundingClientRect().left;
+        const parts = [...label.querySelectorAll("bdi, .note")];
+        return [label.innerText, parts.map((part) => part.innerText), parts.map(left)];
+    });""")
+    turned = [f for f in folders if f[0].startswith("photo<U+202E>gpj.exe ")]
+    check(len(turned) == 1, "a mark that turns a name around is shown")
+    check(any(f[0].startswith("two  spaces ") for f in folders), "two spaces are two")
+    arabic = [f for f in folders if f[0].startswith(ARABIC)]
+    check(len(arabic) == 1 and arabic[0][1][0] == ARABIC, "an Arabic name stays as it is")
+    check(arabic[0][2] == sorted(arabic[0][2]), "it does not turn the size behind it around")
     b.type("excludes", "*.iso")
     b.click("row-0")
     b.settle()
@@ -230,6 +244,9 @@ def main():
         work.mkdir()
         (tmp / "phone/DCIM/Camera").mkdir(parents=True)
         (tmp / "phone/DCIM/Camera/a.jpg").write_bytes(os.urandom(200_000))
+        for folder in (ARABIC, "photo\u202egpj.exe", "two  spaces"):
+            (tmp / "phone" / folder).mkdir()
+            (tmp / "phone" / folder / "b.txt").write_bytes(b"b" * 3000)
         env = dict(os.environ, PHONEHOP_STATE_DIR=str(tmp / "state"),
                    PHONEHOP_FAKE_DEVICE=str(tmp / "phone"), PHONEHOP_TEST_WORK_FACTOR="1")
         env.pop("PHONEHOP_PASSWORD", None)

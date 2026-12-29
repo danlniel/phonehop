@@ -1,4 +1,4 @@
-//! The screens as HTML. Every text goes through `escape`: names come from phones and backups.
+//! The screens as HTML. Every text goes through `text`: names come from phones and backups.
 //! Each control has an `id`, so that the focus can go back to it, and says with `data-act` and
 //! `data-id` what a press sends. No inline script or style: the page's policy forbids both.
 
@@ -9,6 +9,7 @@ use phonehop_core::html::escape;
 use serde_json::{Value, json};
 
 use super::folders::Listing;
+use crate::clean::clean;
 use crate::flow::{Ask, Consent, Flow, HOME, Kind, Opt, Pick, Screen, words};
 use crate::phones::{SETUP_HELP, not_ready_help};
 
@@ -44,6 +45,52 @@ pub fn consent_id(c: Consent) -> &'static str {
     }
 }
 
+/// Letters of the scripts that are read from right to left, such as Hebrew and Arabic.
+fn reads_from_right(c: char) -> bool {
+    matches!(
+        c,
+        '\u{590}'..='\u{8ff}'
+            | '\u{fb1d}'..='\u{fdff}'
+            | '\u{fe70}'..='\u{fefc}'
+            | '\u{10800}'..='\u{10fff}'
+            | '\u{1e800}'..='\u{1efff}'
+    )
+}
+
+/// `raw` as people see it (`clean`), with `open` and `close` around each piece that is read from
+/// right to left. Isolated like that, a piece cannot turn the numbers and marks beside it, nor
+/// the folders of a path. It ends where another name may begin: at a comma, a slash, a colon.
+fn isolated(raw: &str, open: &str, close: &str, show: fn(&str) -> String) -> String {
+    let inside = |c: char| {
+        reads_from_right(c)
+            || c.is_whitespace()
+            || c.is_numeric()
+            || matches!(c, '-' | '_' | '.' | '\u{200c}')
+    };
+    let raw = clean(raw);
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw.as_str();
+    while let Some(start) = rest.find(reads_from_right) {
+        let piece = &rest[start..];
+        let piece = &piece[..piece.find(|c| !inside(c)).unwrap_or(piece.len())];
+        let piece = piece.trim_end_matches(|c| !reads_from_right(c));
+        out += &show(&rest[..start]);
+        out += &format!("{open}{}{close}", show(piece));
+        rest = &rest[start + piece.len()..];
+    }
+    out + &show(rest)
+}
+
+/// Any text as HTML.
+fn text(raw: &str) -> String {
+    isolated(raw, "<bdi>", "</bdi>", escape)
+}
+
+/// The same for what is set as text, never as HTML: characters isolate there.
+fn plain(raw: &str) -> String {
+    isolated(raw, "\u{2068}", "\u{2069}", str::to_string)
+}
+
 /// A name as a `data-id`: each one has its own. `escape` leaves control characters out, and two
 /// names may differ in nothing else, so `%` and two digits stand for each, and for `%` itself.
 fn data_id(name: &str) -> String {
@@ -75,7 +122,7 @@ pub fn name_in(id: &str) -> Option<String> {
 }
 
 fn button(id: &str, act: &str, data: &str, label: &str, more: &str) -> String {
-    let (data, label) = (data_id(data), escape(label));
+    let (data, label) = (data_id(data), text(label));
     format!(
         "<button type=\"button\" id=\"{id}\" data-act=\"{act}\" data-id=\"{data}\"{more}>{label}</button>\n"
     )
@@ -96,9 +143,9 @@ fn check(id: &str, act: &str, data: &str, on: bool, label: &str, note: &str) -> 
 fn row(id: &str, input: &str, label: &str, note: &str) -> String {
     let note = match note {
         "" => String::new(),
-        note => format!(" <span class=\"note\">{}</span>", escape(note)),
+        note => format!(" <span class=\"note\">{}</span>", text(note)),
     };
-    let label = escape(label);
+    let label = text(label);
     format!("<div class=\"row\">{input}<label for=\"{id}\">{label}{note}</label></div>\n")
 }
 
@@ -107,7 +154,8 @@ fn field(name: &str, kind: &str, label: &str, value: &str, complete: &str) -> St
         "<div class=\"field\"><label for=\"{name}\">{}</label>\
          <input type=\"{kind}\" id=\"{name}\" name=\"{name}\" value=\"{}\" \
          autocomplete=\"{complete}\" autocapitalize=\"off\" spellcheck=\"false\"></div>\n",
-        escape(label),
+        text(label),
+        // As it is: it comes back when it was changed.
         escape(value)
     )
 }
@@ -128,7 +176,7 @@ fn lines(all: &[String], warnings: usize) -> String {
         if open {
             let stands_out = i < warnings || line.starts_with("FAILED ");
             let class = if stands_out { " class=\"warning\"" } else { "" };
-            h += &format!("<li{class}>{}</li>\n", escape(line));
+            h += &format!("<li{class}>{}</li>\n", text(line));
         }
     }
     h + if open { "</ul>\n" } else { "" }
@@ -147,7 +195,7 @@ pub fn screen(f: &Flow, listing: Option<&Listing>, places: &[(String, PathBuf)])
     let title = match f.screen {
         // It counts, so it is one of the `live` texts.
         Screen::Running => String::new(),
-        _ => escape(&words::title(f)),
+        _ => text(&words::title(f)),
     };
     let back = || button("back", "back", "", "Back", "");
     let (body, buttons) = match f.screen {
@@ -179,7 +227,7 @@ pub fn screen(f: &Flow, listing: Option<&Listing>, places: &[(String, PathBuf)])
         ),
     };
     let error = f.error.as_deref().map(|e| {
-        let e = escape(e);
+        let e = text(e);
         format!("<p class=\"error\" role=\"alert\">{e}</p>\n")
     });
     format!(
@@ -227,7 +275,7 @@ fn folder(f: &Flow, l: &Listing, places: &[(String, PathBuf)]) -> String {
         }
         h += "</p>\n";
     }
-    h += &format!("<p>In: <strong>{}</strong></p>\n", escape(&shown(&l.here)));
+    h += &format!("<p>In: <strong>{}</strong></p>\n", text(&shown(&l.here)));
     if l.error.is_none() && (save || l.is_backup) {
         let label = if save { "Save here" } else { "Use this backup" };
         h += &button("here", "use", &shown(&l.here), label, "");
@@ -254,7 +302,7 @@ fn folder(f: &Flow, l: &Listing, places: &[(String, PathBuf)]) -> String {
         h += "<p>There are more folders here. Type the path of one that is missing.</p>\n";
     }
     if let Some(e) = &l.error {
-        h += &format!("<p class=\"error\" role=\"alert\">{}</p>\n", escape(e));
+        h += &format!("<p class=\"error\" role=\"alert\">{}</p>\n", text(e));
     }
     h + &field("path", "text", "Or type the folder", "", "off")
 }
@@ -303,7 +351,7 @@ fn choose(f: &Flow) -> String {
     let options = f.options();
     if options.contains(&Opt::SaveTo) {
         let (label, folder) = (words::option(Opt::SaveTo), f.spec.save_to.display());
-        let folder = escape(&folder.to_string());
+        let folder = text(&folder.to_string());
         h += &format!("<p>{label}: <strong>{folder}</strong></p>\n");
         h += &button("edit", "edit", "", "Change the folder", "");
     }
@@ -394,15 +442,21 @@ fn running(f: &Flow) -> (String, String) {
     (body.into(), end)
 }
 
+/// The title of the screen as text, for the tab.
+pub fn title(f: &Flow) -> String {
+    plain(&words::title(f))
+}
+
 /// The texts of Running, by the `id` of their element. They are set as text, never as HTML.
 pub fn live(f: &Flow) -> Value {
     let log = &f.progress.log;
-    let notes = &log[log.len().saturating_sub(NOTES)..];
+    let notes = log[log.len().saturating_sub(NOTES)..].iter();
+    let notes: Vec<String> = notes.map(|n| plain(n)).collect();
     json!({
-        "title": words::title(f),
+        "title": title(f),
         "percent": f.progress.percent().to_string(),
         "numbers": words::numbers(f).join(" · "),
-        "item": words::item(f).unwrap_or_default(),
+        "item": plain(&words::item(f).unwrap_or_default()),
         "steps": f.progress.last_steps().unwrap_or_default(),
         "notes": notes.join("\n"),
     })
