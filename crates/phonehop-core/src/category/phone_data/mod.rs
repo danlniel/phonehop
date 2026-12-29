@@ -13,6 +13,7 @@ pub mod calls;
 pub mod contacts;
 pub mod count;
 pub mod export;
+pub mod from_iphone;
 pub mod helper;
 mod ical;
 mod keys;

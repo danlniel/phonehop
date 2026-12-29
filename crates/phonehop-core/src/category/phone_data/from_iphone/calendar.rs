@@ -1,0 +1,665 @@
+//! The calendars of an iPhone.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+use serde_json::{Value, json};
+
+use crate::Result;
+use crate::category::phone_data::from_iphone::accounts::Accounts;
+use crate::category::phone_data::from_iphone::repeats::{Repeat, rule};
+use crate::category::phone_data::from_iphone::{database, note, of_other_servers};
+use crate::category::phone_data::text_files::append;
+use crate::category::phone_data::vcard::fold;
+use crate::category::phone_data::{Copied, Count, Row, ical, text};
+use crate::format::part_writer::PartSeriesWriter;
+use crate::iphone::IphoneBackup;
+use crate::iphone::database::{self as db, Database};
+use crate::plist::APPLE_EPOCH;
+use crate::time::{now_secs, utc_iso};
+
+pub const CALENDARS: &str = "Library/Calendar/Calendar.sqlitedb";
+
+/// Android's account of calendars that belong to the phone alone.
+const LOCAL: &str = "LOCAL";
+/// A time that is the same on the clock in every zone.
+const FLOATING: &str = "_float";
+const DAY: i64 = 86_400;
+/// Other programs need the changes of the clock up to some year.
+const LAST_CHANGE: i64 = 2_145_916_800; // 2038
+
+/// The kinds of `Store.type` that no phone keeps as its own events.
+const SUBSCRIBED: i64 = 4;
+const BIRTHDAYS: i64 = 5;
+const REMINDERS: i64 = 6;
+
+/// The zones of times: only names that this computer knows.
+struct Zones {
+    known: HashMap<String, Option<TimeZone>>,
+    /// For times without a zone.
+    here: String,
+}
+
+impl Zones {
+    fn get(&mut self, name: &str) -> Option<TimeZone> {
+        let find = || TimeZone::get(name).ok();
+        let zone = self.known.entry(name.to_string()).or_insert_with(find);
+        zone.clone()
+    }
+}
+
+fn unix(apple: f64) -> i64 {
+    (apple.floor() as i64).saturating_add(APPLE_EPOCH)
+}
+
+/// Text such as `20260316T090000`, as the clock of a zone showed it.
+fn clock(at: i64, zone: &TimeZone) -> Option<String> {
+    let at = Timestamp::from_second(at).ok()?;
+    let at = at.to_zoned_datetime(zone.clone());
+    Some(at.strftime("%Y%m%dT%H%M%S").to_string())
+}
+
+fn date(at: i64) -> Option<String> {
+    let whole = clock(at, &TimeZone::UTC)?;
+    whole.split_once('T').map(|(day, _)| day.to_string())
+}
+
+/// In which way the times of one event are written.
+#[derive(Clone)]
+enum Times {
+    WholeDays,
+    /// Without a zone on the iPhone: the same on the clock, so its seconds are those of UTC.
+    Floating(String),
+    Zone(String, TimeZone),
+    Utc,
+}
+
+impl Times {
+    /// A moment as `ical::write` takes it.
+    fn moment(&self, at: i64) -> Option<Value> {
+        Some(match self {
+            Times::WholeDays => json!({"text": date(at)?}),
+            Times::Floating(here) => json!({"text": clock(at, &TimeZone::UTC)?, "tz": here}),
+            Times::Zone(name, zone) => json!({"text": clock(at, zone)?, "tz": name}),
+            Times::Utc => json!({"text": format!("{}Z", clock(at, &TimeZone::UTC)?)}),
+        })
+    }
+
+    /// The end of a repeated event: a day, or a moment of UTC.
+    fn until(&self, at: i64) -> Option<String> {
+        match self {
+            Times::WholeDays => date(at),
+            _ => Some(format!("{}Z", clock(at, &TimeZone::UTC)?)),
+        }
+    }
+
+    /// Android's list of dates: `Europe/Berlin;20260316T090000,…`.
+    fn list(&self, all: &[i64]) -> String {
+        let texts = all.iter().filter_map(|at| self.moment(*at));
+        let texts: Vec<String> = texts
+            .filter_map(|m| m["text"].as_str().map(str::to_string))
+            .collect();
+        match self {
+            _ if texts.is_empty() => String::new(),
+            Times::Floating(zone) | Times::Zone(zone, _) => format!("{zone};{}", texts.join(",")),
+            _ => texts.join(","),
+        }
+    }
+}
+
+/// The definition of a time zone, for other programs: phonehop itself goes by the name.
+fn definition(name: &str, zone: &TimeZone, from: i64) -> Option<String> {
+    let start = Timestamp::from_second(from).ok()?;
+    let offset = |o: jiff::tz::Offset| {
+        let (sign, s) = (if o.seconds() < 0 { '-' } else { '+' }, o.seconds().abs());
+        format!("{sign}{:02}{:02}", s / 3600, s % 3600 / 60)
+    };
+    let mut out = String::from("BEGIN:VTIMEZONE\r\n");
+    fold(&mut out, "TZID", name);
+    let mut before = zone.to_offset(start);
+    // Changes of one kind, such as every start of summer time, are one entry with a list.
+    let mut changes: BTreeMap<(String, String, String, bool), Vec<String>> = BTreeMap::new();
+    let first = zone.to_offset_info(start);
+    let key =
+        |from: String, to: String, name: &str, summer: bool| (from, to, name.to_string(), summer);
+    let still = offset(before);
+    changes.insert(
+        key(
+            still.clone(),
+            still,
+            first.abbreviation(),
+            first.dst().is_dst(),
+        ),
+        vec![clock(from, zone)?],
+    );
+    let following = zone.following(start);
+    for t in following.take_while(|t| t.timestamp().as_second() < LAST_CHANGE) {
+        // By the clock before the change.
+        let at = t.timestamp().as_second() + i64::from(before.seconds());
+        let kind = key(
+            offset(before),
+            offset(t.offset()),
+            t.abbreviation(),
+            t.dst().is_dst(),
+        );
+        changes
+            .entry(kind)
+            .or_default()
+            .push(clock(at, &TimeZone::UTC)?);
+        before = t.offset();
+    }
+    for ((from, to, name, summer), at) in changes {
+        let kind = if summer { "DAYLIGHT" } else { "STANDARD" };
+        out.push_str(&format!("BEGIN:{kind}\r\n"));
+        fold(&mut out, "DTSTART", &at[0]);
+        if at.len() > 1 {
+            fold(&mut out, "RDATE", &at[1..].join(","));
+        }
+        fold(&mut out, "TZOFFSETFROM", &from);
+        fold(&mut out, "TZOFFSETTO", &to);
+        fold(&mut out, "TZNAME", &name);
+        out.push_str(&format!("END:{kind}\r\n"));
+    }
+    out.push_str("END:VTIMEZONE\r\n");
+    Some(out)
+}
+
+const ITEM: [&str; 23] = [
+    "summary",
+    "location_id",
+    "description",
+    "start_date",
+    "start_tz",
+    "end_date",
+    "all_day",
+    "calendar_id",
+    "orig_item_id",
+    "orig_date",
+    "status",
+    "availability",
+    "url",
+    "conference_url",
+    "unique_identifier",
+    "hidden",
+    "has_recurrences",
+    "entity_type",
+    "phantom_master",
+    "junk_status",
+    "UUID",
+    "last_modified",
+    "calendar_scale",
+];
+const EVENT: i64 = 2;
+
+/// What belongs to events, by the number of the event.
+struct Of {
+    places: HashMap<i64, String>,
+    repeats: HashMap<i64, (Repeat, Option<f64>)>,
+    left_out: HashMap<i64, Vec<i64>>,
+    reminders: HashMap<i64, Vec<i64>>,
+    guests: HashMap<i64, Vec<Value>>,
+    /// Dates of a repeated event that have an event of their own.
+    changed: HashMap<i64, HashSet<i64>>,
+}
+
+impl Of {
+    fn read(d: &Database) -> Result<Of> {
+        let mut of = Of {
+            places: HashMap::new(),
+            repeats: HashMap::new(),
+            left_out: HashMap::new(),
+            reminders: HashMap::new(),
+            guests: HashMap::new(),
+            changed: HashMap::new(),
+        };
+        d.each("Location", &["title", "address"], |r| {
+            let (title, address) = (r.text("title"), r.text("address"));
+            let place = match address.contains(&title) {
+                true => address,
+                false if address.is_empty() => title,
+                false => format!("{title}\n{address}"),
+            };
+            of.places.insert(r.id, place);
+            Ok(())
+        })?;
+        let wanted = [
+            "frequency",
+            "interval",
+            "week_start",
+            "count",
+            "end_date",
+            "specifier",
+            "owner_id",
+        ];
+        d.each("Recurrence", &wanted, |r| {
+            let n = |column: &str| r.int(column).unwrap_or(0);
+            let repeat = Repeat {
+                frequency: n("frequency"),
+                interval: n("interval"),
+                count: n("count"),
+                until: None,
+                week_start: n("week_start"),
+                days: r.text("specifier"),
+            };
+            of.repeats
+                .insert(n("owner_id"), (repeat, r.real("end_date")));
+            Ok(())
+        })?;
+        d.each("ExceptionDate", &["owner_id", "date"], |r| {
+            if let (Some(owner), Some(date)) = (r.int("owner_id"), r.real("date")) {
+                of.left_out.entry(owner).or_default().push(unix(date));
+            }
+            Ok(())
+        })?;
+        let wanted = [
+            "trigger_date",
+            "trigger_interval",
+            "calendaritem_owner_id",
+            "disabled",
+        ];
+        d.each("Alarm", &wanted, |r| {
+            let before = r
+                .int("trigger_interval")
+                .filter(|n| (-366 * DAY..=0).contains(n));
+            let is_on = r.int("disabled").unwrap_or(0) == 0 && r.real("trigger_date").is_none();
+            if let (Some(owner), Some(before), true) =
+                (r.int("calendaritem_owner_id"), before, is_on)
+            {
+                of.reminders.entry(owner).or_default().push(-before / 60);
+            }
+            Ok(())
+        })?;
+        let mut names = HashMap::new();
+        d.each("Identity", &["display_name", "address"], |r| {
+            names.insert(r.id, (r.text("display_name"), r.text("address")));
+            Ok(())
+        })?;
+        d.each("Participant", &["owner_id", "email", "identity_id"], |r| {
+            let identity = r.int("identity_id").and_then(|i| names.get(&i));
+            let (name, address) = identity.cloned().unwrap_or_default();
+            let email = match r.text("email") {
+                e if e.is_empty() => address.strip_prefix("mailto:").unwrap_or("").into(),
+                e => e,
+            };
+            if let (Some(owner), true) = (r.int("owner_id"), email.contains('@')) {
+                let guest = json!({"name": name, "email": email});
+                of.guests.entry(owner).or_default().push(guest);
+            }
+            Ok(())
+        })?;
+        d.each("CalendarItem", &["orig_item_id", "orig_date"], |r| {
+            let series = r.int("orig_item_id").filter(|n| *n > 0);
+            if let (Some(series), Some(date)) = (series, r.real("orig_date")) {
+                of.changed.entry(series).or_default().insert(unix(date));
+            }
+            Ok(())
+        })?;
+        Ok(of)
+    }
+}
+
+/// What people are told about.
+#[derive(Default)]
+struct Notes {
+    unknown_zones: u64,
+    unknown_rules: u64,
+}
+
+fn event(r: &db::Row, of: &Of, zones: &mut Zones, notes: &mut Notes) -> Option<Row> {
+    let whole_days = r.int("all_day") == Some(1);
+    let start = unix(r.real("start_date")?);
+    let end = r.real("end_date").map_or(start, unix).max(start);
+    let zone = r.text("start_tz");
+    let times = match zone.as_str() {
+        _ if whole_days => Times::WholeDays,
+        FLOATING => Times::Floating(zones.here.clone()),
+        "UTC" | "GMT" => Times::Utc,
+        name => match zones.get(name) {
+            Some(zone) => Times::Zone(name.into(), zone),
+            None => {
+                notes.unknown_zones += u64::from(!name.is_empty());
+                Times::Utc
+            }
+        },
+    };
+    // An iPhone ends a day at 23:59:59, everybody else at the next midnight.
+    let (start, end) = match whole_days {
+        true => {
+            let first = start.div_euclid(DAY) * DAY;
+            let last = (end + DAY - 1).div_euclid(DAY) * DAY;
+            (first, last.max(first + DAY))
+        }
+        false => (start, end),
+    };
+    let mut e = json!({
+        "_id": r.id,
+        "uid2445": r.text("unique_identifier"),
+        "title": r.text("summary"),
+        "start": times.moment(start)?,
+        "end": times.moment(end)?,
+        "dtstart": start * 1000,
+        "dtend": end * 1000,
+        "allDay": i64::from(whole_days),
+        "availability": i64::from(r.int("availability") == Some(1)),
+        "reminders": of.reminders.get(&r.id).cloned().unwrap_or_default(),
+        "guests": of.guests.get(&r.id).cloned().unwrap_or_default(),
+    });
+    let place = r.int("location_id").and_then(|l| of.places.get(&l));
+    // Android has no field for them, and a link to a meeting is often all that an event is for.
+    let mut about = r.text("description");
+    for link in [r.text("url"), r.text("conference_url")] {
+        if !link.is_empty() && !about.contains(&link) {
+            about = format!("{about}\n{link}").trim_start().to_string();
+        }
+    }
+    let place = place.cloned().unwrap_or_default();
+    for (column, text) in [("eventLocation", place), ("description", about)] {
+        if !text.is_empty() {
+            e[column] = text.into();
+        }
+    }
+    // Apple: 1 confirmed, 2 tentative, 3 cancelled. Android: 1, 0, 2.
+    if let Some(status) = match r.int("status") {
+        Some(1) => Some(1),
+        Some(2) => Some(0),
+        Some(3) => Some(2),
+        _ => None,
+    } {
+        e["eventStatus"] = status.into();
+    }
+    if let Some((repeat, until)) = of.repeats.get(&r.id) {
+        let until = until.and_then(|at| times.until(unix(at)));
+        let repeat = Repeat {
+            until,
+            ..repeat.clone()
+        };
+        match rule(&repeat) {
+            Some(rule) => e["rrule"] = rule.into(),
+            None => notes.unknown_rules += 1,
+        }
+        let none = HashSet::new();
+        let changed = of.changed.get(&r.id).unwrap_or(&none);
+        let left_out = of.left_out.get(&r.id).into_iter().flatten().copied();
+        let left_out: Vec<i64> = left_out.filter(|at| !changed.contains(at)).collect();
+        let list = times.list(&left_out);
+        if !list.is_empty() {
+            e["exdate"] = list.into();
+        }
+    }
+    let series = r.int("orig_item_id").filter(|n| *n > 0);
+    if let (Some(series), Some(date)) = (series, r.real("orig_date")) {
+        e["original_id"] = series.into();
+        e["instance"] = times.moment(unix(date))?;
+    }
+    match e {
+        Value::Object(e) => Some(e),
+        _ => None,
+    }
+}
+
+/// `#RRGGBB` or `#RRGGBBAA`.
+fn color(raw: &str) -> Option<i64> {
+    i64::from_str_radix(raw.strip_prefix('#')?.get(..6)?, 16).ok()
+}
+
+/// One calendar of the iPhone, before its events.
+struct Calendar {
+    columns: Value,
+    events: Vec<Value>,
+}
+
+/// One calendar as a file of its own.
+struct File {
+    text: String,
+    events: u64,
+    /// Of an account, such as Google's.
+    in_account: bool,
+}
+
+/// Every calendar with events, and what people are told about.
+fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
+    let d = database(b, "the calendars", CALENDARS)?;
+    let accounts = Accounts::read(b);
+    let (mut stores, mut others) = (HashMap::new(), Vec::new());
+    let wanted = ["name", "type", "external_id", "persistent_id"];
+    d.each("Store", &wanted, |r| {
+        let (kind, name) = (r.int("type").unwrap_or(0), r.text("name"));
+        let ids = [r.text("external_id"), r.text("persistent_id")];
+        if ids.iter().any(|id| accounts.is_other_server(id)) {
+            others.push(name.clone());
+        }
+        let account = ids.iter().find_map(|id| accounts.of(kind, id, &name));
+        stores.insert(r.id, (kind, account));
+        Ok(())
+    })?;
+    let mut calendars = BTreeMap::new();
+    let mut subscribed = Vec::new();
+    let wanted = ["store_id", "title", "color", "subcal_url"];
+    d.each("Calendar", &wanted, |r| {
+        let store = r.int("store_id").and_then(|s| stores.get(&s)).cloned();
+        let (kind, account) = store.unwrap_or_default();
+        let title = r.text("title");
+        match kind {
+            SUBSCRIBED => subscribed.push((title, r.text("subcal_url"))),
+            BIRTHDAYS | REMINDERS => {}
+            _ => {
+                let mut columns = json!({
+                    "calendar_displayName": title,
+                    "account_type": account.unwrap_or_else(|| LOCAL.into()),
+                    "calendar_timezone": here,
+                });
+                if let Some(color) = color(&r.text("color")) {
+                    columns["calendar_color"] = color.into();
+                }
+                let events = Vec::new();
+                calendars.insert(r.id, Calendar { columns, events });
+            }
+        }
+        Ok(())
+    })?;
+    let of = Of::read(&d)?;
+    let mut zones = Zones {
+        known: HashMap::new(),
+        here: here.into(),
+    };
+    let mut notes = Notes::default();
+    d.each("CalendarItem", &ITEM, |r| {
+        let is = |column: &str| r.int(column).unwrap_or(0) != 0;
+        let gone = is("hidden") || is("phantom_master") || is("junk_status");
+        let calendar = r.int("calendar_id").and_then(|c| calendars.get_mut(&c));
+        if let (Some(EVENT), false, Some(calendar)) = (r.int("entity_type"), gone, calendar) {
+            let event = event(r, &of, &mut zones, &mut notes);
+            calendar.events.extend(event.map(Value::Object));
+        }
+        Ok(())
+    })?;
+    let now = utc_iso(now_secs()).replace(['-', ':'], "");
+    let filled = calendars.values().filter(|c| !c.events.is_empty());
+    let files = filled.map(|c| {
+        let text = ical::write(&c.columns, &used(c, &mut zones), &c.events, &now);
+        File {
+            events: text.matches("\r\nBEGIN:VEVENT\r\n").count() as u64,
+            text,
+            in_account: c.columns["account_type"] != LOCAL,
+        }
+    });
+    let files = files.collect();
+    let mut told: Vec<String> = of_other_servers(&others, "the calendars")
+        .into_iter()
+        .collect();
+    for (title, link) in subscribed {
+        let how = match link.is_empty() {
+            true => String::new(),
+            false => format!(": {link}"),
+        };
+        told.push(format!("the subscribed calendar \"{title}\" was left out; subscribe to it again on the new phone{how}"));
+    }
+    told.extend(note(
+        notes.unknown_zones,
+        ["event", "events"],
+        "had a time zone that phonehop does not know; the time is right, but a repeated one can be an hour off in summer",
+    ));
+    told.extend(note(
+        notes.unknown_rules,
+        ["event", "events"],
+        "repeated in a way that phonehop does not know, so only the first date was copied",
+    ));
+    Ok((files, told))
+}
+
+/// How many `copy` will write.
+pub fn count(b: &IphoneBackup, here: &str) -> Result<u64> {
+    let (files, _) = files(b, here)?;
+    Ok(files.iter().map(|f| f.events).sum())
+}
+
+/// `here`: the zone of this computer, for times that have none.
+pub fn copy(
+    b: &IphoneBackup,
+    w: &mut PartSeriesWriter,
+    count: &mut Count,
+    here: &str,
+) -> Result<Copied> {
+    let (files, warnings) = files(b, here)?;
+    let mut copied = Copied {
+        warnings,
+        ..Copied::default()
+    };
+    for (i, f) in files.iter().enumerate() {
+        append(w, format!("calendar/{:04}.ics", i + 1), f.text.as_bytes())?;
+        copied.count += f.events;
+        copied.in_accounts += if f.in_account { f.events } else { 0 };
+        count(copied.count);
+    }
+    Ok(copied)
+}
+
+/// The definitions of the zones that the events of a calendar name.
+fn used(c: &Calendar, zones: &mut Zones) -> Vec<String> {
+    let events = c.events.iter().filter_map(Value::as_object);
+    let names: BTreeSet<String> = events
+        .clone()
+        .filter_map(|e| Some(e.get("start")?["tz"].as_str()?.to_string()))
+        .collect();
+    let starts = events.filter_map(|e| text(e, "dtstart").parse::<i64>().ok());
+    let first = starts.min().unwrap_or(0) / 1000 - DAY;
+    let of = |name: &String| definition(name, &zones.get(name)?, first);
+    names.iter().filter_map(of).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::category::phone_data::from_iphone::accounts;
+    use crate::category::phone_data::from_iphone::tests::written;
+    use crate::iphone::HOME;
+    use crate::iphone::test_backup::TestBackup;
+    use crate::model::category::CategoryId;
+
+    const SQL: &str = "
+        CREATE TABLE Store (ROWID INTEGER PRIMARY KEY, name TEXT, type INTEGER, external_id TEXT, persistent_id TEXT);
+        CREATE TABLE Calendar (ROWID INTEGER PRIMARY KEY, store_id INTEGER, title TEXT, color TEXT, subcal_url TEXT);
+        CREATE TABLE CalendarItem (ROWID INTEGER PRIMARY KEY, summary TEXT, location_id INTEGER, description TEXT, start_date REAL, start_tz TEXT, end_date REAL, all_day INTEGER, calendar_id INTEGER, orig_item_id INTEGER, orig_date REAL, status INTEGER, availability INTEGER, url TEXT, unique_identifier TEXT, hidden INTEGER, entity_type INTEGER, phantom_master INTEGER);
+        CREATE TABLE Recurrence (ROWID INTEGER PRIMARY KEY, frequency INTEGER, interval INTEGER, week_start INTEGER, count INTEGER, end_date REAL, specifier TEXT, owner_id INTEGER);
+        CREATE TABLE ExceptionDate (ROWID INTEGER PRIMARY KEY, owner_id INTEGER, date REAL);
+        CREATE TABLE Alarm (ROWID INTEGER PRIMARY KEY, trigger_date REAL, trigger_interval INTEGER, calendaritem_owner_id INTEGER, disabled INTEGER);
+        CREATE TABLE Location (ROWID INTEGER PRIMARY KEY, title TEXT, address TEXT);
+        CREATE TABLE Participant (ROWID INTEGER PRIMARY KEY, owner_id INTEGER, email TEXT, identity_id INTEGER);
+        CREATE TABLE Identity (display_name TEXT, address TEXT);
+        INSERT INTO Store VALUES (1, 'Default', 0, NULL, NULL), (2, 'iCloud', 2, 'A-APPLE-CARDS', NULL), (3, 'Gmail', 2, 'A-GOOGLE-CARDS', NULL), (4, 'Subscribed', 4, NULL, NULL);
+        INSERT INTO Calendar VALUES (1, 2, 'Privat', '#FF2D55FF', NULL), (2, 3, 'Arbeit', NULL, NULL), (3, 4, 'Feiertage', NULL, 'https://example.com/f.ics'), (4, 1, 'Leer', NULL, NULL);
+        INSERT INTO Location VALUES (1, 'Praxis', 'Praxis\nHauptstr. 1');
+        INSERT INTO CalendarItem VALUES
+            (1, 'Training', 1, NULL, 795168000, 'Europe/Berlin', 795171600, 0, 1, 0, NULL, 1, 0, 'https://example.com/t', 'uid-1', 0, 2, 0),
+            (2, 'Training, spät', NULL, NULL, 796384800, 'Europe/Berlin', 796388400, 0, 1, 1, 796377600, 0, 0, NULL, 'uid-1', 0, 2, 0),
+            (3, 'Urlaub', NULL, 'Meer', 806889600, '_float', 807148799, 1, 1, 0, NULL, 0, 1, NULL, 'uid-3', 0, 2, 0),
+            (4, 'Wecker', NULL, NULL, 806922000, '_float', 806922000, 0, 1, 0, NULL, 0, 0, NULL, 'uid-4', 0, 2, 0),
+            (5, 'Mars', NULL, NULL, 806922000, 'Mars/Base', 806922000, 0, 1, 0, NULL, 0, 0, NULL, 'uid-5', 0, 2, 0),
+            (6, 'Aufgabe', NULL, NULL, 806922000, 'UTC', 806922000, 0, 1, 0, NULL, 0, 0, NULL, 'uid-6', 0, 3, 0),
+            (7, 'Meeting', NULL, NULL, 806922000, 'UTC', 806925600, 0, 2, 0, NULL, 0, 0, NULL, 'uid-7', 0, 2, 0),
+            (8, 'Feiertag', NULL, NULL, 806889600, '_float', 806975999, 1, 3, 0, NULL, 0, 0, NULL, 'uid-8', 0, 2, 0);
+        INSERT INTO Recurrence VALUES (1, 2, 1, 1, 0, 817000000, 'D=0SA', 1);
+        INSERT INTO ExceptionDate VALUES (1, 1, 795772800), (2, 1, 796377600);
+        INSERT INTO Alarm VALUES (1, NULL, -900, 1, 0), (2, 795160000, 0, 1, 0), (3, NULL, 32400, 3, 0);
+        INSERT INTO Participant VALUES (1, 1, 'bo@example.com', 1);
+        INSERT INTO Identity VALUES ('Bo', 'mailto:bo@example.com');";
+
+    fn copied() -> (Copied, Vec<String>) {
+        let tmp = tempfile::tempdir().unwrap();
+        TestBackup::new()
+            .database(HOME, CALENDARS, SQL)
+            .database(HOME, accounts::tests::PATH, accounts::tests::SQL)
+            .write(tmp.path());
+        let b = IphoneBackup::open(tmp.path(), None, &Default::default()).unwrap();
+        let (copied, files) = written(CategoryId::Calendar, &b, "Europe/Berlin");
+        let said = count(&b, "Europe/Berlin").unwrap();
+        assert_eq!(said, copied.count, "what is said before is what comes");
+        let text = |(_, data): (String, Vec<u8>)| String::from_utf8(data).unwrap();
+        (copied, files.into_iter().map(text).collect())
+    }
+
+    #[test]
+    fn calendars_as_android_keeps_them() {
+        let (copied, files) = copied();
+        assert_eq!((copied.count, copied.in_accounts, files.len()), (6, 1, 2));
+        assert_eq!(copied.warnings.len(), 2, "{:?}", copied.warnings);
+        assert!(copied.warnings[0].ends_with("on the new phone: https://example.com/f.ics"));
+        assert!(copied.warnings[1].starts_with("1 event had a time zone"));
+        let own = &files[0];
+        for line in [
+            "X-APPLE-CALENDAR-COLOR:#FF2D55",
+            "X-PHONEHOP-ACCOUNT:LOCAL",
+            "DTSTART;TZID=Europe/Berlin:20260314T090000",
+            "RRULE:FREQ=WEEKLY;UNTIL=20261122T002640Z;BYDAY=SA;WKST=MO",
+            "EXDATE;TZID=Europe/Berlin:20260321T090000",
+            "RECURRENCE-ID;TZID=Europe/Berlin:20260328T090000",
+            "DTSTART;TZID=Europe/Berlin:20260328T110000",
+            "LOCATION:Praxis\\nHauptstr. 1",
+            "DESCRIPTION:https://example.com/t",
+            "TRIGGER:-PT15M",
+            "ATTENDEE;CN=\"Bo\":mailto:bo@example.com",
+            "DTSTART;VALUE=DATE:20260728",
+            "DTEND;VALUE=DATE:20260731",
+            "TRANSP:TRANSPARENT",
+            "DTSTART;TZID=Europe/Berlin:20260728T090000",
+            "DTSTART:20260728T090000Z",
+        ] {
+            assert!(own.contains(&format!("\r\n{line}\r\n")), "{line}\n{own}");
+        }
+        assert_eq!(own.matches("BEGIN:VALARM").count(), 1);
+        assert!(!own.contains("Aufgabe"));
+        assert!(files[1].contains("X-PHONEHOP-ACCOUNT:com.google"));
+        // What phonehop reads again is what it wrote.
+        let calendar = ical::read(own).unwrap();
+        assert_eq!(
+            (calendar.account.as_str(), calendar.events.len()),
+            ("LOCAL", 5)
+        );
+    }
+
+    #[test]
+    fn the_definition_of_a_zone() {
+        let berlin = TimeZone::get("Europe/Berlin").unwrap();
+        let text = definition("Europe/Berlin", &berlin, 1_767_225_600).unwrap();
+        for lines in [
+            "BEGIN:STANDARD\r\nDTSTART:20260101T010000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\nTZNAME:CET\r\n",
+            "BEGIN:DAYLIGHT\r\nDTSTART:20260329T020000\r\nRDATE:20270328T020000,",
+            "BEGIN:STANDARD\r\nDTSTART:20261025T030000\r\nRDATE:20271031T030000,",
+        ] {
+            assert!(text.contains(lines), "{text}");
+        }
+        let kolkata = TimeZone::get("Asia/Kolkata").unwrap();
+        let text = definition("Asia/Kolkata", &kolkata, 1_767_225_600).unwrap();
+        assert_eq!(text.matches("BEGIN:").count(), 2);
+        assert!(text.contains("TZOFFSETTO:+0530"));
+    }
+
+    #[test]
+    fn impossible_times_are_no_event() {
+        assert_eq!(Times::Utc.moment(i64::MAX), None);
+        assert_eq!(unix(1e300), i64::MAX);
+        assert_eq!(color("#ÿÿÿÿ"), None);
+        assert_eq!(color("#12"), None);
+    }
+}

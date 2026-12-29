@@ -19,6 +19,8 @@ use crate::{Error, Result};
 
 pub mod database;
 mod keys;
+#[cfg(any(test, feature = "fake"))]
+pub mod made_up;
 pub mod places;
 mod record;
 pub mod stored_file;
