@@ -1084,6 +1084,7 @@ fn unquote(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::samples::{listed, offer};
     use super::*;
 
     /// Nobody has a shell in mind on a page, and the terminal UI is none either. The commands
@@ -1122,5 +1123,28 @@ mod tests {
         f.go(Screen::Text(Ask::BackupPath));
         f.answer_path("~".into());
         assert_eq!(f.spec.backup.as_os_str(), "~", "picked from a list");
+    }
+
+    /// A page can stay open for hours.
+    #[test]
+    fn no_password_waits_on_home() {
+        let mut f = Flow::new(Face::Page, vec![listed("A", "device")], "here".into());
+        f.begin(Kind::Restore);
+        f.answer("backup".into());
+        f.message(Message::Loaded(Err(LoadError::NeedsPassword {
+            wrong: false,
+        })));
+        f.answer("s3cret".into());
+        let mut o = offer();
+        o.password = Some(Password::new("s3cret"));
+        f.message(Message::Loaded(Ok(o)));
+        assert!(f.spec.password.is_some() && !f.spec.open_with.is_empty());
+        f.back();
+        assert_eq!(f.screen, Screen::Home);
+        assert!(f.spec.password.is_none(), "the one that opened the backup");
+        assert!(f.spec.open_with.is_empty(), "the one that was typed");
+        f.first_password = "s3cret".into();
+        f.go(Screen::Home);
+        assert!(f.first_password.is_empty(), "the first of two");
     }
 }

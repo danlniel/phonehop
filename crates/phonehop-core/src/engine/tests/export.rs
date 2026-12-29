@@ -567,6 +567,33 @@ fn contacts_by_account_and_one_file_for_each_calendar() {
     assert_eq!(says(&report, "calendar"), "1 event");
 }
 
+/// Contacts, calls and messages are not files: the stop counts once the kind that is being
+/// written is whole.
+#[test]
+fn an_export_stops_between_two_kinds_of_data() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = people_backup(tmp.path());
+    let mut job = export_job(&backup, &tmp.path().join("out"), Some("pw"));
+    job.only = Some(vec![CategoryId::Contacts, CategoryId::Calls]);
+    let stop = job.stop.clone();
+    let mut sink = |e: &Event| {
+        if matches!(e, Event::ItemStarted { .. }) {
+            stop.stop();
+        }
+    };
+    let (dir, report) = run_export(job, &mut sink).unwrap();
+    assert_eq!(
+        tree(&dir),
+        ["Contacts/Phone.vcf", "Contacts/com.google.vcf"]
+    );
+    assert_eq!(report.stopped.as_deref(), Some("stopped by you"));
+    assert_eq!(says(&report, "contacts"), "3 contacts");
+    assert!(
+        says(&report, "calls").starts_with("skipped: "),
+        "{report:?}"
+    );
+}
+
 /// Names come from the backup's contacts, also when only calls are exported.
 #[test]
 fn the_call_history_is_a_page_with_names() {
