@@ -12,10 +12,11 @@ use crate::{Error, Result};
 pub const LIBRARY: &str = "Media/PhotoData/Photos.sqlite";
 /// Everything of the camera roll is in this folder of the backup.
 const MEDIA: &str = "Media/";
-/// The folder of what only hidden or replaced photos go to. Its `.nomedia` keeps them out of the
-/// gallery.
+/// The folders of hidden photos, of replaced ones, and of those that nobody can tell apart. A
+/// `.nomedia` in each keeps them out of the gallery.
 const HIDDEN: &str = "Pictures/iPhone hidden";
 const ORIGINALS: &str = "Pictures/iPhone originals";
+const UNSORTED: &str = "Pictures/iPhone unsorted";
 const NO_MEDIA: &str = ".nomedia";
 /// For photos that lie outside of `DCIM` on the iPhone, under a name that nobody knows.
 const OTHERS: &str = "DCIM/iPhone";
@@ -175,7 +176,7 @@ pub fn list(b: &IphoneBackup, hidden: bool) -> Result<Photos> {
         Ok(None) | Err(_) => without_library(b)?,
     };
     l.photos.files.sort_by(|a, b| a.to.cmp(&b.to));
-    for folder in [HIDDEN, ORIGINALS] {
+    for folder in [HIDDEN, ORIGINALS, UNSORTED] {
         let inside = |p: &Photo| p.to.starts_with(folder);
         if let Some(at) = l.photos.files.iter().position(inside) {
             let to = format!("{folder}/{NO_MEDIA}");
@@ -194,7 +195,8 @@ pub fn list(b: &IphoneBackup, hidden: bool) -> Result<Photos> {
     Ok(l.photos)
 }
 
-/// Without the library nobody knows what was deleted or hidden, and it says so.
+/// Everything of the camera folder. Without the library nobody knows what is hidden or was
+/// deleted, so it goes where no gallery shows it, and people are told.
 fn without_library(backup: &IphoneBackup) -> Result<List<'_>> {
     let mut l = List::new(backup);
     let place = format!("{MEDIA}DCIM/");
@@ -203,10 +205,21 @@ fn without_library(backup: &IphoneBackup) -> Result<List<'_>> {
         let is_media = !path.to_lowercase().ends_with(".aae");
         if is_media {
             let taken = backup.modified(CAMERA_ROLL, path);
-            l.add(path.into(), &path[MEDIA.len()..], taken);
+            let to = format!("{UNSORTED}/{}", &path[place.len()..]);
+            l.add(path.into(), &to, taken);
         }
     }
-    l.photos.notes.push("the photo library of this iPhone backup could not be read, so every photo was copied, also deleted and hidden ones".into());
+    let unread = "the photo library of this iPhone backup could not be read";
+    let all = match l.photos.files.len() {
+        0 if !backup.has(CAMERA_ROLL, LIBRARY) => return Ok(l),
+        0 => {
+            l.photos.notes.push(unread.into());
+            return Ok(l);
+        }
+        1 => "the only photo or video is".into(),
+        n => format!("all {n} photos and videos are"),
+    };
+    l.photos.notes.push(format!("{unread}, so phonehop cannot tell hidden and recently deleted photos from the others: {all} in {UNSORTED}, which galleries do not show. Move the ones that you want to DCIM"));
     Ok(l)
 }
 
@@ -489,11 +502,42 @@ mod tests {
         assert_eq!(names(&old), names(&new));
     }
 
+    /// Nobody knows which are hidden or deleted, so none may show in the gallery.
     #[test]
-    fn without_a_library_everything_is_copied() {
-        let p = photos(backup(), false);
-        assert_eq!(p.files.len(), 7);
-        assert!(p.notes[0].contains("also deleted and hidden ones"));
+    fn without_a_library_everything_is_copied_out_of_the_gallery() {
+        for hidden in [false, true] {
+            let p = photos(backup(), hidden);
+            assert_eq!(
+                names(&p),
+                [
+                    "Pictures/iPhone unsorted/.nomedia",
+                    "Pictures/iPhone unsorted/100APPLE/IMG_0001.HEIC",
+                    "Pictures/iPhone unsorted/100APPLE/IMG_0001.MOV",
+                    "Pictures/iPhone unsorted/100APPLE/IMG_0002.JPG",
+                    "Pictures/iPhone unsorted/100APPLE/IMG_0003.JPG",
+                    "Pictures/iPhone unsorted/100APPLE/IMG_0004.JPG",
+                    "Pictures/iPhone unsorted/100APPLE/IMG_0005.JPG",
+                    "Pictures/iPhone unsorted/100APPLE/IMG_0012.JPG",
+                ]
+            );
+            assert_eq!(
+                p.notes[0],
+                "the photo library of this iPhone backup could not be read, so phonehop cannot tell hidden and recently deleted photos from the others: all 7 photos and videos are in Pictures/iPhone unsorted, which galleries do not show. Move the ones that you want to DCIM"
+            );
+        }
+    }
+
+    #[test]
+    fn a_backup_without_photos_says_nothing_about_them() {
+        let none = photos(TestBackup::new(), false);
+        assert!(none.files.is_empty() && none.notes.is_empty(), "{none:?}");
+        let library = TestBackup::new().file(CAMERA_ROLL, LIBRARY, b"damaged", 1);
+        let damaged = photos(library, false);
+        assert!(damaged.files.is_empty());
+        assert_eq!(
+            damaged.notes,
+            ["the photo library of this iPhone backup could not be read"]
+        );
     }
 
     /// Then the date of the file counts, as for a photo without one.

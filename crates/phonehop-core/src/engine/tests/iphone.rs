@@ -162,8 +162,22 @@ fn a_damaged_photo_library_stops_nothing_else() {
         photos.clone().count() > 0 && photos.clone().all(done),
         "{r:?}"
     );
-    let told = |n: &String| n.contains("photo library of this iPhone backup could not be read");
-    assert!(notices.iter().any(told), "{notices:?}");
+    let told = "all 5 photos and videos are in Pictures/iPhone unsorted";
+    assert!(notices.iter().any(|n| n.contains(told)), "{notices:?}");
+    let there = |path: &str| dev.exists(&format!("{R}/{path}"));
+    assert!(there("Pictures/iPhone unsorted/100APPLE/IMG_0001.PNG"));
+    assert!(there("Pictures/iPhone unsorted/.nomedia"));
+    assert!(!there("DCIM/100APPLE/IMG_0001.PNG"), "one is hidden");
+
+    let job = export_job(&backup, tmp.path(), None);
+    let (dir, r) = run_export(job, &mut |_: &Event| {}).unwrap();
+    assert_eq!(says(&r, "contacts"), "3 contacts");
+    let photos = dir.join("Photos/Pictures/iPhone unsorted/100APPLE");
+    assert!(photos.is_dir() && !dir.join("Photos/DCIM").exists());
+    let readme = std::fs::read_to_string(dir.join("README.txt")).unwrap();
+    // The lines of the text are cut.
+    let readme = readme.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(readme.contains(told), "{readme}");
 }
 
 /// The other categories come all the same.
