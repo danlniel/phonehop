@@ -180,6 +180,8 @@ struct Run<'s> {
     sink: &'s mut dyn EventSink,
     items: Vec<ItemReport>,
     notices: Vec<String>,
+    /// Notices about files that are there.
+    to_know: Vec<String>,
     stopped: Option<String>,
     stop: StopFlag,
 }
@@ -195,6 +197,12 @@ impl Run<'_> {
     /// The README.txt says it, too: it stays with the files.
     fn notice(&mut self, message: String) {
         self.notices.push(message.clone());
+        self.sink.emit(&Event::Notice { message });
+    }
+
+    /// The same about files that are there, which the README.txt does not list as missing.
+    fn to_know(&mut self, message: String) {
+        self.to_know.push(message.clone());
         self.sink.emit(&Event::Notice { message });
     }
 
@@ -282,6 +290,7 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
         sink,
         items: Vec::new(),
         notices: Vec::new(),
+        to_know: Vec::new(),
         stopped: None,
         stop: job.stop.clone(),
     };
@@ -343,7 +352,7 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
         ));
     }
     if !out.renamed().is_empty() {
-        run.notice(format!(
+        run.to_know(format!(
             "{} name(s) were changed, because this drive does not take them: {}.",
             out.renamed().len(),
             list(out.renamed())
@@ -356,6 +365,7 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
             &manifest,
             &job.zone,
             &out,
+            &run.to_know,
             &run.notices,
             &run.items,
         );

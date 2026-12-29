@@ -42,6 +42,7 @@ pub(super) fn text(
     manifest: &Manifest,
     zone: &Zone,
     out: &ExportDir,
+    to_know: &[String],
     notices: &[String],
     items: &[ItemReport],
 ) -> String {
@@ -53,6 +54,10 @@ pub(super) fn text(
     );
     for (_, line) in WHERE.iter().filter(|(name, _)| out.has(name)) {
         t.push_str(line);
+    }
+    if !to_know.is_empty() {
+        t.push_str("\nWhat to know:\n\n");
+        t.extend(to_know.iter().map(|n| format!("- {n}\n")));
     }
     let mut lacks: Vec<String> = notices.iter().map(|n| format!("- {n}\n")).collect();
     for i in items {

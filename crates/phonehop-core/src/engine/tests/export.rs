@@ -277,7 +277,14 @@ fn a_character_that_the_drive_refuses_changes_the_name() {
         assert!(changed[0].contains(&names), "{names}: {changed:?}");
     }
     assert!(changed[0].starts_with("4 name(s)"), "{changed:?}");
-    assert!(read("README.txt").contains(changed[0].as_str()));
+    // Those files are there.
+    let readme = read("README.txt");
+    let (_, after) = readme.split_once("\nWhat to know:\n").expect(&readme);
+    let (know, lacks) = after
+        .split_once("\nWhat is not here:\n")
+        .unwrap_or((after, ""));
+    assert!(know.contains(changed[0].as_str()), "{readme}");
+    assert!(!lacks.contains(" → "), "{readme}");
 }
 
 /// Nobody can give a file in a backup another name, and a plain one can be refused, too.
