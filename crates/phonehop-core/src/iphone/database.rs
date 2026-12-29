@@ -172,7 +172,24 @@ impl Database {
         wanted: &[&str],
         each: impl FnMut(&Row) -> Result<()>,
     ) -> Result<()> {
-        self.read_rows(table, wanted, None, each)
+        self.read_rows(table, wanted, None, each).map(|_| ())
+    }
+
+    /// As `each`, for the table that the database is there for. Without it nobody knows what the
+    /// database holds, and "nothing" would be a wrong answer.
+    pub fn each_of_main(
+        &self,
+        table: &str,
+        wanted: &[&str],
+        each: impl FnMut(&Row) -> Result<()>,
+    ) -> Result<()> {
+        if self.read_rows(table, wanted, None, each)? {
+            return Ok(());
+        }
+        Err(Error::Format(format!(
+            "{} in this iPhone backup could not be read: phonehop does not know the layout of the database, or it is damaged",
+            self.name
+        )))
     }
 
     /// The row with this number, if there is one: for what is too large to keep of every row.
@@ -183,19 +200,20 @@ impl Database {
         wanted: &[&str],
         each: impl FnMut(&Row) -> Result<()>,
     ) -> Result<()> {
-        self.read_rows(table, wanted, Some(id), each)
+        self.read_rows(table, wanted, Some(id), each).map(|_| ())
     }
 
+    /// False: there is no such table.
     fn read_rows(
         &self,
         table: &str,
         wanted: &[&str],
         only: Option<i64>,
         mut each: impl FnMut(&Row) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let there = self.columns(table)?;
         if there.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let columns = wanted.iter().map(|c| match there.contains(*c) {
             true => format!(", \"{c}\""),
@@ -212,7 +230,7 @@ impl Database {
             let id = row.get(0).map_err(failed)?;
             each(&Row { id, wanted, row })?;
         }
-        Ok(())
+        Ok(true)
     }
 }
 

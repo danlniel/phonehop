@@ -297,7 +297,7 @@ impl Of {
             }
             Ok(())
         })?;
-        d.each("CalendarItem", &["orig_item_id", "orig_date"], |r| {
+        d.each_of_main("CalendarItem", &["orig_item_id", "orig_date"], |r| {
             let series = r.int("orig_item_id").filter(|n| *n > 0);
             if let (Some(series), Some(date)) = (series, r.real("orig_date")) {
                 of.changed.entry(series).or_default().insert(unix(date));
@@ -484,7 +484,7 @@ fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
         here: here.into(),
     };
     let mut notes = Notes::default();
-    d.each("CalendarItem", &ITEM, |r| {
+    d.each_of_main("CalendarItem", &ITEM, |r| {
         let is = |column: &str| r.int(column).unwrap_or(0) != 0;
         let of_calendar = r.int("calendar_id");
         let stays = of_calendar.is_some_and(|c| stay.contains(&c));

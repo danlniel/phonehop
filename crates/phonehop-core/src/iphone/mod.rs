@@ -177,7 +177,7 @@ impl IphoneBackup {
         let index = StoredFile::open(&folder.join("Manifest.db"), key.as_ref())?;
         let index = Database::read("the list of files", index, None, stop)?;
         let columns = ["fileID", "domain", "relativePath", "flags", "file"];
-        index.each("Files", &columns, |row| {
+        index.each_of_main("Files", &columns, |row| {
             const FILE: i64 = 1;
             let (name, domain, path) = (
                 row.text("fileID"),
@@ -395,6 +395,21 @@ mod tests {
         file.unwrap().set_len(MOST_IN_A_LIST + 1).unwrap();
         let e = Facts::read(tmp.path()).unwrap_err().to_string();
         assert!(e.contains("too large"), "{e}");
+    }
+
+    /// Not an empty backup: somebody could give the iPhone away after that.
+    #[test]
+    fn a_list_without_its_table_is_not_an_empty_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup().write(tmp.path());
+        let index = rusqlite::Connection::open(tmp.path().join("Manifest.db")).unwrap();
+        index
+            .execute_batch("ALTER TABLE Files RENAME TO Files2;")
+            .unwrap();
+        drop(index);
+        let e = open(tmp.path(), None).err().unwrap().to_string();
+        assert!(e.contains("the list of files in this iPhone"), "{e}");
+        assert!(e.contains("does not know the layout"), "{e}");
     }
 
     /// The names of files come from the backup: they never lead out of it.

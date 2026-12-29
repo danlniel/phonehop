@@ -86,6 +86,7 @@ mod tests {
     use crate::iphone::database::Database;
     use crate::iphone::made_up::iphone;
     use crate::iphone::stored_file::StoredFile;
+    use crate::iphone::test_backup::TestBackup;
     use crate::stop::StopFlag;
     use crate::test_support::part_spec;
 
@@ -278,6 +279,28 @@ mod tests {
             }
             let found = photos::list(&b, false).unwrap();
             assert_eq!((found.files.len(), found.hidden), (40, 1));
+        }
+    }
+
+    /// "0 contacts" would be a success, and somebody could give the iPhone away after it.
+    #[test]
+    fn a_database_without_its_table_is_an_error() {
+        for (kind, path, table) in [
+            (CategoryId::Contacts, contacts::BOOK, "ABPerson"),
+            (CategoryId::Calls, calls::HISTORY, "ZCALLRECORD"),
+            (CategoryId::Calendar, calendar::CALENDARS, "CalendarItem"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let sql =
+                format!("CREATE TABLE {table}OfANewerIos (x); CREATE VIEW {table} AS SELECT 1;");
+            let backup = TestBackup::new().database(HOME, path, &sql);
+            backup.write(tmp.path());
+            let b = IphoneBackup::open(tmp.path(), None, &StopFlag::default()).unwrap();
+            let counted = count(kind, &b, "UTC").unwrap_err().to_string();
+            assert!(counted.contains("does not know the layout"), "{counted}");
+            let mut w = PartSeriesWriter::new(part_spec(tmp.path(), kind.id(), kind));
+            let copied = copy(kind, &b, &mut w, &mut |_| {}, "UTC").err().unwrap();
+            assert_eq!(copied.to_string(), counted);
         }
     }
 

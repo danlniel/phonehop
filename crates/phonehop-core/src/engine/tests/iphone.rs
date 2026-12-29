@@ -142,6 +142,30 @@ fn a_restore_says_what_the_iphone_lacks() {
     assert!(!r.items.iter().any(|i| i.item == "apps"), "{r:?}");
 }
 
+/// The photos come without the library, and the other categories as always.
+#[test]
+fn a_damaged_photo_library_stops_nothing_else() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE ZASSET (ZFILENAME)")
+        .unwrap();
+    let mut library = conn.serialize("main").unwrap().to_vec();
+    library[4096..].fill(0xff);
+    let backup = iphone(3, 0).file(CAMERA_ROLL, "Media/PhotoData/Photos.sqlite", &library, 1);
+    let backup = written(backup, tmp.path());
+    let dev = FakeDevice::android(34);
+    let (r, notices) = restore(restore_job(&dev, &backup, None));
+    assert_eq!(says(&r, "contacts"), "3 contacts added");
+    let photos = r.items.iter().filter(|i| i.item.starts_with("photos:"));
+    let done = |i: &crate::model::report::ItemReport| matches!(i.outcome, Outcome::Done { .. });
+    assert!(
+        photos.clone().count() > 0 && photos.clone().all(done),
+        "{r:?}"
+    );
+    let told = |n: &String| n.contains("photo library of this iPhone backup could not be read");
+    assert!(notices.iter().any(told), "{notices:?}");
+}
+
 /// The other categories come all the same.
 #[test]
 fn a_damaged_database_fails_alone() {

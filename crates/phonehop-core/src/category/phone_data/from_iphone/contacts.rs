@@ -405,7 +405,7 @@ fn stores(b: &IphoneBackup, d: &Database) -> Result<Stores> {
 pub fn count(b: &IphoneBackup) -> Result<u64> {
     let d = database(b, "the contacts", BOOK)?;
     let (values, mut n) = (labelled(&d)?, 0);
-    d.each("ABPerson", &PERSON, |r| {
+    d.each_of_main("ABPerson", &PERSON, |r| {
         n += u64::from(values.contains_key(&r.id) || !own_rows(r).is_empty());
         Ok(())
     })?;
@@ -424,7 +424,7 @@ pub fn copy(b: &IphoneBackup, w: &mut PartSeriesWriter, count: &mut Count) -> Re
     };
     let mut files = TextFiles::new("contacts", "vcf");
     let mut copied = Copied::default();
-    d.each("ABPerson", &PERSON, |r| {
+    d.each_of_main("ABPerson", &PERSON, |r| {
         let mut rows = own_rows(r);
         rows.extend(values.remove(&r.id).unwrap_or_default());
         if rows.is_empty() {

@@ -4,11 +4,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::Result;
 use crate::format::safe_path::safe_rel_path;
-use crate::iphone::database::Database;
 use crate::iphone::{CAMERA_ROLL, IphoneBackup};
 use crate::plist::APPLE_EPOCH;
+use crate::{Error, Result};
 
 pub const LIBRARY: &str = "Media/PhotoData/Photos.sqlite";
 /// Everything of the camera roll is in this folder of the backup.
@@ -100,6 +99,15 @@ struct List<'a> {
 }
 
 impl List<'_> {
+    fn new(backup: &IphoneBackup) -> List<'_> {
+        List {
+            backup,
+            used: HashSet::new(),
+            photos: Photos::default(),
+            left: Left::default(),
+        }
+    }
+
     fn has(&self, path: &str) -> bool {
         self.backup.has(CAMERA_ROLL, path)
     }
@@ -143,17 +151,12 @@ impl List<'_> {
 
 /// `hidden`: with the photos of the Hidden album.
 pub fn list(b: &IphoneBackup, hidden: bool) -> Result<Photos> {
-    let mut l = List {
-        backup: b,
-        used: HashSet::new(),
-        photos: Photos::default(),
-        left: Left::default(),
+    let mut l = match from_library(b, hidden) {
+        Ok(Some(l)) => l,
+        Err(e @ Error::Stopped) => return Err(e),
+        // Damaged, also in the middle, or of a layout that phonehop does not know.
+        Ok(None) | Err(_) => without_library(b),
     };
-    match b.database("the photo library", CAMERA_ROLL, LIBRARY) {
-        Ok(Some(d)) => from_library(&mut l, &d, hidden)?,
-        Err(e @ crate::Error::Stopped) => return Err(e),
-        Ok(None) | Err(_) => from_folders(&mut l),
-    }
     l.photos.files.sort_by(|a, b| a.to.cmp(&b.to));
     for folder in [HIDDEN, ORIGINALS] {
         let inside = |p: &Photo| p.to.starts_with(folder);
@@ -175,8 +178,8 @@ pub fn list(b: &IphoneBackup, hidden: bool) -> Result<Photos> {
 }
 
 /// Without the library nobody knows what was deleted or hidden, and it says so.
-fn from_folders(l: &mut List) {
-    let backup = l.backup;
+fn without_library(backup: &IphoneBackup) -> List<'_> {
+    let mut l = List::new(backup);
     let place = format!("{MEDIA}DCIM/");
     for path in backup.below(CAMERA_ROLL, &place) {
         let is_media = !path.to_lowercase().ends_with(".aae");
@@ -186,9 +189,15 @@ fn from_folders(l: &mut List) {
         }
     }
     l.photos.notes.push("the photo library of this iPhone backup could not be read, so every photo was copied, also deleted and hidden ones".into());
+    l
 }
 
-fn from_library(l: &mut List, d: &Database, hidden: bool) -> Result<()> {
+/// None: the backup has no library.
+fn from_library(b: &IphoneBackup, hidden: bool) -> Result<Option<List<'_>>> {
+    let Some(d) = b.database("the photo library", CAMERA_ROLL, LIBRARY)? else {
+        return Ok(None);
+    };
+    let mut l = List::new(b);
     // By the row of a photo's further columns: its first name, and its size.
     let mut more = HashMap::new();
     let wanted = ["ZORIGINALFILENAME", "ZORIGINALFILESIZE"];
@@ -202,7 +211,7 @@ fn from_library(l: &mut List, d: &Database, hidden: bool) -> Result<()> {
         true => "ZGENERICASSET",
         false => "ZASSET",
     };
-    d.each(table, &ASSET, |r| {
+    d.each_of_main(table, &ASSET, |r| {
         let n = |column: &str| r.int(column).unwrap_or(0);
         if n("ZTRASHEDSTATE") != 0 {
             l.left.deleted += 1;
@@ -284,7 +293,8 @@ fn from_library(l: &mut List, d: &Database, hidden: bool) -> Result<()> {
             l.add(edit, &to, taken);
         }
         Ok(())
-    })
+    })?;
+    Ok(Some(l))
 }
 
 fn n_of(more: &HashMap<i64, (String, u64)>, id: i64) -> (&str, u64) {
@@ -468,5 +478,29 @@ mod tests {
         let p = photos(backup(), false);
         assert_eq!(p.files.len(), 7);
         assert!(p.notes[0].contains("also deleted and hidden ones"));
+    }
+
+    /// As an empty one, it would lose every photo without a word.
+    #[test]
+    fn a_library_without_its_table_cannot_be_read() {
+        let sql = SQL.replace("ZASSET ", "ZASSETOFANEWERIOS ");
+        let p = photos(backup().database(CAMERA_ROLL, LIBRARY, &sql), false);
+        let without = photos(backup(), false);
+        assert_eq!((p.files, p.notes), (without.files, without.notes));
+    }
+
+    /// What was read before the damage does not count: a photo would be there twice.
+    #[test]
+    fn a_library_that_is_damaged_in_the_middle_cannot_be_read() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(SQL).unwrap();
+        let more = "WITH RECURSIVE r(n) AS (SELECT 100 UNION ALL SELECT n + 1 FROM r LIMIT 2000) INSERT INTO ZASSET (Z_PK, ZDIRECTORY, ZFILENAME) SELECT n, 'DCIM/100APPLE', 'IMG_' || n || '.JPG' FROM r";
+        conn.execute(more, []).unwrap();
+        let mut image = conn.serialize("main").unwrap().to_vec();
+        let last = image.len() - 4096;
+        image[last..].fill(0xff);
+        let p = photos(backup().file(CAMERA_ROLL, LIBRARY, &image, 1), false);
+        let without = photos(backup(), false);
+        assert_eq!((p.files, p.notes), (without.files, without.notes));
     }
 }

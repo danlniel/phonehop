@@ -9,7 +9,7 @@ use crate::category::phone_data::from_iphone::{database, left_out};
 use crate::category::phone_data::text_files::TextFiles;
 use crate::category::phone_data::{Copied, Count};
 use crate::format::part_writer::PartSeriesWriter;
-use crate::iphone::database::Database;
+use crate::iphone::database as db;
 use crate::iphone::{HOME, IphoneBackup};
 use crate::plist::APPLE_EPOCH;
 
@@ -17,6 +17,7 @@ pub const HISTORY: &str = "Library/CallHistoryDB/CallHistory.storedata";
 /// New calls, for as long as the iPhone has not been unlocked after a start.
 const RECENT: &str = "Library/CallHistoryDB/CallHistoryTemp.storedata";
 
+const CALLS: &str = "ZCALLRECORD";
 const WANTED: [&str; 9] = [
     "ZDATE",
     "ZDURATION",
@@ -47,11 +48,15 @@ struct LeftOut {
 
 /// Each call with its time, the oldest first, and how many are left out.
 fn all(b: &IphoneBackup) -> Result<(Vec<(i64, Value)>, LeftOut)> {
-    let mut stores = vec![database(b, "the calls", HISTORY)?];
-    stores.extend(b.database("the newest calls", HOME, RECENT)?);
     let (mut seen, mut calls, mut out) = (HashSet::new(), Vec::new(), LeftOut::default());
-    for store in &stores {
-        read(store, &mut seen, &mut calls, &mut out)?;
+    let mut each = |r: &db::Row| {
+        read(r, &mut seen, &mut calls, &mut out);
+        Ok(())
+    };
+    let history = database(b, "the calls", HISTORY)?;
+    history.each_of_main(CALLS, &WANTED, &mut each)?;
+    if let Some(recent) = b.database("the newest calls", HOME, RECENT)? {
+        recent.each(CALLS, &WANTED, &mut each)?;
     }
     calls.sort_by_key(|(date, _)| *date);
     Ok((calls, out))
@@ -82,57 +87,49 @@ pub fn copy(b: &IphoneBackup, w: &mut PartSeriesWriter, count: &mut Count) -> Re
     Ok(copied)
 }
 
-fn read(
-    store: &Database,
-    seen: &mut HashSet<String>,
-    calls: &mut Vec<(i64, Value)>,
-    out: &mut LeftOut,
-) -> Result<()> {
-    store.each("ZCALLRECORD", &WANTED, |r| {
-        let id = r.text("ZUNIQUE_ID");
-        if !id.is_empty() && !seen.insert(id) {
-            return Ok(());
+fn read(r: &db::Row, seen: &mut HashSet<String>, calls: &mut Vec<(i64, Value)>, out: &mut LeftOut) {
+    let id = r.text("ZUNIQUE_ID");
+    if !id.is_empty() && !seen.insert(id) {
+        return;
+    }
+    let Some(date) = r.real("ZDATE") else {
+        out.without_date += 1;
+        return;
+    };
+    let number = r.text("ZADDRESS");
+    if number.contains('@') {
+        out.by_mail += 1;
+        return;
+    }
+    let is = |column: &str| r.int(column) == Some(1);
+    let of_type = match (is("ZORIGINATED"), is("ZANSWERED")) {
+        (true, _) => OUTGOING,
+        (false, true) => INCOMING,
+        (false, false) => MISSED,
+    };
+    let date = ((date + APPLE_EPOCH as f64) * 1000.0).round() as i64;
+    let shown = if number.is_empty() { UNKNOWN } else { SHOWN };
+    // Always cut the same way: a second restore knows a call by it.
+    let duration = r.real("ZDURATION").unwrap_or(0.0).max(0.0) as i64;
+    let mut call = json!({
+        "number": number,
+        "date": date,
+        "duration": duration,
+        "type": of_type,
+        "features": i64::from(r.int("ZCALLTYPE") == Some(FACETIME_VIDEO)),
+        "presentation": shown,
+        "is_read": 1,
+    });
+    let country = r.text("ZISO_COUNTRY_CODE").to_uppercase();
+    for (column, text) in [
+        ("countryiso", country),
+        ("geocoded_location", r.text("ZLOCATION")),
+    ] {
+        if !text.is_empty() {
+            call[column] = text.into();
         }
-        let Some(date) = r.real("ZDATE") else {
-            out.without_date += 1;
-            return Ok(());
-        };
-        let number = r.text("ZADDRESS");
-        if number.contains('@') {
-            out.by_mail += 1;
-            return Ok(());
-        }
-        let is = |column: &str| r.int(column) == Some(1);
-        let of_type = match (is("ZORIGINATED"), is("ZANSWERED")) {
-            (true, _) => OUTGOING,
-            (false, true) => INCOMING,
-            (false, false) => MISSED,
-        };
-        let date = ((date + APPLE_EPOCH as f64) * 1000.0).round() as i64;
-        let shown = if number.is_empty() { UNKNOWN } else { SHOWN };
-        // Always cut the same way: a second restore knows a call by it.
-        let duration = r.real("ZDURATION").unwrap_or(0.0).max(0.0) as i64;
-        let mut call = json!({
-            "number": number,
-            "date": date,
-            "duration": duration,
-            "type": of_type,
-            "features": i64::from(r.int("ZCALLTYPE") == Some(FACETIME_VIDEO)),
-            "presentation": shown,
-            "is_read": 1,
-        });
-        let country = r.text("ZISO_COUNTRY_CODE").to_uppercase();
-        for (column, text) in [
-            ("countryiso", country),
-            ("geocoded_location", r.text("ZLOCATION")),
-        ] {
-            if !text.is_empty() {
-                call[column] = text.into();
-            }
-        }
-        calls.push((date, call));
-        Ok(())
-    })
+    }
+    calls.push((date, call));
 }
 
 #[cfg(test)]
