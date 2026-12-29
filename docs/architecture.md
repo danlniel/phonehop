@@ -291,7 +291,7 @@ Restore and export run the steps above. Only where the parts come from is differ
 
 | Step | Module |
 |---|---|
-| 1. Find the backup: the folder itself, or the only one in Finder's folder | `iphone/places`, `engine/any_backup` |
+| 1. Find the backup: the folder itself, or the only one in Finder's folder. With several, or one that cannot be read, phonehop lists them and asks | `iphone/places`, `engine/any_backup` |
 | 2. Make the keys from the password. A wrong one is known here | `iphone/keys` |
 | 3. Read the list of files, and count what each category has | `iphone`, `engine/iphone_source` |
 | 4. Contacts, calls, calendar: read their database from memory, write the same series that a backup has | `category/phone_data/from_iphone`, `engine/temp_parts` |
