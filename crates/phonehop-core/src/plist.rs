@@ -11,6 +11,9 @@ const MAX_DEPTH: usize = 64;
 /// A small file can name one large value over and over, so each time counts, and each 64 bytes of
 /// a text.
 const MAX_VALUES: usize = 1_000_000;
+/// Each value of a binary list has a number in the list that holds it, of a byte or more. So a
+/// list with more values than bytes was made to unfold.
+const MAX_VALUES_PER_BYTE: usize = 1;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -70,7 +73,7 @@ pub fn read(bytes: &[u8]) -> Result<Value> {
     let text = std::str::from_utf8(bytes).map_err(|_| damaged())?;
     // Before it: a declaration and a document type, which say nothing.
     let start = text.find("<plist").ok_or_else(damaged)?;
-    let document = xml::parse(&text[start..]).map_err(|_| damaged())?;
+    let document = xml::parse_up_to(&text[start..], MAX_VALUES).map_err(|_| damaged())?;
     let first = document.root.elements().next().ok_or_else(damaged)?;
     from_xml(first)
 }
@@ -90,7 +93,7 @@ fn from_xml(e: &xml::Element) -> Result<Value> {
         }
         "array" => Value::Array(e.elements().map(from_xml).collect::<Result<_>>()?),
         "string" => Value::Text(e.text()),
-        "integer" => Value::Int(text.parse().map_err(|_| damaged())?),
+        "integer" => whole_number(text)?,
         "real" => Value::Real(text.parse().map_err(|_| damaged())?),
         "true" => Value::Bool(true),
         "false" => Value::Bool(false),
@@ -104,6 +107,15 @@ fn from_xml(e: &xml::Element) -> Result<Value> {
         }
         _ => return Err(damaged()),
     })
+}
+
+/// `Null` when it is a number, but too large for 64 bits: the other values are still good.
+fn whole_number(text: &str) -> Result<Value> {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(damaged());
+    }
+    Ok(text.parse().map_or(Value::Null, Value::Int))
 }
 
 /// A number of up to 8 bytes, the largest digit first.
@@ -140,7 +152,7 @@ impl<'a> Binary<'a> {
             table: table.ok_or_else(damaged)?,
             offset_size,
             ref_size,
-            left: MAX_VALUES,
+            left: MAX_VALUES.min(bytes.len().saturating_mul(MAX_VALUES_PER_BYTE)),
         };
         list.object(top, 0)
     }
@@ -170,21 +182,25 @@ impl<'a> Binary<'a> {
         Ok(())
     }
 
-    fn refs(&self, at: usize, count: usize) -> Result<Vec<usize>> {
+    /// The numbers of `count` objects, as they are in the file: collecting them at each level
+    /// of a list that holds itself would take many times its size.
+    fn refs(&self, at: usize, count: usize) -> Result<std::slice::Chunks<'a, u8>> {
         let len = count.checked_mul(self.ref_size).ok_or_else(damaged)?;
-        let refs = self.take(at, len)?.chunks(self.ref_size);
-        refs.map(|r| usize::try_from(number(r)).map_err(|_| damaged()))
-            .collect()
+        Ok(self.take(at, len)?.chunks(self.ref_size))
+    }
+
+    fn object_of(&mut self, reference: &[u8], depth: usize) -> Result<Value> {
+        let which = usize::try_from(number(reference)).map_err(|_| damaged())?;
+        self.object(which, depth)
     }
 
     fn object(&mut self, which: usize, depth: usize) -> Result<Value> {
         self.spend(1)?;
-        let at = which.checked_mul(self.offset_size).ok_or_else(damaged)?;
-        let at = self
-            .table
-            .get(at..at + self.offset_size)
-            .ok_or_else(damaged)?;
-        let at = usize::try_from(number(at)).map_err(|_| damaged())?;
+        let from = which.checked_mul(self.offset_size);
+        let to = from.and_then(|from| from.checked_add(self.offset_size));
+        let place = from.zip(to).and_then(|(from, to)| self.table.get(from..to));
+        let at = number(place.ok_or_else(damaged)?);
+        let at = usize::try_from(at).map_err(|_| damaged())?;
         let marker = self.take(at, 1)?[0];
         if depth > MAX_DEPTH {
             return Err(damaged());
@@ -236,19 +252,20 @@ impl<'a> Binary<'a> {
             0xa | 0xc => {
                 let (count, at) = self.length(at)?;
                 let refs = self.refs(at, count)?;
-                let values = refs.into_iter().map(|r| self.object(r, depth + 1));
+                let values = refs.map(|r| self.object_of(r, depth + 1));
                 Value::Array(values.collect::<Result<_>>()?)
             }
             0xd => {
                 let (count, at) = self.length(at)?;
                 let refs = self.refs(at, count.checked_mul(2).ok_or_else(damaged)?)?;
-                let (keys, values) = refs.split_at(count);
+                // All the keys, then all the values.
+                let (keys, values) = (refs.clone().take(count), refs.skip(count));
                 let mut dict = BTreeMap::new();
-                for (key, value) in keys.iter().zip(values) {
-                    let Value::Text(key) = self.object(*key, depth + 1)? else {
+                for (key, value) in keys.zip(values) {
+                    let Value::Text(key) = self.object_of(key, depth + 1)? else {
                         return Err(damaged());
                     };
-                    dict.insert(key, self.object(*value, depth + 1)?);
+                    dict.insert(key, self.object_of(value, depth + 1)?);
                 }
                 Value::Dict(dict)
             }
@@ -398,24 +415,28 @@ mod tests {
         }
     }
 
+    /// A binary list of these objects, the first on top. `offset` and `number`: how many bytes
+    /// the place of an object and its number in a list take.
+    fn binary(objects: &[Vec<u8>], offset: usize, number: usize, top: u64) -> Vec<u8> {
+        let mut out = b"bplist00".to_vec();
+        let mut offsets: Vec<u8> = Vec::new();
+        for o in objects {
+            offsets.extend(&(out.len() as u64).to_be_bytes()[8 - offset..]);
+            out.extend(o);
+        }
+        let table = out.len() as u64;
+        out.extend(offsets);
+        out.extend([0, 0, 0, 0, 0, 0, offset as u8, number as u8]);
+        for n in [objects.len() as u64, top, table] {
+            out.extend(n.to_be_bytes());
+        }
+        out
+    }
+
     /// Lists that name themselves, and lists of lists that would fill the memory.
     #[test]
     fn a_list_that_never_ends_is_refused() {
-        let of = |objects: &[Vec<u8>]| {
-            let mut out = b"bplist00".to_vec();
-            let mut offsets = Vec::new();
-            for o in objects {
-                offsets.push(out.len() as u8);
-                out.extend(o);
-            }
-            let table = out.len() as u64;
-            out.extend(offsets);
-            out.extend([0, 0, 0, 0, 0, 0, 1, 1]);
-            for n in [objects.len() as u64, 0, table] {
-                out.extend(n.to_be_bytes());
-            }
-            out
-        };
+        let of = |objects: &[Vec<u8>]| binary(objects, 1, 1, 0);
         assert!(read(&of(&[vec![0xa1, 0]])).is_err(), "it holds itself");
         let mut bomb: Vec<Vec<u8>> = (1..=12u8)
             .map(|next| [vec![0xaa], vec![next; 10]].concat())
@@ -424,5 +445,68 @@ mod tests {
         assert!(read(&of(&bomb)).is_err(), "10^12 values");
         let deep = format!("<plist>{}", "<array>".repeat(100_000));
         assert!(read(deep.as_bytes()).is_err());
+    }
+
+    /// An array of so many values, by their numbers of one byte each.
+    fn array(values: &[u8]) -> Vec<u8> {
+        let len = (values.len() as u32).to_be_bytes();
+        [&[0xaf, 0x12], &len[..], values].concat()
+    }
+
+    /// The numbers of its values must not be collected at each level: that would take many times
+    /// the size of the list.
+    #[test]
+    fn a_wide_list_that_holds_itself_is_refused_at_once() {
+        let list = binary(&[array(&vec![0; 2_000_000])], 4, 1, 0);
+        let started = std::time::Instant::now();
+        assert!(read(&list).is_err());
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+    }
+
+    /// Every value has a number of at least a byte in the list that holds it.
+    #[test]
+    fn a_list_cannot_have_more_values_than_bytes() {
+        let small = [array(&[1; 100]), array(&[2; 100]), vec![0x08]];
+        let small = binary(&small, 2, 1, 0);
+        assert!(small.len() < 300);
+        assert!(read(&small).is_err(), "10,000 values");
+        // Apple's writer keeps equal values once.
+        let real = binary(&[array(&[1; 100]), vec![0x08]], 2, 1, 0);
+        let all = Value::Array(vec![Value::Bool(false); 100]);
+        assert_eq!(read(&real).unwrap(), all);
+    }
+
+    #[test]
+    fn a_first_object_beyond_all_numbers_is_refused() {
+        for top in [u64::MAX, u64::MAX / 8, 1 << 61, 1] {
+            assert!(read(&binary(&[vec![0x08]], 8, 1, top)).is_err(), "{top}");
+        }
+    }
+
+    /// Some numbers of a phone, such as the one of its chip, can be larger than any that
+    /// phonehop reads.
+    #[test]
+    fn a_number_that_is_too_large_does_not_spoil_the_list() {
+        let of = |n: &str| {
+            format!(
+                "<plist><dict><key>A</key><integer>{n}</integer><key>B</key><true/></dict></plist>"
+            )
+        };
+        for n in ["18446744073709551615", "-9223372036854775809"] {
+            let list = read(of(n).as_bytes()).unwrap();
+            assert_eq!(list.get("A"), Some(&Value::Null), "{n}");
+            assert_eq!(list.get("B"), Some(&Value::Bool(true)), "{n}");
+        }
+        for n in ["", "-", "1x", "ten"] {
+            assert!(read(of(n).as_bytes()).is_err(), "{n}");
+        }
+    }
+
+    #[test]
+    fn an_xml_list_has_as_many_values_as_a_binary_one_at_most() {
+        let of = |n: usize| format!("<plist><array>{}</array></plist>", "<true/>".repeat(n));
+        assert!(read(of(1000).as_bytes()).is_ok());
+        assert!(read(of(MAX_VALUES).as_bytes()).is_err());
     }
 }
