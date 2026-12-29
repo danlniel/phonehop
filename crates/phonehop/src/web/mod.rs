@@ -247,7 +247,7 @@ pub fn run(cli: &Cli, no_browser: bool) -> Result<i32> {
         scope.spawn(move || worker.run(inbox, outbox));
         scope.spawn(move || site.follow(messages));
         scope.spawn(move || serve(scope, site, listener));
-        if !no_browser && !browser::open(&site.door.browser_link()) {
+        if !no_browser && !site.door.start_browser(browser::open) {
             output::say("No browser opened. Open the link above in one.");
         }
         let code = site.wait_for_the_end(&ended);

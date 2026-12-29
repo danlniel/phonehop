@@ -55,8 +55,17 @@ pub struct Door {
 #[derive(Default)]
 struct Keys {
     all: Vec<String>,
-    /// The key that the browser's code gave.
+    /// The key that the browser's code gave; an empty one: the code gives none any more.
     of_browser: Option<String>,
+}
+
+impl Keys {
+    /// The browser's code is done with, and so is the page that it has opened.
+    fn end_browser(&mut self) {
+        if let Some(first) = self.of_browser.replace(String::new()) {
+            self.all.retain(|k| *k != first);
+        }
+    }
 }
 
 impl Door {
@@ -77,8 +86,19 @@ impl Door {
         format!("{}/#{}", self.origin, self.terminal)
     }
 
-    pub fn browser_link(&self) -> String {
+    fn browser_link(&self) -> String {
         format!("{}/#{}", self.origin, self.browser)
+    }
+
+    /// Starts a browser with a link of its own; whether one seems to open. If none does, only
+    /// somebody else can use that link.
+    pub fn start_browser(&self, open: impl FnOnce(&str) -> bool) -> bool {
+        let opens = open(&self.browser_link());
+        if !opens {
+            let mut keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+            keys.end_browser();
+        }
+        opens
     }
 
     /// Everything about a request that can be known without its body.
@@ -121,16 +141,19 @@ impl Door {
         let mut keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
         let of_browser = same_key(code, &self.browser);
         if of_browser {
-            if let Some(first) = keys.of_browser.take() {
+            if keys.of_browser.is_some() {
                 // Used twice: somebody else has read it, and may have been first.
-                keys.all.retain(|k| *k != first);
-                keys.of_browser = Some(String::new());
+                keys.end_browser();
                 return Err(FORBIDDEN);
             }
             if now > self.browser_until {
                 return Err(FORBIDDEN);
             }
-        } else if !same_key(code, &self.terminal) {
+        } else if same_key(code, &self.terminal) {
+            // Who opens this one by hand may never have seen the browser's page: then it is
+            // somebody else's.
+            keys.end_browser();
+        } else {
             return Err(FORBIDDEN);
         }
         let key = random_key();
@@ -347,13 +370,61 @@ mod tests {
         let (d, now) = door();
         let link = d.browser_link();
         let first = d.open(code(&link), now).unwrap();
-        let by_hand = d.open(code(&d.terminal_link()), now).unwrap();
         let screen = |key: &str| d.check(&post("/api/screen", key, ("", "")));
         assert_eq!(screen(&first), Ok(Way::Screen));
         // Somebody else has read it, too. Nobody knows who was first, so both are out.
         assert_eq!(d.open(code(&link), now), Err(FORBIDDEN));
         assert_eq!(screen(&first), Err(FORBIDDEN));
-        assert_eq!(screen(&by_hand), Ok(Way::Screen));
+    }
+
+    /// The link was in the list of programs all the same, and somebody may have been quick.
+    #[test]
+    fn a_browser_that_does_not_start_leaves_no_code_behind() {
+        for starts in [true, false] {
+            let (d, now) = door();
+            let mut link = String::new();
+            let mut key = String::new();
+            let started = d.start_browser(|l| {
+                link = l.into();
+                key = d.open(code(l), now).unwrap();
+                starts
+            });
+            assert_eq!(started, starts);
+            let inside = d.check(&post("/api/do", &key, ("", ""))).is_ok();
+            assert_eq!(inside, starts, "the page that the code opened");
+        }
+        let (d, now) = door();
+        let mut link = String::new();
+        d.start_browser(|l| {
+            link = l.into();
+            false
+        });
+        assert_eq!(d.open(code(&link), now), Err(FORBIDDEN));
+    }
+
+    /// Somebody who uses it had no page from the browser, or does not need that one any more.
+    #[test]
+    fn the_terminals_link_ends_what_the_browsers_code_opened() {
+        let (d, now) = door();
+        let (browser, terminal) = (d.browser_link(), d.terminal_link());
+        let screen = |d: &Door, key: &str| d.check(&post("/api/screen", key, ("", "")));
+        let first = d.open(code(&browser), now).unwrap();
+        assert_eq!(screen(&d, &first), Ok(Way::Screen));
+        let by_hand = d.open(code(&terminal), now).unwrap();
+        assert_eq!(screen(&d, &first), Err(FORBIDDEN));
+        let second_tab = d.open(code(&terminal), now).unwrap();
+
+        // Nor does the code open anything from then on, also when nobody has used it.
+        let (unused, now) = door();
+        unused.open(code(&unused.terminal_link()), now).unwrap();
+        assert_eq!(
+            unused.open(code(&unused.browser_link()), now),
+            Err(FORBIDDEN)
+        );
+        assert_eq!(d.open(code(&browser), now), Err(FORBIDDEN));
+        for key in [&by_hand, &second_tab] {
+            assert_eq!(screen(&d, key), Ok(Way::Screen));
+        }
     }
 
     /// Also when the second use comes late, or in the same moment.

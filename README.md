@@ -321,7 +321,7 @@ Choose DataBackup if your phone is rooted and you want backups without a compute
 
 **Safari says that the connection is not secure.** The page is plain `http://` because it does not leave your computer. Use another browser, or turn off "Warn before connecting to a website over HTTP" in Safari's settings. phonehop has not been tried in Safari yet.
 
-**The page says "This page is closed".** The link that phonehop gives the browser works only once, and only for a minute; a tab from an earlier start of phonehop is closed too. Open the link that the terminal shows: it opens the page again, where it was.
+**The page says "This page is closed".** The link that phonehop gives the browser works only once, and only for a minute, and its tab is closed when you open the link that the terminal shows. A tab from an earlier start of phonehop is closed too. Open the terminal's link: it opens the page again, where it was.
 
 ## Roadmap
 
