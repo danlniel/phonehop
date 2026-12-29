@@ -17,7 +17,7 @@ use crate::category::phone_data::{Copied, Count, Row, ical, text};
 use crate::format::part_writer::PartSeriesWriter;
 use crate::iphone::IphoneBackup;
 use crate::iphone::database::{self as db, Database};
-use crate::plist::APPLE_EPOCH;
+use crate::plist::unix;
 use crate::time::{now_secs, utc_iso};
 
 pub const CALENDARS: &str = "Library/Calendar/Calendar.sqlitedb";
@@ -48,10 +48,6 @@ impl Zones {
         let zone = self.known.entry(name.to_string()).or_insert_with(find);
         zone.clone()
     }
-}
-
-fn unix(apple: f64) -> i64 {
-    (apple.floor() as i64).saturating_add(APPLE_EPOCH)
 }
 
 /// Text such as `20260316T090000`, as the clock of a zone showed it.
@@ -256,8 +252,9 @@ impl Of {
             Ok(())
         })?;
         d.each("ExceptionDate", &["owner_id", "date"], |r| {
-            if let (Some(owner), Some(date)) = (r.int("owner_id"), r.real("date")) {
-                of.left_out.entry(owner).or_default().push(unix(date));
+            let date = r.real("date").and_then(unix);
+            if let (Some(owner), Some(date)) = (r.int("owner_id"), date) {
+                of.left_out.entry(owner).or_default().push(date);
             }
             Ok(())
         })?;
@@ -300,8 +297,9 @@ impl Of {
         })?;
         d.each_of_main("CalendarItem", &["orig_item_id", "orig_date"], |r| {
             let series = r.int("orig_item_id").filter(|n| *n > 0);
-            if let (Some(series), Some(date)) = (series, r.real("orig_date")) {
-                of.changed.entry(series).or_default().insert(unix(date));
+            let date = r.real("orig_date").and_then(unix);
+            if let (Some(series), Some(date)) = (series, date) {
+                of.changed.entry(series).or_default().insert(date);
             }
             Ok(())
         })?;
@@ -325,8 +323,11 @@ struct Notes {
 /// `place`: where it is. None: one of its times is missing or impossible.
 fn event(r: &db::Row, place: String, of: &Of, zones: &mut Zones, notes: &mut Notes) -> Option<Row> {
     let whole_days = r.int("all_day") == Some(1);
-    let start = unix(r.real("start_date")?);
-    let end = r.real("end_date").map_or(start, unix).max(start);
+    let start = unix(r.real("start_date")?)?;
+    let end = match r.real("end_date") {
+        Some(end) => unix(end)?.max(start),
+        None => start,
+    };
     let zone = r.text("start_tz");
     let times = match zone.as_str() {
         _ if whole_days => Times::WholeDays,
@@ -384,7 +385,7 @@ fn event(r: &db::Row, place: String, of: &Of, zones: &mut Zones, notes: &mut Not
         e["eventStatus"] = status.into();
     }
     if let Some((repeat, until)) = of.repeats.get(&r.id) {
-        let until = until.and_then(|at| times.until(unix(at)));
+        let until = until.and_then(unix).and_then(|at| times.until(at));
         let repeat = Repeat {
             until,
             ..repeat.clone()
@@ -405,7 +406,7 @@ fn event(r: &db::Row, place: String, of: &Of, zones: &mut Zones, notes: &mut Not
     let series = r.int("orig_item_id").filter(|n| *n > 0);
     if let (Some(series), Some(date)) = (series, r.real("orig_date")) {
         e["original_id"] = series.into();
-        e["instance"] = times.moment(unix(date))?;
+        e["instance"] = times.moment(unix(date)?)?;
     }
     match e {
         Value::Object(e) => Some(e),
@@ -511,16 +512,7 @@ fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
     })?;
     let now = utc_iso(now_secs()).replace(['-', ':'], "");
     let filled = calendars.values().filter(|c| !c.events.is_empty());
-    let files = filled.map(|c| {
-        // No database is read here, and a crafted one can have any number of calendars.
-        b.look_for_a_stop()?;
-        let text = ical::write(&c.columns, &used(c, &mut zones), &c.events, &now);
-        Ok(File {
-            events: text.matches("\r\nBEGIN:VEVENT\r\n").count() as u64,
-            text,
-            in_account: c.columns["account_type"] != LOCAL,
-        })
-    });
+    let files = filled.map(|c| file(b, c, &mut zones, &now));
     let files = files.collect::<Result<_>>()?;
     let mut told: Vec<String> = of_other_servers(&others, "the calendars")
         .into_iter()
@@ -558,6 +550,18 @@ fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
         "of events that repeat by several (Android takes one)",
     ));
     Ok((files, told))
+}
+
+/// No database is read here, and a crafted one can have any number of calendars: so each looks
+/// for a stop. `now`: as iCalendar writes it.
+fn file(b: &IphoneBackup, c: &Calendar, zones: &mut Zones, now: &str) -> Result<File> {
+    b.look_for_a_stop()?;
+    let text = ical::write(&c.columns, &used(c, zones), &c.events, now);
+    Ok(File {
+        events: text.matches("\r\nBEGIN:VEVENT\r\n").count() as u64,
+        text,
+        in_account: c.columns["account_type"] != LOCAL,
+    })
 }
 
 /// How many `copy` will write.
@@ -724,6 +728,60 @@ mod tests {
         );
     }
 
+    /// Numbers that no calendar can show, in every column that has a time.
+    #[test]
+    fn absurd_times_are_counted_too() {
+        let (before, _) = copied();
+        let (copied, _) = copied_with(
+            "INSERT INTO CalendarItem VALUES
+            (11, 'Ende', NULL, NULL, 806889600, '_float', 1e300, 1, 1, 0, NULL, 0, 0, NULL, 'uid-11', 0, 2, 0),
+            (12, 'Beginn', NULL, NULL, 1e300, '_float', 1e300, 1, 1, 0, NULL, 0, 0, NULL, 'uid-12', 0, 2, 0),
+            (13, 'Anfang der Zeit', NULL, NULL, -1e300, '_float', 806889600, 1, 1, 0, NULL, 0, 0, NULL, 'uid-13', 0, 2, 0),
+            (14, 'Statt', NULL, NULL, 806889600, 'UTC', 806889600, 0, 1, 1, -1e300, 0, 0, NULL, 'uid-14', 0, 2, 0),
+            (15, 'Serie', NULL, NULL, 806889600, 'UTC', 806889600, 0, 1, 0, NULL, 0, 0, NULL, 'uid-15', 0, 2, 0);
+            INSERT INTO Recurrence VALUES (7, 1, 1, 1, 0, 1e300, NULL, 15);
+            INSERT INTO ExceptionDate VALUES (7, 15, 1e300), (8, 15, -1e300);",
+        );
+        assert_eq!(copied.count, before.count + 1, "only the series");
+        let last = copied.warnings.last().unwrap();
+        assert_eq!(last, "left out: 4 events without a usable date");
+    }
+
+    #[test]
+    fn an_unknown_way_to_repeat_is_counted() {
+        let (before, _) = copied();
+        let (copied, files) =
+            copied_with("INSERT INTO Recurrence VALUES (7, 9, 1, 1, 0, NULL, NULL, 4);");
+        assert_eq!(copied.count, before.count);
+        assert_eq!(files[0].matches("\r\nRRULE:").count(), 1, "only Training");
+        let told = "1 event repeated in a way that phonehop does not know, so only the first date was copied";
+        assert!(
+            copied.warnings.contains(&told.into()),
+            "{:?}",
+            copied.warnings
+        );
+    }
+
+    /// Writing them reads no database, which would see the stop.
+    #[test]
+    fn a_stop_ends_the_writing_of_many_calendars() {
+        let tmp = tempfile::tempdir().unwrap();
+        TestBackup::new().write(tmp.path());
+        let stop = crate::stop::StopFlag::default();
+        let b = IphoneBackup::open(tmp.path(), None, &stop).unwrap();
+        let events = vec![json!({"title": "x", "start": {"text": "20260101T000000Z"}})];
+        let columns = json!({"account_type": LOCAL});
+        let calendar = Calendar { columns, events };
+        let mut zones = Zones {
+            known: HashMap::new(),
+            here: "UTC".into(),
+        };
+        assert_eq!(file(&b, &calendar, &mut zones, "x").unwrap().events, 1);
+        stop.stop();
+        let stopped = file(&b, &calendar, &mut zones, "x");
+        assert!(matches!(stopped, Err(crate::Error::Stopped)));
+    }
+
     #[test]
     fn of_several_rules_the_first_comes_and_the_others_are_counted() {
         let (before, _) = copied();
@@ -763,7 +821,6 @@ mod tests {
     #[test]
     fn impossible_times_are_no_event() {
         assert_eq!(Times::Utc.moment(i64::MAX), None);
-        assert_eq!(unix(1e300), i64::MAX);
         assert_eq!(color("#ÿÿÿÿ"), None);
         assert_eq!(color("#12"), None);
     }

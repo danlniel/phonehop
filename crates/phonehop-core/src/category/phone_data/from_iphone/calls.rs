@@ -11,7 +11,7 @@ use crate::category::phone_data::{Copied, Count};
 use crate::format::part_writer::PartSeriesWriter;
 use crate::iphone::database as db;
 use crate::iphone::{HOME, IphoneBackup};
-use crate::plist::APPLE_EPOCH;
+use crate::plist::{APPLE_EPOCH, unix};
 
 pub const HISTORY: &str = "Library/CallHistoryDB/CallHistory.storedata";
 /// New calls, for as long as the iPhone has not been unlocked after a start.
@@ -30,6 +30,8 @@ const WANTED: [&str; 9] = [
     "ZUNIQUE_ID",
 ];
 const FACETIME_VIDEO: i64 = 8;
+/// A year in seconds. A larger number is damage, not a longer call.
+const LONGEST: f64 = 366.0 * 86_400.0;
 
 /// Android's numbers for the direction of a call.
 const INCOMING: i64 = 1;
@@ -92,7 +94,7 @@ fn read(r: &db::Row, seen: &mut HashSet<String>, calls: &mut Vec<(i64, Value)>, 
     if !id.is_empty() && !seen.insert(id) {
         return;
     }
-    let Some(date) = r.real("ZDATE") else {
+    let Some(date) = r.real("ZDATE").filter(|at| unix(*at).is_some()) else {
         out.without_date += 1;
         return;
     };
@@ -110,7 +112,8 @@ fn read(r: &db::Row, seen: &mut HashSet<String>, calls: &mut Vec<(i64, Value)>, 
     let date = ((date + APPLE_EPOCH as f64) * 1000.0).round() as i64;
     let shown = if number.is_empty() { UNKNOWN } else { SHOWN };
     // Always cut the same way: a second restore knows a call by it.
-    let duration = r.real("ZDURATION").unwrap_or(0.0).max(0.0) as i64;
+    let duration = r.real("ZDURATION").filter(|s| (0.0..LONGEST).contains(s));
+    let duration = duration.unwrap_or(0.0) as i64;
     let mut call = json!({
         "number": number,
         "date": date,
@@ -198,6 +201,28 @@ mod tests {
             (&calls[3]["presentation"], calls[3].get("countryiso")),
             (&3.into(), None)
         );
+    }
+
+    /// Times that no calendar can show, and a call that lasts longer than anybody's.
+    #[test]
+    fn absurd_numbers_are_no_date_and_no_duration() {
+        let main = format!(
+            "{TABLE} INSERT INTO ZCALLRECORD VALUES
+            (1, 1, 1, 0, 1e300, 61, 'de', NULL, 'a', '110'),
+            (2, 1, 1, 0, -1e300, 61, 'de', NULL, 'b', '110'),
+            (3, 1, 1, 0, 1e15, 61, 'de', NULL, 'c', '110'),
+            (4, 1, 1, 0, 800000000, 1e300, 'de', NULL, 'd', '110');"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        TestBackup::new()
+            .database(HOME, HISTORY, &main)
+            .write(tmp.path());
+        let b = IphoneBackup::open(tmp.path(), None, &Default::default()).unwrap();
+        let (copied, files) = written(CategoryId::Calls, &b, "UTC");
+        assert_eq!(copied.count, 1);
+        assert_eq!(copied.warnings, ["left out: 3 calls without a date"]);
+        let call: Value = serde_json::from_slice(&files[0].1).unwrap();
+        assert_eq!(call["duration"], 0);
     }
 
     #[test]

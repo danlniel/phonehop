@@ -15,6 +15,12 @@ const MAX_VALUES: usize = 1_000_000;
 /// list with more values than bytes was made to unfold.
 const MAX_VALUES_PER_BYTE: usize = 1;
 
+/// Apple's time as seconds since 1970. None: no calendar can show it, so it is damage.
+pub fn unix(apple: f64) -> Option<i64> {
+    let at = (apple.floor() as i64).checked_add(APPLE_EPOCH)?;
+    jiff::Timestamp::from_second(at).is_ok().then_some(at)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Null,
@@ -392,6 +398,15 @@ mod tests {
             list.get("List"),
             Some(&Value::Array(vec![Value::Real(0.5)]))
         );
+    }
+
+    #[test]
+    fn times_of_apple() {
+        assert_eq!(unix(0.0), Some(APPLE_EPOCH));
+        assert_eq!(unix(-0.5), Some(APPLE_EPOCH - 1));
+        for absurd in [1e300, -1e300, 1e15, -1e15] {
+            assert_eq!(unix(absurd), None, "{absurd}");
+        }
     }
 
     /// Any cut and any changed byte is an answer, never a panic or a long wait.

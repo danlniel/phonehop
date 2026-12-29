@@ -13,7 +13,7 @@ use crate::category::phone_data::{Copied, Count, Row};
 use crate::format::part_writer::PartSeriesWriter;
 use crate::iphone::database::{self as db, Database};
 use crate::iphone::{HOME, IphoneBackup};
-use crate::plist::APPLE_EPOCH;
+use crate::plist::unix;
 
 pub const BOOK: &str = "Library/AddressBook/AddressBook.sqlitedb";
 const PICTURES: &str = "Library/AddressBook/AddressBookImages.sqlitedb";
@@ -150,9 +150,8 @@ fn shown(prefix: &str, first: &str, middle: &str, last: &str, suffix: &str) -> S
 
 /// Apple's seconds as a day; `--05-17` without a year.
 fn day(seconds: &str) -> Option<String> {
-    let seconds: f64 = seconds.trim().parse().ok()?;
-    let seconds = (seconds.floor() as i64).checked_add(APPLE_EPOCH)?;
-    let at = jiff::Timestamp::from_second(seconds).ok()?;
+    let at = unix(seconds.trim().parse().ok()?)?;
+    let at = jiff::Timestamp::from_second(at).ok()?;
     let day = at.strftime("%Y-%m-%d").to_string();
     Some(match day.strip_prefix(NO_YEAR) {
         Some(day) => format!("-{day}"),

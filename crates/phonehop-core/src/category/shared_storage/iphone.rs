@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::format::safe_path::safe_rel_path;
 use crate::iphone::{CAMERA_ROLL, IphoneBackup};
-use crate::plist::APPLE_EPOCH;
+use crate::plist::unix;
 use crate::{Error, Result};
 
 pub const LIBRARY: &str = "Media/PhotoData/Photos.sqlite";
@@ -271,7 +271,7 @@ fn from_library(b: &IphoneBackup, hidden: bool) -> Result<Option<List<'_>>> {
             }
             return Ok(());
         }
-        let taken = r.real("ZDATECREATED").map(|t| t as i64 + APPLE_EPOCH);
+        let taken = r.real("ZDATECREATED").and_then(unix);
         let taken = taken.and_then(|t| u64::try_from(t).ok());
         let taken = taken.unwrap_or_else(|| l.backup.modified(CAMERA_ROLL, &from));
 
@@ -494,6 +494,27 @@ mod tests {
         let p = photos(backup(), false);
         assert_eq!(p.files.len(), 7);
         assert!(p.notes[0].contains("also deleted and hidden ones"));
+    }
+
+    /// Then the date of the file counts, as for a photo without one.
+    #[test]
+    fn a_photo_with_an_absurd_date_comes() {
+        for date in ["1e300", "-1e300", "1e15"] {
+            let sql = format!("{SQL} UPDATE ZASSET SET ZDATECREATED = {date} WHERE Z_PK = 1;");
+            let p = photos(backup().database(CAMERA_ROLL, LIBRARY, &sql), false);
+            assert_eq!(p.files[0].to, "DCIM/100APPLE/IMG_0001.HEIC");
+            assert_eq!(p.files[0].taken, 77, "{date}");
+        }
+    }
+
+    #[test]
+    fn a_photo_without_its_file_is_counted() {
+        let sql = format!(
+            "{SQL} INSERT INTO ZASSET (Z_PK, ZDIRECTORY, ZFILENAME) VALUES (20, 'DCIM/100APPLE', 'IMG_0020.JPG');"
+        );
+        let p = photos(backup().database(CAMERA_ROLL, LIBRARY, &sql), false);
+        let told = "left out: 1 photo in the library, but the file is not in the backup";
+        assert!(p.notes.contains(&told.into()), "{:?}", p.notes);
     }
 
     /// Outside of DCIM the first names count, and thousands of photos can have the same.
