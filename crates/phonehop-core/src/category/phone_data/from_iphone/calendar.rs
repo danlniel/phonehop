@@ -291,8 +291,14 @@ impl Of {
             names.insert(r.id, (r.text("display_name"), r.text("address")));
             Ok(())
         })?;
+        // The organizer has a row beside the one as a guest, and each person counts once. By the
+        // event and the address: where in the list of guests they are.
+        let mut known: HashMap<(i64, String), usize> = HashMap::new();
+        // By the event and the person: those without an address.
+        let mut counted = HashSet::new();
         d.each("Participant", &["owner_id", "email", "identity_id"], |r| {
-            let identity = r.int("identity_id").and_then(|i| names.get(&i));
+            let person = r.int("identity_id").filter(|i| names.contains_key(i));
+            let identity = person.and_then(|i| names.get(&i));
             let (name, address) = identity.map_or(("", ""), |(n, a)| (n.as_str(), a.as_str()));
             let (name, address) = (d.shared(name)?, d.shared(address)?);
             let email = match r.text("email") {
@@ -303,9 +309,20 @@ impl Of {
                 return Ok(());
             };
             if email.contains('@') {
-                let guest = json!({"name": name, "email": email});
-                of.guests.entry(owner).or_default().push(guest);
-            } else {
+                let guests = of.guests.entry(owner).or_default();
+                match known.entry((owner, email.to_lowercase())) {
+                    Entry::Vacant(new) => {
+                        new.insert(guests.len());
+                        guests.push(json!({"name": name, "email": email}));
+                    }
+                    Entry::Occupied(at) => {
+                        let guest = &mut guests[*at.get()];
+                        if guest["name"] == "" {
+                            guest["name"] = name.into();
+                        }
+                    }
+                }
+            } else if person.is_none_or(|p| counted.insert((owner, p))) {
                 *of.other_guests.entry(owner).or_default() += 1;
             }
             Ok(())
@@ -1031,6 +1048,42 @@ mod tests {
                 "the accounts of this iPhone backup could not be read, so phonehop has only the names of the lists to tell whose the calendars are",
                 "phonehop cannot tell which account the calendars in \"Schule\", \"Yahoo!\" belong to. They go to the phone itself; if it is Google or another server, that account on the new phone would bring them a second time",
             ]
+        );
+    }
+
+    /// The organizer has a row of their own beside the one as a guest, sometimes only that.
+    #[test]
+    fn nobody_is_a_guest_of_one_event_twice() {
+        let (before, _) = copied();
+        let (copied, files) = copied_with(
+            "ALTER TABLE Participant ADD COLUMN entity_type INTEGER;
+            INSERT INTO Identity VALUES ('', '/principal/'), ('Cy', 'mailto:cy@example.com'), ('Di', 'tel:+4930123');
+            INSERT INTO Participant VALUES
+            (11, 3, 'Cy@Example.com', 2, 8), (12, 3, 'bo@example.com', 1, 7), (13, 3, NULL, 3, 7),
+            (14, 3, NULL, 4, 8), (15, 3, NULL, 4, 7), (16, 3, '', NULL, 7), (17, 3, '', NULL, 7),
+            (18, 4, 'bo@example.com', 1, 8);",
+        );
+        let own = files[0].replace("\r\n ", "");
+        let of = |uid: &str| -> Vec<&str> {
+            let event = own.split("BEGIN:VEVENT").find(|e| e.contains(uid)).unwrap();
+            let guests = event.lines().filter(|l| l.starts_with("ATTENDEE"));
+            guests.collect()
+        };
+        // The name comes from the row that has one.
+        let (cy, bo) = (
+            "ATTENDEE;CN=\"Cy\":mailto:Cy@Example.com",
+            "ATTENDEE;CN=\"Bo\":mailto:bo@example.com",
+        );
+        assert_eq!(of("UID:uid-3"), [cy, bo]);
+        assert_eq!(of("UID:uid-4"), [bo], "who invited is not lost");
+        let more = copied
+            .warnings
+            .iter()
+            .filter(|w| !before.warnings.contains(w));
+        // One person twice, and two of whom nothing is known.
+        assert_eq!(
+            more.collect::<Vec<_>>(),
+            ["left out: 3 guests without an e-mail address"]
         );
     }
 
