@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashMap};
 use serde_json::Value;
 
 use crate::Result;
-use crate::category::phone_data::from_iphone::accounts::Accounts;
-use crate::category::phone_data::from_iphone::{database, left_out, note, of_other_servers};
+use crate::category::phone_data::from_iphone::accounts::{Accounts, Told, Whose};
+use crate::category::phone_data::from_iphone::{database, left_out, note};
 use crate::category::phone_data::text_files::TextFiles;
 use crate::category::phone_data::vcard::{self, Contact, ITEM};
 use crate::category::phone_data::{Copied, Count, Row};
@@ -378,36 +378,23 @@ impl Pictures {
     }
 }
 
-/// The lists of contacts.
-struct Stores {
-    /// The type of the account of each; None: the phone's own.
-    accounts: HashMap<i64, Option<String>>,
-    /// The names of those that are of other servers.
-    others: Vec<String>,
-}
-
-fn stores(b: &IphoneBackup, d: &Database) -> Result<Stores> {
-    let accounts = Accounts::read(b);
+/// Whose each list of contacts is, and its name.
+fn stores(d: &Database, accounts: &Accounts) -> Result<HashMap<i64, (Whose, String)>> {
     let mut identifiers = HashMap::new();
     d.each("ABAccount", &["AccountIdentifier"], |r| {
         identifiers.insert(r.id, r.text("AccountIdentifier"));
         Ok(())
     })?;
-    let (mut stores, mut others) = (HashMap::new(), Vec::new());
+    let mut stores = HashMap::new();
     d.each("ABStore", &["Name", "Type", "AccountID"], |r| {
         let of = r.int("AccountID").and_then(|a| identifiers.get(&a));
         let of = d.shared(of.map_or("", String::as_str))?;
-        let account = accounts.of(r.int("Type").unwrap_or(0), &of, &r.text("Name"));
-        if accounts.is_other_server(&of) {
-            others.push(r.text("Name"));
-        }
-        stores.insert(r.id, account);
+        let name = r.text("Name");
+        let whose = accounts.whose(r.int("Type").unwrap_or(0), &[&of], &name);
+        stores.insert(r.id, (whose, name));
         Ok(())
     })?;
-    Ok(Stores {
-        accounts: stores,
-        others,
-    })
+    Ok(stores)
 }
 
 /// How many `copy` will write.
@@ -423,7 +410,9 @@ pub fn count(b: &IphoneBackup) -> Result<u64> {
 
 pub fn copy(b: &IphoneBackup, w: &mut PartSeriesWriter, count: &mut Count) -> Result<Copied> {
     let d = database(b, "the contacts", BOOK)?;
-    let stores = stores(b, &d)?;
+    let accounts = Accounts::read(b)?;
+    let stores = stores(&d, &accounts)?;
+    let mut servers = Told::new(&accounts);
     let (mut values, mut groups) = (labelled(&d)?, groups(&d)?);
     // Without them the contacts are still worth having.
     let (pictures, no_pictures) = match Pictures::read(b) {
@@ -442,10 +431,15 @@ pub fn copy(b: &IphoneBackup, w: &mut PartSeriesWriter, count: &mut Count) -> Re
             return Ok(());
         }
         unknown += values.unknown.get(&r.id).copied().unwrap_or(0);
+        let store = r.int("StoreID").and_then(|s| stores.get(&s));
+        if let Some((whose, name)) = store {
+            servers.add(whose, name);
+        }
         let contact = Contact {
-            account: r
-                .int("StoreID")
-                .and_then(|s| stores.accounts.get(&s)?.clone()),
+            account: match store {
+                Some((Whose::Account(account), _)) => Some(account.clone()),
+                _ => None,
+            },
             starred: false,
             groups: groups.remove(&r.id).unwrap_or_default(),
             photo: pictures.as_ref().map_or(Ok(Vec::new()), |p| p.of(r.id))?,
@@ -459,9 +453,7 @@ pub fn copy(b: &IphoneBackup, w: &mut PartSeriesWriter, count: &mut Count) -> Re
     })?;
     files.finish(w)?;
     copied.warnings.extend(no_pictures);
-    copied
-        .warnings
-        .extend(of_other_servers(&stores.others, "the contacts"));
+    copied.warnings.extend(servers.notes("the contacts"));
     copied.warnings.extend(note(
         pictures.map_or(0, |p| p.unknown),
         ["contact", "contacts"],
@@ -506,7 +498,8 @@ mod tests {
             (1, 'Ada', 'Grün', 'Dr.', 'MSc', 'Example GmbH', 'Chefin', 'Zeile 1' || char(10) || 'Zeile 2', '-12502555200', 1),
             (2, '小明', '王', NULL, NULL, NULL, NULL, NULL, '-519998400.0', 0),
             (3, 'From', 'Google', NULL, NULL, NULL, NULL, NULL, NULL, 2),
-            (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0);
+            (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0),
+            (5, 'Vera', 'Verein', NULL, NULL, NULL, NULL, NULL, NULL, 3);
         INSERT INTO ABMultiValue VALUES (1, 1, 3, 0, 1, '+49 170 1234567'), (2, 1, 3, 1, 2, '030 1234'), (3, 1, 3, 2, 4, '0999'),
             (4, 1, 4, 0, 3, 'ada@example.com'), (5, 1, 5, 0, 4, NULL), (6, 1, 13, 0, NULL, NULL), (7, 1, 23, 0, 5, 'Bo'),
             (8, 2, 3, 0, NULL, '555 0100'), (9, 3, 3, 0, 1, '555 0101');
@@ -533,7 +526,7 @@ mod tests {
         assert_eq!(said, copied.count, "what is said before is what comes");
         assert_eq!(
             (copied.count, copied.in_accounts),
-            (3, 1),
+            (4, 1),
             "an empty card is none"
         );
         assert_eq!(
@@ -594,7 +587,7 @@ mod tests {
             .write(tmp.path());
         let b = IphoneBackup::open(tmp.path(), None, &Default::default()).unwrap();
         let (copied, _) = written(CategoryId::Contacts, &b, "UTC");
-        assert_eq!((copied.count, count(&b).unwrap()), (3, 3));
+        assert_eq!((copied.count, count(&b).unwrap()), (4, 4));
         let told: Vec<&String> = copied
             .warnings
             .iter()
@@ -607,6 +600,48 @@ mod tests {
                 "left out: 2 contacts without anything that phonehop knows",
             ]
         );
+    }
+
+    /// Without the accounts nobody can tell iCloud's contacts from Google's. They come: twice is
+    /// better than never. But people have to know it before they sign in.
+    #[test]
+    fn lists_of_an_unknown_account_say_that_they_may_come_twice() {
+        let unknown = "phonehop cannot tell which account the contacts in \"Card\", \"Verein\" belong to. They go to the phone itself; if it is Google or another server, that account on the new phone would bring them a second time";
+        let unreadable = "the accounts of this iPhone backup could not be read, so phonehop has only the names of the lists to tell whose the contacts are";
+        let book = || TestBackup::new().database(HOME, BOOK, SQL);
+        for (b, told) in [
+            (book(), vec![unknown]),
+            (
+                book().file(HOME, accounts::tests::PATH, b"damaged", 1),
+                vec![unreadable, unknown],
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            b.write(tmp.path());
+            let b = IphoneBackup::open(tmp.path(), None, &Default::default()).unwrap();
+            let (copied, _) = written(CategoryId::Contacts, &b, "UTC");
+            assert_eq!((copied.count, copied.in_accounts), (4, 0));
+            let about: Vec<&String> = copied
+                .warnings
+                .iter()
+                .filter(|w| !w.starts_with("left out"))
+                .collect();
+            assert_eq!(about, told);
+        }
+    }
+
+    /// Nothing of it comes, so nothing can come twice.
+    #[test]
+    fn an_empty_list_of_another_server_is_not_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sql = format!("{SQL} DELETE FROM ABPerson WHERE StoreID = 3;");
+        TestBackup::new()
+            .database(HOME, BOOK, &sql)
+            .database(HOME, accounts::tests::PATH, accounts::tests::SQL)
+            .write(tmp.path());
+        let b = IphoneBackup::open(tmp.path(), None, &Default::default()).unwrap();
+        let (copied, _) = written(CategoryId::Contacts, &b, "UTC");
+        assert_eq!(copied.warnings.len(), 1, "{:?}", copied.warnings);
     }
 
     #[test]

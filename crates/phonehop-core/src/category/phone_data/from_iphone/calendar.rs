@@ -8,9 +8,9 @@ use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 
 use crate::Result;
-use crate::category::phone_data::from_iphone::accounts::Accounts;
+use crate::category::phone_data::from_iphone::accounts::{Accounts, Told, Whose};
 use crate::category::phone_data::from_iphone::repeats::{Repeat, rule};
-use crate::category::phone_data::from_iphone::{database, left_out, note, of_other_servers};
+use crate::category::phone_data::from_iphone::{database, left_out, note};
 use crate::category::phone_data::ical::CANCELLED;
 use crate::category::phone_data::text_files::append;
 use crate::category::phone_data::vcard::fold;
@@ -490,6 +490,8 @@ fn color(raw: &str) -> Option<i64> {
 
 /// One calendar of the iPhone.
 struct Calendar {
+    /// The list that it is in.
+    store: Option<i64>,
     columns: Value,
     events: Vec<Event>,
 }
@@ -505,17 +507,14 @@ struct File {
 /// Every calendar with events, and what people are told about.
 fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
     let d = database(b, "the calendars", CALENDARS)?;
-    let accounts = Accounts::read(b);
-    let (mut stores, mut others) = (HashMap::new(), Vec::new());
+    let accounts = Accounts::read(b)?;
+    let (mut stores, mut servers) = (HashMap::new(), Told::new(&accounts));
     let wanted = ["name", "type", "external_id", "persistent_id"];
     d.each("Store", &wanted, |r| {
         let (kind, name) = (r.int("type").unwrap_or(0), r.text("name"));
         let ids = [r.text("external_id"), r.text("persistent_id")];
-        if ids.iter().any(|id| accounts.is_other_server(id)) {
-            others.push(name.clone());
-        }
-        let account = ids.iter().find_map(|id| accounts.of(kind, id, &name));
-        stores.insert(r.id, (kind, account));
+        let whose = accounts.whose(kind, &[&ids[0], &ids[1]], &name);
+        stores.insert(r.id, (kind, whose, name));
         Ok(())
     })?;
     let mut calendars = BTreeMap::new();
@@ -523,8 +522,13 @@ fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
     let (mut subscribed, mut stay) = (Vec::new(), HashSet::new());
     let wanted = ["store_id", "title", "color", "subcal_url"];
     d.each("Calendar", &wanted, |r| {
-        let store = r.int("store_id").and_then(|s| stores.get(&s)).cloned();
-        let (kind, account) = store.unwrap_or_default();
+        let store = r.int("store_id");
+        let of = store.and_then(|s| stores.get(&s));
+        let kind = of.map_or(0, |(kind, ..)| *kind);
+        let account = match of {
+            Some((_, Whose::Account(account), _)) => account,
+            _ => LOCAL,
+        };
         let title = r.text("title");
         if matches!(kind, SUBSCRIBED | BIRTHDAYS | REMINDERS) {
             stay.insert(r.id);
@@ -535,14 +539,19 @@ fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
             _ => {
                 let mut columns = json!({
                     "calendar_displayName": title,
-                    "account_type": account.unwrap_or_else(|| LOCAL.into()),
+                    "account_type": account,
                     "calendar_timezone": here,
                 });
                 if let Some(color) = color(&r.text("color")) {
                     columns["calendar_color"] = color.into();
                 }
                 let events = Vec::new();
-                calendars.insert(r.id, Calendar { columns, events });
+                let calendar = Calendar {
+                    store,
+                    columns,
+                    events,
+                };
+                calendars.insert(r.id, calendar);
             }
         }
         Ok(())
@@ -581,12 +590,13 @@ fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
     for c in calendars.into_values() {
         let events = finish(c.events, &of, &mut notes);
         if !events.is_empty() {
+            if let Some((_, whose, name)) = c.store.and_then(|s| stores.get(&s)) {
+                servers.add(whose, name);
+            }
             files.push(file(b, &c.columns, &events, &mut zones, &now)?);
         }
     }
-    let mut told: Vec<String> = of_other_servers(&others, "the calendars")
-        .into_iter()
-        .collect();
+    let mut told = servers.notes("the calendars");
     for (title, link) in subscribed {
         let how = match link.is_empty() {
             true => String::new(),
@@ -911,6 +921,49 @@ mod tests {
             .filter(|w| !before.warnings.contains(w))
             .collect();
         assert_eq!(more, ["left out: 1 event without a usable date"]);
+    }
+
+    /// As for contacts: the calendar of an unknown account comes, and may come twice.
+    #[test]
+    fn calendars_of_an_unknown_account_say_that_they_may_come_twice() {
+        // Of four lists of servers two have an event: one with an account that nobody knows, and
+        // one of Yahoo.
+        let sql = format!(
+            "{SQL}
+            INSERT INTO Store VALUES (5, 'Schule', 2, 'A-GONE', NULL), (6, 'Yahoo!', 2, NULL, 'A-YAHOO'), (7, 'Leer', 2, 'A-GONE', NULL), (8, 'Verein', 2, 'A-OWN-CARDS', NULL);
+            INSERT INTO Calendar VALUES (5, 5, 'Stundenplan', NULL, NULL), (6, 6, 'Privat', NULL, NULL), (7, 7, 'Nichts', NULL, NULL), (8, 8, 'Nichts', NULL, NULL);
+            INSERT INTO CalendarItem VALUES
+            (11, 'Mathe', NULL, NULL, 806922000, 'UTC', 806925600, 0, 5, 0, NULL, 0, 0, NULL, 'uid-11', 0, 2, 0),
+            (12, 'Kino', NULL, NULL, 806922000, 'UTC', 806925600, 0, 6, 0, NULL, 0, 0, NULL, 'uid-12', 0, 2, 0);"
+        );
+        let yahoo = format!(
+            "{} INSERT INTO ZACCOUNTTYPE VALUES (4, 'com.apple.account.Yahoo'); INSERT INTO ZACCOUNT VALUES (7, 4, NULL, 'A-YAHOO', 'x');",
+            accounts::tests::SQL
+        );
+        let told = |b: TestBackup| {
+            let tmp = tempfile::tempdir().unwrap();
+            b.database(HOME, CALENDARS, &sql).write(tmp.path());
+            let b = IphoneBackup::open(tmp.path(), None, &Default::default()).unwrap();
+            let (copied, _) = written(CategoryId::Calendar, &b, "Europe/Berlin");
+            let mut told = copied.warnings;
+            told.retain(|w| w.contains("account"));
+            told
+        };
+        assert_eq!(
+            told(TestBackup::new().database(HOME, accounts::tests::PATH, &yahoo)),
+            [
+                "the calendars of another server (Yahoo!) go to the phone itself; an account for that server on the new phone would bring them a second time",
+                "phonehop cannot tell which account the calendars in \"Schule\" belong to. They go to the phone itself; if it is Google or another server, that account on the new phone would bring them a second time",
+            ]
+        );
+        // The names tell iCloud and Gmail.
+        assert_eq!(
+            told(TestBackup::new().file(HOME, accounts::tests::PATH, b"damaged", 1)),
+            [
+                "the accounts of this iPhone backup could not be read, so phonehop has only the names of the lists to tell whose the calendars are",
+                "phonehop cannot tell which account the calendars in \"Schule\", \"Yahoo!\" belong to. They go to the phone itself; if it is Google or another server, that account on the new phone would bring them a second time",
+            ]
+        );
     }
 
     /// Only what the iPhone shows, of events that come.

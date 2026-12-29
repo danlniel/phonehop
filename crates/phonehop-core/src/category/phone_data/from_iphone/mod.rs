@@ -57,12 +57,6 @@ fn database(b: &IphoneBackup, name: &str, path: &str) -> Result<crate::iphone::d
     b.database(name, HOME, path)?.ok_or_else(missing)
 }
 
-/// Contacts or calendars of other servers are copied to the phone itself.
-fn of_other_servers(names: &[String], what: &str) -> Option<String> {
-    let list = names.join(", ");
-    (!names.is_empty()).then(|| format!("{what} of another server ({list}) go to the phone itself; an account for that server on the new phone would bring them a second time"))
-}
-
 /// What does not go to the phone, for people to read.
 fn left_out(n: u64, one_and_many: [&str; 2], why: &str) -> Option<String> {
     note(n, one_and_many, why).map(|n| format!("left out: {n}"))
