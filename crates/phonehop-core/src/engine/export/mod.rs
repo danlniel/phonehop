@@ -5,15 +5,18 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::category::phone_data;
 use crate::category::phone_data::export::{Names, Pages};
-use crate::category::shared_storage::{self, Entries};
+use crate::category::shared_storage;
+use crate::engine::any_backup::AnyBackup;
 use crate::engine::backup::disk_free;
 use crate::engine::export::plan::{ExportPlan, Planned};
 use crate::engine::job_run::megabytes;
 use crate::engine::restore::incomplete::Incomplete;
+use crate::engine::restore::parts::Parts;
 use crate::engine::selection::nothing_to_do;
 use crate::engine::ticker::Ticker;
 use crate::export_dir::{ExportDir, Exported};
-use crate::format::{BackupDir, Manifest, Password, SeriesKind};
+use crate::format::{Manifest, Password, SeriesKind};
+use crate::journal::Journal;
 use crate::local_time::Zone;
 use crate::model::category::CategoryId;
 use crate::model::event::{Event, EventSink, StepProgress};
@@ -41,6 +44,10 @@ pub struct ExportJob {
     pub free_space: fn(&Path) -> Result<u64>,
     /// The user's word to stop: looked at between two files, and between two kinds of data.
     pub stop: StopFlag,
+    /// Beside it, what passes through from an iPhone backup has its folder.
+    pub journal: Journal,
+    /// From the backup of an iPhone: also the photos of its Hidden album.
+    pub hidden_photos: bool,
 }
 
 impl ExportJob {
@@ -53,6 +60,8 @@ impl ExportJob {
             zone: Zone::of_this_computer(),
             free_space: disk_free,
             stop: StopFlag::default(),
+            journal: Journal::in_state_dir(),
+            hidden_photos: false,
         }
     }
 }
@@ -260,26 +269,39 @@ impl Run<'_> {
 
 /// The names of the backup's contacts, also when nobody asked for the contacts; and whether all
 /// could be read.
-fn names_in(dir: &BackupDir, manifest: &Manifest) -> (Names, bool) {
+fn names_in(src: &dyn Parts, manifest: &Manifest) -> (Names, bool) {
     let mut series = manifest.series().into_iter();
-    match series.find(|(name, _)| SeriesKind::parse(name) == SeriesKind::Contacts) {
-        // Without names the pages are still worth having.
-        Some((_, parts)) => Names::read(&dir.series(&parts)).unwrap_or((Names::default(), false)),
-        None => (Names::default(), true),
-    }
+    let contacts = series.find(|(name, _)| SeriesKind::parse(name) == SeriesKind::Contacts);
+    let Some((_, planned)) = contacts else {
+        return (Names::default(), true);
+    };
+    let names = src.get(&planned, &mut |_| {}).and_then(|got| {
+        let names = Names::read(&src.reader(&got));
+        src.done_with(&got);
+        names
+    });
+    // Without names the pages are still worth having.
+    names.unwrap_or((Names::default(), false))
 }
 
 /// Gives the new folder and what became of each item.
 pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, Report)> {
     let started_at = utc_iso(now_secs());
-    let dir = BackupDir::open(&job.backup, job.password.clone())?;
-    let manifest = dir.manifest()?;
-    let incomplete = Incomplete::of(&dir)?;
+    let backup = AnyBackup::open(
+        &job.backup,
+        job.password.as_ref(),
+        job.hidden_photos,
+        &job.journal,
+        &job.stop,
+    )?;
+    let src = backup.parts();
+    let manifest = backup.manifest()?;
+    let incomplete = backup.incomplete()?;
     let plan = ExportPlan::of(&manifest, job.only.as_deref(), &incomplete)?;
     if plan.items.is_empty() {
         return Err(nothing_to_do("export", &plan.left_out));
     }
-    if real_path(&job.to)?.starts_with(fs::canonicalize(&job.backup)?) {
+    if real_path(&job.to)?.starts_with(fs::canonicalize(backup.folder())?) {
         return Err(Error::Usage(format!(
             "{} is inside the backup, which must stay as it is; choose another folder",
             job.to.display()
@@ -292,10 +314,8 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
     if needed > available {
         return Err(Error::NoSpace { needed, available });
     }
-    let backup = fs::canonicalize(&job.backup)?;
-    let backup = backup.file_name().unwrap_or("phonehop".as_ref());
-    let backup = backup.to_string_lossy();
-    let mut out = ExportDir::create(&job.to, &format!("{backup}_export"))?;
+    let name = backup.name()?;
+    let mut out = ExportDir::create(&job.to, &format!("{name}_export"))?;
 
     let mut run = Run {
         sink,
@@ -316,13 +336,18 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
     if let Some(sentence) = incomplete.sentence() {
         run.notice(sentence);
     }
+    if plan.items.iter().any(|i| i.category == CategoryId::Photos) {
+        for note in backup.photo_notes() {
+            run.notice(note);
+        }
+    }
     for report in plan.left_out {
         run.finish(report);
     }
     let mut names = Names::default();
     let with_names = [CategoryId::Calls, CategoryId::Messages];
     if plan.items.iter().any(|i| with_names.contains(&i.category)) {
-        let (found, all_read) = names_in(&dir, &manifest);
+        let (found, all_read) = names_in(src, &manifest);
         names = found;
         if !all_read {
             run.notice("The contacts in this backup are damaged, so some calls and messages show a number instead of a name.".into());
@@ -333,12 +358,11 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
         names: &names,
     };
     for planned in &plan.items {
-        let series = dir.series(&planned.parts);
         run.export(planned, &mut out, |out, step| match &planned.folder {
             Some(folder) => {
                 let progress = &mut |n| step(StepProgress::Bytes(n));
                 shared_storage::export(
-                    &Entries::Backup(series),
+                    &src.entries(&planned.parts),
                     planned.category,
                     folder,
                     out,
@@ -348,11 +372,18 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
                 )
             }
             None => {
+                let got = src.get(&planned.parts, &mut |_| {})?;
                 let count = &mut |done: u64| {
                     let total = planned.entries.max(done);
                     step(StepProgress::Count { done, total });
                 };
-                phone_data::export::export(planned.category, &series, out, &pages, count)
+                let series = src.reader(&got);
+                let done =
+                    phone_data::export::export(planned.category, &series, out, &pages, count);
+                src.done_with(&got);
+                let mut done = done?;
+                done.warnings.extend(src.warnings());
+                Ok(done)
             }
         });
     }
@@ -372,7 +403,8 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
     // Last: an export without it is not finished.
     if run.stopped.is_none() {
         let text = readme::text(
-            &backup,
+            &name,
+            backup.iphone().is_some(),
             &manifest,
             &job.zone,
             &out,

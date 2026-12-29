@@ -4,13 +4,14 @@ use std::path::{Path, PathBuf};
 
 use crate::Error;
 use crate::device::STORAGE_ROOT as R;
-use crate::engine::{AnyBackup, look, run_restore};
+use crate::engine::{AnyBackup, ExportJob, look, run_export, run_restore};
 use crate::fake_phone::FakeDevice;
 use crate::format::Password;
 use crate::iphone::HOME;
 use crate::iphone::made_up::iphone;
 use crate::iphone::test_backup::TestBackup;
 use crate::journal::Journal;
+use crate::local_time::Zone;
 use crate::model::category::CategoryId;
 use crate::model::event::Event;
 use crate::model::report::{Outcome, Report};
@@ -205,6 +206,77 @@ fn a_folder_with_one_backup_is_that_backup() {
     let none = tempfile::tempdir().unwrap();
     let why = look(none.path()).unwrap_err().to_string();
     assert!(why.contains("not a phonehop backup"), "{why}");
+}
+
+fn export_job(backup: &Path, tmp: &Path, pw: Option<&str>) -> ExportJob {
+    let mut j = ExportJob::new(backup.into(), tmp.join("out"));
+    j.password = pw.map(Password::new);
+    j.zone = Zone::from_rule("UTC0");
+    j.free_space = |_| Ok(u64::MAX);
+    j.journal = Journal::new(tmp.join(".state"));
+    j
+}
+
+/// The same pages and files as from a phone. The number of the iPhone, which names the folder of
+/// its backup, is nowhere.
+#[test]
+fn an_iphone_is_exported_like_a_phone() {
+    for pw in [None, Some("pw")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = written(iphone(3, 2).password(pw), tmp.path());
+        let job = export_job(&backup, tmp.path(), pw);
+        let (dir, r) = run_export(job, &mut |_: &Event| {}).unwrap();
+        assert_eq!(r.exit_code(), 0, "{r:?}");
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name, "iPhone_20261229-080000Z_export");
+        assert_eq!(says(&r, "contacts"), "3 contacts");
+        assert_eq!(says(&r, "calls"), "3 calls");
+        assert_eq!(says(&r, "calendar"), "3 events");
+        assert!(says(&r, "photos:DCIM").starts_with("3 file(s)"));
+        let text = |path: &str| std::fs::read_to_string(dir.join(path)).unwrap();
+        assert_eq!(text("Contacts/Phone.vcf").matches("BEGIN:VCARD").count(), 3);
+        assert!(text("Calls.html").contains("Person 0001"));
+        assert!(
+            dir.join("Photos/DCIM/100APPLE/2026-01/IMG_0001.PNG")
+                .is_file()
+        );
+        let readme = text("README.txt");
+        for part in [
+            "from a backup of an iPhone",
+            "Apple iPhone 8",
+            "1 photo in the Hidden album",
+        ] {
+            assert!(readme.contains(part), "{part}: {readme}");
+        }
+        assert!(!readme.contains("00008030"), "{readme}");
+        assert!(!tmp.path().join(".state/iphone/1").exists());
+    }
+}
+
+#[test]
+fn an_export_says_what_the_iphone_lacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = iphone(1, 0).file(HOME, BOOK, b"not a database", 1);
+    let backup = written(backup, tmp.path());
+    let job = export_job(&backup, tmp.path(), None);
+    let (dir, r) = run_export(job, &mut |_: &Event| {}).unwrap();
+    assert!(says(&r, "contacts").starts_with("FAILED: "));
+    assert_eq!(says(&r, "calls"), "1 call");
+    let of_android = |c: CategoryId| r.items.iter().any(|i| i.category == c);
+    assert!(!of_android(CategoryId::Files) && !of_android(CategoryId::Apps));
+    let readme = std::fs::read_to_string(dir.join("README.txt")).unwrap();
+    assert!(readme.contains("contacts: "), "{readme}");
+
+    let mut job = export_job(&backup, tmp.path(), None);
+    job.only = Some(vec![CategoryId::Files]);
+    let why = run_export(job, &mut |_: &Event| {}).unwrap_err();
+    let why = why.to_string();
+    assert!(why.contains("nothing that Android can use here"), "{why}");
+
+    let mut job = export_job(&backup, tmp.path(), None);
+    job.to = backup.join("out");
+    let why = run_export(job, &mut |_: &Event| {}).unwrap_err();
+    assert!(why.to_string().contains("inside the backup"), "{why}");
 }
 
 /// A crash can leave parts behind: nobody can read them.
