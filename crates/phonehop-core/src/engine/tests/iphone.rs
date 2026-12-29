@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::Error;
 use crate::device::STORAGE_ROOT as R;
-use crate::engine::{AnyBackup, ExportJob, look, run_export, run_restore};
+use crate::engine::{AnyBackup, Conflict, ExportJob, look, run_export, run_restore};
 use crate::fake_phone::FakeDevice;
 use crate::format::Password;
 use crate::iphone::made_up::iphone;
@@ -237,6 +237,75 @@ fn photos_that_are_only_in_the_hidden_album_say_so() {
     j.hidden_photos = true;
     let (r, _) = restore(j);
     assert!(says(&r, "photos:Pictures").starts_with("2 files restored"));
+}
+
+/// Photos of the iCloud library, all with the first name `IMG_0001.HEIC`: each has its stored name,
+/// and says in its file which one it is.
+fn of_the_icloud_library(photos: &[&str]) -> TestBackup {
+    let place = "PhotoData/CPLAssets/group1";
+    let mut sql = String::from(
+        "CREATE TABLE ZASSET (Z_PK INTEGER PRIMARY KEY, ZDIRECTORY, ZFILENAME, ZDATECREATED, ZADDITIONALATTRIBUTES);
+         CREATE TABLE ZADDITIONALASSETATTRIBUTES (Z_PK INTEGER PRIMARY KEY, ZORIGINALFILENAME);
+         INSERT INTO ZADDITIONALASSETATTRIBUTES VALUES (1, 'IMG_0001.HEIC');",
+    );
+    let mut b = TestBackup::new();
+    for name in photos {
+        sql +=
+            &format!("INSERT INTO ZASSET VALUES (NULL, '{place}', '{name}.HEIC', 800000000, 1);");
+        let path = format!("Media/{place}/{name}.HEIC");
+        b = b.file(CAMERA_ROLL, &path, name.as_bytes(), 1);
+    }
+    b.database(CAMERA_ROLL, "Media/PhotoData/Photos.sqlite", &sql)
+}
+
+/// A photo that is gone by the next backup must not give its name to another one: the phone would
+/// keep the old photo, and nobody would miss the new one.
+#[test]
+fn a_photo_has_the_same_name_in_every_backup() {
+    const A: &str = "3f2a91c0-0000-4000-8000-00000000000a";
+    const B: &str = "5B77E210-0000-4000-8000-00000000000B-longer";
+    const C: &str = "90D4C6AE-0000-4000-8000-00000000000C-the-longest";
+    let to = |name: &str| format!("DCIM/iPhone/IMG_0001-{}.HEIC", name[..8].to_uppercase());
+    for conflict in [Conflict::KeepPhone, Conflict::Overwrite] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = FakeDevice::android(34);
+        let there = |photos: &[&str]| {
+            for name in photos {
+                let (is, _) = dev.file(&format!("{R}/{}", to(name))).unwrap_or_default();
+                assert_eq!(String::from_utf8(is).unwrap(), *name, "{conflict:?}");
+            }
+            let copy = tempfile::tempdir().unwrap();
+            dev.dump_to_dir(copy.path()).unwrap();
+            let folder = copy.path().join("DCIM/iPhone");
+            let listed = std::fs::read_dir(folder).unwrap().count();
+            assert_eq!(listed, photos.len(), "nothing twice");
+        };
+        for (i, (photos, said, all)) in [
+            (&[A, B][..], "2 files restored", &[A, B][..]),
+            (&[B, C], "1 files restored", &[A, B, C]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = tmp.path().join(i.to_string());
+            std::fs::create_dir(&dir).unwrap();
+            let backup = written(of_the_icloud_library(photos), &dir);
+            let mut j = restore_job(&dev, &backup, None);
+            j.conflict = conflict;
+            let (r, _) = restore(j);
+            assert!(says(&r, "photos:DCIM").starts_with(said), "{r:?}");
+            there(all);
+
+            let (dir, _) =
+                run_export(export_job(&backup, &dir, None), &mut |_: &Event| {}).unwrap();
+            for name in photos {
+                let (folder, name) = (dir.join("Photos/DCIM/iPhone"), to(name));
+                let month = std::fs::read_dir(folder).unwrap().next().unwrap().unwrap();
+                let name = name.rsplit('/').next().unwrap();
+                assert!(month.path().join(name).is_file(), "{name}");
+            }
+        }
+    }
 }
 
 /// A backup that cannot be read cannot be chosen. But with one beside it, phonehop does not take

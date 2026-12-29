@@ -21,6 +21,11 @@ const NO_MEDIA: &str = ".nomedia";
 /// For photos that lie outside of `DCIM` on the iPhone, under a name that nobody knows.
 const OTHERS: &str = "DCIM/iPhone";
 
+/// How much of the stored name, such as `3F2A91C0-…`, goes into the name of a photo in `OTHERS`.
+const STORED: usize = 8;
+/// How many bytes of its first name do. Android takes names of 255 bytes, and the rest needs room.
+const FIRST: usize = 200;
+
 /// How many edited versions a photo can have: a picture, and its video.
 const MOST_EDITS: usize = 4;
 
@@ -91,6 +96,23 @@ const ASSET: [&str; 13] = [
 /// `IMG_0001.HEIC` is `IMG_0001` and `HEIC`.
 fn cut(name: &str) -> (&str, &str) {
     name.rsplit_once('.').unwrap_or((name, ""))
+}
+
+/// `IMG_0001-3F2A91C0.HEIC`. Many photos can have the first name `IMG_0001.HEIC`, and the iPhone
+/// never changes the stored one. So a photo has the same name in every backup, also when others
+/// come and go, and a restore of a newer backup knows it again.
+fn lasting_name(first: &str, stored: &str) -> String {
+    let (stem, ending) = cut(first);
+    let mut end = stem.len().min(FIRST);
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    let short: String = cut(stored).0.chars().take(STORED).collect();
+    let name = format!("{}-{}", &stem[..end], short.to_uppercase());
+    match ending {
+        "" => name,
+        ending => format!("{name}.{ending}"),
+    }
 }
 
 /// As the Windows and the iPhone's own export call an edited photo: `IMG_E0001`.
@@ -379,9 +401,9 @@ fn from_library(b: &IphoneBackup, hidden: bool) -> Result<Option<List<'_>>> {
         let in_dcim = folder.starts_with("DCIM/");
         let is_name = !first_name.is_empty() && !first_name.contains(['/', '\\', '\0']);
         let (to_folder, to_name) = match (in_dcim, is_name) {
-            (true, _) => (folder.as_str(), name.as_str()),
-            (false, true) => (OTHERS, first_name.as_str()),
-            (false, false) => (OTHERS, name.as_str()),
+            (true, _) => (folder.as_str(), name.clone()),
+            (false, true) => (OTHERS, lasting_name(&first_name, &name)),
+            (false, false) => (OTHERS, name.clone()),
         };
         let below = to_folder.strip_prefix("DCIM/").unwrap_or(to_folder);
         let to_folder = match is_hidden {
@@ -393,7 +415,7 @@ fn from_library(b: &IphoneBackup, hidden: bool) -> Result<Option<List<'_>>> {
             true => to_folder.clone(),
             false => format!("{ORIGINALS}/{below}"),
         };
-        let (to_stem, ending) = cut(to_name);
+        let (to_stem, ending) = cut(&to_name);
         let is_live = has_original && n("ZKINDSUBTYPE") == LIVE;
         let video = match is_live {
             true => l.video_of(&folder, stem),
@@ -564,9 +586,9 @@ mod tests {
                 "DCIM/100APPLE/IMG_0012.JPG",
                 "DCIM/100APPLE/IMG_E0002.JPG",
                 "DCIM/iPhone/33CC.JPG",
-                "DCIM/iPhone/IMG_0007-2.HEIC",
-                "DCIM/iPhone/IMG_0007.HEIC",
-                "DCIM/iPhone/IMG_E0013.JPG",
+                "DCIM/iPhone/IMG_0007-11AA.HEIC",
+                "DCIM/iPhone/IMG_0007-22BB.HEIC",
+                "DCIM/iPhone/IMG_E0013-44DD.JPG",
                 "Pictures/iPhone originals/.nomedia",
                 "Pictures/iPhone originals/100APPLE/IMG_0002.JPG",
             ]
@@ -619,47 +641,95 @@ mod tests {
         }
     }
 
-    /// The video beside a photo has its name on the iPhone, and people look for it there.
-    #[test]
-    fn all_files_of_a_photo_get_the_same_number() {
-        let sql = format!(
-            "{SQL} INSERT INTO ZADDITIONALASSETATTRIBUTES VALUES (5, 'IMG_0007.HEIC', 1);
-            INSERT INTO ZASSET (Z_PK, ZDIRECTORY, ZFILENAME, ZKINDSUBTYPE, ZADJUSTMENTSSTATE, ZADDITIONALATTRIBUTES) VALUES
-            (30, 'PhotoData/CPLAssets/group3', '55EE.HEIC', 2, 0, 5),
-            (31, 'PhotoData/CPLAssets/group3', '66FF.HEIC', 0, 1, 5),
-            (32, 'PhotoData/CPLAssets/group3', '77AB.HEIC', 0, 1, 5);"
+    /// Photos of the iCloud library with the first name `IMG_0007.HEIC`: their stored names, and
+    /// `ZKINDSUBTYPE` and `ZADJUSTMENTSSTATE` of each.
+    fn of_one_name(photos: &[(&str, i64, i64)], files: &[&str]) -> Photos {
+        let mut sql = format!(
+            "{SQL} INSERT INTO ZADDITIONALASSETATTRIBUTES VALUES (5, 'IMG_0007.HEIC', 1), (6, 'IMG_0007.MOV', 1);"
         );
-        let edit = |name: &str| {
-            format!(
-                "PhotoData/Mutations/PhotoData/CPLAssets/group3/{name}/Adjustments/FullSizeRender.jpg"
-            )
-        };
-        let files = [
-            "PhotoData/CPLAssets/group3/55EE.HEIC".to_string(),
-            "PhotoData/CPLAssets/group3/55EE.MOV".to_string(),
-            "PhotoData/CPLAssets/group3/66FF.HEIC".to_string(),
-            "PhotoData/CPLAssets/group3/77AB.HEIC".to_string(),
-            edit("66FF"),
-            edit("77AB"),
-        ];
-        let more = files.iter().fold(backup(), |b, f| {
+        for (name, kind, edited) in photos {
+            let first = if name.ends_with("MOV") { 6 } else { 5 };
+            sql += &format!(
+                "INSERT INTO ZASSET (ZDIRECTORY, ZFILENAME, ZKINDSUBTYPE, ZADJUSTMENTSSTATE, ZADDITIONALATTRIBUTES) VALUES ('{CLOUD}', '{name}', {kind}, {edited}, {first});"
+            );
+        }
+        let b = files.iter().fold(backup(), |b, f| {
             b.file(CAMERA_ROLL, &format!("{MEDIA}{f}"), f.as_bytes(), 77)
         });
-        let p = photos(more.database(CAMERA_ROLL, LIBRARY, &sql), false);
-        let to = |from: &str| {
-            let from = format!("{MEDIA}{from}");
-            let file = p.files.iter().find(|f| f.from.as_ref() == Some(&from));
-            file.unwrap_or_else(|| panic!("{from}")).to.as_str()
+        photos_of(b, &sql)
+    }
+
+    const CLOUD: &str = "PhotoData/CPLAssets/group3";
+
+    fn photos_of(b: TestBackup, sql: &str) -> Photos {
+        photos(b.database(CAMERA_ROLL, LIBRARY, sql), false)
+    }
+
+    fn to<'a>(p: &'a Photos, from: &str) -> &'a str {
+        let from = format!("{MEDIA}{from}");
+        let file = p.files.iter().find(|f| f.from.as_ref() == Some(&from));
+        file.unwrap_or_else(|| panic!("{from}")).to.as_str()
+    }
+
+    /// The video beside a photo has its name on the iPhone, and people look for it there. The
+    /// stored name tells photos with one first name apart, in every backup in the same way.
+    #[test]
+    fn all_files_of_a_photo_get_the_same_name() {
+        let live = format!("{CLOUD}/55ee01cd-1.HEIC");
+        let video = format!("{CLOUD}/55ee01cd-1.MOV");
+        let photo = format!("{CLOUD}/66FF01CD-1.HEIC");
+        let edit = format!("PhotoData/Mutations/{CLOUD}/66FF01CD-1/Adjustments/FullSizeRender.jpg");
+        let p = of_one_name(
+            &[("55ee01cd-1.HEIC", LIVE, 0), ("66FF01CD-1.HEIC", 0, 1)],
+            &[&live, &video, &photo, &edit],
+        );
+        assert_eq!(to(&p, &live), "DCIM/iPhone/IMG_0007-55EE01CD.HEIC");
+        assert_eq!(to(&p, &video), "DCIM/iPhone/IMG_0007-55EE01CD.MOV");
+        assert_eq!(
+            to(&p, &photo),
+            "Pictures/iPhone originals/iPhone/IMG_0007-66FF01CD.HEIC"
+        );
+        assert_eq!(to(&p, &edit), "DCIM/iPhone/IMG_E0007-66FF01CD.JPG");
+    }
+
+    /// Stored names that begin alike are rare. Then all files of the later photo get a number.
+    #[test]
+    fn all_files_of_a_photo_get_the_same_number() {
+        let names = ["66FF01CD-1", "66FF01CD-2"];
+        let original = |name: &str| format!("{CLOUD}/{name}.HEIC");
+        let edit = |name: &str| {
+            format!("PhotoData/Mutations/{CLOUD}/{name}/Adjustments/FullSizeRender.jpg")
         };
-        // Two others have the name already.
-        assert_eq!(to(&files[0]), "DCIM/iPhone/IMG_0007-3.HEIC");
-        assert_eq!(to(&files[1]), "DCIM/iPhone/IMG_0007-3.MOV");
-        for (original, edited, number) in [(2, 4, ""), (3, 5, "-2")] {
-            let place = "Pictures/iPhone originals/iPhone/IMG_0007";
-            assert_eq!(to(&files[original]), format!("{place}{number}.HEIC"));
-            let place = "DCIM/iPhone/IMG_E0007";
-            assert_eq!(to(&files[edited]), format!("{place}{number}.JPG"));
+        let files = [
+            original(names[0]),
+            original(names[1]),
+            edit(names[0]),
+            edit(names[1]),
+        ];
+        let p = of_one_name(
+            &[("66FF01CD-1.HEIC", 0, 1), ("66FF01CD-2.HEIC", 0, 1)],
+            &files.each_ref().map(String::as_str),
+        );
+        for (name, number) in names.into_iter().zip(["", "-2"]) {
+            let place = "Pictures/iPhone originals/iPhone/IMG_0007-66FF01CD";
+            assert_eq!(to(&p, &original(name)), format!("{place}{number}.HEIC"));
+            let place = "DCIM/iPhone/IMG_E0007-66FF01CD";
+            assert_eq!(to(&p, &edit(name)), format!("{place}{number}.JPG"));
         }
+    }
+
+    /// Android takes names of 255 bytes, and a first name can be that long already.
+    #[test]
+    fn a_long_first_name_leaves_room_for_the_rest() {
+        let sql = format!(
+            "{SQL} UPDATE ZADDITIONALASSETATTRIBUTES SET ZORIGINALFILENAME = '{}.JPG' WHERE Z_PK = 4;",
+            "é".repeat(125)
+        );
+        let p = photos_of(backup(), &sql);
+        let long = names(&p).into_iter().find(|n| n.contains('é')).unwrap();
+        let name = long.strip_prefix("DCIM/iPhone/").unwrap();
+        assert!(name.ends_with("é-44DD_edited.JPG"), "{name}");
+        assert!((200..=255).contains(&name.len()), "{}", name.len());
     }
 
     /// Such as the RAW of a pair: the library names only the JPEG. It is not copied, because
