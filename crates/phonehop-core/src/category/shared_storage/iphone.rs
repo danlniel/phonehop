@@ -718,6 +718,21 @@ mod tests {
         }
     }
 
+    /// The name of the picture is free, but both files must have one name.
+    #[test]
+    fn a_live_photo_leaves_a_name_of_which_only_the_video_is_taken() {
+        let taken = format!("{CLOUD}/55EE01CD-1.MOV");
+        let live = format!("{CLOUD}/55EE01CD-2.HEIC");
+        let video = format!("{CLOUD}/55EE01CD-2.MOV");
+        let p = of_one_name(
+            &[("55EE01CD-1.MOV", 0, 0), ("55EE01CD-2.HEIC", LIVE, 0)],
+            &[&taken, &live, &video],
+        );
+        assert_eq!(to(&p, &taken), "DCIM/iPhone/IMG_0007-55EE01CD.MOV");
+        assert_eq!(to(&p, &live), "DCIM/iPhone/IMG_0007-55EE01CD-2.HEIC");
+        assert_eq!(to(&p, &video), "DCIM/iPhone/IMG_0007-55EE01CD-2.MOV");
+    }
+
     /// Android takes names of 255 bytes, and a first name can be that long already.
     #[test]
     fn a_long_first_name_leaves_room_for_the_rest() {
