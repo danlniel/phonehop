@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::journal::Journal;
 use crate::{Error, Result, private};
@@ -25,15 +26,38 @@ impl Drop for Lock {
 
 /// How many jobs may read an iPhone backup at the same time.
 const PASS_THROUGH: u32 = 4;
+/// How long a job waits for one that only tidies up in the last free place.
+const A_MOMENT: Duration = Duration::from_secs(1);
 
 impl Journal {
     /// The path of a folder for what passes through this computer, which is not there yet. It
     /// is the caller's as long as the lock is held. What a killed phonehop left is deleted.
     pub(crate) fn pass_through(&self) -> Result<(PathBuf, Lock)> {
+        let started = Instant::now();
+        loop {
+            if let Some(mine) = self.free_place()? {
+                return Ok(mine);
+            }
+            if started.elapsed() > A_MOMENT {
+                return Err(Error::Usage(format!(
+                    "{PASS_THROUGH} other phonehop jobs are reading iPhone backups; wait until one is done"
+                )));
+            }
+            std::thread::sleep(A_MOMENT / 50);
+        }
+    }
+
+    /// None: each place is held, by a job or by one that tidies up there.
+    fn free_place(&self) -> Result<Option<(PathBuf, Lock)>> {
         let all = self.dir.join("iphone");
         let mut mine = None;
         for n in 1..=PASS_THROUGH {
             let folder = all.join(n.to_string());
+            // A place that this job does not need is only looked at when something is there: a
+            // lock that is held for nothing refuses a job that starts at the same time.
+            if mine.is_some() && !folder.exists() {
+                continue;
+            }
             let Some(lock) = lock(&all.join(format!("{n}.lock")))? else {
                 continue;
             };
@@ -42,11 +66,7 @@ impl Journal {
             }
             mine.get_or_insert((folder, lock));
         }
-        mine.ok_or_else(|| {
-            Error::Usage(format!(
-                "{PASS_THROUGH} other phonehop jobs are reading iPhone backups; wait until one is done"
-            ))
-        })
+        Ok(mine)
     }
 
     /// The lock of one phone; None while another phonehop holds it. Not the journal's own
@@ -169,6 +189,30 @@ mod tests {
         assert!(journal.pass_through().is_err());
         drop(other);
         assert_eq!(journal.pass_through().unwrap().0, two);
+    }
+
+    /// Also while one of them deletes what a killed phonehop left in another place.
+    #[test]
+    fn jobs_that_start_together_all_find_a_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = Journal::new(tmp.path());
+        for round in 0..200 {
+            let left = tmp.path().join(format!("iphone/{}/x", 1 + round % 4));
+            std::fs::create_dir_all(left).unwrap();
+            let together = std::sync::Barrier::new(4);
+            let job = || {
+                together.wait();
+                journal.pass_through()
+            };
+            let places: Vec<(PathBuf, Lock)> = std::thread::scope(|s| {
+                let jobs = [(); 4].map(|()| s.spawn(job));
+                let found = jobs.into_iter().map(|j| j.join().unwrap());
+                found.collect::<Result<_>>().unwrap()
+            });
+            let different: std::collections::HashSet<_> = places.iter().map(|p| &p.0).collect();
+            assert_eq!(different.len(), 4);
+            assert!(places.iter().all(|(folder, _)| !folder.exists()));
+        }
     }
 
     #[test]
