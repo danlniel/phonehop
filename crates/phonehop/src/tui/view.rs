@@ -4,6 +4,7 @@
 
 use std::ops::Range;
 
+use phonehop_core::model::clean::clean;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -11,7 +12,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::model::{App, Ask, HOME, Kind, Opt, Pick, Screen, Tab};
-use crate::clean::clean;
 use crate::flow::words;
 
 pub const MIN_WIDTH: u16 = 40;

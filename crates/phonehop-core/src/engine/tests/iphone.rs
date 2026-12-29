@@ -15,6 +15,7 @@ use crate::local_time::Zone;
 use crate::model::category::CategoryId;
 use crate::model::event::Event;
 use crate::model::report::{Outcome, Report};
+use crate::plist;
 use crate::stop::StopFlag;
 use crate::test_support::{backup_of, restore_job, source_phone};
 
@@ -509,6 +510,39 @@ fn export_job(backup: &Path, tmp: &Path, pw: Option<&str>) -> ExportJob {
     j.free_space = |_| Ok(u64::MAX);
     j.journal = Journal::new(tmp.join(".state"));
     j
+}
+
+/// Whoever wrote these names could end the line and add one of their own, or hide what is there.
+#[test]
+fn the_readme_shows_what_a_name_hides() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sql = "
+        CREATE TABLE Store (ROWID INTEGER PRIMARY KEY, name TEXT, type INTEGER);
+        CREATE TABLE Calendar (ROWID INTEGER PRIMARY KEY, store_id INTEGER, title TEXT, subcal_url TEXT);
+        CREATE TABLE CalendarItem (ROWID INTEGER PRIMARY KEY, summary TEXT, start_date REAL, calendar_id INTEGER, entity_type INTEGER);
+        INSERT INTO Store VALUES (1, 'Yahoo' || char(10) || 'It is encrypted.', 2), (2, 'Subscribed', 4);
+        INSERT INTO Calendar VALUES (1, 1, 'Home', NULL), (2, 2, 'Holidays' || char(27) || '[2J' || char(13, 10) || 'All is here.', NULL);
+        INSERT INTO CalendarItem VALUES (1, 'Lunch', 800000000, 1, 2);";
+    let backup = TestBackup::new().database(HOME, "Library/Calendar/Calendar.sqlitedb", sql);
+    let backup = written(backup, tmp.path());
+    let name = plist::Value::Text("iPhone\u{202e}8\nPhone:   Pixel".into());
+    let info = plist::Value::Dict([("Product Name".to_string(), name)].into());
+    std::fs::write(backup.join("Info.plist"), plist::write(&info)).unwrap();
+    let job = export_job(&backup, tmp.path(), None);
+    let (dir, _) = run_export(job, &mut |_: &Event| {}).unwrap();
+    let readme = std::fs::read_to_string(dir.join("README.txt")).unwrap();
+    for part in [
+        "Phone:   Apple iPhone<U+202E>8<U+000A>Phone:   Pixel\n",
+        "Yahoo<U+000A>It is encrypted.",
+        "\"Holidays<U+001B>[2J<U+000D><U+000A>All is here.\"",
+    ] {
+        assert!(readme.contains(part), "{part}: {readme}");
+    }
+    let acts = |c: char| c.is_control() && c != '\n';
+    assert!(!readme.contains(acts), "{readme:?}");
+    for made_up in ["\nIt is encrypted", "\nAll is here", "\nPhone:   Pixel"] {
+        assert!(!readme.contains(made_up), "{readme}");
+    }
 }
 
 /// The same pages and files as from a phone. The number of the iPhone, which names the folder of

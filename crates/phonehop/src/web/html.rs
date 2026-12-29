@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 
 use phonehop_core::device::parse::ListedDevice;
 use phonehop_core::html::escape;
+use phonehop_core::model::clean::clean;
 use serde_json::{Value, json};
 
 use super::folders::Listing;
-use crate::clean::clean;
 use crate::flow::{Ask, Consent, Flow, HOME, Kind, Opt, Pick, Screen, words};
 use crate::phones::{SETUP_HELP, not_ready_help};
 

@@ -80,6 +80,7 @@ crates/phonehop-core/src/
     event.rs          what a running job tells its face
     source.rs         where a restore's data comes from: a backup, or in a move the old phone
     storage_name.rs   when two names are one file in shared storage
+    clean.rs          how a name is shown: nothing in it can hide a part of it, or turn it around
 
   device/
     mod.rs            the Device trait
@@ -174,7 +175,6 @@ crates/phonehop/src/
   adb_setup.rs    find adb, or ask to download it
   fake_setup.rs   use a folder as the phone (feature `fake`)
   prompt.rs       every question
-  clean.rs        how a name is shown: nothing in it can hide a part of it, or turn it around
   output.rs       everything phonehop writes; only clap (help, wrong options) and rpassword write by themselves
   password.rs     where the password comes from
   render.rs       what the output looks like, as text and as JSON
@@ -195,7 +195,7 @@ Neither UI holds engine logic: both turn what somebody does into actions of `flo
 
 Four rules hold for everything phonehop prints and asks:
 
-- **Names are not trusted.** An app, a file or a backup can carry characters that a terminal acts on, that turn the reading direction, or that nobody sees. `clean.rs` shows each of them as its code point, such as `<U+202E>`, in the commands, the terminal UI and the page. It leaves those that an emoji, a kanji or a word needs. `--json` has the names as they are. A lint refuses `println!` and `eprintln!` outside `output.rs`.
+- **Names are not trusted.** An app, a file or a backup can carry characters that a terminal acts on, that turn the reading direction, or that nobody sees. `clean.rs` shows each of them as its code point, such as `<U+202E>`, in the commands, the terminal UI, the page and the `README.txt` of an export. It leaves those that an emoji, a kanji or a word needs. `--json` has the names as they are. A lint refuses `println!` and `eprintln!` outside `output.rs`.
 - **Nobody has to read the output.** When its reader has gone, a job goes on to its end: stopping there would leave a broken backup or a changed phone. A command that only prints ends quietly. Both keep their normal exit code.
 - **Only a clear yes is a yes.** `prompt.rs` takes `y`, `yes`, `n`, `no` or an empty line, which means the default. It asks again after anything else. The end of the input (Ctrl-D) means no. With `--json`, or without a terminal, nothing is asked.
 - **A page shows names only through `escape`, or as text.** A name can be written like HTML or a script. `web/html.rs` sends every text through `phonehop_core::html::escape`, and the page's script sets the texts of a running job as text, never as HTML. Each piece that is read from right to left is isolated (`<bdi>`), so it cannot turn the text around it.
