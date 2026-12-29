@@ -183,6 +183,7 @@ impl<'a> Worker<'a> {
         offer.warnings.extend(lacks);
         offer.notes = backup.photo_notes();
         offer.hidden_photos = backup.hidden_photos();
+        offer.from_iphone = backup.iphone().is_some();
         for row in offer.rows.iter_mut().filter(|r| r.only_hidden()) {
             row.note = hidden_note(offer.hidden_photos);
         }
@@ -260,6 +261,7 @@ impl<'a> Worker<'a> {
             warnings: lacks.sentence().into_iter().collect(),
             notes: backup.photo_notes(),
             hidden_photos: backup.hidden_photos(),
+            from_iphone: backup.iphone().is_some(),
             password,
             ..Offer::default()
         })
@@ -781,8 +783,28 @@ mod tests {
         assert!(left_out(&app));
         app.set_option(Opt::HiddenPhotos, true);
         assert!(!left_out(&app), "Confirm says what will happen");
+        // What only an Android phone has is not missing here.
+        let of_android = |lines: Vec<String>| -> Vec<String> {
+            let words = [
+                "RCS",
+                "SD card",
+                "work profile",
+                "Secure Folder",
+                "nothing that Android",
+            ];
+            let named = lines.into_iter();
+            named
+                .filter(|l| words.iter().any(|w| l.contains(w)))
+                .collect()
+        };
+        let none: [String; 0] = [];
+        assert_eq!(of_android(app.confirm_lines()), none);
+        let messages = |lines: Vec<String>| lines.iter().any(|l| l.starts_with("Messages"));
+        assert!(messages(app.confirm_lines()));
         drive(&mut app, &w, &["\n\n"]);
         all_fine(&app);
+        assert_eq!(of_android(app.summary()), none);
+        assert!(messages(app.summary()), "{:#?}", app.summary());
         assert!(done(&app, "contacts") && done(&app, "calls") && done(&app, "calendar"));
         let new = &phones.0[1];
         assert!(new.exists(&format!("{R}/DCIM/100APPLE/IMG_0001.PNG")));
@@ -793,8 +815,10 @@ mod tests {
         type_in(&mut app, made.to_str().unwrap());
         drive(&mut app, &w, &["\n", "pw\n"]);
         assert_eq!(app.options(), [Opt::SaveTo, Opt::HiddenPhotos]);
+        assert_eq!(of_android(app.confirm_lines()), none);
         drive(&mut app, &w, &["\n\n"]);
         all_fine(&app);
+        assert_eq!(of_android(app.summary()), none);
         let folder = app.exported_to.clone().unwrap();
         assert!(Path::new(&folder).join("Calls.html").is_file(), "{folder}");
     }

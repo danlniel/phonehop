@@ -53,6 +53,8 @@ pub struct Offer {
     pub stays: Vec<String>,
     /// How many photos an iPhone backup has in the Hidden album.
     pub hidden_photos: u64,
+    /// The backup is one of an iPhone.
+    pub from_iphone: bool,
     /// The reading of the typed password that opened the backup (`Spec::open_with`).
     pub password: Option<Password>,
 }
@@ -861,7 +863,7 @@ impl Flow {
     }
 
     /// What this job leaves behind and why: locked rows, rows left out, and what phonehop
-    /// never copies.
+    /// never copies from an Android phone.
     pub fn staying_behind(&self) -> Vec<String> {
         let head = match self.spec.kind {
             Kind::Backup => "Not in this backup:",
@@ -874,6 +876,8 @@ impl Flow {
             let why = match self.availability(r).reason() {
                 // The sentence below names them.
                 Some(Reason::NotYetSupported) => continue,
+                // Nobody misses on an iPhone what only Android phones have.
+                Some(Reason::NotOnAnIphone) => continue,
                 Some(why) => why.message(),
                 None if r.on => continue,
                 None if r.only_hidden() => Reason::OnlyInTheHiddenAlbum.message(),
@@ -881,10 +885,10 @@ impl Flow {
             };
             v.push(format!("{}: {why}", r.state.category.label()));
         }
-        if self.spec.kind == Kind::Export {
-            v.extend(self.offer.stays.iter().cloned());
-        } else {
-            v.extend(not_copied_in_two());
+        match self.spec.kind {
+            Kind::Export => v.extend(self.offer.stays.iter().cloned()),
+            _ if self.offer.from_iphone => {}
+            _ => v.extend(not_copied_in_two()),
         }
         v
     }
