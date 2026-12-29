@@ -441,7 +441,7 @@ impl Flow {
         match ask {
             Ask::BackupPath if text.trim().is_empty() => return None,
             Ask::SaveTo if text.trim().is_empty() => self.go(Screen::Choose(Tab::Options)),
-            Ask::BackupPath | Ask::SaveTo => return self.answer_path(unquote(&text).into()),
+            Ask::BackupPath | Ask::SaveTo => return self.answer_path(typed_path(&text)),
             Ask::OpenPassword => {
                 let readings = crate::password::readings(&text).into_iter();
                 self.spec.open_with = readings.map(Password::new).collect();
@@ -1052,6 +1052,23 @@ fn names(list: &[Pick], on: bool) -> Vec<String> {
         .collect()
 }
 
+/// A path as somebody types it: `~` is the home folder, alone or before a separator.
+fn typed_path(text: &str) -> PathBuf {
+    let path = unquote(text);
+    let separator = std::path::is_separator;
+    let below = path.strip_prefix('~');
+    let below = below.filter(|b| b.is_empty() || b.starts_with(separator));
+    let home = std::env::home_dir().filter(|h| h.is_absolute());
+    let (Some(below), Some(mut folder)) = (below, home) else {
+        return path.into();
+    };
+    let below = below.trim_start_matches(separator);
+    if !below.is_empty() {
+        folder.push(below);
+    }
+    folder
+}
+
 /// A path dragged into a terminal often arrives in quotes or with escaped spaces.
 fn unquote(s: &str) -> String {
     let s = s.trim();
@@ -1062,5 +1079,48 @@ fn unquote(s: &str) -> String {
         Some(i) => i.to_string(),
         None if cfg!(windows) => s.to_string(),
         None => s.replace("\\ ", " "),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nobody has a shell in mind on a page, and the terminal UI is none either. The commands
+    /// get their paths from a shell, which has done this already.
+    #[test]
+    fn a_typed_tilde_is_the_home_folder() {
+        let home = std::env::home_dir().unwrap();
+        let mut cases = vec![
+            ("~", home.clone()),
+            ("~/", home.clone()),
+            (" ~/my backups ", home.join("my backups")),
+            ("'~/a'", home.join("a")),
+            ("~//a", home.join("a")),
+            // Another user's home, for a shell; and folders that have this name.
+            ("~a", "~a".into()),
+            ("a/~", "a/~".into()),
+            ("./~", "./~".into()),
+        ];
+        if cfg!(windows) {
+            cases.push(("~\\a", home.join("a")));
+        }
+        for face in [Face::Terminal, Face::Page] {
+            for (typed, want) in &cases {
+                let mut f = Flow::new(face, vec![], "here".into());
+                f.go(Screen::Text(Ask::BackupPath));
+                f.answer(typed.to_string());
+                f.go(Screen::Text(Ask::SaveTo));
+                f.answer(typed.to_string());
+                // As text: a path ignores a slash at its end.
+                for got in [&f.spec.backup, &f.spec.save_to] {
+                    assert_eq!(got.as_os_str(), want.as_os_str(), "{face:?}: {typed}");
+                }
+            }
+        }
+        let mut f = Flow::new(Face::Page, vec![], "here".into());
+        f.go(Screen::Text(Ask::BackupPath));
+        f.answer_path("~".into());
+        assert_eq!(f.spec.backup.as_os_str(), "~", "picked from a list");
     }
 }
