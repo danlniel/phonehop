@@ -3,7 +3,8 @@
 
 use serde_json::Value;
 
-use crate::category::phone_data::{Row, base64, number, text};
+use crate::base64;
+use crate::category::phone_data::{Row, number, text};
 use crate::{Error, Result};
 
 /// What Android's own kinds of rows begin with.

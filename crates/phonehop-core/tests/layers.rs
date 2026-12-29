@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-const HELPERS: [&str; 12] = [
+const HELPERS: [&str; 13] = [
     "atomic_file",
+    "base64",
     "checksum",
     "counting_reader",
     "error",
