@@ -156,10 +156,12 @@ impl IphoneBackup {
         password: Option<&Password>,
         stop: &StopFlag,
     ) -> Result<IphoneBackup> {
-        let manifest = list(folder, "Manifest.plist")?;
+        // The user's own path may be a link, or lead through one; nothing in the backup may.
+        let folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.into());
+        let manifest = list(&folder, "Manifest.plist")?;
         let mut backup = IphoneBackup {
-            folder: folder.into(),
-            facts: Facts::of(folder, &manifest),
+            facts: Facts::of(&folder, &manifest),
+            folder,
             keys: None,
             files: BTreeMap::new(),
             stop: stop.clone(),
@@ -174,7 +176,7 @@ impl IphoneBackup {
             key = of("ManifestKey").map(|k| keys.file_key(k)).transpose()?;
             backup.keys = Some(keys);
         }
-        let index = StoredFile::open(&folder.join("Manifest.db"), key.as_ref())?;
+        let index = StoredFile::open(&backup.folder.join("Manifest.db"), key.as_ref())?;
         let index = Database::read("the list of files", index, None, stop)?;
         let columns = ["fileID", "domain", "relativePath", "flags", "file"];
         index.each_of_main("Files", &columns, |row| {
@@ -403,6 +405,26 @@ mod tests {
         file.unwrap().set_len(MOST_IN_A_LIST + 1).unwrap();
         let e = Facts::read(tmp.path()).unwrap_err().to_string();
         assert!(e.contains("too large"), "{e}");
+    }
+
+    /// Finder's folder can be a link to another disk. Where it leads is looked up once: a link
+    /// that is changed later does not mix two backups.
+    #[cfg(unix)]
+    #[test]
+    fn a_backup_can_be_named_by_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (one, link) = (tmp.path().join("one"), tmp.path().join("link"));
+        std::fs::create_dir(&one).unwrap();
+        backup().write(&one);
+        std::os::unix::fs::symlink(&one, &link).unwrap();
+        let b = open(&link, None).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), &link).unwrap();
+        let mut photo = Vec::new();
+        let mut file = b.open_file(CAMERA_ROLL, PHOTO).unwrap();
+        file.read_to_end(&mut photo).unwrap();
+        assert_eq!(photo, b"photo");
+        assert!(b.stored_bytes(CAMERA_ROLL, PHOTO).is_some());
     }
 
     /// Not an empty backup: somebody could give the iPhone away after that.
