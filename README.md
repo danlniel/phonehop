@@ -8,10 +8,12 @@
 
 [![CI](https://github.com/danlniel/phonehop/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/danlniel/phonehop/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/danlniel/phonehop?include_prereleases&label=release)](https://github.com/danlniel/phonehop/releases) [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE) [![Platforms: macOS, Linux, Windows](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)](#quick-start)
 
+<p>
 <picture>
 <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/page-home-dark.png">
 <img src="assets/screenshots/page-home-light.png" alt="The start of phonehop's page: Back up a phone, Restore a backup to a phone, Move to a new phone, Export a backup to files. Below it, two connected phones, both ready." width="700">
 </picture>
+</p>
 
 </div>
 
@@ -72,6 +74,7 @@ Samsung: turn off Auto Blocker first. Xiaomi: also turn on **Install via USB** a
 
 Run `phonehop gui`. It opens a page in your browser: pick what to do and follow it. Leave the terminal open meanwhile.
 
+<p>
 <picture>
 <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/page-choose-dark.png">
 <img src="assets/screenshots/page-choose-light.png" alt="The page with what to back up: photos, files, app media, apps, permissions, contacts, messages, call history and calendar are ticked, each with its size or number. App data, Wi-Fi networks and device ID need a rooted phone." width="49%" align="top">
@@ -80,6 +83,7 @@ Run `phonehop gui`. It opens a page in your browser: pick what to do and follow 
 <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/page-running-dark.png">
 <img src="assets/screenshots/page-running-light.png" alt="The page during a backup: a progress bar, how much is copied, the speed, the time left, and a Stop button." width="49%" align="top">
 </picture>
+</p>
 
 The page is only for this computer and for you. Nothing goes to the internet, and phonehop prints a link with a secret code: do not share it. If no browser opens, open that link yourself.
 
