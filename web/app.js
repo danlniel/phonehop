@@ -152,7 +152,8 @@ document.addEventListener("visibilitychange", () => {
 async function open() {
   const code = location.hash.slice(1);
   if (code) {
-    // Out of the address bar and the history, before anything else.
+    // Out of the address bar, before anything else. The browser keeps the address that it opened
+    // in its history all the same, code included; that code is worthless once phonehop ends.
     history.replaceState(null, "", "/");
     try {
       const { status, data } = await post("/api/open", { code });
