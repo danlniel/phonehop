@@ -16,6 +16,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/personal_lib.sh"
 only_emulator "$OLD"
 only_emulator "$NEW"
+wait_for_emulator "$OLD"
+wait_for_emulator "$NEW"
 OUT="$(mktemp -d)"
 trap 'stop_helper "$OLD"; stop_helper "$NEW"; rm -rf "$OUT"' EXIT
 export PHONEHOP_STATE_DIR="$OUT/state"

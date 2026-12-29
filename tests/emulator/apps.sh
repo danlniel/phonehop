@@ -8,6 +8,9 @@ PH="$2"
 ADB="${ADB:-adb}"
 PKG=org.phonehop.e2e
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=tests/emulator/personal_lib.sh
+. "$HERE/personal_lib.sh"
+wait_for_emulator "$S"
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
 
@@ -24,7 +27,6 @@ remove() { # remove FOLDER…
   sh_phone "ls -laR $*" || true
   fail "could not remove $* from the phone in 5 tries"
 }
-fail() { echo "FAIL: $*" >&2; exit 1; }
 latest() { ls -d "$1"/phonehop_* | tail -1; }
 # Says what is not checked because phonehop does it wrong today. On GitHub also as a warning on
 # the run. Remove the call, and what it skips, together with the bug.

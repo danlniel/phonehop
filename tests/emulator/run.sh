@@ -4,6 +4,9 @@ set -euo pipefail
 S="$1"
 PH="$2"
 ADB="${ADB:-adb}"
+# shellcheck source=tests/emulator/personal_lib.sh
+. "$(dirname "$0")/personal_lib.sh"
+wait_for_emulator "$S"
 R=/storage/emulated/0
 OUT="$(mktemp -d)"
 # A real 8x8 JPEG (369 bytes): Android 9's scanner keeps undecodable "images"
