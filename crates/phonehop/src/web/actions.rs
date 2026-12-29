@@ -228,7 +228,10 @@ impl Page {
     /// Does one press. The command goes to the worker; `Quit` and `Stop` are the caller's.
     pub fn press(&mut self, p: &Press, now: Instant) -> Result<Option<Command>, Status> {
         self.flow.tick(now);
-        if p.step != self.flow.step() {
+        // A page can show an older choice of this very screen: a second tab, or a press that got
+        // lost. Start does only what was in sight.
+        let older = p.act == "start" && p.seen != self.draw;
+        if p.step != self.flow.step() || older {
             return Err(STALE);
         }
         self.flow.error = None;
@@ -385,19 +388,23 @@ mod tests {
             self.page.press(&press, self.now)
         }
 
+        /// The HTML of now, as a page has it that shows the newest state.
+        fn draw(&mut self) -> u64 {
+            self.page.view(0, self.now)["draw"].as_u64().unwrap()
+        }
+
         fn press(&mut self, act: &str, id: &str, on: bool, fields: Value) -> Option<Command> {
-            let step = self.page.flow.step();
-            let press =
-                json!({"seen": 0, "step": step, "act": act, "id": id, "on": on, "fields": fields});
+            let (seen, step) = (self.draw(), self.page.flow.step());
+            let press = json!({"seen": seen, "step": step, "act": act, "id": id, "on": on, "fields": fields});
             self.send(press)
                 .unwrap_or_else(|s| panic!("{act} {id}: {s:?}"))
         }
 
         /// A press that this screen may not have.
         fn send_act(&mut self, act: &str, id: &str) -> Result<Option<Command>, Status> {
-            let step = self.page.flow.step();
+            let (seen, step) = (self.draw(), self.page.flow.step());
             self.send(
-                json!({"seen": 0, "step": step, "act": act, "id": id, "on": false, "fields": {}}),
+                json!({"seen": seen, "step": step, "act": act, "id": id, "on": false, "fields": {}}),
             )
         }
 
@@ -508,13 +515,31 @@ mod tests {
     fn what_was_meant_for_an_earlier_screen_is_not_done() {
         let mut t = confirming();
         t.now += READ_CONFIRM;
-        let step = t.page.flow.step();
-        let start =
-            json!({"seen": 0, "step": step, "act": "start", "id": "", "on": false, "fields": {}});
+        let (seen, step) = (t.draw(), t.page.flow.step());
+        let start = json!({"seen": seen, "step": step, "act": "start", "id": "", "on": false, "fields": {}});
         assert!(matches!(t.send(start.clone()), Ok(Some(Command::Start(_)))));
         assert!(
             matches!(t.send(start), Err(STALE)),
             "a double click starts one job"
+        );
+    }
+
+    /// A second tab, or a page whose last press got lost, shows an older choice: nothing starts.
+    #[test]
+    fn start_does_only_what_the_page_showed() {
+        let mut t = confirming();
+        t.page.flow.spec.kind = Kind::Restore;
+        t.now += READ_CONFIRM;
+        let step = t.page.flow.step();
+        let older = t.draw();
+        t.press("agree", "play_protect", false, json!({}));
+        let newest = t.draw();
+        let start = |seen: u64| json!({"seen": seen, "step": step, "act": "start", "id": "", "on": false, "fields": {}});
+        for seen in [0, older] {
+            assert!(matches!(t.send(start(seen)), Err(STALE)), "seen {seen}");
+        }
+        assert!(
+            matches!(t.send(start(newest)), Ok(Some(Command::Start(s))) if !s.pause_play_protect)
         );
     }
 
@@ -535,7 +560,7 @@ mod tests {
     #[test]
     fn progress_changes_texts_and_not_the_page() {
         let mut t = running();
-        let draw = t.page.view(0, t.now)["draw"].as_u64().unwrap();
+        let draw = t.draw();
         t.got(Message::Job(Event::Started {
             job: "backup".into(),
             device: "d".into(),

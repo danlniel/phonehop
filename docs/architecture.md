@@ -184,8 +184,8 @@ Four rules hold for everything phonehop prints and asks:
 
 - **One request per connection,** at most 32 connections at a time. What follows a request on its connection is never read as a second one.
 - **The order is fixed:** the head of the request, then the door (`Host`, `Origin`, `Content-Type` and the key), then the body, then the action. Nothing of a request that the door refuses is read further or done.
-- **`step`:** each screen of `flow` has a number, and a press names the screen it was meant for. A press for an earlier screen is not done: the answer is the screen of now. That covers a double click and a second tab.
-- **`draw`:** the server writes each screen as HTML and counts its changes. The page says which one it has, and gets the HTML only when it has another. While a job runs, only its texts change (`live`), so the focus stays where it is.
+- **`step`:** each screen of `flow` has a number, and a press names the screen it was meant for. A press for an earlier screen is not done: the answer is the screen of now. That covers a double click, and a second tab that is a screen behind.
+- **`draw`:** the server writes each screen as HTML and counts its changes. The page says which one it has, and gets the HTML only when there is a newer one. Start is done only when the page has the newest: a second tab on the same screen, or a press that got lost, can leave an older choice in sight. After a press that failed or was refused, the page asks for the whole screen again. While a job runs, only its texts change (`live`), so the focus stays where it is.
 - **The script decides nothing.** `web/app.js` sends what was pressed and shows the answer, and asks again from time to time. Every rule is in `flow` or in `web/actions.rs`.
 
 A new screen goes into `flow` first, then into a match arm in `tui/view.rs` and one in `web/html.rs`, then into a golden file in `crates/phonehop/tests/fixtures/gui/` ([development.md](development.md#the-page)).

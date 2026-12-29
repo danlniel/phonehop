@@ -154,6 +154,20 @@ def drive(b, name, link, work):
     b.wait("document.getElementById('row-0').checked", "a row is not ticked")
     value = b.run("return document.getElementById('excludes').value")
     check(value == "*.iso", "typed text survives another press")
+    # The browser changes a box at once. When phonehop does not hear of it, or refuses it, the
+    # page asks for the screen again: it shows what phonehop has, and Start does that.
+    lost = """const real = window.fetch;
+        window.fetch = () => {
+            window.fetch = real;
+            return Promise.reject(new TypeError("lost"));
+        };"""
+    refused = "row.dataset.id = 'nothing';"
+    for what, spoil in [("gets lost", lost), ("is refused", refused)]:
+        b.run(f"const row = document.getElementById('row-0'); row.dataset.old = '1'; {spoil}")
+        b.click("row-0")
+        b.wait("(row => row && !row.dataset.old && row.checked)(document.getElementById('row-0'))",
+               f"the page keeps a choice whose press {what}")
+        check(True, f"the box goes back when its press {what}")
     width = b.narrow(name)
     if name == "chrome":
         check(width == NARROW, f"the page is {NARROW} pixels wide")

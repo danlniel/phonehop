@@ -137,7 +137,7 @@ impl Gui {
     }
 
     fn press(&mut self, act: &str, id: &str, on: bool, fields: Value) {
-        let press = json!({"seen": 0, "step": self.now["step"], "act": act, "id": id, "on": on, "fields": fields});
+        let press = json!({"seen": self.now["draw"], "step": self.now["step"], "act": act, "id": id, "on": on, "fields": fields});
         let (status, body) = self.post("/api/do", &press);
         assert_eq!(status, 200, "{act} {id}: {body}");
         self.take(&body);

@@ -67,9 +67,18 @@ function draw(data) {
   document.title = data.title === "phonehop" ? data.title : `${data.title} · phonehop`;
 }
 
+// A box changes as soon as it is clicked. After a press that phonehop refused, or may not have
+// got, the page may show a choice that phonehop does not have: the next answer brings the whole
+// screen again. Not after a look that failed, so what somebody types stays.
+function forget() {
+  seen = 0;
+  again = 1000;
+}
+
 async function ask(path, body) {
   if (over) return;
   clearTimeout(timer);
+  const pressed = path === "/api/do";
   try {
     const { status, data } = await post(path, { seen, ...body });
     missed = 0;
@@ -80,8 +89,11 @@ async function ask(path, body) {
       end("phonehop has ended", "You can close this tab.");
     } else if (data) {
       draw(data);
+    } else if (pressed) {
+      forget();
     }
   } catch (error) {
+    if (pressed) forget();
     // Too slow is not gone: the system may be asking whether phonehop may open a folder.
     if (error.name !== "TimeoutError") missed += 1;
     again = 1000;
