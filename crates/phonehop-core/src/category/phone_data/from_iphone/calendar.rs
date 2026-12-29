@@ -11,6 +11,7 @@ use crate::Result;
 use crate::category::phone_data::from_iphone::accounts::Accounts;
 use crate::category::phone_data::from_iphone::repeats::{Repeat, rule};
 use crate::category::phone_data::from_iphone::{database, left_out, note, of_other_servers};
+use crate::category::phone_data::ical::CANCELLED;
 use crate::category::phone_data::text_files::append;
 use crate::category::phone_data::vcard::fold;
 use crate::category::phone_data::{Copied, Count, Row, ical, text};
@@ -198,8 +199,6 @@ struct Of {
     left_out: HashMap<i64, Vec<i64>>,
     reminders: HashMap<i64, Vec<i64>>,
     guests: HashMap<i64, Vec<Value>>,
-    /// Dates of a repeated event that have an event of their own.
-    changed: HashMap<i64, HashSet<i64>>,
 }
 
 impl Of {
@@ -211,7 +210,6 @@ impl Of {
             left_out: HashMap::new(),
             reminders: HashMap::new(),
             guests: HashMap::new(),
-            changed: HashMap::new(),
         };
         d.each("Location", &["title", "address"], |r| {
             let (title, address) = (r.text("title"), r.text("address"));
@@ -295,14 +293,6 @@ impl Of {
             }
             Ok(())
         })?;
-        d.each_of_main("CalendarItem", &["orig_item_id", "orig_date"], |r| {
-            let series = r.int("orig_item_id").filter(|n| *n > 0);
-            let date = r.real("orig_date").and_then(unix);
-            if let (Some(series), Some(date)) = (series, date) {
-                of.changed.entry(series).or_default().insert(date);
-            }
-            Ok(())
-        })?;
         Ok(of)
     }
 }
@@ -320,8 +310,53 @@ struct Notes {
     more_rules: u64,
 }
 
+/// One event of a calendar, before it is clear which others of that calendar come.
+struct Event {
+    columns: Row,
+    id: i64,
+    /// For one date of a repeated event, changed or cancelled: that event, and the date.
+    instead_of: Option<(i64, i64)>,
+    /// The dates that a repeated event leaves out, also those that were only changed.
+    left_out: Vec<i64>,
+    times: Times,
+    unknown_zone: bool,
+    unknown_rule: bool,
+}
+
+impl Event {
+    /// A date that is cancelled is no event: it becomes a date that its series leaves out.
+    fn is_cancelled_date(&self) -> bool {
+        self.instead_of.is_some() && self.columns.get("eventStatus") == Some(&CANCELLED.into())
+    }
+}
+
+/// The events of one calendar, now that all of them are known.
+fn finish(mut events: Vec<Event>, of: &Of, notes: &mut Notes) -> Vec<Value> {
+    // A date that was changed is not left out: the one that replaced it says where it was.
+    let mut changed: HashMap<i64, HashSet<i64>> = HashMap::new();
+    for (series, date) in events.iter().filter_map(|e| e.instead_of) {
+        changed.entry(series).or_default().insert(date);
+    }
+    for e in &mut events {
+        if let Some(changed) = changed.get(&e.id) {
+            e.left_out.retain(|date| !changed.contains(date));
+        }
+        let list = e.times.list(&e.left_out);
+        if !list.is_empty() {
+            e.columns.insert("exdate".into(), list.into());
+        }
+        if !e.is_cancelled_date() {
+            notes.unknown_zones += u64::from(e.unknown_zone);
+            notes.unknown_rules += u64::from(e.unknown_rule);
+            notes.more_rules += of.more_rules.get(&e.id).copied().unwrap_or(0);
+        }
+    }
+    let events = events.into_iter();
+    events.map(|e| Value::Object(e.columns)).collect()
+}
+
 /// `place`: where it is. None: one of its times is missing or impossible.
-fn event(r: &db::Row, place: String, of: &Of, zones: &mut Zones, notes: &mut Notes) -> Option<Row> {
+fn event(r: &db::Row, place: String, of: &Of, zones: &mut Zones) -> Option<Event> {
     let whole_days = r.int("all_day") == Some(1);
     let start = unix(r.real("start_date")?)?;
     let end = match r.real("end_date") {
@@ -329,6 +364,7 @@ fn event(r: &db::Row, place: String, of: &Of, zones: &mut Zones, notes: &mut Not
         None => start,
     };
     let zone = r.text("start_tz");
+    let mut unknown_zone = false;
     let times = match zone.as_str() {
         _ if whole_days => Times::WholeDays,
         FLOATING => Times::Floating(zones.here.clone()),
@@ -336,7 +372,7 @@ fn event(r: &db::Row, place: String, of: &Of, zones: &mut Zones, notes: &mut Not
         name => match zones.get(name) {
             Some(zone) => Times::Zone(name.into(), zone),
             None => {
-                notes.unknown_zones += u64::from(!name.is_empty());
+                unknown_zone = !name.is_empty();
                 Times::Utc
             }
         },
@@ -379,11 +415,12 @@ fn event(r: &db::Row, place: String, of: &Of, zones: &mut Zones, notes: &mut Not
     if let Some(status) = match r.int("status") {
         Some(1) => Some(1),
         Some(2) => Some(0),
-        Some(3) => Some(2),
+        Some(3) => Some(CANCELLED),
         _ => None,
     } {
         e["eventStatus"] = status.into();
     }
+    let (mut unknown_rule, mut left_out) = (false, Vec::new());
     if let Some((repeat, until)) = of.repeats.get(&r.id) {
         let until = until.and_then(unix).and_then(|at| times.until(at));
         let repeat = Repeat {
@@ -392,26 +429,30 @@ fn event(r: &db::Row, place: String, of: &Of, zones: &mut Zones, notes: &mut Not
         };
         match rule(&repeat) {
             Some(rule) => e["rrule"] = rule.into(),
-            None => notes.unknown_rules += 1,
+            None => unknown_rule = true,
         }
-        let none = HashSet::new();
-        let changed = of.changed.get(&r.id).unwrap_or(&none);
-        let left_out = of.left_out.get(&r.id).into_iter().flatten().copied();
-        let left_out: Vec<i64> = left_out.filter(|at| !changed.contains(at)).collect();
-        let list = times.list(&left_out);
-        if !list.is_empty() {
-            e["exdate"] = list.into();
-        }
+        left_out = of.left_out.get(&r.id).cloned().unwrap_or_default();
     }
     let series = r.int("orig_item_id").filter(|n| *n > 0);
+    let mut instead_of = None;
     if let (Some(series), Some(date)) = (series, r.real("orig_date")) {
+        let date = unix(date)?;
         e["original_id"] = series.into();
-        e["instance"] = times.moment(unix(date)?)?;
+        e["instance"] = times.moment(date)?;
+        instead_of = Some((series, date));
     }
-    match e {
-        Value::Object(e) => Some(e),
-        _ => None,
-    }
+    let Value::Object(columns) = e else {
+        return None;
+    };
+    Some(Event {
+        columns,
+        id: r.id,
+        instead_of,
+        left_out,
+        times,
+        unknown_zone,
+        unknown_rule,
+    })
 }
 
 /// `#RRGGBB` or `#RRGGBBAA`.
@@ -419,10 +460,10 @@ fn color(raw: &str) -> Option<i64> {
     i64::from_str_radix(raw.strip_prefix('#')?.get(..6)?, 16).ok()
 }
 
-/// One calendar of the iPhone, before its events.
+/// One calendar of the iPhone.
 struct Calendar {
     columns: Value,
-    events: Vec<Value>,
+    events: Vec<Event>,
 }
 
 /// One calendar as a file of its own.
@@ -501,19 +542,20 @@ fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
         };
         let place = r.int("location_id").and_then(|l| of.places.get(&l));
         let place = d.shared(place.map_or("", String::as_str))?;
-        match event(r, place, &of, &mut zones, &mut notes) {
-            Some(event) => {
-                notes.more_rules += of.more_rules.get(&r.id).copied().unwrap_or(0);
-                calendar.events.push(Value::Object(event));
-            }
+        match event(r, place, &of, &mut zones) {
+            Some(event) => calendar.events.push(event),
             None => notes.without_date += 1,
         }
         Ok(())
     })?;
     let now = utc_iso(now_secs()).replace(['-', ':'], "");
-    let filled = calendars.values().filter(|c| !c.events.is_empty());
-    let files = filled.map(|c| file(b, c, &mut zones, &now));
-    let files = files.collect::<Result<_>>()?;
+    let mut files = Vec::new();
+    for c in calendars.into_values() {
+        let events = finish(c.events, &of, &mut notes);
+        if !events.is_empty() {
+            files.push(file(b, &c.columns, &events, &mut zones, &now)?);
+        }
+    }
     let mut told: Vec<String> = of_other_servers(&others, "the calendars")
         .into_iter()
         .collect();
@@ -554,13 +596,19 @@ fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
 
 /// No database is read here, and a crafted one can have any number of calendars: so each looks
 /// for a stop. `now`: as iCalendar writes it.
-fn file(b: &IphoneBackup, c: &Calendar, zones: &mut Zones, now: &str) -> Result<File> {
+fn file(
+    b: &IphoneBackup,
+    columns: &Value,
+    events: &[Value],
+    zones: &mut Zones,
+    now: &str,
+) -> Result<File> {
     b.look_for_a_stop()?;
-    let text = ical::write(&c.columns, &used(c, zones), &c.events, now);
+    let text = ical::write(columns, &used(events, zones), events, now);
     Ok(File {
         events: text.matches("\r\nBEGIN:VEVENT\r\n").count() as u64,
         text,
-        in_account: c.columns["account_type"] != LOCAL,
+        in_account: columns["account_type"] != LOCAL,
     })
 }
 
@@ -592,8 +640,8 @@ pub fn copy(
 }
 
 /// The definitions of the zones that the events of a calendar name.
-fn used(c: &Calendar, zones: &mut Zones) -> Vec<String> {
-    let events = c.events.iter().filter_map(Value::as_object);
+fn used(events: &[Value], zones: &mut Zones) -> Vec<String> {
+    let events = events.iter().filter_map(Value::as_object);
     let names: BTreeSet<String> = events
         .clone()
         .filter_map(|e| Some(e.get("start")?["tz"].as_str()?.to_string()))
@@ -762,6 +810,50 @@ mod tests {
         );
     }
 
+    /// The iPhone lists a changed date as one that the series leaves out. When the changed one does
+    /// not come, or comes in another calendar, the date must stay out: else the old one is back.
+    #[test]
+    fn a_date_stays_out_when_what_replaced_it_does_not_come() {
+        let (before, _) = copied();
+        let (copied, files) = copied_with(
+            "ALTER TABLE CalendarItem ADD COLUMN junk_status INTEGER;
+            INSERT INTO ExceptionDate VALUES (3, 1, 796978800), (4, 1, 797583600), (5, 1, 798188400), (6, 1, 798793200);
+            INSERT INTO CalendarItem VALUES
+            (11, 'Versteckt', NULL, NULL, 796986000, 'Europe/Berlin', 796986000, 0, 1, 1, 796978800, 0, 0, NULL, 'uid-1', 1, 2, 0, 0),
+            (12, 'Unerwünscht', NULL, NULL, 797590800, 'Europe/Berlin', 797590800, 0, 1, 1, 797583600, 0, 0, NULL, 'uid-1', 0, 2, 0, 1),
+            (13, 'Ohne Beginn', NULL, NULL, NULL, 'Europe/Berlin', 798195600, 0, 1, 1, 798188400, 0, 0, NULL, 'uid-1', 0, 2, 0, 0),
+            (14, 'Woanders', NULL, NULL, 798800400, 'Europe/Berlin', 798800400, 0, 2, 1, 798793200, 0, 0, NULL, 'uid-1', 0, 2, 0, 0);",
+        );
+        assert_eq!(copied.count, before.count + 1);
+        let own = files[0].replace("\r\n ", "");
+        let dates = own.lines().find(|l| l.starts_with("EXDATE"));
+        assert_eq!(
+            dates,
+            Some(
+                "EXDATE;TZID=Europe/Berlin:20260321T090000,20260404T090000,20260411T090000,20260418T090000,20260425T090000"
+            )
+        );
+        assert!(own.contains("RECURRENCE-ID;TZID=Europe/Berlin:20260328T090000"));
+    }
+
+    #[test]
+    fn only_events_that_come_count_as_events_with_an_unknown_zone() {
+        let (before, _) = copied();
+        let (copied, _) = copied_with(
+            "INSERT INTO CalendarItem VALUES
+            (11, 'Statt wann', NULL, NULL, 806889600, 'Mars/Base', 806889600, 0, 1, 1, -1e300, 0, 0, NULL, 'uid-1', 0, 2, 0),
+            (12, 'Fällt aus', NULL, NULL, 796982400, 'Mars/Base', 796982400, 0, 1, 1, 796978800, 3, 0, NULL, 'uid-1', 0, 2, 0);
+            INSERT INTO Recurrence VALUES (7, 9, 1, 1, 0, NULL, NULL, 11);",
+        );
+        assert_eq!(copied.count, before.count);
+        let more: Vec<&String> = copied
+            .warnings
+            .iter()
+            .filter(|w| !before.warnings.contains(w))
+            .collect();
+        assert_eq!(more, ["left out: 1 event without a usable date"]);
+    }
+
     /// Writing them reads no database, which would see the stop.
     #[test]
     fn a_stop_ends_the_writing_of_many_calendars() {
@@ -769,16 +861,16 @@ mod tests {
         TestBackup::new().write(tmp.path());
         let stop = crate::stop::StopFlag::default();
         let b = IphoneBackup::open(tmp.path(), None, &stop).unwrap();
-        let events = vec![json!({"title": "x", "start": {"text": "20260101T000000Z"}})];
+        let events = [json!({"title": "x", "start": {"text": "20260101T000000Z"}})];
         let columns = json!({"account_type": LOCAL});
-        let calendar = Calendar { columns, events };
         let mut zones = Zones {
             known: HashMap::new(),
             here: "UTC".into(),
         };
-        assert_eq!(file(&b, &calendar, &mut zones, "x").unwrap().events, 1);
+        let mut write = || file(&b, &columns, &events, &mut zones, "x");
+        assert_eq!(write().unwrap().events, 1);
         stop.stop();
-        let stopped = file(&b, &calendar, &mut zones, "x");
+        let stopped = write();
         assert!(matches!(stopped, Err(crate::Error::Stopped)));
     }
 

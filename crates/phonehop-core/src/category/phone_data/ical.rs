@@ -10,7 +10,7 @@ use crate::category::phone_data::{Row, text};
 use crate::checksum::sha256;
 use crate::{Error, Result};
 
-const CANCELLED: i64 = 2;
+pub const CANCELLED: i64 = 2;
 
 /// Columns that are plain text in both.
 const TEXTS: [(&str, &str); 3] = [
