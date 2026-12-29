@@ -250,9 +250,11 @@ mod tests {
         Ok(all)
     }
 
-    /// A database with a log that SQLite did not merge: as an iPhone copies it.
+    /// A database with a log that SQLite did not merge: as an iPhone copies it. Each row is a
+    /// change of its own in the log, but SQLite need not wait for the disk after each.
     fn with_log(dir: &Path, rows: i64) {
         let conn = Connection::open(dir.join("live")).unwrap();
+        conn.execute_batch("PRAGMA synchronous = OFF;").unwrap();
         conn.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t(a, b); INSERT INTO t VALUES (0, 'first'); PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0;").unwrap();
         for i in 1..rows {
             let b = "x".repeat(200);
