@@ -7,9 +7,9 @@ use crate::device::STORAGE_ROOT as R;
 use crate::engine::{AnyBackup, ExportJob, look, run_export, run_restore};
 use crate::fake_phone::FakeDevice;
 use crate::format::Password;
-use crate::iphone::HOME;
 use crate::iphone::made_up::iphone;
 use crate::iphone::test_backup::TestBackup;
+use crate::iphone::{CAMERA_ROLL, HOME};
 use crate::journal::Journal;
 use crate::local_time::Zone;
 use crate::model::category::CategoryId;
@@ -120,6 +120,26 @@ fn what_an_iphone_does_not_have_is_said() {
     );
     assert_eq!(of(CategoryId::Contacts), "Not in this iPhone backup");
     assert_eq!(of(CategoryId::Photos), "Not in this iPhone backup");
+}
+
+/// Nobody named the calls, but somebody would miss them.
+#[test]
+fn a_restore_says_what_the_iphone_lacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = TestBackup::new().file(HOME, "Library/x", b"x", 1);
+    let backup = backup.file(CAMERA_ROLL, "Media/DCIM/100APPLE/IMG_0001.JPG", b"photo", 1);
+    let backup = written(backup, tmp.path());
+    let dev = FakeDevice::android(34);
+    let (r, _) = restore(restore_job(&dev, &backup, None));
+    assert_eq!(r.exit_code(), 0, "{r:?}");
+    let calls = says(&r, "calls");
+    assert!(
+        calls.contains("switch on \"Encrypt local backup\""),
+        "{calls}"
+    );
+    assert_eq!(says(&r, "contacts"), "skipped: Not in this iPhone backup");
+    assert!(says(&r, "messages").starts_with("skipped: "));
+    assert!(!r.items.iter().any(|i| i.item == "apps"), "{r:?}");
 }
 
 /// The other categories come all the same.
