@@ -1015,6 +1015,8 @@ mod tests {
         t.got(Message::Loaded(Ok(o)));
         t.press("more", "", true, json!({}));
         t.page.flow.spec.save_to = odd.into();
+        let title = t.page.view(0, t.now)["title"].to_string();
+        assert!(title.contains("a<U+202E>b"), "{title}");
         let choose = t.html();
         assert_eq!(shown(&choose).matches(clear).count(), 3, "{choose}");
         seen.push(("Choose", choose));
