@@ -384,8 +384,16 @@ fn excludes(s: &Spec) -> Vec<String> {
     s.excludes.iter().cloned().chain(off).collect()
 }
 
+/// An error as one line. Our own words can have several, and those of adb.
 fn text(e: Error) -> String {
-    e.to_string()
+    let said = e.to_string();
+    match e {
+        Error::Usage(_) | Error::AdbFailed(_) => {
+            let lines = said.lines().map(str::trim).filter(|l| !l.is_empty());
+            lines.collect::<Vec<_>>().join(" ")
+        }
+        _ => said,
+    }
 }
 
 fn other(e: Error) -> LoadError {
@@ -819,6 +827,18 @@ mod tests {
             scan[0].warnings[0].contains("restart of the new phone"),
             "{scan:?}"
         );
+    }
+
+    /// A name in an error may hold a line break, which is then shown. Those of adb are none.
+    #[test]
+    fn what_adb_says_on_several_lines_is_one_line() {
+        let said = "* daemon not running\r\n\r\nerror: cannot connect\r\n";
+        assert_eq!(
+            text(Error::AdbFailed(said.into())),
+            "adb failed: * daemon not running error: cannot connect"
+        );
+        let named = Error::UnsafePath("a\nb".into());
+        assert!(text(named).contains("a\nb"));
     }
 
     /// The Confirm screen's ticks are a person's answers: one left off is a no, which skips
