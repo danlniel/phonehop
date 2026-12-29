@@ -83,22 +83,40 @@ impl Conversations {
         members.sort_by_cached_key(|m| keys::number(m));
         let digits: Vec<String> = members.iter().map(|m| keys::number(m)).collect();
         let alike = self.alike.entry(digits.join(",")).or_default();
-        let same = |c: &Conversation| {
-            c.members.len() == members.len()
-                && c.members
-                    .iter()
-                    .zip(&members)
-                    .all(|(a, b)| keys::same_number(a, b))
+        // A number with few digits fits several people: it goes to the one that fits best.
+        let fit = |c: &Conversation| -> Option<usize> {
+            let fits = c.members.iter().zip(&members).map(|(a, b)| keys::fit(a, b));
+            fits.sum::<Option<usize>>()
+                .filter(|_| c.members.len() == members.len())
         };
-        let found = alike.iter().copied().find(|i| same(&self.all[*i]));
-        let at = found.unwrap_or(self.all.len());
-        if found.is_none() {
-            alike.push(at);
-            self.all.push(Conversation {
-                members,
-                messages: Vec::new(),
-            });
+        let mut found: Option<(usize, usize)> = None;
+        for &i in alike.iter() {
+            let f = fit(&self.all[i]);
+            if let Some(f) = f.filter(|f| found.is_none_or(|(best, _)| *f > best)) {
+                found = Some((f, i));
+            }
         }
+        let at = match found {
+            Some((_, at)) => {
+                // Each keeps its spelling with the most digits, so that a short one does not let
+                // a second person in.
+                let kept = self.all[at].members.iter_mut().zip(&members);
+                for (kept, new) in kept {
+                    if keys::length(new) > keys::length(kept) {
+                        kept.clone_from(new);
+                    }
+                }
+                at
+            }
+            None => {
+                alike.push(self.all.len());
+                self.all.push(Conversation {
+                    members,
+                    messages: Vec::new(),
+                });
+                self.all.len() - 1
+            }
+        };
         let messages = &mut self.all[at].messages;
         messages.push(message);
         (at, messages.len() - 1)
@@ -442,6 +460,34 @@ mod tests {
         let mut book = Conversations::default();
         sms(&mut book, "+491705551234", 1, 1, "from one");
         sms(&mut book, "+491605551234", 2, 1, "from another");
+        assert_eq!(book.all.len(), 2);
+    }
+
+    /// A sender with only seven digits fits two people. It joins one of them, in whatever order
+    /// the messages come, and the two stay apart.
+    #[test]
+    fn a_short_number_does_not_join_two_people() {
+        let numbers = ["5557777", "+491705557777", "+491605557777"];
+        for order in [[0, 1, 2], [1, 0, 2], [1, 2, 0], [2, 0, 1]] {
+            let mut book = Conversations::default();
+            for (date, n) in order.iter().enumerate() {
+                sms(&mut book, numbers[*n], date as i64, 1, "x");
+            }
+            let mut members: Vec<&str> = book.all.iter().map(|c| c.members[0].as_str()).collect();
+            members.sort();
+            assert_eq!(members, ["+491605557777", "+491705557777"], "{order:?}");
+            let sizes: Vec<usize> = book.all.iter().map(|c| c.messages.len()).collect();
+            assert_eq!(sizes.iter().sum::<usize>(), 3, "{order:?}");
+        }
+    }
+
+    #[test]
+    fn other_spellings_of_a_number_are_one_conversation() {
+        let mut book = Conversations::default();
+        sms(&mut book, "+49 (0)170 5551234", 1, 1, "one");
+        sms(&mut book, "+491705551234", 2, 1, "two");
+        sms(&mut book, "+52 1 55 1234 5678", 3, 1, "uno");
+        sms(&mut book, "+52 55 1234 5678", 4, 1, "dos");
         assert_eq!(book.all.len(), 2);
     }
 
