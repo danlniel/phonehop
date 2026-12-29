@@ -85,6 +85,7 @@ pub fn unreadable(folder: &Path) -> Option<Unreadable> {
     let has = |name: &str| folder.join(name).is_file();
     let why = match (has("Manifest.db"), has("Manifest.plist")) {
         (true, true) if Facts::read(folder).is_ok() => return None,
+        (true, true) => Why::Damaged,
         // Other programs have a file with one of these names, too.
         _ if !has("Info.plist") && !has("Status.plist") => return None,
         (false, _) if has("Manifest.mbdb") => Why::TooOld,
@@ -146,12 +147,10 @@ fn search(folder: &Path, most: usize) -> Result<Search> {
     };
     let mut folders = entries.flatten().filter(is_folder).map(|e| e.path());
     for folder in folders.by_ref().take(most) {
-        if let Some(cannot) = unreadable(&folder) {
-            all.unreadable.push(cannot);
-        } else if is_backup(&folder) {
-            // It was read a moment ago.
-            let facts = Facts::read(&folder)?;
-            all.found.push(Found { folder, facts });
+        // Whatever is wrong with one, the search goes on.
+        match is_backup(&folder).then(|| Facts::read(&folder)) {
+            Some(Ok(facts)) => all.found.push(Found { folder, facts }),
+            _ => all.unreadable.extend(unreadable(&folder)),
         }
     }
     all.more = folders.next().is_some();
@@ -230,6 +229,28 @@ mod tests {
         for folder in [&damaged, &half] {
             let e = backups_in(folder).unwrap_err().to_string();
             assert!(e.contains("damaged"), "{e}");
+        }
+    }
+
+    /// A copy that broke off can lack the files that the computer writes beside the two lists. The
+    /// good one is found all the same.
+    #[test]
+    fn a_damaged_backup_hides_no_other_whatever_it_lacks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [good, hurt] = ["good", "hurt"].map(|name| {
+            let folder = tmp.path().join(name);
+            std::fs::create_dir(&folder).unwrap();
+            TestBackup::new().write(&folder);
+            folder
+        });
+        std::fs::write(hurt.join("Manifest.plist"), b"bplist00 no").unwrap();
+        for lacks in ["Info.plist", "Status.plist"] {
+            std::fs::remove_file(hurt.join(lacks)).unwrap();
+            let all = backups_in(tmp.path()).unwrap();
+            let found: Vec<_> = all.found.iter().map(|f| &f.folder).collect();
+            assert_eq!(found, [&good], "without {lacks}");
+            let unreadable: Vec<_> = all.unreadable.iter().map(|u| (&u.folder, u.why)).collect();
+            assert_eq!(unreadable, [(&hurt, Why::Damaged)], "without {lacks}");
         }
     }
 

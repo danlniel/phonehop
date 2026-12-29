@@ -117,6 +117,32 @@ fn the_list_names_the_backups_that_cannot_be_read() {
     assert!(unreadable[1]["folder"].as_str().unwrap().ends_with("old"));
 }
 
+/// One damaged backup must not hide those beside it, whatever it lacks.
+#[test]
+fn a_copy_that_broke_off_is_listed_beside_the_good_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    made(tmp.path(), "good", None);
+    let hurt = made(tmp.path(), "hurt", None);
+    std::fs::write(hurt.join("Manifest.plist"), b"bplist00 no").unwrap();
+    for name in ["Info.plist", "Status.plist"] {
+        std::fs::remove_file(hurt.join(name)).unwrap();
+    }
+    let o = run(&["iphone"], tmp.path());
+    let said = text(&o);
+    assert!(o.status.success(), "{said}");
+    for part in [
+        "iPhone 8 · iOS 18.5",
+        "good",
+        "iPhone · made at an unknown time · damaged",
+        "hurt",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    let v = json(&run(&["--json", "iphone"], tmp.path()));
+    assert_eq!(v["backups"].as_array().unwrap().len(), 1);
+    assert_eq!(v["unreadable"][0]["reason"], "damaged");
+}
+
 #[test]
 fn a_huge_folder_says_that_the_rest_was_not_searched() {
     let tmp = tempfile::tempdir().unwrap();

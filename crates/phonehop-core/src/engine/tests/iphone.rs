@@ -288,6 +288,25 @@ fn a_folder_names_the_backups_that_cannot_be_read() {
         "{said}"
     );
     assert!(lines[1].ends_with(" · damaged"), "{said}");
+
+    // A copy that broke off lacks what says which iPhone it is of.
+    of("broken/good");
+    let hurt = of("broken/hurt");
+    std::fs::write(hurt.join("Manifest.plist"), b"bplist00 no").unwrap();
+    for name in ["Info.plist", "Status.plist"] {
+        std::fs::remove_file(hurt.join(name)).unwrap();
+    }
+    let said = why("broken");
+    let lines: Vec<&str> = said.lines().collect();
+    assert!(
+        lines[0].ends_with("phonehop can read this one, so name its folder:"),
+        "{said}"
+    );
+    assert!(lines[1].contains("good: iPhone 8"), "{said}");
+    assert!(
+        lines[3].contains("hurt: iPhone") && lines[3].ends_with(" · damaged"),
+        "{said}"
+    );
 }
 
 /// The photos come without the library, and the other categories as always.
