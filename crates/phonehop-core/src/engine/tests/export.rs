@@ -580,6 +580,49 @@ fn a_drive_that_cannot_be_written_to_any_more_stops_the_export() {
     }
 }
 
+/// The last thing that an export writes is its README.txt.
+#[test]
+fn a_drive_that_turns_read_only_before_the_readme_stops_the_export() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&source_phone(), tmp.path(), None);
+    let to = tmp.path().join("out");
+    std::fs::create_dir(&to).unwrap();
+    let disk = SmallDisk::new(&to, u64::MAX);
+    let (dir, report) = run_export(export_job(&backup, &to, None), &mut |e: &Event| {
+        if matches!(e, Event::ItemFinished { report } if report.item == "files:Download") {
+            small_disk::refuse_all(ErrorKind::ReadOnlyFilesystem);
+        }
+    })
+    .unwrap();
+    drop(disk);
+    assert_eq!(says(&report, "files:Download"), "1 file(s), 0.0 MB");
+    let why = report.stopped.clone().unwrap_or_default();
+    assert!(
+        why.starts_with("phonehop can no longer write into the folder of the export"),
+        "{report:?}"
+    );
+    assert_eq!(report.exit_code(), 1);
+    assert!(!dir.join("README.txt").exists());
+}
+
+/// Those files are there.
+#[test]
+fn files_with_todays_date_are_not_listed_as_missing() {
+    let dev = FakeDevice::android(34);
+    // No drive takes this one.
+    dev.put_file(&format!("{R}/Download/doc.pdf"), b"x", u64::MAX);
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&dev, tmp.path(), None);
+    let (dir, report) = export(&backup, &tmp.path().join("out"), None);
+    assert_eq!(says(&report, "files:Download"), "1 file(s), 0.0 MB");
+    let readme = std::fs::read_to_string(dir.join("README.txt")).unwrap();
+    let (_, to_know) = readme.split_once("What to know:").unwrap_or_default();
+    let (to_know, _) = to_know
+        .split_once("What is not here:")
+        .unwrap_or((to_know, ""));
+    assert!(to_know.contains("1 file(s) have today's date"), "{readme}");
+}
+
 #[test]
 fn too_little_room_is_found_before_anything_is_written() {
     let tmp = tempfile::tempdir().unwrap();

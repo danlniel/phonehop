@@ -349,7 +349,7 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
         });
     }
     if out.undated() > 0 {
-        run.notice(format!(
+        run.note(format!(
             "{} file(s) have today's date: this drive did not take theirs.",
             out.undated()
         ));
