@@ -1,0 +1,52 @@
+name: iphone
+# The reader of iPhone backups against files that Apple's own programs wrote. Every week, because
+# a new iOS may name its columns differently; and by hand.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * 1'
+permissions:
+  contents: read
+jobs:
+  simulator:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - run: cargo test --locked -p phonehop-core --lib --no-run
+      - name: start the newest iPhone, so that it makes its databases
+        run: |
+          id=$(xcrun simctl list devices available -j | jq -r '[.devices | to_entries | sort_by(.key)[] | select(.key | contains("iOS")) | .value[] | select(.name | startswith("iPhone"))] | last | .udid')
+          xcrun simctl bootstatus "$id" -b
+          for app in com.apple.MobileAddressBook com.apple.MobileSMS com.apple.mobilecal com.apple.mobileslideshow; do
+            xcrun simctl launch "$id" "$app" || true
+          done
+          sleep 20
+          echo "PHONEHOP_SIMULATOR=$HOME/Library/Developer/CoreSimulator/Devices/$id/data" >> "$GITHUB_ENV"
+      - run: cargo test --locked -p phonehop-core --lib a_simulator_has_the_columns -- --ignored --nocapture
+  public-backup:
+    # 500 MB from a university's archive: only when somebody asks for it.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      FROM: https://digitalcorpora.s3.amazonaws.com/corpora/mobile/android_13/ios_15_3_1/c50d35ac85f428883e3b6fa3893599da85f708ea.zip
+      SHA256: 8a59db97a99db5ceb658221139adfb0ff2e2dca76f7a8a37958a6a76b609ae19
+      # Published with the backup, which was made for tests.
+      PHONEHOP_PASSWORD: MyBackup123
+      PHONEHOP_IPHONE_BACKUP: ${{ github.workspace }}/iphone/c50d35ac85f428883e3b6fa3893599da85f708ea
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - name: fetch the backup
+        run: |
+          curl -fsSL --retry 3 -o backup.zip "$FROM"
+          echo "$SHA256  backup.zip" | sha256sum -c
+          unzip -q backup.zip -d iphone
+          rm backup.zip
+      - run: cargo test --locked -p phonehop-core --lib the_public_backup_converts -- --ignored --nocapture
