@@ -119,3 +119,21 @@ nothing_left() {
   now="$(mode "$1" WRITE_SMS)"
   [ "$now" = ignore ] || fail "WRITE_SMS of adb's shell of $1 is '$now' afterwards, not 'ignore'"
 }
+
+answer() { # answer EVENTS.json KIND → what a restore says about it
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+for line in open(sys.argv[1], encoding="utf-8"):
+    e = json.loads(line)
+    if e.get("event") == "item_finished" and e["report"]["item"] == sys.argv[2]:
+        print(e["report"].get("detail") or e["report"])
+PY
+}
+expect() { # expect EVENTS.json KIND TEXT: a restore says exactly this about a kind
+  local says
+  says="$(answer "$1" "$2")"
+  [ "$says" = "$3" ] || fail "$2: '$says' instead of '$3'"
+  echo "   $says"
+}
+# The words of the reports: "40 contacts", "1 call".
+entries() { case "$1" in calendar) echo "$2 events" ;; *) echo "$2 $1" ;; esac; }

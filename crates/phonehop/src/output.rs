@@ -8,8 +8,7 @@
 use std::io::{ErrorKind, Write};
 
 use phonehop_core::Result;
-
-use crate::clean::clean;
+use phonehop_core::model::clean::clean;
 
 /// Text for people, line by line.
 #[derive(Debug, Default)]

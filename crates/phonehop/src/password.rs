@@ -2,7 +2,10 @@
 
 use std::path::Path;
 
-use phonehop_core::format::{BackupDir, Password};
+use phonehop_core::engine::{AnyBackup, Look, look};
+use phonehop_core::format::Password;
+use phonehop_core::journal::Journal;
+use phonehop_core::stop::StopFlag;
 use phonehop_core::{Error, Result};
 
 use crate::cli::Cli;
@@ -115,9 +118,11 @@ pub enum Missing {
     Go,
 }
 
+const OF_AN_IPHONE: &str = "The password of an iPhone backup is the one that was set for \"Encrypt local backup\" on the computer, not the passcode of the iPhone.";
+
 /// The password for an existing backup: file, environment, then a question if somebody can
 /// answer.
-fn given(cli: &Cli, file: Option<&Path>, missing: Missing) -> Result<Option<String>> {
+fn given(cli: &Cli, found: &Look, file: Option<&Path>, missing: Missing) -> Result<Option<String>> {
     if let Some(f) = file {
         return read_file(f).map(Some);
     }
@@ -125,6 +130,9 @@ fn given(cli: &Cli, file: Option<&Path>, missing: Missing) -> Result<Option<Stri
         return Ok(Some(p));
     }
     if prompt::can_ask(cli) {
+        if found.iphone.is_some() {
+            output::say(OF_AN_IPHONE);
+        }
         if let Some(p) = prompt::backup_password(missing == Missing::Go)? {
             return Ok(Some(p));
         }
@@ -138,7 +146,7 @@ fn given(cli: &Cli, file: Option<&Path>, missing: Missing) -> Result<Option<Stri
 }
 
 /// Opens an existing backup and reads it with `read`, which runs once for each reading of the
-/// password until one is right.
+/// password until one is right. `hidden_photos`: also those of an iPhone's Hidden album.
 ///
 /// Whether a backup is encrypted stands in a file that anybody who can write to the folder can
 /// change. So a password for a backup without one is a sign that it was replaced.
@@ -147,10 +155,21 @@ pub fn open_backup<T>(
     backup: &Path,
     file: Option<&Path>,
     missing: Missing,
-    read: impl Fn(&BackupDir) -> Result<T>,
+    hidden_photos: bool,
+    read: impl Fn(&AnyBackup) -> Result<T>,
 ) -> Result<T> {
-    let plain = BackupDir::open(backup, None)?;
-    if !plain.header().encrypted {
+    let found = look(backup)?;
+    let (journal, stop) = (Journal::in_state_dir(), StopFlag::default());
+    let open = |password: Option<&Password>| {
+        AnyBackup::open(&found.folder, password, hidden_photos, &journal, &stop)
+    };
+    if !found.encrypted {
+        if file.is_some() && found.iphone.is_some() {
+            return Err(Error::Usage(format!(
+                "{} is an iPhone backup that is not encrypted, but a password was given. If you had switched on \"Encrypt local backup\", this is not that backup: do not use it. If not, leave out --password-file.",
+                found.folder.display()
+            )));
+        }
         if file.is_some() {
             return Err(Error::Usage(format!(
                 "{} is not encrypted, but a password was given. If you made this backup with a password, somebody has replaced it: do not use it. If you made it without one, leave out --password-file.",
@@ -162,23 +181,33 @@ pub fn open_backup<T>(
                 "warning: this backup is not encrypted, so PHONEHOP_PASSWORD was not used. If you made the backup with a password, somebody has replaced it: do not use it.",
             );
         }
-        return read(&plain);
+        return read(&open(None)?);
     }
-    let Some(given) = given(cli, file, missing)? else {
-        return read(&plain);
+    let Some(given) = given(cli, &found, file, missing)? else {
+        return read(&open(None)?);
     };
+    if found.iphone.is_some() {
+        output::say("Checking the password of the iPhone backup…");
+    }
     for password in readings(&given) {
-        let dir = BackupDir::open(backup, Some(Password::new(password.as_str())))?;
-        match read(&dir) {
+        // An iPhone backup knows at once, one of phonehop's when it is read.
+        let opened = match open(Some(&Password::new(password.as_str()))) {
+            Err(Error::WrongPassword) => continue,
+            opened => opened?,
+        };
+        match read(&opened) {
             Err(Error::WrongPassword) => continue,
             result => {
                 // `read` may have met no file that shows whether the password is right.
-                if let Some(why) = hidden_part(&password).filter(|_| dir.manifest().is_ok()) {
+                if let Some(why) = hidden_part(&password).filter(|_| opened.manifest().is_ok()) {
                     output::say(format!("note: this backup's password {why}"));
                 }
                 return result;
             }
         }
+    }
+    if found.iphone.is_some() {
+        output::say(OF_AN_IPHONE);
     }
     match (file, no_password_in(&given)) {
         (Some(f), Some(why)) => Err(problem(f, why)),

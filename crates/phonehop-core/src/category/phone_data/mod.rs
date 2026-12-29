@@ -8,12 +8,12 @@ use crate::format::part_writer::{PartSeriesWriter, append_json_entry};
 use crate::model::category::CategoryId;
 use crate::{Error, Result};
 
-mod base64;
 pub mod calendar;
 pub mod calls;
 pub mod contacts;
 pub mod count;
 pub mod export;
+pub mod from_iphone;
 pub mod helper;
 mod ical;
 mod keys;

@@ -3,6 +3,7 @@
 use crate::export_dir::ExportDir;
 use crate::format::Manifest;
 use crate::local_time::Zone;
+use crate::model::clean::clean;
 use crate::model::report::{ItemReport, Outcome};
 
 /// What can be in an export, and the lines about it.
@@ -37,8 +38,10 @@ const WHERE: [(&str, &str); 7] = [
     ),
 ];
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn text(
     backup: &str,
+    of_an_iphone: bool,
     manifest: &Manifest,
     zone: &Zone,
     out: &ExportDir,
@@ -46,28 +49,37 @@ pub(super) fn text(
     notices: &[String],
     items: &[ItemReport],
 ) -> String {
+    // Names come from the phone and the backup: none ends its line and adds one of its own.
+    let point = |text: &str| format!("- {}\n", clean(text));
     let mut t = format!(
-        "This folder was made with phonehop from a backup of an Android phone.\n\nBackup:  {backup}\nPhone:   {}\nMade:    {}\n\nIt is NOT encrypted: anyone who can open this folder can read it.\nTimes and months are those of {}.\n\nWhat is where:\n\n",
-        manifest.source.display_name(),
-        manifest.created_at,
-        zone.name(),
+        "This folder was made with phonehop from a backup of {}.\n\nBackup:  {}\nPhone:   {}\nMade:    {}\n\nIt is NOT encrypted: anyone who can open this folder can read it.\nTimes and months are those of {}.\n\nWhat is where:\n\n",
+        if of_an_iphone {
+            "an iPhone"
+        } else {
+            "an Android phone"
+        },
+        clean(backup),
+        clean(&manifest.source.display_name()),
+        clean(&manifest.created_at),
+        clean(zone.name()),
     );
     for (_, line) in WHERE.iter().filter(|(name, _)| out.has(name)) {
         t.push_str(line);
     }
     if !to_know.is_empty() {
         t.push_str("\nWhat to know:\n\n");
-        t.extend(to_know.iter().map(|n| format!("- {n}\n")));
+        t.extend(to_know.iter().map(|n| point(n)));
     }
-    let mut lacks: Vec<String> = notices.iter().map(|n| format!("- {n}\n")).collect();
+    let mut lacks: Vec<String> = notices.iter().map(|n| point(n)).collect();
     for i in items {
         match &i.outcome {
             Outcome::Done { .. } => {}
             Outcome::Skipped { reason: why } | Outcome::Failed { error: why } => {
-                lacks.push(format!("- {}: {why}\n", i.item));
+                lacks.push(point(&format!("{}: {why}", i.item)));
             }
         }
-        lacks.extend(i.warnings.iter().map(|w| format!("- {}: {w}\n", i.item)));
+        let warnings = i.warnings.iter();
+        lacks.extend(warnings.map(|w| point(&format!("{}: {w}", i.item))));
     }
     if !lacks.is_empty() {
         t.push_str("\nWhat is not here:\n\n");

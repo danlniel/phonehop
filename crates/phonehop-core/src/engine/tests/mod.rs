@@ -9,6 +9,7 @@ mod export;
 mod installs;
 mod integrity;
 mod interrupted;
+mod iphone;
 mod media_scan;
 mod move_texts;
 mod newer_backup;

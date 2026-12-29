@@ -16,6 +16,8 @@ pub struct Incomplete {
     pub missing: Vec<ItemReport>,
     /// Its report cannot be read: it is damaged.
     pub report_damaged: bool,
+    /// The backup of an iPhone that stopped early. It does not say what it lacks.
+    pub iphone_unfinished: bool,
 }
 
 /// How many missing items a sentence names before it counts the rest.
@@ -50,6 +52,11 @@ impl Incomplete {
 
     /// One sentence for the user; None when the backup is complete.
     pub fn sentence(&self) -> Option<String> {
+        if self.iphone_unfinished {
+            return Some(
+                "The iPhone had not finished this backup: it may not hold everything.".into(),
+            );
+        }
         if self.report_damaged {
             return Some(
                 "This backup's report is damaged, so it cannot say whether the backup finished. Check the backup."

@@ -21,6 +21,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo build --release --locked -p phonehop --target "$TARGET"
       - run: mkdir e2e && cp "target/$TARGET/release/phonehop" e2e/
+      - name: the backup of a made-up iPhone
+        run: |
+          cargo build --release --locked -p phonehop-core --features fake --example made_up_iphone --target "$TARGET"
+          cp "target/$TARGET/release/examples/made_up_iphone" e2e/
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: e2e
@@ -64,6 +68,7 @@ jobs:
             tests/emulator/apps.sh emulator-5554 e2e/phonehop
             tests/emulator/again.sh tests/emulator/helper.sh emulator-5554
             tests/emulator/again.sh tests/emulator/personal.sh emulator-5554 e2e/phonehop
+            tests/emulator/again.sh tests/emulator/iphone.sh emulator-5554 e2e/phonehop e2e/made_up_iphone
   transfer:
     needs: build
     runs-on: ubuntu-latest

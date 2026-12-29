@@ -1,12 +1,14 @@
 //! Photos, files and app media of a backup as plain files on this computer.
 
 use std::collections::HashSet;
-use std::io;
+use std::io::{self, Read};
 
+use crate::category::shared_storage::restore::{Entries, IphoneFolder};
 use crate::counting_reader::CountingReader;
 use crate::export_dir::{ExportDir, Exported};
 use crate::format::part_reader::SeriesReader;
 use crate::format::safe_path::safe_rel_path;
+use crate::iphone::CAMERA_ROLL;
 use crate::local_time::Zone;
 use crate::model::category::{APP_MEDIA_DIR, CategoryId};
 use crate::stop::StopFlag;
@@ -30,10 +32,104 @@ fn place(path: &str, category: CategoryId, date: u64, zone: &Zone) -> String {
     }
 }
 
-/// Writes the files of one series. `folder`: the folder of the phone that it holds, or a file
-/// that lies beside the folders.
+/// Writes the files of one item into the folder of the export.
+struct Writer<'a> {
+    category: CategoryId,
+    folder: &'a str,
+    out: &'a mut ExportDir,
+    zone: &'a Zone,
+    progress: &'a mut dyn FnMut(u64),
+    stop: &'a StopFlag,
+    done: Exported,
+    seen: HashSet<String>,
+    links: u64,
+    twice: u64,
+}
+
+impl Writer<'_> {
+    fn file(&mut self, path: String, date: u64, size: u64, content: &mut dyn Read) -> Result<()> {
+        if self.stop.is_set() {
+            return Err(Error::Stopped);
+        }
+        let below = path.strip_prefix(self.folder);
+        if !below.is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) {
+            return Err(Error::UnsafePath(path));
+        }
+        if !self.seen.insert(path.clone()) {
+            self.twice += 1;
+            return Ok(());
+        }
+        let mut content = CountingReader {
+            inner: content,
+            progress: &mut *self.progress,
+        };
+        let to = place(&path, self.category, date, self.zone);
+        let mut file = match self.out.begin(&to) {
+            Ok(file) => file,
+            // Too long, for example. Nobody can give a file in a backup another name.
+            Err(e) if self.out.refused(&e) => {
+                self.done.refused.push(path);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let copied = io::copy(&mut content, &mut file).map_err(Error::from);
+        match copied.and_then(|_| self.out.finish(file, Some(date))) {
+            Ok(_) => {
+                self.done.count += 1;
+                self.done.bytes += size;
+            }
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::FileTooLarge => {
+                self.done.failed.push(path);
+            }
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    fn backup(&mut self, series: &SeriesReader) -> Result<()> {
+        for part in series.parts() {
+            if !series.is_sound(part)? {
+                self.done.damaged.push(part.path.clone());
+                continue;
+            }
+            let mut archive = series.open(part)?;
+            for entry in archive.entries()? {
+                let mut entry = entry?;
+                let kind = entry.header().entry_type();
+                if kind.is_dir() {
+                    continue;
+                }
+                if !kind.is_file() {
+                    self.links += 1;
+                    continue;
+                }
+                let path = safe_rel_path(&entry.path()?.to_string_lossy())?;
+                let (date, size) = (entry.header().mtime()?, entry.size());
+                self.file(path, date, size, &mut entry)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn iphone(&mut self, from: &IphoneFolder) -> Result<()> {
+        for photo in from.files() {
+            // The empty file only keeps Android's gallery away.
+            let Some(path) = &photo.from else { continue };
+            let to = safe_rel_path(&photo.to)?;
+            match from.backup.open_file(CAMERA_ROLL, path) {
+                Ok(mut file) => self.file(to, photo.taken, file.len(), &mut file)?,
+                Err(_) => self.done.unread.push(to),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Writes the files of one item. `folder`: the folder of the phone that it holds, or a file that
+/// lies beside the folders.
 pub fn export(
-    series: &SeriesReader,
+    entries: &Entries,
     category: CategoryId,
     folder: &str,
     out: &mut ExportDir,
@@ -41,65 +137,29 @@ pub fn export(
     progress: &mut dyn FnMut(u64),
     stop: &StopFlag,
 ) -> Result<Exported> {
-    let mut done = Exported::default();
-    let mut seen = HashSet::new();
-    let (mut links, mut twice) = (0u64, 0u64);
-    for part in series.parts() {
-        if !series.is_sound(part)? {
-            done.damaged.push(part.path.clone());
-            continue;
-        }
-        let mut archive = series.open(part)?;
-        for entry in archive.entries()? {
-            let mut entry = entry?;
-            let kind = entry.header().entry_type();
-            if kind.is_dir() {
-                continue;
-            }
-            if !kind.is_file() {
-                links += 1;
-                continue;
-            }
-            if stop.is_set() {
-                return Err(Error::Stopped);
-            }
-            let path = safe_rel_path(&entry.path()?.to_string_lossy())?;
-            let below = path.strip_prefix(folder);
-            if !below.is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) {
-                return Err(Error::UnsafePath(path));
-            }
-            if !seen.insert(path.clone()) {
-                twice += 1;
-                continue;
-            }
-            let date = entry.header().mtime()?;
-            let size = entry.size();
-            let mut content = CountingReader {
-                inner: &mut entry,
-                progress: &mut *progress,
-            };
-            let mut file = match out.begin(&place(&path, category, date, zone)) {
-                Ok(file) => file,
-                // Too long, for example. Nobody can give a file in a backup another name.
-                Err(e) if out.refused(&e) => {
-                    done.refused.push(path);
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            let copied = io::copy(&mut content, &mut file).map_err(Error::from);
-            match copied.and_then(|_| out.finish(file, Some(date))) {
-                Ok(_) => {
-                    done.count += 1;
-                    done.bytes += size;
-                }
-                Err(Error::Io(e)) if e.kind() == io::ErrorKind::FileTooLarge => {
-                    done.failed.push(path);
-                }
-                Err(e) => return Err(e),
-            }
-        }
+    let mut w = Writer {
+        category,
+        folder,
+        out,
+        zone,
+        progress,
+        stop,
+        done: Exported::default(),
+        seen: HashSet::new(),
+        links: 0,
+        twice: 0,
+    };
+    match entries {
+        Entries::Backup(series) => w.backup(series)?,
+        Entries::Iphone(from) => w.iphone(from)?,
+        Entries::Phone(_) => return Err(Error::Usage("an export needs a backup".into())),
     }
+    let Writer {
+        mut done,
+        links,
+        twice,
+        ..
+    } = w;
     if links > 0 {
         done.warnings.push(format!(
             "{links} link(s) were left out: they only point to other files"
@@ -119,8 +179,11 @@ mod tests {
 
     use super::*;
     use crate::atomic_file::small_disk::{self, SmallDisk};
+    use crate::category::shared_storage::iphone::Photo;
     use crate::format::part_writer::PartSeriesWriter;
     use crate::format::tar_entry::{EntryKind, EntryMeta};
+    use crate::iphone::IphoneBackup;
+    use crate::iphone::test_backup::TestBackup;
     use crate::test_support::part_spec;
 
     /// Exports a part of `DCIM` that holds these entries. A text that begins with `->` is a link.
@@ -161,7 +224,7 @@ mod tests {
         let _happened = happens(out.root());
         let zone = Zone::from_rule("UTC0");
         let done = export(
-            &series,
+            &Entries::Backup(series),
             CategoryId::Photos,
             "DCIM",
             &mut out,
@@ -170,6 +233,48 @@ mod tests {
             &StopFlag::default(),
         );
         (tmp, done)
+    }
+
+    /// Without the `.nomedia` that is for Android's gallery.
+    #[test]
+    fn photos_of_an_iphone_go_by_month() {
+        let tmp = tempfile::tempdir().unwrap();
+        TestBackup::new()
+            .file(CAMERA_ROLL, "Media/DCIM/1.HEIC", b"one", 1)
+            .write(tmp.path());
+        let backup = IphoneBackup::open(tmp.path(), None, &StopFlag::default()).unwrap();
+        let photo = |from: Option<&str>, to: &str| Photo {
+            from: from.map(str::to_string),
+            to: to.into(),
+            taken: 1_600_000_000,
+            bytes: 3,
+        };
+        let photos = [
+            photo(None, "DCIM/.nomedia"),
+            photo(Some("Media/DCIM/1.HEIC"), "DCIM/100APPLE/1.HEIC"),
+            photo(Some("Media/DCIM/3.JPG"), "DCIM/100APPLE/3.JPG"),
+        ];
+        let entries = Entries::Iphone(IphoneFolder {
+            backup: &backup,
+            photos: &photos,
+            folder: "DCIM".into(),
+        });
+        let mut out = ExportDir::create(tmp.path(), "x_export").unwrap();
+        let done = export(
+            &entries,
+            CategoryId::Photos,
+            "DCIM",
+            &mut out,
+            &Zone::from_rule("UTC0"),
+            &mut |_| {},
+            &StopFlag::default(),
+        );
+        let done = done.unwrap();
+        assert_eq!((done.count, done.bytes), (1, 3));
+        assert_eq!(done.unread, ["DCIM/100APPLE/3.JPG"]);
+        let folder = tmp.path().join("x_export/Photos/DCIM/100APPLE/2020-09");
+        assert_eq!(std::fs::read(folder.join("1.HEIC")).unwrap(), b"one");
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
     }
 
     #[test]

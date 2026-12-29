@@ -3,6 +3,7 @@ pub mod check;
 pub mod devices;
 pub mod export;
 pub mod inspect;
+pub mod iphone;
 pub mod restore;
 pub mod transfer;
 pub mod verify;
@@ -48,6 +49,20 @@ fn confirm(yes: bool, interactive: bool, question: &str) -> Result<Option<bool>>
     }
 }
 
+/// Said when a job that wants photos (`only`: None is everything) leaves this many hidden ones out:
+/// the option is the command line's, so the library cannot name it.
+fn hidden_photos_stay(hidden: u64, only: Option<&[CategoryId]>) -> Option<String> {
+    let wanted = only.is_none_or(|only| only.contains(&CategoryId::Photos));
+    match hidden {
+        _ if !wanted => None,
+        0 => None,
+        1 => Some("1 photo of the Hidden album stays out; --hidden-photos copies it, too.".into()),
+        n => Some(format!(
+            "{n} photos of the Hidden album stay out; --hidden-photos copies them, too."
+        )),
+    }
+}
+
 /// Returns the process exit code.
 pub fn dispatch(cli: &Cli) -> Result<i32> {
     let Some(command) = &cli.command else {
@@ -55,6 +70,7 @@ pub fn dispatch(cli: &Cli) -> Result<i32> {
     };
     match command {
         Command::Devices => devices::run(cli),
+        Command::Iphone { folder } => iphone::run(cli, folder.as_deref()),
         Command::Check {
             from: None,
             to: None,

@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use crate::engine::restore::incomplete::Incomplete;
 use crate::format::{Manifest, PartInfo, SeriesKind};
+use crate::model::capability::Reason;
 use crate::model::category::CategoryId;
 use crate::model::report::{ItemReport, Outcome};
 use crate::{Error, Result};
@@ -141,6 +142,15 @@ impl ExportPlan {
             plan.left_out
                 .extend(reasons.map(|(c, why)| skipped(c.id(), c, why)));
         }
+        let lacks = manifest.iphone_lacks();
+        if only.is_none() {
+            // Nobody misses apps in the export of an iPhone.
+            let named = lacks
+                .iter()
+                .filter(|(_, why)| *why != Reason::NotOnAnIphone);
+            plan.left_out
+                .extend(named.map(|(c, why)| skipped(c.id(), *c, why.message())));
+        }
         let missing = incomplete.missing.iter().filter(|i| wants(i.category));
         let planned = |item: &str| plan.items.iter().any(|p| p.item == item);
         let missing: Vec<ItemReport> = missing
@@ -152,8 +162,9 @@ impl ExportPlan {
             let known = plan.items.iter().any(|i| i.category == *c)
                 || plan.left_out.iter().any(|i| i.category == *c);
             if !known {
-                plan.left_out
-                    .push(skipped(c.id(), *c, "not in this backup"));
+                let why = lacks.iter().find(|(l, _)| l == c);
+                let why = why.map_or("not in this backup", |(_, why)| why.message());
+                plan.left_out.push(skipped(c.id(), *c, why));
             }
         }
         Ok(plan)

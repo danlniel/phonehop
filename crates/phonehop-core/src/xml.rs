@@ -92,9 +92,15 @@ impl Element {
     }
 }
 
+/// Elements in elements. A file may come from anyone, and each level takes room on the stack.
+const MAX_DEPTH: usize = 128;
+
 struct Parser<'a> {
     s: &'a str,
     i: usize,
+    depth: usize,
+    /// How many elements and attributes may still come.
+    left: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -143,7 +149,33 @@ impl<'a> Parser<'a> {
         Ok(&r[..n])
     }
 
+    fn spend(&mut self) -> Result<()> {
+        let left = self.left.checked_sub(1);
+        self.left = left.ok_or_else(|| self.err("too many elements"))?;
+        Ok(())
+    }
+
+    /// Between two elements there is one text, unless comments cut it: then each piece counts.
+    fn add_text(&mut self, el: &mut Element, text: String) -> Result<()> {
+        if let Some(Node::Text(_)) = el.children.last() {
+            self.spend()?;
+        }
+        el.children.push(Node::Text(text));
+        Ok(())
+    }
+
     fn element(&mut self) -> Result<Element> {
+        self.spend()?;
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(self.err("too many elements in each other"));
+        }
+        let element = self.element_inside();
+        self.depth -= 1;
+        element
+    }
+
+    fn element_inside(&mut self) -> Result<Element> {
         if !self.eat("<") {
             return Err(self.err("expected `<`"));
         }
@@ -156,6 +188,7 @@ impl<'a> Parser<'a> {
             if self.eat(">") {
                 break;
             }
+            self.spend()?;
             let key = self.name()?.to_string();
             self.skip_ws();
             if !self.eat("=") {
@@ -190,7 +223,7 @@ impl<'a> Parser<'a> {
             }
             if self.eat("<![CDATA[") {
                 let t = self.until("]]>")?;
-                el.children.push(Node::Text(t.to_string()));
+                self.add_text(&mut el, t.to_string())?;
                 continue;
             }
             if self.rest().starts_with('<') {
@@ -203,15 +236,23 @@ impl<'a> Parser<'a> {
             let r = self.rest();
             let n = r.find('<').unwrap_or(r.len());
             self.i += n;
-            el.children.push(Node::Text(unescape(&r[..n])?));
+            self.add_text(&mut el, unescape(&r[..n])?)?;
         }
     }
 }
 
 pub fn parse(text: &str) -> Result<Document> {
+    parse_up_to(text, usize::MAX)
+}
+
+/// `most`: how many elements and attributes it may have. In memory each takes many times the
+/// room of its letters.
+pub fn parse_up_to(text: &str, most: usize) -> Result<Document> {
     let mut p = Parser {
         s: text.strip_prefix('\u{feff}').unwrap_or(text),
         i: 0,
+        depth: 0,
+        left: most,
     };
     let mut declaration = None;
     let mut root = None;
@@ -360,6 +401,20 @@ mod tests {
         }
     }
 
+    /// Also those that hold nothing, and texts that comments cut into pieces.
+    #[test]
+    fn more_elements_than_allowed_are_an_error() {
+        for (doc, has) in [
+            ("<a><b/> <b/> <b/></a>", 4),
+            ("<a b='' c='' d=''/>", 4),
+            ("<a>x<!-- -->x<!-- -->x<![CDATA[x]]></a>", 4),
+            ("<a/><b/><c/>", 3),
+        ] {
+            assert!(parse_up_to(doc, has).is_ok(), "{doc}");
+            assert!(parse_up_to(doc, has - 1).is_err(), "{doc}");
+        }
+    }
+
     #[test]
     fn reads_android_typed_values() {
         let doc = parse(WIFI).unwrap();
@@ -415,6 +470,15 @@ mod tests {
             assert!(parse(bad).is_err(), "{bad}");
         }
         assert!(parse("<!-- c --><a><!-- d --><b/></a>").is_ok());
+    }
+
+    /// Each level takes room on the stack, and a file may come from anyone.
+    #[test]
+    fn refuses_elements_without_end() {
+        let nested = |levels: usize| "<a>".repeat(levels) + &"</a>".repeat(levels);
+        assert!(parse(&nested(128)).is_ok());
+        let err = parse(&nested(100_000)).unwrap_err().to_string();
+        assert!(err.contains("too many elements"), "{err}");
     }
 
     #[test]

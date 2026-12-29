@@ -700,6 +700,7 @@ pub(crate) mod tests {
         );
         a.message(Message::Loaded(Err(LoadError::NeedsPassword {
             wrong: false,
+            iphone: false,
         })));
         assert_eq!(a.screen, Screen::Text(Ask::OpenPassword));
         // "x", then with a byte order mark: the readings that `phonehop restore` tries.
@@ -710,6 +711,7 @@ pub(crate) mod tests {
         );
         a.message(Message::Loaded(Err(LoadError::NeedsPassword {
             wrong: true,
+            iphone: false,
         })));
         assert!(a.error.as_deref().unwrap().contains("Wrong password"));
     }

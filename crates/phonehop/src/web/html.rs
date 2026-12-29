@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 
 use phonehop_core::device::parse::ListedDevice;
 use phonehop_core::html::escape;
+use phonehop_core::model::clean::clean;
 use serde_json::{Value, json};
 
 use super::folders::Listing;
-use crate::clean::clean;
 use crate::flow::{Ask, Consent, Flow, HOME, Kind, Opt, Pick, Screen, words};
 use crate::phones::{SETUP_HELP, not_ready_help};
 
@@ -33,6 +33,7 @@ pub fn option_id(o: Opt) -> &'static str {
         Opt::Level => "level",
         Opt::Excludes => "excludes",
         Opt::Overwrite => "overwrite",
+        Opt::HiddenPhotos => "hidden_photos",
     }
 }
 
@@ -286,15 +287,10 @@ fn folder(f: &Flow, l: &Listing, places: &[(String, PathBuf)]) -> String {
     }
     for (i, d) in l.folders.iter().enumerate() {
         let id = format!("folder-{i}");
-        h += &match d.backup && !save {
-            true => button(
-                &id,
-                "use",
-                &shown(&d.path),
-                &format!("{} · backup", d.name),
-                "",
-            ),
-            false => button(&id, "folder", &shown(&d.path), &d.name, ""),
+        h += &match (&d.backup, &d.unreadable) {
+            (Some(label), _) if !save => button(&id, "use", &shown(&d.path), label, ""),
+            (_, Some(label)) if !save => format!("<p class=\"note\">{}</p>\n", text(label)),
+            _ => button(&id, "folder", &shown(&d.path), &d.name, ""),
         };
     }
     h += "</div>\n";
@@ -356,8 +352,8 @@ fn choose(f: &Flow) -> String {
         h += &button("edit", "edit", "", "Change the folder", "");
     }
     let switch = check("more", "more", "", f.advanced, "More choices", "");
-    // An export has nothing else to choose.
-    if f.spec.kind != Kind::Export {
+    // Most exports have nothing else to choose.
+    if f.spec.kind != Kind::Export || options.len() > 1 {
         h += &switch;
     }
     if f.advanced {

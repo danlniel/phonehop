@@ -1,7 +1,7 @@
-//! How a name is shown, in a terminal and on the page: nothing in it can hide a part of it, or
-//! turn it around. `--json` has the names as they are.
+//! How a name is shown, in a terminal, on the page and in the README.txt of an export: nothing in
+//! it can hide a part of it, or turn it around. `--json` has the names as they are.
 
-use phonehop_core::model::storage_name::is_invisible;
+use crate::model::storage_name::is_invisible;
 
 /// Characters that a terminal acts on, that turn the reading direction of the text around them,
 /// or that show nothing: they can hide a part of a name, or change what it seems to be.

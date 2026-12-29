@@ -8,13 +8,14 @@ use crate::category::shared_storage::Conflict;
 use crate::device::Device;
 use crate::device::storage::RESTORE_RESERVE_BYTES;
 use crate::engine::RECONNECT_TIMEOUT;
+use crate::engine::any_backup::AnyBackup;
 use crate::engine::job_run::JobRun;
 use crate::engine::restore::incomplete::Incomplete;
 use crate::engine::restore::parts::Parts;
 use crate::engine::restore::plan::{RestorePlan, plan_restore};
 pub(in crate::engine) use crate::engine::restore::shared_storage::Folders;
 use crate::engine::selection::nothing_to_do;
-use crate::format::{BackupDir, Password};
+use crate::format::Password;
 use crate::journal::Journal;
 use crate::model::category::CategoryId;
 use crate::model::event::{Event, EventSink};
@@ -73,6 +74,8 @@ pub struct RestoreJob<'a> {
     /// Phones (serials) that do not say whether they are locked, as a wait before the job found
     /// out (`wait_for_phones`): they go by their storage at once.
     pub lock_unclear: Vec<String>,
+    /// From the backup of an iPhone: also the photos of its Hidden album.
+    pub hidden_photos: bool,
 }
 
 impl<'a> RestoreJob<'a> {
@@ -98,6 +101,7 @@ impl<'a> RestoreJob<'a> {
             stop: StopFlag::default(),
             skip_folders: Vec::new(),
             lock_unclear: Vec::new(),
+            hidden_photos: false,
         }
     }
 }
@@ -176,19 +180,25 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         .going_by_storage(&job.lock_unclear);
     let _phone = job.journal.lock_phone_for_job(&info.serial)?;
     run.recover(&job.journal)?;
-    let dir = BackupDir::open(&job.backup, job.password.clone())?;
-    let manifest = dir.manifest()?;
+    let backup = AnyBackup::open(
+        &job.backup,
+        job.password.as_ref(),
+        job.hidden_photos,
+        &job.journal,
+        &job.stop,
+    )?;
+    let manifest = backup.manifest()?;
     let mut plan = plan_restore(
         &info,
         &manifest,
-        dir.header().encrypted,
+        backup.encrypted(),
         job.only.as_deref(),
         job.apps.as_deref(),
     )?;
     plan.leave_out(&manifest, &job.skip_folders)?;
     let mut left_out = plan.skipped.clone();
     left_out.extend(plan.rejected.iter().cloned());
-    let incomplete = Incomplete::of(&dir)?;
+    let incomplete = backup.incomplete()?;
     if let Some(sentence) = incomplete.sentence() {
         run.notice(sentence);
     }
@@ -197,6 +207,9 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         for note in manifest.notes() {
             run.notice(note.into());
         }
+    }
+    for note in backup.photo_notes_for(job.only.as_deref()) {
+        run.notice(note);
     }
     // What this restore would have done, had the backup held it.
     let planned: Vec<String> = plan.items().into_iter().map(|(item, _)| item).collect();
@@ -250,8 +263,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
             warnings: Vec::new(),
         });
     }
-    // Who made the backup and when: the restore logs of earlier runs name it.
-    let backup_id = format!("{}|{}", manifest.created_at, manifest.source.serial);
+    let backup_id = backup.id(&manifest);
     let folders = run.retry("", || {
         Folders::check(dev, &plan, job.space_reserve, &job.journal, &backup_id)
     })?;
@@ -269,7 +281,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         .sum();
     let items = plan.items().into_iter().map(|(item, _)| item).collect();
     run.announce(items, folders.bytes() + app_bytes, left_out);
-    restore_steps(&mut run, &dir, &job, &plan, &folders, backup_id);
+    restore_steps(&mut run, backup.parts(), &job, &plan, &folders, backup_id);
 
     let report = run.into_report();
     sink.emit(&Event::Finished {

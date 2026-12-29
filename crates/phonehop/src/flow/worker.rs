@@ -9,14 +9,15 @@ use std::sync::mpsc::{Receiver, Sender};
 use phonehop_core::device::Device;
 use phonehop_core::device::parse::ListedDevice;
 use phonehop_core::engine::{
-    BackupJob, Conflict, Event, ExportJob, ExportKind, Incomplete, Report, RestoreJob, RestorePlan,
-    TransferJob, contacts_go_to_an_account, exact_rule, offer_export, plan_restore, plan_transfer,
-    run_backup, run_export, run_restore, run_transfer, run_transfer_with_copy, wait_for_phones,
+    AnyBackup, BackupJob, Conflict, Event, ExportJob, ExportKind, Report, RestoreJob, RestorePlan,
+    TransferJob, contacts_go_to_an_account, exact_rule, look, offer_export, plan_restore,
+    plan_transfer, run_backup, run_export, run_restore, run_transfer, run_transfer_with_copy,
+    wait_for_phones,
 };
 use phonehop_core::error::one_line;
-use phonehop_core::format::{BackupDir, Manifest, Password, SeriesKind};
+use phonehop_core::format::{Manifest, Password, SeriesKind};
 use phonehop_core::journal::Journal;
-use phonehop_core::model::capability::{Availability, CategoryState};
+use phonehop_core::model::capability::{Availability, CategoryState, Reason};
 use phonehop_core::model::category::{APP_MEDIA_DIR, CategoryId};
 use phonehop_core::model::phone::DeviceInfo;
 use phonehop_core::stop::StopFlag;
@@ -165,9 +166,9 @@ impl<'a> Worker<'a> {
     }
 
     fn offer_restore(&self, s: &Spec) -> std::result::Result<Offer, LoadError> {
-        let (dir, manifest, password) = open_backup(s)?;
-        let encrypted = dir.header().encrypted;
-        let lacks = Incomplete::of(&dir).map_err(other)?.sentence();
+        let (backup, manifest, password) = open_backup(s, &self.journal)?;
+        let encrypted = backup.encrypted();
+        let lacks = backup.incomplete().map_err(other)?.sentence();
         let phone = self.phones.open(&s.phone).map_err(other)?;
         let dev = phone.device();
         let target = dev.info();
@@ -180,6 +181,12 @@ impl<'a> Worker<'a> {
             offer.warnings.push("This backup is NOT encrypted.".into());
         }
         offer.warnings.extend(lacks);
+        offer.notes = backup.photo_notes();
+        offer.hidden_photos = backup.hidden_photos();
+        offer.from_iphone = backup.iphone().is_some();
+        for row in offer.rows.iter_mut().filter(|r| r.only_hidden()) {
+            row.note = hidden_note(offer.hidden_photos);
+        }
         Ok(offer)
     }
 
@@ -211,13 +218,9 @@ impl<'a> Worker<'a> {
     }
 
     fn offer_export(&self, s: &Spec) -> std::result::Result<Offer, LoadError> {
-        let (dir, manifest, password) = open_backup(s)?;
-        let lacks = Incomplete::of(&dir).map_err(other)?;
+        let (backup, manifest, password) = open_backup(s, &self.journal)?;
+        let lacks = backup.incomplete().map_err(other)?;
         let found = offer_export(&manifest, &lacks).map_err(other)?;
-        if found.kinds.is_empty() {
-            let why = "This backup holds nothing that other programs can open.";
-            return Err(LoadError::Other(why.into()));
-        }
         let row = |k: &ExportKind| Row {
             state: CategoryState {
                 category: k.category,
@@ -229,14 +232,36 @@ impl<'a> Worker<'a> {
             },
             on: false,
         };
-        let stays = found.stays.iter();
+        let mut rows: Vec<Row> = found.kinds.iter().map(row).collect();
+        let hidden = Reason::OnlyInTheHiddenAlbum;
+        let is_hidden = |why: &str| why == hidden.message();
+        if found.stays.iter().any(|(_, why)| is_hidden(why)) {
+            rows.push(Row {
+                state: CategoryState {
+                    category: CategoryId::Photos,
+                    availability: Availability::NotInBackup(hidden),
+                },
+                note: hidden_note(backup.hidden_photos()),
+                on: false,
+            });
+        }
+        if rows.is_empty() {
+            // With the way to get photos that are only in iCloud.
+            let why = "This backup holds nothing that other programs can open.";
+            let all = [vec![why.to_string()], backup.photo_notes()].concat();
+            return Err(LoadError::Other(all.join(" ")));
+        }
+        let stays = found.stays.iter().filter(|(_, why)| !is_hidden(why));
         Ok(Offer {
             title: format!("backup of {}", manifest.source.display_name()),
-            rows: found.kinds.iter().map(row).collect(),
+            rows,
             stays: stays
                 .map(|(c, why)| format!("{}: {why}", c.label()))
                 .collect(),
             warnings: lacks.sentence().into_iter().collect(),
+            notes: backup.photo_notes(),
+            hidden_photos: backup.hidden_photos(),
+            from_iphone: backup.iphone().is_some(),
             password,
             ..Offer::default()
         })
@@ -260,7 +285,8 @@ impl<'a> Worker<'a> {
             }
             Kind::Restore => {
                 let phone = self.phones.open(&s.phone)?;
-                let job = self.restore_job(phone.device(), s.backup.clone(), s, &stop);
+                let mut job = self.restore_job(phone.device(), s.backup.clone(), s, &stop);
+                job.hidden_photos = s.hidden_photos;
                 let result = run_restore(job, &mut sink);
                 save_fake_phone(&phone)?;
                 result.map(|report| vec![report])
@@ -297,6 +323,8 @@ impl<'a> Worker<'a> {
                 // Without a choice, the export also says what stays in the backup.
                 job.only = (!s.all_rows).then(|| s.only.clone());
                 job.stop = stop.clone();
+                job.journal = self.journal.clone();
+                job.hidden_photos = s.hidden_photos;
                 run_export(job, &mut sink).map(|(_, report)| vec![report])
             }
         }
@@ -345,26 +373,26 @@ impl<'a> Worker<'a> {
     }
 }
 
-type Opened = (BackupDir, Manifest, Option<Password>);
+type Opened = (AnyBackup, Manifest, Option<Password>);
 
 /// Opens the backup of `s`. As `password::open_backup`: each reading of the typed password in
 /// turn.
-fn open_backup(s: &Spec) -> std::result::Result<Opened, LoadError> {
-    let plain = BackupDir::open(&s.backup, None).map_err(other)?;
-    if !plain.header().encrypted {
-        let manifest = plain.manifest().map_err(other)?;
-        return Ok((plain, manifest, None));
-    }
-    let read = |p: &Password| -> Result<Opened> {
-        let dir = BackupDir::open(&s.backup, Some(p.clone()))?;
-        let manifest = dir.manifest()?;
-        Ok((dir, manifest, Some(p.clone())))
+fn open_backup(s: &Spec, journal: &Journal) -> std::result::Result<Opened, LoadError> {
+    let found = look(&s.backup).map_err(other)?;
+    let read = |p: Option<&Password>| -> Result<Opened> {
+        let backup = AnyBackup::open(&found.folder, p, false, journal, &StopFlag::default())?;
+        let manifest = backup.manifest()?;
+        Ok((backup, manifest, p.cloned()))
     };
-    let mut tried = s.open_with.iter().map(read);
+    if !found.encrypted {
+        return read(None).map_err(other);
+    }
+    let mut tried = s.open_with.iter().map(|p| read(Some(p)));
     match tried.find(|r| !matches!(r, Err(Error::WrongPassword))) {
         Some(opened) => opened.map_err(other),
         None => Err(LoadError::NeedsPassword {
             wrong: !s.open_with.is_empty(),
+            iphone: found.iphone.is_some(),
         }),
     }
 }
@@ -403,6 +431,10 @@ fn pick(name: &str, bytes: u64) -> Pick {
         note: human_bytes(bytes),
         on: true,
     }
+}
+
+fn hidden_note(n: u64) -> String {
+    format!("only in the Hidden album ({n})")
 }
 
 fn apps_word(n: usize) -> String {
@@ -503,9 +535,10 @@ mod tests {
     use phonehop_core::device::{Device, STORAGE_ROOT as R};
     use phonehop_core::engine::Outcome;
     use phonehop_core::fake_phone::{FakeApp, FakeDevice};
+    use phonehop_core::iphone::made_up::iphone;
 
     use super::*;
-    use crate::flow::{Ask, Screen, Tab};
+    use crate::flow::{Ask, Opt, Screen, Tab};
     use crate::tui::model::tests::keys;
     use crate::tui::model::{App, Key};
 
@@ -712,6 +745,217 @@ mod tests {
         assert!(new.exists(&format!("{R}/DCIM/a.jpg")));
         assert!(!new.exists(&format!("{R}/{CHAT}")));
         assert_eq!(new.apps().len(), 1);
+    }
+
+    /// Its password is the one for local backups, and hidden photos are a tick.
+    #[test]
+    fn restores_and_exports_the_backup_of_an_iphone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        let stop = Mutex::default();
+        let w = worker(&phones, tmp.path(), &stop);
+        let made = tmp.path().join("iphone");
+        std::fs::create_dir(&made).unwrap();
+        iphone(3, 0).password(Some("pw")).write(&made);
+        let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+        keys(&mut app, "v\nv\n");
+        type_in(&mut app, made.to_str().unwrap());
+        drive(&mut app, &w, &["\n"]);
+        assert_eq!(app.screen, Screen::Text(Ask::OpenPassword));
+        assert!(crate::flow::words::title(&app).contains("Encrypt local backup"));
+        drive(&mut app, &w, &["nope\n"]);
+        assert!(app.error.as_deref().unwrap().contains("not the passcode"));
+        drive(&mut app, &w, &["pw\n"]);
+        assert_eq!(app.screen, Screen::Choose(Tab::What), "{:?}", app.error);
+        assert_eq!(folder_names(&app), ["DCIM"]);
+        let notes = &app.offer.notes;
+        assert!(
+            notes.iter().any(|n| n.contains("Hidden album")),
+            "{notes:?}"
+        );
+        assert_eq!(app.options(), [Opt::Overwrite, Opt::HiddenPhotos]);
+        let left_out = |app: &App| {
+            let lines = app.confirm_lines();
+            let hidden: Vec<_> = lines.iter().filter(|l| l.contains("Hidden")).collect();
+            assert_eq!(hidden.len(), 1, "{lines:?}");
+            hidden[0].contains("left out")
+        };
+        assert!(left_out(&app));
+        app.set_option(Opt::HiddenPhotos, true);
+        assert!(!left_out(&app), "Confirm says what will happen");
+        // What only an Android phone has is not missing here.
+        let of_android = |lines: Vec<String>| -> Vec<String> {
+            let words = [
+                "RCS",
+                "SD card",
+                "work profile",
+                "Secure Folder",
+                "nothing that Android",
+            ];
+            let named = lines.into_iter();
+            named
+                .filter(|l| words.iter().any(|w| l.contains(w)))
+                .collect()
+        };
+        let none: [String; 0] = [];
+        assert_eq!(of_android(app.confirm_lines()), none);
+        let messages = |lines: Vec<String>| lines.iter().any(|l| l.starts_with("Messages"));
+        assert!(messages(app.confirm_lines()));
+        drive(&mut app, &w, &["\n\n"]);
+        all_fine(&app);
+        assert_eq!(of_android(app.summary()), none);
+        assert!(messages(app.summary()), "{:#?}", app.summary());
+        assert!(done(&app, "contacts") && done(&app, "calls") && done(&app, "calendar"));
+        let new = &phones.0[1];
+        assert!(new.exists(&format!("{R}/DCIM/100APPLE/IMG_0001.PNG")));
+        assert!(new.exists(&format!("{R}/Pictures/iPhone hidden/100APPLE/IMG_0004.PNG")));
+
+        let mut app = App::new(Vec::new(), tmp.path().join("exports"));
+        keys(&mut app, "vvv\n");
+        type_in(&mut app, made.to_str().unwrap());
+        drive(&mut app, &w, &["\n", "pw\n"]);
+        assert_eq!(app.options(), [Opt::SaveTo, Opt::HiddenPhotos]);
+        assert_eq!(of_android(app.confirm_lines()), none);
+        drive(&mut app, &w, &["\n\n"]);
+        all_fine(&app);
+        assert_eq!(of_android(app.summary()), none);
+        let folder = app.exported_to.clone().unwrap();
+        assert!(Path::new(&folder).join("Calls.html").is_file(), "{folder}");
+    }
+
+    /// A made-up iPhone whose photos all have these values of `ZHIDDEN` and `ZCLOUDLOCALSTATE`.
+    fn iphone_with_photos(dir: &Path, hidden: u8, in_icloud: u8) -> String {
+        std::fs::create_dir(dir).unwrap();
+        let sql = format!(
+            "CREATE TABLE ZASSET (ZDIRECTORY, ZFILENAME, ZHIDDEN, ZCLOUDLOCALSTATE);
+             INSERT INTO ZASSET VALUES ('DCIM/100APPLE', 'IMG_000{}.PNG', {hidden}, {in_icloud});",
+            // The second one has no file.
+            if in_icloud == 0 { 1 } else { 9 }
+        );
+        let library = "Media/PhotoData/Photos.sqlite";
+        let made = iphone(3, 0).database(phonehop_core::iphone::CAMERA_ROLL, library, &sql);
+        made.write(dir);
+        dir.to_str().unwrap().into()
+    }
+
+    /// Then the row of the photos and the choice for the Hidden album are one tick: off at first,
+    /// and each brings the photos.
+    #[test]
+    fn hidden_photos_can_be_chosen_when_there_are_no_others() {
+        for (kind, by_row) in [("v\nv\n", true), ("vvv\n", true), ("vvv\n", false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let phones = old_and_new();
+            let stop = Mutex::default();
+            let w = worker(&phones, tmp.path(), &stop);
+            let made = iphone_with_photos(&tmp.path().join("iphone"), 1, 0);
+            let mut app = App::new(phones.list().unwrap(), tmp.path().join("out"));
+            keys(&mut app, kind);
+            type_in(&mut app, &made);
+            drive(&mut app, &w, &["\n"]);
+            assert_eq!(app.screen, Screen::Choose(Tab::What), "{:?}", app.error);
+            assert!(app.options().contains(&Opt::HiddenPhotos));
+            let rows = &app.offer.rows;
+            let at = rows
+                .iter()
+                .position(|r| r.state.category == CategoryId::Photos);
+            let at = at.expect("the photos have a row");
+            assert!(!app.offer.rows[at].on, "nobody chose them yet");
+            assert!(app.offer.rows[at].note.contains("Hidden album"));
+            let why =
+                "Photos & videos: The only photos in this iPhone backup are in the Hidden album";
+            let stays = |app: &App| app.confirm_lines().iter().any(|l| l.starts_with(why));
+            assert!(stays(&app), "{:#?}", app.confirm_lines());
+
+            if by_row {
+                keys(&mut app, &("v".repeat(at) + " "));
+            } else {
+                app.set_option(Opt::HiddenPhotos, true);
+            }
+            assert_eq!(app.error, None, "it is not locked");
+            assert!(app.offer.rows[at].on && app.spec.hidden_photos && !stays(&app));
+            drive(&mut app, &w, &["\n\n"]);
+            all_fine(&app);
+            let photo = "Pictures/iPhone hidden/100APPLE/IMG_0001.PNG";
+            let there = match app.exported_to.clone() {
+                Some(folder) => Path::new(&folder)
+                    .join("Photos/Pictures/iPhone hidden/100APPLE")
+                    .is_dir(),
+                None => phones.0[1].exists(&format!("{R}/{photo}")),
+            };
+            assert!(there, "{:#?}", app.reports);
+        }
+    }
+
+    /// Left alone, the job goes on without them, and an export still says all that stays.
+    #[test]
+    fn hidden_photos_that_nobody_chose_are_no_choice_among_the_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        let stop = Mutex::default();
+        let w = worker(&phones, tmp.path(), &stop);
+        let made = iphone_with_photos(&tmp.path().join("iphone"), 1, 0);
+        let mut app = App::new(Vec::new(), tmp.path().join("out"));
+        keys(&mut app, "vvv\n");
+        type_in(&mut app, &made);
+        drive(&mut app, &w, &["\n"]);
+        // Back and forth is as never.
+        app.set_option(Opt::HiddenPhotos, true);
+        app.set_option(Opt::HiddenPhotos, false);
+        drive(&mut app, &w, &["\n\n"]);
+        all_fine(&app);
+        let readme = Path::new(&app.exported_to.clone().unwrap()).join("README.txt");
+        let readme = std::fs::read_to_string(readme).unwrap();
+        for part in [
+            "photos: The only photos",
+            "messages: ",
+            "1 photo in the Hidden album",
+        ] {
+            assert!(readme.contains(part), "{part}: {readme}");
+        }
+    }
+
+    #[test]
+    fn photos_that_are_only_in_icloud_are_told_before_and_after() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        let stop = Mutex::default();
+        let w = worker(&phones, tmp.path(), &stop);
+        let made = iphone_with_photos(&tmp.path().join("iphone"), 0, 1);
+        let mut app = App::new(phones.list().unwrap(), tmp.path().join("out"));
+        keys(&mut app, "v\nv\n");
+        type_in(&mut app, &made);
+        drive(&mut app, &w, &["\n", "\n"]);
+        let tells = |lines: &[String], what: &str| lines.iter().any(|l| l.contains(what));
+        assert!(tells(&app.confirm_lines(), "Download and Keep Originals"));
+        drive(&mut app, &w, &["\n"]);
+        all_fine(&app);
+        let why = "Photos & videos: Not in this iPhone backup: the photos are only in iCloud";
+        assert!(tells(&app.summary(), why), "{:#?}", app.summary());
+    }
+
+    /// Nothing but photos in iCloud: the way to get them is all that helps.
+    #[test]
+    fn a_backup_with_nothing_to_export_tells_about_its_photos() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        let stop = Mutex::default();
+        let w = worker(&phones, tmp.path(), &stop);
+        let dir = tmp.path().join("iphone");
+        std::fs::create_dir(&dir).unwrap();
+        let sql = "CREATE TABLE ZASSET (ZDIRECTORY, ZFILENAME, ZCLOUDLOCALSTATE); INSERT INTO ZASSET VALUES ('DCIM/100APPLE', 'a.jpg', 1);";
+        phonehop_core::iphone::test_backup::TestBackup::new()
+            .database(
+                phonehop_core::iphone::CAMERA_ROLL,
+                "Media/PhotoData/Photos.sqlite",
+                sql,
+            )
+            .write(&dir);
+        let mut app = App::new(Vec::new(), tmp.path().join("out"));
+        keys(&mut app, "vvv\n");
+        type_in(&mut app, dir.to_str().unwrap());
+        drive(&mut app, &w, &["\n"]);
+        let error = app.error.clone().unwrap();
+        assert!(error.contains("Download and Keep Originals"), "{error}");
     }
 
     /// Up to 0.2.1 a backup took the first line of a password file as it was, with the byte

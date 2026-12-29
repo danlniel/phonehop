@@ -22,10 +22,11 @@ use crate::engine::job_run::{JobRun, ROOT_ONLY_NOW, megabytes, root_only_now};
 use crate::engine::restore::parts::Parts;
 use crate::engine::restore::{Folders, restore_steps};
 use crate::engine::selection::{nothing_to_do, root_helps, select};
+use crate::engine::temp_parts::{TempParts, stand_in};
 use crate::engine::{BackupJob, RestoreJob, RestorePlan, disk_free, run_backup, run_restore};
 use crate::format::part_reader::SeriesReader;
-use crate::format::part_writer::{DEFAULT_SPLIT_BYTES, PartSeriesWriter};
-use crate::format::{AppRecord, BackupDir, PartInfo, Password, SeriesKind, app_key};
+use crate::format::part_writer::PartSeriesWriter;
+use crate::format::{AppRecord, PartInfo, SeriesKind, app_key};
 use crate::journal::{Journal, phone_file_name};
 use crate::model::capability::{not_readable, transfer_states};
 use crate::model::category::{APP_MEDIA_DIR, CategoryId, not_copied};
@@ -34,8 +35,7 @@ use crate::model::phone::DeviceInfo;
 use crate::model::report::{ItemReport, Outcome, Report};
 use crate::model::source::Source;
 use crate::stop::StopFlag;
-use crate::time::now_secs;
-use crate::{Error, Result, private};
+use crate::{Error, Result};
 
 /// Free space kept on the computer beside the largest series that passes through it.
 pub const STAGING_RESERVE_BYTES: u64 = 100 * 1024 * 1024;
@@ -114,19 +114,6 @@ impl TransferPlan {
                 .map(|p| p.uncompressed_bytes)
                 .sum::<u64>()
     }
-}
-
-/// A part that stands for a series the old phone will be asked for.
-fn from_phone(series: &str, category: CategoryId, bytes: u64) -> Vec<PartInfo> {
-    vec![PartInfo {
-        path: String::new(),
-        series: series.to_string(),
-        category,
-        sha256: String::new(),
-        bytes,
-        entries: 0,
-        uncompressed_bytes: bytes,
-    }]
 }
 
 fn different_phones(source: &dyn Device, target: &dyn Device) -> Result<()> {
@@ -246,12 +233,12 @@ pub fn plan_transfer(
             rec.permissions = crate::category::permissions::recorded(&details);
         }
         if found.with_apks {
-            let parts = from_phone(&rec.apk_series(), CategoryId::Apps, rec.apk_bytes);
+            let parts = stand_in(&rec.apk_series(), CategoryId::Apps, rec.apk_bytes);
             app_parts.insert(rec.apk_series(), parts);
         }
         if found.with_data {
             rec.data_bytes = found.data_bytes.get(pkg).copied().unwrap_or(0);
-            let parts = from_phone(&rec.data_series(), CategoryId::AppData, rec.data_bytes);
+            let parts = stand_in(&rec.data_series(), CategoryId::AppData, rec.data_bytes);
             app_parts.insert(rec.data_series(), parts);
         }
         apps.insert(rec.key.clone(), app.clone());
@@ -271,7 +258,7 @@ pub fn plan_transfer(
             CategoryId::Messages => pictures.saturating_mul(PICTURE_MESSAGE_BYTES),
             _ => 0,
         };
-        phone_data.insert(kind, from_phone(kind.id(), kind, bytes));
+        phone_data.insert(kind, stand_in(kind.id(), kind, bytes));
     }
     // Device IDs alone need the packages only.
     let packages: Vec<String> = found.apps.iter().map(|a| a.package().to_string()).collect();
@@ -294,15 +281,15 @@ pub fn plan_transfer(
     let mut skips = Vec::new();
     for (top, phone_skips) in folders {
         let series = SeriesKind::of_folder(&top.name).series();
-        let parts = from_phone(&series, top.category, top.bytes);
+        let parts = stand_in(&series, top.category, top.bytes);
         restore.media.push((series.clone(), parts));
         skips.push((series, phone_skips));
     }
     if restore.wants(CategoryId::Wifi) {
-        restore.wifi = from_phone("wifi", CategoryId::Wifi, 0);
+        restore.wifi = stand_in("wifi", CategoryId::Wifi, 0);
     }
     if restore.wants(CategoryId::DeviceId) && !packages.is_empty() {
-        restore.deviceid = from_phone("deviceid", CategoryId::DeviceId, 0);
+        restore.deviceid = stand_in("deviceid", CategoryId::DeviceId, 0);
         let all = found
             .apps
             .iter()
@@ -328,9 +315,7 @@ pub(crate) fn staging_folder(staging: &Path, serial: &str) -> PathBuf {
 struct Staged<'a> {
     source: &'a dyn Device,
     journal: &'a Journal,
-    dir: BackupDir,
-    /// Removed at the end, whatever happens.
-    folder: PathBuf,
+    temp: TempParts,
     plan: &'a TransferPlan,
     excludes: &'a [String],
     stop: StopFlag,
@@ -348,19 +333,12 @@ impl<'a> Staged<'a> {
     fn create(job: &'a TransferJob<'_>, plan: &'a TransferPlan) -> Result<Self> {
         let source = job.source;
         let folder = staging_folder(&job.staging, &source.info().serial);
-        std::fs::create_dir_all(&job.staging)?;
-        private::create_dir(&folder)?;
-        // A random key, in memory only: what a crash leaves behind cannot be read. It is
-        // strong by itself, so little stretching is needed.
-        let identity = age::x25519::Identity::generate().to_string();
-        let key = Password::new(age::secrecy::ExposeSecret::expose_secret(&identity));
-        let dir =
-            BackupDir::create(&folder, source.info(), now_secs(), Some(key))?.with_work_factor(10);
+        // The old phone's lock keeps the folder.
+        let temp = TempParts::create(folder, source.info(), Source::OldPhone, None)?;
         Ok(Staged {
             source,
             journal: &job.target.journal,
-            dir,
-            folder,
+            temp,
             plan,
             excludes: &job.excludes,
             stop: job.target.stop.clone(),
@@ -481,13 +459,6 @@ impl<'a> Staged<'a> {
     }
 }
 
-impl Drop for Staged<'_> {
-    fn drop(&mut self) {
-        // Nothing of it may stay: it only ever held what passed through.
-        let _ = std::fs::remove_dir_all(&self.folder);
-    }
-}
-
 impl Parts for Staged<'_> {
     fn get(
         &self,
@@ -498,26 +469,15 @@ impl Parts for Staged<'_> {
             return Ok(Vec::new());
         };
         self.warnings.borrow_mut().clear(); // an earlier try's
-        // Level 1: the parts live for seconds, and APKs are compressed already.
-        let spec = self
-            .dir
-            .part_spec(&first.series, first.category, 1, DEFAULT_SPLIT_BYTES);
-        let mut w = PartSeriesWriter::new(spec).written_from(Source::OldPhone);
-        match self.read(&first.series, &mut w, progress) {
-            Ok(()) => w.finish(),
-            Err(e) => {
-                w.abort();
-                Err(e)
-            }
-        }
+        self.temp.write(&first.series, first.category, |w| {
+            self.read(&first.series, w, progress)
+        })
     }
     fn reader<'b>(&'b self, parts: &'b [PartInfo]) -> SeriesReader<'b> {
-        self.dir.series(parts).read_from(Source::OldPhone)
+        self.temp.reader(parts)
     }
     fn done_with(&self, parts: &[PartInfo]) {
-        for p in parts {
-            let _ = std::fs::remove_file(self.dir.root().join(&p.path));
-        }
+        self.temp.done_with(parts);
     }
     fn warnings(&self) -> Vec<String> {
         self.warnings.take()

@@ -151,6 +151,20 @@ Android has to stop, and the screen goes black for about a minute. The new IDs a
 - **The pages are safe to open.** They run no scripts and load nothing from the network, whatever is in a message. A message can still hold a dangerous address or attachment, as on the phone.
 - **Wi-Fi passwords, app data and device IDs stay in the backup.**
 
+## From an iPhone
+
+A restore and an export can read a backup that Finder, iTunes, the Apple Devices app or `idevicebackup2` made of an iPhone. phonehop only reads that backup. It does not talk to the iPhone.
+
+- **Only an encrypted backup has the call history.** Switch on "Encrypt local backup" before you make it. phonehop asks for that password; it is not the passcode of the iPhone. Nobody can recover a lost one.
+- **What is only in iCloud is not in the backup.** With "Optimize iPhone Storage", most photos are only in iCloud. phonehop says how many are missing, and how to get them into the next backup.
+- **What belongs to an account that Android has stays with it:** contacts and calendars of Google come back when you sign in. Those of iCloud and other servers go to the phone itself, because nothing on Android brings them back. phonehop names such a server: signing in to it on the new phone would bring them a second time. It says so, too, when the backup does not tell whose they are, because they can be Google's.
+- **What is left out is counted and named:** photos in Recently Deleted and in shared albums, photo files that the library does not name (such as the RAW file beside a JPEG), entries of contacts that phonehop does not know, subscribed calendars, reminders at a fixed time or after the start of an event, guests without an e-mail address, FaceTime calls with an e-mail address, calls and events without a date. An event that repeats by several rules keeps the first one. A restore also says when a whole kind is missing, such as the call history.
+- **Hidden photos stay out unless you choose them.** Android has no locked album. If you choose them, they go into `Pictures/iPhone hidden`, which the gallery does not show. Anybody with a file manager can open it. If the photo library of a backup cannot be read, nobody can tell hidden and deleted photos from the others: then all of them go into `Pictures/iPhone unsorted`, which the gallery does not show either, and phonehop says so.
+- **Nothing comes twice,** as with [every restore](#contacts-messages-calls-and-calendar). A newer backup of the same iPhone adds only what is new. For that, a photo that the iPhone stores under a long number goes to `DCIM/iPhone` under its first name and the start of that number, such as `IMG_0001-3F2A91C0.HEIC`: many photos can be called `IMG_0001`, but each has this name in every backup.
+- **Nothing of an encrypted backup is stored in the open.** phonehop reads the iPhone's databases in memory. What has to pass through this computer is encrypted with a key that is never written down, and deleted right after.
+
+**Keep the iPhone, or its backup, until you have looked at the new phone.** An iPhone backup has no checksums, so phonehop cannot tell whether every photo in it is undamaged. It says which files it could not read.
+
 ## The page in your browser
 
 `phonehop gui` shows phonehop as a page in the browser of this computer. Any website that is open in that browser can send requests to the page's address, and so can every program and every user of the computer. So the page checks who asks:
@@ -189,7 +203,7 @@ What the page does **not** protect from:
 | Linux | `~/.local/state/phonehop`, or `phonehop` in `$XDG_STATE_HOME` |
 | Windows | `%LOCALAPPDATA%\phonehop` |
 
-It holds the **journal**, a list of changes on a phone that must be undone, and the notes about restores that stopped. phonehop writes the entry first (for an app install, right after it began) and removes it when the change is undone. `backup`, `restore`, `transfer` and `check` look there first. adb is there too if phonehop downloaded it. While `phonehop gui` runs, it holds `page.lock` there, an empty file, so that a second one does not start.
+It holds the **journal**, a list of changes on a phone that must be undone, and the notes about restores that stopped. phonehop writes the entry first (for an app install, right after it began) and removes it when the change is undone. `backup`, `restore`, `transfer` and `check` look there first. adb is there too if phonehop downloaded it. While `phonehop gui` runs, it holds `page.lock` there, an empty file, so that a second one does not start. While a restore or an export reads the backup of an iPhone, what passes through is in the folder `iphone` there, encrypted. If phonehop is stopped, the next run that reads an iPhone backup deletes what is left.
 
 For contacts, messages, calls and the calendar, the journal has an entry for the file on the phone, and one for the permission to write messages. If phonehop is stopped, its next run takes both away.
 
@@ -233,6 +247,7 @@ Where each part is, and tests that show it. Paths are below `crates/phonehop-cor
 | Damaged parts and full disks in an export | `engine/export/` | `engine/tests/export.rs` |
 | A phone that still writes for an earlier try or run | `device/helper_process.rs`, called in `engine/job_run.rs` and `journal/undo.rs` | `engine/tests/phone_data.rs` |
 | The page: limits of a request, who may use it | `crates/phonehop/src/web/http.rs`, `crates/phonehop/src/web/door.rs` | in the same files, and `crates/phonehop/tests/gui.rs` with the real program |
+| The backup of an iPhone: hostile files, wrong passwords, what is left out | `iphone/`, `category/phone_data/from_iphone/`, `category/shared_storage/iphone.rs` | in the same files, `engine/tests/iphone.rs`, and `tests/emulator/iphone.sh` with a real Android |
 | Hidden characters in names | `crates/phonehop/src/clean.rs` | in the same file, `crates/phonehop/src/web/actions.rs`, `crates/phonehop/src/tui/view.rs` |
 | The page in a real browser | `web/` at the top of the repository | `tests/browser/gui.py`, in Chrome and Firefox |
 

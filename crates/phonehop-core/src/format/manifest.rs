@@ -260,7 +260,17 @@ impl Manifest {
             encrypted,
             unknown_to_maker: self.unknown_to_maker(),
             phone_too_old: self.phone_too_old(),
+            iphone_lacks: self.iphone_lacks(),
         }
+    }
+
+    /// What the backup of an iPhone lacks, and why. Empty for a backup that phonehop made.
+    pub fn iphone_lacks(&self) -> Vec<(CategoryId, Reason)> {
+        let lacks = |r: &CategoryRecord| {
+            let why = r.why().filter(|why| why.is_about_an_iphone())?;
+            (!r.included).then_some((r.category, why))
+        };
+        self.categories.iter().filter_map(lacks).collect()
     }
 
     /// Categories that the old phone's Android did not show.

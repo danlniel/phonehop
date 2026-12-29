@@ -3,13 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-const HELPERS: [&str; 12] = [
+const HELPERS: [&str; 14] = [
     "atomic_file",
+    "base64",
     "checksum",
     "counting_reader",
     "error",
     "html",
     "local_time",
+    "plist",
     "private",
     "secret",
     "state_dir",
@@ -19,19 +21,28 @@ const HELPERS: [&str; 12] = [
 ];
 
 /// What each layer may use besides itself and the small helpers.
-const RULES: [(&str, &[&str]); 10] = [
+const RULES: [(&str, &[&str]); 11] = [
     ("model", &[]),
     ("device", &["model"]),
     ("format", &["model"]),
     ("export_dir", &["model"]),
+    ("iphone", &["format", "model"]),
     ("journal", &["device", "model"]),
     (
         "category",
-        &["journal", "export_dir", "format", "device", "model"],
+        &[
+            "iphone",
+            "journal",
+            "export_dir",
+            "format",
+            "device",
+            "model",
+        ],
     ),
     (
         "engine",
         &[
+            "iphone",
             "category",
             "journal",
             "export_dir",

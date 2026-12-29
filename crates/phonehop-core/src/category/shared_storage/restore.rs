@@ -9,6 +9,7 @@ use crate::category::phone_tar::{
     self, AfterBreak, BrokenFile, Copied, EntryError, Sender, Target, same_name_as,
 };
 use crate::category::shared_storage::exclude::{PhoneSkips, is_excluded};
+use crate::category::shared_storage::iphone::Photo;
 use crate::category::shared_storage::{PhoneFiles, SentFiles, list_files, list_paths};
 use crate::counting_reader::CountingReader;
 use crate::device::clock::PhoneClock;
@@ -21,6 +22,7 @@ use crate::format::SeriesKind;
 use crate::format::part_reader::SeriesReader;
 use crate::format::safe_path::safe_rel_path;
 use crate::format::tar_entry::{EntryKind, EntryMeta};
+use crate::iphone::{CAMERA_ROLL, IphoneBackup};
 use crate::model::category::{classify, may_be_android};
 use crate::model::source::Source;
 use crate::stop::StopFlag;
@@ -157,6 +159,8 @@ pub struct RestoreStats {
     pub accepted: Vec<(String, String, bool)>,
     /// In a transfer: files of the old phone that the exclude rules left out.
     pub excluded: u64,
+    /// Photos that the backup of an iPhone lists but does not hold whole. The others came.
+    pub unread: Vec<String>,
     /// The user stopped it: no file started after that.
     pub stopped: bool,
 }
@@ -220,6 +224,27 @@ pub enum Entries<'a> {
     Backup(SeriesReader<'a>),
     /// In a transfer, the same folder of the old phone, read while it is sent.
     Phone(PhoneFolder<'a>),
+    /// Photos of an iPhone backup, read while they are sent.
+    Iphone(IphoneFolder<'a>),
+}
+
+/// The photos of an iPhone backup that go to one folder of the phone.
+pub struct IphoneFolder<'a> {
+    pub backup: &'a IphoneBackup,
+    /// All that the backup gives (`iphone::list`).
+    pub photos: &'a [Photo],
+    /// `DCIM` or `Pictures`.
+    pub folder: String,
+}
+
+impl IphoneFolder<'_> {
+    pub fn files(&self) -> impl Iterator<Item = &Photo> {
+        let is_in = |to: &str| {
+            let below = to.strip_prefix(self.folder.as_str());
+            below.is_some_and(|rest| rest.starts_with('/'))
+        };
+        self.photos.iter().filter(move |p| is_in(&p.to))
+    }
 }
 
 /// A folder of the old phone in a transfer.
@@ -239,21 +264,21 @@ impl Entries<'_> {
         match self {
             Entries::Backup(series) => series.source(),
             Entries::Phone(_) => Source::OldPhone,
+            Entries::Iphone(_) => Source::Backup,
         }
     }
 
     /// The folder of the phone that they go to; None for a series without parts.
     fn folder(&self) -> Result<Option<String>> {
+        let of = |folder: &str| series_folder(&SeriesKind::of_folder(folder).series()).map(Some);
         match self {
             Entries::Backup(series) => series
                 .parts()
                 .first()
                 .map(|part| series_folder(&part.series))
                 .transpose(),
-            Entries::Phone(from) => {
-                let kind = SeriesKind::of_folder(&from.folder);
-                series_folder(&kind.series()).map(Some)
-            }
+            Entries::Phone(from) => of(&from.folder),
+            Entries::Iphone(from) => of(&from.folder),
         }
     }
 }
@@ -514,6 +539,30 @@ impl Stream<'_, '_> {
                 if self.stats.stopped {
                     return Ok(());
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// The photos of an iPhone backup. One that cannot be read does not keep back the others.
+    fn iphone(&mut self, from: &IphoneFolder) -> Result<()> {
+        for photo in from.files() {
+            let rel = safe_rel_path(&photo.to)?;
+            let (size, mut file): (u64, Box<dyn Read>) = match &photo.from {
+                None => (0, Box::new(io::empty())),
+                Some(path) => match from.backup.open_file(CAMERA_ROLL, path) {
+                    Ok(file) => (file.len(), Box::new(file)),
+                    Err(_) => {
+                        self.stats.unread.push(rel);
+                        continue;
+                    }
+                },
+            };
+            self.make_folders_above(&rel)?;
+            let kind = EntryKind::File { size };
+            self.send(rel, photo.taken, 0o660, kind, &mut file)?;
+            if self.stats.stopped {
+                return Ok(());
             }
         }
         Ok(())
@@ -941,6 +990,7 @@ pub fn restore(
             (Entries::Backup(series), _) => stream.backup(*series),
             (Entries::Phone(from), Some(top)) => stream.phone(from, top),
             (Entries::Phone(_), None) => Ok(()),
+            (Entries::Iphone(from), _) => stream.iphone(from),
         };
         (sending, stream.blocked)
     };
@@ -989,11 +1039,14 @@ fn sending_failed_or(ended: Result<Result<()>>, sent: &mut SentFiles) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::category::shared_storage::iphone::Photo;
     use crate::category::shared_storage::tests::{R, backup_of, phone};
     use crate::device::storage::storage_key;
     use crate::fake_phone::FakeDevice;
     use crate::format::part_writer::PartSeriesWriter;
     use crate::format::{PartInfo, Password};
+    use crate::iphone::IphoneBackup;
+    use crate::iphone::test_backup::TestBackup;
     use crate::model::category::CategoryId;
     use crate::test_support::part_spec;
     use std::path::Path;
@@ -1057,6 +1110,76 @@ mod tests {
         let series = Entries::Backup(SeriesReader::new(root, parts, None));
         let progress = &mut |_| {};
         super::restore(dev, series, &rules, sent, &mut stats, progress, &mut ()).map(|()| stats)
+    }
+
+    /// Photos of an iPhone backup go straight from its files to the phone. One that the backup
+    /// lacks does not keep back the others, and a second time nothing is sent.
+    #[test]
+    fn photos_of_an_iphone_arrive_once() {
+        for password in [None, Some("pw")] {
+            let tmp = tempfile::tempdir().unwrap();
+            TestBackup::new()
+                .file(CAMERA_ROLL, "Media/DCIM/1.HEIC", b"one", 1)
+                .file(CAMERA_ROLL, "Media/DCIM/2.JPG", b"two", 1)
+                .password(password)
+                .write(tmp.path());
+            let password = password.map(Password::new);
+            let backup = IphoneBackup::open(tmp.path(), password.as_ref(), &StopFlag::default());
+            let backup = backup.unwrap();
+            let photo = |from: Option<&str>, to: &str| Photo {
+                from: from.map(str::to_string),
+                to: to.into(),
+                taken: 1_600_000_000,
+                bytes: 3,
+            };
+            let photos = [
+                photo(Some("Media/DCIM/1.HEIC"), "DCIM/100APPLE/1.HEIC"),
+                photo(Some("Media/DCIM/3.JPG"), "DCIM/100APPLE/3.JPG"),
+                photo(None, "Pictures/iPhone originals/.nomedia"),
+                photo(Some("Media/DCIM/2.JPG"), "Pictures/iPhone originals/2.JPG"),
+            ];
+            let dev = FakeDevice::android(34);
+            let send = |folder: &str| {
+                let entries = Entries::Iphone(IphoneFolder {
+                    backup: &backup,
+                    photos: &photos,
+                    folder: folder.into(),
+                });
+                let rules = RestoreRules {
+                    on_phone: &list_files(&dev, &[folder.to_string()]).unwrap(),
+                    conflict: Conflict::KeepPhone,
+                    space_left: u64::MAX,
+                    cut_short: &HashSet::new(),
+                    taken: &Taken::default(),
+                    stop: &StopFlag::default(),
+                };
+                let (mut sent, mut stats) = (SentFiles::default(), RestoreStats::default());
+                let progress = &mut |_| {};
+                super::restore(
+                    &dev,
+                    entries,
+                    &rules,
+                    &mut sent,
+                    &mut stats,
+                    progress,
+                    &mut (),
+                )
+                .unwrap();
+                stats
+            };
+            let first = send("DCIM");
+            assert_eq!((first.files, first.identical), (1, 0));
+            assert_eq!(first.unread, ["DCIM/100APPLE/3.JPG"]);
+            assert_eq!(send("Pictures").files, 2, "one is `.nomedia`");
+            let file = |path: &str| dev.file(&format!("{R}/{path}"));
+            let there = |data: &[u8]| Some((data.to_vec(), 1_600_000_000));
+            assert_eq!(file("DCIM/100APPLE/1.HEIC"), there(b"one"));
+            assert_eq!(file("Pictures/iPhone originals/2.JPG"), there(b"two"));
+            assert_eq!(file("Pictures/iPhone originals/.nomedia"), there(b""));
+            let again = (send("DCIM"), send("Pictures"));
+            assert_eq!((again.0.files, again.0.identical), (0, 1));
+            assert_eq!((again.1.files, again.1.identical), (0, 2));
+        }
     }
 
     /// Moves one folder from `old` to `new` the way a transfer does.

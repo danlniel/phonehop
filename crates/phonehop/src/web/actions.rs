@@ -365,6 +365,7 @@ mod tests {
     use crate::flow::Kind;
     use crate::flow::samples::{done, item, listed, offer, report};
     use crate::flow::{LoadError, READ_CONFIRM};
+    use phonehop_core::model::capability::{Availability, Reason};
     use phonehop_core::model::category::CategoryId;
 
     /// A page, and its clock, which only moves when a test says so.
@@ -544,6 +545,43 @@ mod tests {
         );
     }
 
+    /// Photos of an iPhone that are all hidden have a box that can be ticked, and the choice
+    /// under "More choices" is the same tick.
+    #[test]
+    fn photos_that_are_all_hidden_are_not_locked() {
+        let mut t = Test::new(&["A"]);
+        t.click("begin", "restore");
+        t.press("answer", "", false, json!({"path": "/iphone"}));
+        let mut o = offer();
+        o.hidden_photos = 2;
+        let photos = o.rows.iter_mut();
+        let row = photos.filter(|r| r.state.category == CategoryId::Photos);
+        for r in row {
+            r.state.availability = Availability::NotInBackup(Reason::OnlyInTheHiddenAlbum);
+            r.note = "only in the Hidden album (2)".into();
+        }
+        t.got(Message::Loaded(Ok(o)));
+        let box_of = |t: &mut Test, id: &str| {
+            let html = t.html();
+            let at = html.find(&format!("data-id=\"{id}\"")).expect(id);
+            let start = html[..at].rfind('<').unwrap();
+            let end = at + html[at..].find('>').unwrap();
+            html[start..end].to_string()
+        };
+        t.press("more", "", true, json!({}));
+        for (act, id) in [("row", "photos"), ("option", "hidden_photos")] {
+            for on in [true, false] {
+                t.press(act, id, on, json!({}));
+                for id in ["photos", "hidden_photos"] {
+                    let tag = box_of(&mut t, id);
+                    assert_eq!(tag.contains(" checked"), on, "{tag}");
+                    assert!(!tag.contains("disabled"), "{tag}");
+                }
+            }
+        }
+        assert!(t.html().contains("only in the Hidden album (2)"));
+    }
+
     #[test]
     fn stopping_asks_first() {
         let mut t = running();
@@ -608,10 +646,12 @@ mod tests {
         t.press("answer", "", false, json!({"path": "b"}));
         t.got(Message::Loaded(Err(LoadError::NeedsPassword {
             wrong: false,
+            iphone: false,
         })));
         t.press("answer", "", false, json!({"password": "s3cret"}));
         t.got(Message::Loaded(Err(LoadError::NeedsPassword {
             wrong: true,
+            iphone: false,
         })));
         assert!(t.html().contains("Wrong password") && !t.all().contains("s3cret"));
     }
@@ -632,6 +672,24 @@ mod tests {
         assert!(t.html().contains("Pick a folder"));
         assert!(matches!(t.click("use", path), Some(Command::Load(s)) if s.backup == tmp.path()));
         assert!(!t.html().contains("inside"));
+    }
+
+    /// It says which one it is and why, and nothing can be pressed. To save in, it is a folder
+    /// like any other.
+    #[test]
+    fn a_backup_that_cannot_be_read_cannot_be_chosen() {
+        let mut listing = crate::web::folders::sample();
+        listing.folders[1].backup = None;
+        listing.folders[1].unreadable = Some("iPhone 4 · damaged".into());
+        let path = listing.folders[1].path.display().to_string();
+        let mut t = Test::new(&["A"]);
+        t.click("begin", "restore");
+        t.page.listing = Some(listing);
+        assert!(t.html().contains("iPhone 4 · damaged"));
+        assert!(!t.html().contains(&path), "{}", t.html());
+        t.page.flow.screen = Screen::Text(Ask::SaveTo);
+        let html = t.html();
+        assert!(html.contains(&path) && !html.contains("damaged"), "{html}");
     }
 
     /// The page may have been open for hours when somebody plugs one in.

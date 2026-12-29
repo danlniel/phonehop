@@ -1,6 +1,7 @@
 //! phonehop core: device access, capability model, backup format, engine.
 
 pub mod atomic_file;
+mod base64;
 mod category;
 pub mod checksum;
 pub mod counting_reader;
@@ -12,9 +13,11 @@ pub mod export_dir;
 pub mod fake_phone;
 pub mod format;
 pub mod html;
+pub mod iphone;
 pub mod journal;
 pub mod local_time;
 pub mod model;
+pub mod plist;
 pub mod private;
 pub mod secret;
 pub mod state_dir;
