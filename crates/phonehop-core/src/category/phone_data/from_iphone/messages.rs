@@ -286,6 +286,7 @@ struct Left {
     files_gone: u64,
     files_too_large: u64,
     files_unread: u64,
+    files_hidden: u64,
 }
 
 /// One time through the messages.
@@ -343,6 +344,7 @@ fn pieces<'a>(text: &str, files: &[Option<&'a File>], left: &mut Left) -> Vec<Pi
             return None;
         };
         if file.hidden {
+            left.files_hidden += 1;
             return None;
         }
         // Often it is only in iCloud. The rest of the message is worth having.
@@ -462,6 +464,7 @@ fn message<'a>(r: &db::Row, a: &'a Around, pass: &mut Pass) -> Option<Message<'a
     left.texts_unread += u64::from(text_unread);
     left.files_gone += of_files.files_gone;
     left.files_too_large += of_files.files_too_large;
+    left.files_hidden += of_files.files_hidden;
     // With a file that is not in this backup it is an MMS all the same: the next backup may have
     // the file, and the message must not come a second time. The same for a group that all
     // but one have left.
@@ -720,6 +723,11 @@ impl Left {
                 "(over 64 MB with the others of the same message; the rest of the message was copied)",
             ),
             left_out(self.files_unread, files, "that could not be read"),
+            left_out(
+                self.files_hidden,
+                ["hidden file of a message", "hidden files of messages"],
+                "(such as the picture of a link; the rest of the message was copied)",
+            ),
         ];
         all.into_iter().flatten().collect()
     }
@@ -899,7 +907,7 @@ mod tests {
             (&mine["addrs"][0]["address"], &mine["addrs"][2]["type"]),
             (&OWN_NUMBER.into(), &TO.into())
         );
-        assert_eq!(copied.warnings.len(), 9, "{:?}", copied.warnings);
+        assert_eq!(copied.warnings.len(), 10, "{:?}", copied.warnings);
     }
 
     #[test]
@@ -1002,7 +1010,33 @@ mod tests {
         assert_eq!(
             said,
             [
-                "left out: 1 file of a message (not in the backup, often only in iCloud; the rest of the message was copied)"
+                "left out: 1 file of a message (not in the backup, often only in iCloud; the rest of the message was copied)",
+                "left out: 1 hidden file of a message (such as the picture of a link; the rest of the message was copied)",
+            ]
+        );
+    }
+
+    /// An iPhone hides some files from the user. The one is hidden by its name, the other by its
+    /// mark. Those of a message that does not come are not named beside it.
+    #[test]
+    fn hidden_files_are_counted() {
+        let (_tmp, b) = with_files(
+            &format!(
+                "{A_MESSAGE} VALUES ('a', 'https://example.com', 1, 1), ('b', 'look', 1, 2), ('c', 'who?', 0, 3);
+                INSERT INTO attachment (ROWID, filename, transfer_name, hide_attachment) VALUES (1, '~/Library/SMS/x', 'x.pluginPayloadAttachment', 0), (2, '~/Library/SMS/a.png', 'a.png', 1), (3, '~/Library/SMS/b.png', 'b.png', 0);
+                INSERT INTO message_attachment_join VALUES (1, 1), (2, 2), (2, 3), (3, 1);"
+            ),
+            &[("a.png", b"png"), ("b.png", b"png")],
+            None,
+        );
+        let (all, said) = came(&b);
+        assert_eq!(all[0]["body"], "https://example.com");
+        assert_eq!(all[1]["parts"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            said,
+            [
+                "left out: 1 message without a number or an address (mostly of companies)",
+                "left out: 2 hidden files of messages (such as the picture of a link; the rest of the message was copied)",
             ]
         );
     }
