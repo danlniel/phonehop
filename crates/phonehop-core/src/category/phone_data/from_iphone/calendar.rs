@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::Result;
 use crate::category::phone_data::from_iphone::accounts::Accounts;
 use crate::category::phone_data::from_iphone::repeats::{Repeat, rule};
-use crate::category::phone_data::from_iphone::{database, note, of_other_servers};
+use crate::category::phone_data::from_iphone::{database, left_out, note, of_other_servers};
 use crate::category::phone_data::text_files::append;
 use crate::category::phone_data::vcard::fold;
 use crate::category::phone_data::{Copied, Count, Row, ical, text};
@@ -304,8 +304,14 @@ impl Of {
 struct Notes {
     unknown_zones: u64,
     unknown_rules: u64,
+    /// Events that do not come: no start, or a time that no calendar can show.
+    without_date: u64,
+    /// The iPhone keeps them, but its calendar does not show them.
+    not_shown: u64,
+    without_calendar: u64,
 }
 
+/// None: one of its times is missing or impossible.
 fn event(r: &db::Row, of: &Of, zones: &mut Zones, notes: &mut Notes) -> Option<Row> {
     let whole_days = r.int("all_day") == Some(1);
     let start = unix(r.real("start_date")?);
@@ -434,12 +440,16 @@ fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
         Ok(())
     })?;
     let mut calendars = BTreeMap::new();
-    let mut subscribed = Vec::new();
+    // Calendars that stay behind as a whole: their events are not counted one by one.
+    let (mut subscribed, mut stay) = (Vec::new(), HashSet::new());
     let wanted = ["store_id", "title", "color", "subcal_url"];
     d.each("Calendar", &wanted, |r| {
         let store = r.int("store_id").and_then(|s| stores.get(&s)).cloned();
         let (kind, account) = store.unwrap_or_default();
         let title = r.text("title");
+        if matches!(kind, SUBSCRIBED | BIRTHDAYS | REMINDERS) {
+            stay.insert(r.id);
+        }
         match kind {
             SUBSCRIBED => subscribed.push((title, r.text("subcal_url"))),
             BIRTHDAYS | REMINDERS => {}
@@ -466,11 +476,22 @@ fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
     let mut notes = Notes::default();
     d.each("CalendarItem", &ITEM, |r| {
         let is = |column: &str| r.int(column).unwrap_or(0) != 0;
-        let gone = is("hidden") || is("phantom_master") || is("junk_status");
-        let calendar = r.int("calendar_id").and_then(|c| calendars.get_mut(&c));
-        if let (Some(EVENT), false, Some(calendar)) = (r.int("entity_type"), gone, calendar) {
-            let event = event(r, &of, &mut zones, &mut notes);
-            calendar.events.extend(event.map(Value::Object));
+        let of_calendar = r.int("calendar_id");
+        let stays = of_calendar.is_some_and(|c| stay.contains(&c));
+        if r.int("entity_type") != Some(EVENT) || stays {
+            return Ok(());
+        }
+        if is("hidden") || is("phantom_master") || is("junk_status") {
+            notes.not_shown += 1;
+            return Ok(());
+        }
+        let Some(calendar) = of_calendar.and_then(|c| calendars.get_mut(&c)) else {
+            notes.without_calendar += 1;
+            return Ok(());
+        };
+        match event(r, &of, &mut zones, &mut notes) {
+            Some(event) => calendar.events.push(Value::Object(event)),
+            None => notes.without_date += 1,
         }
         Ok(())
     })?;
@@ -505,6 +526,16 @@ fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
         ["event", "events"],
         "repeated in a way that phonehop does not know, so only the first date was copied",
     ));
+    for (n, why) in [
+        (notes.without_date, "without a usable date"),
+        (notes.not_shown, "that the iPhone does not show either"),
+        (
+            notes.without_calendar,
+            "of a calendar that is not in this backup",
+        ),
+    ] {
+        told.extend(left_out(n, ["event", "events"], why));
+    }
     Ok((files, told))
 }
 
@@ -586,9 +617,14 @@ mod tests {
         INSERT INTO Identity VALUES ('Bo', 'mailto:bo@example.com');";
 
     fn copied() -> (Copied, Vec<String>) {
+        copied_with("")
+    }
+
+    /// The same calendars with more rows.
+    fn copied_with(more: &str) -> (Copied, Vec<String>) {
         let tmp = tempfile::tempdir().unwrap();
         TestBackup::new()
-            .database(HOME, CALENDARS, SQL)
+            .database(HOME, CALENDARS, &format!("{SQL}{more}"))
             .database(HOME, accounts::tests::PATH, accounts::tests::SQL)
             .write(tmp.path());
         let b = IphoneBackup::open(tmp.path(), None, &Default::default()).unwrap();
@@ -635,6 +671,35 @@ mod tests {
         assert_eq!(
             (calendar.account.as_str(), calendar.events.len()),
             ("LOCAL", 5)
+        );
+    }
+
+    #[test]
+    fn every_event_that_does_not_come_is_counted() {
+        let (before, _) = copied();
+        let (copied, files) = copied_with(
+            "INSERT INTO CalendarItem VALUES
+            (11, 'Ohne Beginn', NULL, NULL, NULL, 'UTC', 806925600, 0, 1, 0, NULL, 0, 0, NULL, 'uid-11', 0, 2, 0),
+            (12, 'Beginn zu weit weg', NULL, NULL, 1e15, 'UTC', 1e15, 0, 1, 0, NULL, 0, 0, NULL, 'uid-12', 0, 2, 0),
+            (13, 'Ende zu weit weg', NULL, NULL, 806922000, 'UTC', 1e15, 0, 1, 0, NULL, 0, 0, NULL, 'uid-13', 0, 2, 0),
+            (14, 'Versteckt', NULL, NULL, 806922000, 'UTC', 806925600, 0, 1, 0, NULL, 0, 0, NULL, 'uid-14', 1, 2, 0),
+            (15, 'Nur ein Platzhalter', NULL, NULL, 806922000, 'UTC', 806925600, 0, 1, 0, NULL, 0, 0, NULL, 'uid-15', 0, 2, 1),
+            (16, 'Kalender weg', NULL, NULL, 806922000, 'UTC', 806925600, 0, 99, 0, NULL, 0, 0, NULL, 'uid-16', 0, 2, 0),
+            (17, 'Versteckter Feiertag', NULL, NULL, 806889600, '_float', 806975999, 1, 3, 0, NULL, 0, 0, NULL, 'uid-17', 1, 2, 0);",
+        );
+        assert_eq!(copied.count, before.count, "{files:#?}");
+        let more: Vec<&String> = copied
+            .warnings
+            .iter()
+            .filter(|w| !before.warnings.contains(w))
+            .collect();
+        assert_eq!(
+            more,
+            [
+                "left out: 3 events without a usable date",
+                "left out: 2 events that the iPhone does not show either",
+                "left out: 1 event of a calendar that is not in this backup",
+            ]
         );
     }
 

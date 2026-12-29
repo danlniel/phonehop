@@ -38,16 +38,23 @@ const MISSED: i64 = 3;
 const SHOWN: i64 = 1;
 const UNKNOWN: i64 = 3;
 
-/// Each call with its time, the oldest first, and how many have only an e-mail address.
-fn all(b: &IphoneBackup) -> Result<(Vec<(i64, Value)>, u64)> {
+/// Calls that do not go to the phone, by the reason.
+#[derive(Default)]
+struct LeftOut {
+    by_mail: u64,
+    without_date: u64,
+}
+
+/// Each call with its time, the oldest first, and how many are left out.
+fn all(b: &IphoneBackup) -> Result<(Vec<(i64, Value)>, LeftOut)> {
     let mut stores = vec![database(b, "the calls", HISTORY)?];
     stores.extend(b.database("the newest calls", HOME, RECENT)?);
-    let (mut seen, mut calls, mut by_mail) = (HashSet::new(), Vec::new(), 0);
+    let (mut seen, mut calls, mut out) = (HashSet::new(), Vec::new(), LeftOut::default());
     for store in &stores {
-        read(store, &mut seen, &mut calls, &mut by_mail)?;
+        read(store, &mut seen, &mut calls, &mut out)?;
     }
     calls.sort_by_key(|(date, _)| *date);
-    Ok((calls, by_mail))
+    Ok((calls, out))
 }
 
 /// How many `copy` will write.
@@ -56,7 +63,7 @@ pub fn count(b: &IphoneBackup) -> Result<u64> {
 }
 
 pub fn copy(b: &IphoneBackup, w: &mut PartSeriesWriter, count: &mut Count) -> Result<Copied> {
-    let (calls, by_mail) = all(b)?;
+    let (calls, out) = all(b)?;
     let mut files = TextFiles::new("calls", "jsonl");
     let mut copied = Copied::default();
     for (_, call) in calls {
@@ -66,10 +73,12 @@ pub fn copy(b: &IphoneBackup, w: &mut PartSeriesWriter, count: &mut Count) -> Re
     }
     files.finish(w)?;
     copied.warnings.extend(left_out(
-        by_mail,
+        out.by_mail,
         ["FaceTime call", "FaceTime calls"],
         "with an e-mail address instead of a number (Android's call history has only numbers)",
     ));
+    let without = left_out(out.without_date, ["call", "calls"], "without a date");
+    copied.warnings.extend(without);
     Ok(copied)
 }
 
@@ -77,7 +86,7 @@ fn read(
     store: &Database,
     seen: &mut HashSet<String>,
     calls: &mut Vec<(i64, Value)>,
-    by_mail: &mut u64,
+    out: &mut LeftOut,
 ) -> Result<()> {
     store.each("ZCALLRECORD", &WANTED, |r| {
         let id = r.text("ZUNIQUE_ID");
@@ -85,11 +94,12 @@ fn read(
             return Ok(());
         }
         let Some(date) = r.real("ZDATE") else {
+            out.without_date += 1;
             return Ok(());
         };
         let number = r.text("ZADDRESS");
         if number.contains('@') {
-            *by_mail += 1;
+            out.by_mail += 1;
             return Ok(());
         }
         let is = |column: &str| r.int(column) == Some(1);
@@ -191,5 +201,23 @@ mod tests {
             (&calls[3]["presentation"], calls[3].get("countryiso")),
             (&3.into(), None)
         );
+    }
+
+    #[test]
+    fn a_call_without_a_date_is_counted() {
+        let main = format!(
+            "{TABLE} INSERT INTO ZCALLRECORD VALUES
+            (1, 1, 1, 0, NULL, 61, 'de', NULL, 'a', '+491701234567'),
+            (2, 1, 1, 0, 800000000, 61, 'de', NULL, 'b', '+491701234567'),
+            (3, 0, 8, 0, NULL, 0, NULL, NULL, 'c', 'ada@example.com');"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        TestBackup::new()
+            .database(HOME, HISTORY, &main)
+            .write(tmp.path());
+        let b = IphoneBackup::open(tmp.path(), None, &Default::default()).unwrap();
+        let (copied, _) = written(CategoryId::Calls, &b, "UTC");
+        assert_eq!(copied.count, 1);
+        assert_eq!(copied.warnings, ["left out: 2 calls without a date"]);
     }
 }
