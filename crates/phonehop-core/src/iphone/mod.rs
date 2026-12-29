@@ -199,6 +199,14 @@ impl IphoneBackup {
         &self.facts
     }
 
+    /// `Stopped` when the user wants it: for long work that reads no database.
+    pub fn look_for_a_stop(&self) -> Result<()> {
+        match self.stop.is_set() {
+            true => Err(Error::Stopped),
+            false => Ok(()),
+        }
+    }
+
     fn entry(&self, domain: &str, path: &str) -> Option<&Entry> {
         self.files.get(&(domain.to_string(), path.to_string()))
     }

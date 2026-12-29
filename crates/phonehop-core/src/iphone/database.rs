@@ -4,8 +4,10 @@
 //! A database may come from anyone. phonehop only reads whole tables, column by column, and puts
 //! them together itself: so no statement can take longer than its tables are long.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -29,12 +31,25 @@ const MOST_IN_A_COLUMN: i32 = 256 * 1024 * 1024;
 const FREE_STEPS: u64 = 20_000_000;
 const STEPS_PER_BYTE: u64 = 8;
 const LOOK_EVERY: i32 = 10_000;
+/// A row takes at least so many bytes of the file. A damaged or crafted one can lead to the same
+/// rows over and over.
+const LEAST_BYTES_OF_A_ROW: u64 = 4;
+/// How many bytes of texts and pictures the rows of one table may have together. Each is in the
+/// file once, but for the value of a column that was added later; and UTF-16 can grow by half.
+const FREE_BYTES: u64 = 64 * 1024 * 1024;
+const BYTES_PER_BYTE: u64 = 2;
+/// The names of the number of a row, unless a column of the table has the same.
+const ROW_NUMBER: [&str; 3] = ["_rowid_", "oid", "rowid"];
 
 pub struct Database {
     conn: Connection,
     name: String,
+    /// Of its file, in bytes.
+    size: u64,
     steps: Arc<AtomicU64>,
     stop: StopFlag,
+    /// By the name of the table.
+    columns: RefCell<HashMap<String, Rc<HashSet<String>>>>,
 }
 
 /// One row, with the columns that were asked for. One that this iOS does not have is empty.
@@ -112,7 +127,7 @@ impl Database {
             log.read_to_end(&mut bytes)?;
             wal::merge(&mut image, &bytes, most.min(MOST_BYTES) as usize)?;
         }
-        Database::of_image(name, image, stop).map_err(|e| damaged(name, stop, &e))
+        Database::of_image(name, image, stop).map_err(|e| failed(name, stop, &e))
     }
 
     fn of_image(name: &str, mut image: Vec<u8>, stop: &StopFlag) -> rusqlite::Result<Database> {
@@ -124,11 +139,14 @@ impl Database {
         conn.deserialize_read_exact("main", image.as_slice(), image.len(), true)?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
+        // What it would sort there is the user's data, in the clear.
+        conn.execute_batch("PRAGMA temp_store = MEMORY;")?;
         conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MOST_IN_A_COLUMN)?;
         conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
         let steps = Arc::new(AtomicU64::new(0));
         let (taken, stopped) = (Arc::clone(&steps), stop.clone());
-        let most = FREE_STEPS + STEPS_PER_BYTE * image.len() as u64;
+        let size = image.len() as u64;
+        let most = FREE_STEPS + STEPS_PER_BYTE * size;
         let too_many = move || {
             let taken = taken.fetch_add(LOOK_EVERY as u64, Ordering::Relaxed);
             taken > most || stopped.is_set()
@@ -139,14 +157,19 @@ impl Database {
         Ok(Database {
             conn,
             name: name.into(),
+            size,
             steps,
             stop: stop.clone(),
+            columns: RefCell::default(),
         })
     }
 
     /// The columns of a table; none when it has no such table. A view or a virtual table with
     /// that name does not count: reading it could run anything.
-    pub fn columns(&self, table: &str) -> Result<HashSet<String>> {
+    pub fn columns(&self, table: &str) -> Result<Rc<HashSet<String>>> {
+        if let Some(known) = self.columns.borrow().get(table) {
+            return Ok(Rc::clone(known));
+        }
         let read = || -> rusqlite::Result<HashSet<String>> {
             // SQLite itself writes these words in front of every real table, spelled like this.
             let sql = "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = ?1 AND sql LIKE 'CREATE TABLE%'";
@@ -161,7 +184,11 @@ impl Database {
             names.collect()
         };
         self.steps.store(0, Ordering::Relaxed);
-        read().map_err(|e| damaged(&self.name, &self.stop, &e))
+        let found = read().map_err(|e| failed(&self.name, &self.stop, &e))?;
+        let found = Rc::new(found);
+        let mut known = self.columns.borrow_mut();
+        known.insert(table.into(), Rc::clone(&found));
+        Ok(found)
     }
 
     /// Every row of a table, in the order of its numbers. Without that table there is none.
@@ -203,6 +230,28 @@ impl Database {
         self.read_rows(table, wanted, Some(id), each).map(|_| ())
     }
 
+    /// The statement for the rows of a table; None when it has no such table.
+    fn select(&self, table: &str, wanted: &[&str], only: Option<i64>) -> Result<Option<String>> {
+        let there = self.columns(table)?;
+        if there.is_empty() {
+            return Ok(None);
+        }
+        let columns = wanted.iter().map(|c| match there.contains(*c) {
+            true => format!(", \"{c}\""),
+            false => ", NULL".into(),
+        });
+        let columns: String = columns.collect();
+        let is_free = |name: &&&str| !there.iter().any(|c| c.eq_ignore_ascii_case(name));
+        let id = ROW_NUMBER.iter().find(is_free);
+        let id = id.ok_or_else(|| damaged(&self.name))?;
+        let only = only.map_or(String::new(), |n| format!(" WHERE {id} = {n}"));
+        // Without an index the rows come in the order of their numbers, and nothing is sorted:
+        // that would need room for the whole table.
+        Ok(Some(format!(
+            "SELECT {id}{columns} FROM \"{table}\" NOT INDEXED{only} ORDER BY {id}"
+        )))
+    }
+
     /// False: there is no such table.
     fn read_rows(
         &self,
@@ -211,22 +260,26 @@ impl Database {
         only: Option<i64>,
         mut each: impl FnMut(&Row) -> Result<()>,
     ) -> Result<bool> {
-        let there = self.columns(table)?;
-        if there.is_empty() {
+        let Some(sql) = self.select(table, wanted, only)? else {
             return Ok(false);
-        }
-        let columns = wanted.iter().map(|c| match there.contains(*c) {
-            true => format!(", \"{c}\""),
-            false => ", NULL".into(),
-        });
-        let columns: String = columns.collect();
-        let only = only.map_or(String::new(), |id| format!(" WHERE rowid = {id}"));
-        let sql = format!("SELECT rowid{columns} FROM \"{table}\"{only} ORDER BY rowid");
-        let failed = |e: rusqlite::Error| damaged(&self.name, &self.stop, &e);
+        };
+        let failed = |e: rusqlite::Error| failed(&self.name, &self.stop, &e);
+        let (mut count, mut bytes) = (0, 0);
         self.steps.store(0, Ordering::Relaxed);
         let mut statement = self.conn.prepare(&sql).map_err(failed)?;
         let mut rows = statement.query([]).map_err(failed)?;
         while let Some(row) = rows.next().map_err(failed)? {
+            // SQLite looks at it now and then, but counts nothing of what is done with a row.
+            if self.stop.is_set() {
+                return Err(Error::Stopped);
+            }
+            count += 1;
+            bytes += (1..=wanted.len()).map(|i| length(row, i)).sum::<u64>();
+            if count > self.size / LEAST_BYTES_OF_A_ROW
+                || bytes > FREE_BYTES + BYTES_PER_BYTE * self.size
+            {
+                return Err(damaged(&self.name));
+            }
             let id = row.get(0).map_err(failed)?;
             each(&Row { id, wanted, row })?;
         }
@@ -234,14 +287,26 @@ impl Database {
     }
 }
 
-/// Without what SQLite says: it can name what is in the database.
-fn damaged(name: &str, stop: &StopFlag, _why: &rusqlite::Error) -> Error {
-    if stop.is_set() {
-        return Error::Stopped;
+/// How many bytes of a text or a picture a column of this row has.
+fn length(row: &rusqlite::Row, column: usize) -> u64 {
+    match row.get_ref(column) {
+        Ok(ValueRef::Text(t) | ValueRef::Blob(t)) => t.len() as u64,
+        _ => 0,
     }
+}
+
+fn damaged(name: &str) -> Error {
     Error::Format(format!(
         "{name} in this iPhone backup could not be read: the database is damaged"
     ))
+}
+
+/// Without what SQLite says: it can name what is in the database.
+fn failed(name: &str, stop: &StopFlag, _why: &rusqlite::Error) -> Error {
+    match stop.is_set() {
+        true => Error::Stopped,
+        false => damaged(name),
+    }
 }
 
 #[cfg(test)]
@@ -349,6 +414,127 @@ mod tests {
         }
         std::fs::write(tmp.path().join("db"), b"not a database at all").unwrap();
         assert!(open(tmp.path(), "db").is_err());
+    }
+
+    /// Makes a database with these statements and opens it.
+    fn made_with(sql: &str) -> Database {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(sql).unwrap();
+        let image = conn.serialize("main").unwrap().to_vec();
+        Database::of_image("the tests", image, &StopFlag::default()).unwrap()
+    }
+
+    /// What is done with a row can take long, and SQLite does not count that.
+    #[test]
+    fn a_stop_is_seen_at_the_next_row() {
+        let d = made_with("CREATE TABLE t(a); INSERT INTO t VALUES (1), (2), (3);");
+        let mut seen = 0;
+        let read = d.each("t", &["a"], |_| {
+            seen += 1;
+            d.stop.stop();
+            Ok(())
+        });
+        assert!(matches!(read, Err(Error::Stopped)));
+        assert_eq!(seen, 1);
+    }
+
+    /// A column that was added later has its value for all older rows once in the file.
+    #[test]
+    fn rows_that_are_longer_than_the_database_are_an_error() {
+        let d = made_with(&format!(
+            "CREATE TABLE t(a); WITH RECURSIVE r(a) AS (SELECT 1 UNION ALL SELECT a + 1 FROM r LIMIT 2000) INSERT INTO t SELECT a FROM r; ALTER TABLE t ADD COLUMN b DEFAULT '{}';",
+            "x".repeat(1_000_000)
+        ));
+        let mut bytes = 0;
+        let read = d.each("t", &["a", "b"], |r| {
+            bytes += r.bytes("b").len();
+            Ok(())
+        });
+        assert!(read.is_err());
+        assert!(bytes < 100_000_000, "{bytes} from a file of 1 MB");
+    }
+
+    /// A tree of three pages whose branches all lead to the same leaf.
+    #[test]
+    fn a_page_that_is_there_many_times_is_an_error() {
+        const PAGE: usize = 512;
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA page_size = 512; CREATE TABLE t(a); INSERT INTO t VALUES (1), (2), (3);",
+        )
+        .unwrap();
+        let mut image = conn.serialize("main").unwrap().to_vec();
+        let leaf = image.split_off(PAGE);
+        assert_eq!(leaf.len(), PAGE);
+        // Each entry of a branch: the number of a page, and the largest row in it.
+        const ENTRIES: usize = 60;
+        for next in [3u8, 4] {
+            let start = PAGE - ENTRIES * 5;
+            let mut page = vec![5, 0, 0, 0, ENTRIES as u8, 0, 0, 0, 0, 0, 0, next];
+            page[5..7].copy_from_slice(&(start as u16).to_be_bytes());
+            for i in 0..ENTRIES {
+                page.extend(((start + i * 5) as u16).to_be_bytes());
+            }
+            page.resize(start, 0);
+            page.extend([0, 0, 0, next, 3].repeat(ENTRIES));
+            image.extend(page);
+        }
+        image.extend(leaf);
+        image[28..32].copy_from_slice(&4u32.to_be_bytes());
+        let size = image.len();
+        let d = Database::of_image("the tests", image, &StopFlag::default()).unwrap();
+        let mut rows = 0;
+        let read = d.each("t", &["a"], |_| {
+            rows += 1;
+            Ok(())
+        });
+        assert!(read.is_err());
+        assert!((3..size).contains(&rows), "{rows} rows in {size} bytes");
+    }
+
+    /// Pictures are read one by one, and a database can have any number of tables.
+    #[test]
+    fn the_columns_of_a_table_are_looked_up_once() {
+        let tables = (0..5000).map(|i| format!("CREATE TABLE t{i}(a);"));
+        let d = made_with(&tables.collect::<String>());
+        assert_eq!(d.columns("t4999").unwrap().len(), 1);
+        assert!(d.steps.load(Ordering::Relaxed) > 0);
+        d.steps.store(0, Ordering::Relaxed);
+        assert_eq!(d.columns("t4999").unwrap().len(), 1);
+        assert_eq!(d.steps.load(Ordering::Relaxed), 0);
+    }
+
+    /// What is sorted there is somebody's data, in the clear.
+    #[test]
+    fn sqlite_makes_no_temporary_file() {
+        let d = made_with("CREATE TABLE t(a);");
+        const IN_MEMORY: i64 = 2;
+        let how = d.conn.query_row("PRAGMA temp_store", [], |r| r.get(0));
+        assert_eq!(how, Ok(IN_MEMORY));
+    }
+
+    /// Sorting would need room for the whole table. Rows lie in the order of their numbers, but
+    /// a table can have a column of its own with the name of that number.
+    #[test]
+    fn rows_are_never_sorted() {
+        let sql = "CREATE TABLE t(rowid TEXT, a, b); INSERT INTO t VALUES ('z', 1, 'x'), ('y', 2, 'y'); CREATE INDEX i ON t(a, b); CREATE TABLE u(rowid, oid, _rowid_, a, b);";
+        let d = made_with(sql);
+        let mut ids = Vec::new();
+        d.each("t", &["a", "b"], |r| {
+            ids.push((r.id, r.int("a")));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ids, [(1, Some(1)), (2, Some(2))]);
+        assert!(d.each("u", &["a"], |_| Ok(())).is_err(), "no name is left");
+        let sql = d.select("t", &["a", "b"], None).unwrap().unwrap();
+        let mut plan = d
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let plan = plan.query_map([], |r| r.get::<_, String>(3)).unwrap();
+        let plan: Vec<String> = plan.map(|step| step.unwrap()).collect();
+        assert_eq!(plan, ["SCAN t"]);
     }
 
     #[test]

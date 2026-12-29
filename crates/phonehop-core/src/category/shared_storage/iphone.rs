@@ -20,6 +20,9 @@ const NO_MEDIA: &str = ".nomedia";
 /// For photos that lie outside of `DCIM` on the iPhone, under a name that nobody knows.
 const OTHERS: &str = "DCIM/iPhone";
 
+/// How many edited versions a photo can have: a picture, and its video.
+const MOST_EDITS: usize = 4;
+
 const LIVE: i64 = 2;
 const NOT_KEPT_OF_A_BURST: i64 = 2;
 /// Photos of other people: shared albums, and "Shared with You".
@@ -94,6 +97,8 @@ fn edited(stem: &str) -> String {
 struct List<'a> {
     backup: &'a IphoneBackup,
     used: HashSet<String>,
+    /// By a name that several photos have: the number that the next one tries first.
+    next: HashMap<String, u64>,
     photos: Photos,
     left: Left,
 }
@@ -103,6 +108,7 @@ impl List<'_> {
         List {
             backup,
             used: HashSet::new(),
+            next: HashMap::new(),
             photos: Photos::default(),
             left: Left::default(),
         }
@@ -118,12 +124,7 @@ impl List<'_> {
             self.left.unsafe_names += 1;
             return;
         };
-        let (stem, ending) = cut(&to);
-        let names = (2..).map(|n| format!("{stem}-{n}.{ending}"));
-        let free = std::iter::once(to.clone())
-            .chain(names)
-            .find(|name| !self.used.contains(&name.to_lowercase()));
-        let to = free.unwrap_or(to);
+        let to = self.free_name(to);
         self.used.insert(to.to_lowercase());
         let bytes = self.backup.stored_bytes(CAMERA_ROLL, &from).unwrap_or(0);
         self.photos.files.push(Photo {
@@ -134,6 +135,23 @@ impl List<'_> {
         });
     }
 
+    /// `a.jpg`, or `a-2.jpg` when another photo has that name.
+    fn free_name(&mut self, to: String) -> String {
+        let small = to.to_lowercase();
+        if !self.used.contains(&small) {
+            return to;
+        }
+        let (stem, ending) = cut(&to);
+        let n = self.next.entry(small).or_insert(2);
+        loop {
+            let name = format!("{stem}-{n}.{ending}");
+            *n += 1;
+            if !self.used.contains(&name.to_lowercase()) {
+                return name;
+            }
+        }
+    }
+
     /// The video of a Live Photo lies beside it.
     fn video_of(&self, folder: &str, stem: &str) -> Option<String> {
         let names = ["MOV", "mov"].map(|e| format!("{MEDIA}{folder}/{stem}.{e}"));
@@ -142,10 +160,9 @@ impl List<'_> {
 
     /// What people made of a photo: `FullSizeRender.heic`, or `.mov` for a video.
     fn edit_of(&self, folder: &str, stem: &str) -> Vec<String> {
-        let place = format!("{MEDIA}PhotoData/Mutations/{folder}/{stem}/Adjustments/");
-        let renders = self.backup.below(CAMERA_ROLL, &place);
-        let is_one = |p: &&str| p[place.len()..].starts_with("FullSizeRender.");
-        renders.filter(is_one).map(str::to_string).collect()
+        let one = format!("{MEDIA}PhotoData/Mutations/{folder}/{stem}/Adjustments/FullSizeRender.");
+        let all = self.backup.below(CAMERA_ROLL, &one);
+        all.take(MOST_EDITS).map(str::to_string).collect()
     }
 }
 
@@ -155,7 +172,7 @@ pub fn list(b: &IphoneBackup, hidden: bool) -> Result<Photos> {
         Ok(Some(l)) => l,
         Err(e @ Error::Stopped) => return Err(e),
         // Damaged, also in the middle, or of a layout that phonehop does not know.
-        Ok(None) | Err(_) => without_library(b),
+        Ok(None) | Err(_) => without_library(b)?,
     };
     l.photos.files.sort_by(|a, b| a.to.cmp(&b.to));
     for folder in [HIDDEN, ORIGINALS] {
@@ -178,10 +195,11 @@ pub fn list(b: &IphoneBackup, hidden: bool) -> Result<Photos> {
 }
 
 /// Without the library nobody knows what was deleted or hidden, and it says so.
-fn without_library(backup: &IphoneBackup) -> List<'_> {
+fn without_library(backup: &IphoneBackup) -> Result<List<'_>> {
     let mut l = List::new(backup);
     let place = format!("{MEDIA}DCIM/");
     for path in backup.below(CAMERA_ROLL, &place) {
+        backup.look_for_a_stop()?;
         let is_media = !path.to_lowercase().ends_with(".aae");
         if is_media {
             let taken = backup.modified(CAMERA_ROLL, path);
@@ -189,7 +207,7 @@ fn without_library(backup: &IphoneBackup) -> List<'_> {
         }
     }
     l.photos.notes.push("the photo library of this iPhone backup could not be read, so every photo was copied, also deleted and hidden ones".into());
-    l
+    Ok(l)
 }
 
 /// None: the backup has no library.
@@ -478,6 +496,58 @@ mod tests {
         let p = photos(backup(), false);
         assert_eq!(p.files.len(), 7);
         assert!(p.notes[0].contains("also deleted and hidden ones"));
+    }
+
+    /// Outside of DCIM the first names count, and thousands of photos can have the same.
+    #[test]
+    fn many_photos_with_one_name_are_named_soon() {
+        const ALL: usize = 8000;
+        let tmp = tempfile::tempdir().unwrap();
+        TestBackup::new().write(tmp.path());
+        let b = IphoneBackup::open(tmp.path(), None, &Default::default()).unwrap();
+        let mut l = List::new(&b);
+        let started = std::time::Instant::now();
+        l.add("x".into(), "DCIM/iPhone/a-3.jpg", 1);
+        for i in 0..ALL {
+            let name = ["DCIM/iPhone/a.jpg", "DCIM/iPhone/A.jpg"][i % 2];
+            l.add("x".into(), name, 1);
+        }
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        let names: Vec<&str> = l.photos.files.iter().map(|p| p.to.as_str()).collect();
+        assert_eq!(
+            names[..4],
+            [
+                "DCIM/iPhone/a-3.jpg",
+                "DCIM/iPhone/a.jpg",
+                "DCIM/iPhone/A-2.jpg",
+                "DCIM/iPhone/a-4.jpg"
+            ]
+        );
+        let different: HashSet<String> = names.iter().map(|n| n.to_lowercase()).collect();
+        assert_eq!(different.len(), ALL + 1);
+    }
+
+    /// Each photo could name them all again.
+    #[test]
+    fn a_photo_has_few_edited_versions() {
+        let place = format!("{MEDIA}PhotoData/Mutations/DCIM/100APPLE/IMG_0002/Adjustments");
+        let more = (0..50).fold(backup(), |b, i| {
+            b.file(CAMERA_ROLL, &format!("{place}/FullSizeRender.{i}"), b"x", 1)
+        });
+        let p = photos(more.database(CAMERA_ROLL, LIBRARY, SQL), false);
+        let edits = names(&p).into_iter().filter(|n| n.contains("IMG_E0002"));
+        assert_eq!(edits.count(), MOST_EDITS);
+    }
+
+    #[test]
+    fn a_stop_ends_the_list_without_a_library_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup().write(tmp.path());
+        let stop = crate::stop::StopFlag::default();
+        let b = IphoneBackup::open(tmp.path(), None, &stop).unwrap();
+        stop.stop();
+        assert!(matches!(list(&b, false), Err(Error::Stopped)));
     }
 
     /// As an empty one, it would lose every photo without a word.
