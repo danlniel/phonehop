@@ -674,6 +674,24 @@ mod tests {
         assert!(!t.html().contains("inside"));
     }
 
+    /// It says which one it is and why, and nothing can be pressed. To save in, it is a folder
+    /// like any other.
+    #[test]
+    fn a_backup_that_cannot_be_read_cannot_be_chosen() {
+        let mut listing = crate::web::folders::sample();
+        listing.folders[1].backup = None;
+        listing.folders[1].unreadable = Some("iPhone 4 · damaged".into());
+        let path = listing.folders[1].path.display().to_string();
+        let mut t = Test::new(&["A"]);
+        t.click("begin", "restore");
+        t.page.listing = Some(listing);
+        assert!(t.html().contains("iPhone 4 · damaged"));
+        assert!(!t.html().contains(&path), "{}", t.html());
+        t.page.flow.screen = Screen::Text(Ask::SaveTo);
+        let html = t.html();
+        assert!(html.contains(&path) && !html.contains("damaged"), "{html}");
+    }
+
     /// The page may have been open for hours when somebody plugs one in.
     #[test]
     fn drives_are_looked_for_each_time_a_folder_is_asked_for() {

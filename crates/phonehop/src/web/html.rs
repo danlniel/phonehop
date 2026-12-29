@@ -287,9 +287,10 @@ fn folder(f: &Flow, l: &Listing, places: &[(String, PathBuf)]) -> String {
     }
     for (i, d) in l.folders.iter().enumerate() {
         let id = format!("folder-{i}");
-        h += &match d.backup.as_ref().filter(|_| !save) {
-            Some(label) => button(&id, "use", &shown(&d.path), label, ""),
-            None => button(&id, "folder", &shown(&d.path), &d.name, ""),
+        h += &match (&d.backup, &d.unreadable) {
+            (Some(label), _) if !save => button(&id, "use", &shown(&d.path), label, ""),
+            (_, Some(label)) if !save => format!("<p class=\"note\">{}</p>\n", text(label)),
+            _ => button(&id, "folder", &shown(&d.path), &d.name, ""),
         };
     }
     h += "</div>\n";

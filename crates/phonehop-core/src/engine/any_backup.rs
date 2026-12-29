@@ -8,7 +8,7 @@ use crate::engine::restore::incomplete::Incomplete;
 use crate::engine::restore::parts::Parts;
 use crate::format::{BackupDir, Manifest, Password};
 use crate::iphone::Facts;
-use crate::iphone::places::{self, Found};
+use crate::iphone::places::{self, Found, MORE_FOLDERS, Search};
 use crate::journal::Journal;
 use crate::model::category::CategoryId;
 use crate::stop::StopFlag;
@@ -35,6 +35,37 @@ pub fn describe(facts: &Facts) -> String {
     }
 }
 
+/// What somebody reads who named a folder with several backups, or with some that phonehop cannot
+/// read.
+fn which_one(folder: &Path, all: &Search) -> String {
+    let line =
+        |folder: &Path, facts: &Facts| format!("\n  {}: {}", folder.display(), describe(facts));
+    let here = folder.display();
+    let backups = all.found.len() + all.unreadable.len();
+    let mut text = match (all.found.len(), backups) {
+        (0, 0) => format!("{here}: no backup found."),
+        (0, _) => format!("{here}: phonehop cannot read any of the iPhone backups here:"),
+        (1, 1) => format!("{here} has an iPhone backup; name its folder:"),
+        (1, n) => format!(
+            "{here} has {n} iPhone backups; phonehop can read this one, so name its folder:"
+        ),
+        (_, n) => format!("{here} has {n} iPhone backups; choose one of them:"),
+    };
+    for f in &all.found {
+        text += &line(&f.folder, &f.facts);
+    }
+    if !all.found.is_empty() && !all.unreadable.is_empty() {
+        text += "\nphonehop cannot read:";
+    }
+    for u in &all.unreadable {
+        text += &format!("{} · {}", line(&u.folder, &u.facts), u.why.message());
+    }
+    if all.more {
+        text += &format!("\n{MORE_FOLDERS}");
+    }
+    text
+}
+
 pub fn look(path: &Path) -> Result<Look> {
     let not_ours = match BackupDir::open(path, None) {
         Ok(dir) => {
@@ -50,17 +81,19 @@ pub fn look(path: &Path) -> Result<Look> {
     if !path.is_dir() || path.join("header.json").exists() {
         return Err(not_ours);
     }
-    let mut found = places::backups_in(path)?;
-    if found.len() > 1 {
-        let line = |f: &Found| format!("\n  {}: {}", f.folder.display(), describe(&f.facts));
-        let lines: String = found.iter().map(line).collect();
-        return Err(Error::Usage(format!(
-            "{} has {} iPhone backups; choose one of them:{lines}",
-            path.display(),
-            found.len()
-        )));
+    let mut all = places::backups_in(path)?;
+    if all.found.is_empty() && all.unreadable.is_empty() && !all.more {
+        return Err(not_ours);
     }
-    let Found { folder, facts } = found.pop().ok_or(not_ours)?;
+    // The only one is taken, unless there is something to say: that another one cannot be read, or
+    // was perhaps not found.
+    let Found { folder, facts } = match all.found.pop() {
+        Some(only) if all.found.is_empty() && all.unreadable.is_empty() && !all.more => only,
+        last => {
+            all.found.extend(last);
+            return Err(Error::Usage(which_one(path, &all)));
+        }
+    };
     Ok(Look {
         folder,
         encrypted: facts.encrypted,

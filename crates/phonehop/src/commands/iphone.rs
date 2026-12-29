@@ -5,7 +5,7 @@ use std::path::Path;
 use phonehop_core::Result;
 use phonehop_core::engine::describe;
 use phonehop_core::iphone::Facts;
-use phonehop_core::iphone::places::{backups_in, standard_folders};
+use phonehop_core::iphone::places::{MORE_FOLDERS, Search, backups_in, standard_folders};
 use phonehop_core::time::utc_iso;
 
 use crate::cli::Cli;
@@ -29,28 +29,49 @@ pub fn facts_json(f: &Facts) -> serde_json::Value {
 }
 
 pub fn run(cli: &Cli, folder: Option<&Path>) -> Result<i32> {
-    let mut found = Vec::new();
+    let mut all = Search::default();
     match folder {
-        Some(folder) => found = backups_in(folder)?,
+        Some(folder) => all = backups_in(folder)?,
         None => {
             for folder in standard_folders().iter().filter(|f| f.is_dir()) {
-                found.extend(backups_in(folder)?);
+                let of = backups_in(folder)?;
+                all.found.extend(of.found);
+                all.unreadable.extend(of.unreadable);
+                all.more |= of.more;
             }
         }
     }
+    let Search {
+        found,
+        unreadable,
+        more,
+    } = all;
     if cli.json {
-        let mut all = Vec::new();
-        for f in &found {
-            let mut v = facts_json(&f.facts);
-            v["folder"] = f.folder.display().to_string().into();
-            all.push(v);
-        }
-        print_json(&serde_json::json!({ "backups": all }).to_string())?;
+        let of = |folder: &Path, facts: &Facts| {
+            let mut v = facts_json(facts);
+            v["folder"] = folder.display().to_string().into();
+            v
+        };
+        let backups: Vec<_> = found.iter().map(|f| of(&f.folder, &f.facts)).collect();
+        let cannot = unreadable.iter().map(|u| {
+            let v = of(&u.folder, &u.facts);
+            // The others of `facts_json` are in the list that cannot be read.
+            serde_json::json!({"folder": v["folder"], "model": v["model"], "made_at": v["made_at"], "reason": u.why.message()})
+        });
+        let v = serde_json::json!({
+            "backups": backups,
+            "unreadable": cannot.collect::<Vec<_>>(),
+            "more_folders": more,
+        });
+        print_json(&v.to_string())?;
         return Ok(0);
     }
     let mut out = Text::default();
     if found.is_empty() {
-        out.line("No iPhone backups here.");
+        out.line(match unreadable.is_empty() {
+            true => "No iPhone backups here.",
+            false => "phonehop cannot read any of the iPhone backups here.",
+        });
         out.lines(HOW_TO_MAKE_ONE);
     }
     for f in &found {
@@ -64,6 +85,13 @@ pub fn run(cli: &Cli, folder: Option<&Path>) -> Result<i32> {
         };
         out.line(format!("{} · {encrypted}{finished}", describe(&f.facts)));
         out.line(format!("  {}", f.folder.display()));
+    }
+    for u in &unreadable {
+        out.line(format!("{} · {}", describe(&u.facts), u.why.message()));
+        out.line(format!("  {}", u.folder.display()));
+    }
+    if more {
+        out.line(MORE_FOLDERS);
     }
     out.print()?;
     Ok(0)

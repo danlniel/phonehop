@@ -239,6 +239,57 @@ fn photos_that_are_only_in_the_hidden_album_say_so() {
     assert!(says(&r, "photos:Pictures").starts_with("2 files restored"));
 }
 
+/// A backup that cannot be read cannot be chosen. But with one beside it, phonehop does not take
+/// the readable one by itself: the other can be the newer one that somebody means.
+#[test]
+fn a_folder_names_the_backups_that_cannot_be_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let of = |name: &str| {
+        let folder = tmp.path().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        iphone(1, 0).write(&folder);
+        folder
+    };
+    let why = |folder: &str| match look(&tmp.path().join(folder)) {
+        Ok(l) => panic!("{:?} was taken", l.folder),
+        Err(e) => e.to_string(),
+    };
+    of("mixed/good");
+    let old = of("mixed/old");
+    assert!(why("mixed").contains("has 2 iPhone backups; choose one of them:"));
+    std::fs::rename(old.join("Manifest.db"), old.join("Manifest.mbdb")).unwrap();
+    let said = why("mixed");
+    let lines: Vec<&str> = said.lines().collect();
+    assert!(
+        lines[0].ends_with(
+            "mixed has 2 iPhone backups; phonehop can read this one, so name its folder:"
+        ),
+        "{said}"
+    );
+    assert!(
+        lines[1].contains("good: iPhone 8 · iOS 18.5 · 2026-12-29"),
+        "{said}"
+    );
+    assert_eq!(lines[2], "phonehop cannot read:");
+    assert!(lines[3].contains("old: iPhone 8 · 2026-12-29"), "{said}");
+    assert!(
+        lines[3].ends_with("from iOS 9 or older, which phonehop cannot read"),
+        "{said}"
+    );
+    assert_eq!(lines.len(), 4);
+    assert!(look(&tmp.path().join("mixed/good")).is_ok());
+
+    let damaged = of("unreadable/damaged");
+    std::fs::write(damaged.join("Manifest.plist"), b"bplist00 no").unwrap();
+    let said = why("unreadable");
+    let lines: Vec<&str> = said.lines().collect();
+    assert!(
+        lines[0].ends_with("phonehop cannot read any of the iPhone backups here:"),
+        "{said}"
+    );
+    assert!(lines[1].ends_with(" · damaged"), "{said}");
+}
+
 /// The photos come without the library, and the other categories as always.
 #[test]
 fn a_damaged_photo_library_stops_nothing_else() {

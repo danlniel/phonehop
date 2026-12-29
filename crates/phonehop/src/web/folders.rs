@@ -27,6 +27,8 @@ pub struct Folder {
     pub path: PathBuf,
     /// It is a backup: the words for it.
     pub backup: Option<String>,
+    /// It is a backup that cannot be chosen: the words for it, with the reason.
+    pub unreadable: Option<String>,
 }
 
 fn has_header(dir: &Path) -> bool {
@@ -54,6 +56,12 @@ fn backup_words(name: &str, path: &Path) -> Option<String> {
         return Some(format!("{} · iPhone backup", describe(&facts)));
     }
     None
+}
+
+fn unreadable_words(name: &str, path: &Path) -> Option<String> {
+    let of = named_like_an_iphone_backup(name).then(|| iphones::unreadable(path))??;
+    let (iphone, why) = (describe(&of.facts), of.why.message());
+    Some(format!("{iphone} · iPhone backup · {why}"))
 }
 
 /// Finder's folder may be closed to this program: then macOS wants a switch in its settings.
@@ -143,6 +151,7 @@ pub fn list(dir: &Path) -> Listing {
         let path = listing.here.join(&name);
         Folder {
             backup: backup_words(&name, &path),
+            unreadable: unreadable_words(&name, &path),
             name,
             path,
         }
@@ -198,6 +207,7 @@ pub fn sample() -> Listing {
         name: name.into(),
         path: format!("/home/me/{name}").into(),
         backup: backup.then(|| format!("{name} · backup")),
+        unreadable: None,
     };
     Listing {
         here: "/home/me".into(),
@@ -279,6 +289,40 @@ mod tests {
         let labels: Vec<_> = l.folders.iter().map(|f| f.backup.as_deref()).collect();
         assert_eq!(labels, [Some(label), Some(label), None]);
         assert!(!l.is_backup && list(&new).is_backup);
+    }
+
+    /// Its folder has a name that tells nobody anything, so it would only seem to be missing.
+    #[test]
+    fn a_backup_that_cannot_be_read_says_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        let of = |name: &str| {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            phonehop_core::iphone::made_up::iphone(1, 0).write(&dir);
+            dir
+        };
+        let damaged = of("00008030-001A2B3C4D5E802E");
+        std::fs::write(damaged.join("Manifest.plist"), "no").unwrap();
+        let old = of("1234567890abcdef1234567890abcdef12345678");
+        std::fs::rename(old.join("Manifest.db"), old.join("Manifest.mbdb")).unwrap();
+        of("1234567890abcdef1234567890abcdef12345679");
+        let l = list(tmp.path());
+        let labels: Vec<_> = l.folders.iter().map(|f| f.unreadable.as_deref()).collect();
+        let iphone = "iPhone 8 · 2026-12-29T08:00:00Z · iPhone backup";
+        assert_eq!(
+            labels,
+            [
+                Some(format!("{iphone} · damaged").as_str()),
+                Some(
+                    format!("{iphone} · from iOS 9 or older, which phonehop cannot read").as_str()
+                ),
+                None
+            ]
+        );
+        assert_eq!(
+            names(&l).iter().filter(|(_, is_backup)| *is_backup).count(),
+            1
+        );
     }
 
     #[test]

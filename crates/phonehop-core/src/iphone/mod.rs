@@ -113,6 +113,11 @@ impl Facts {
     pub fn read(folder: &Path) -> Result<Facts> {
         Ok(Facts::of(folder, &list(folder, "Manifest.plist")?))
     }
+
+    /// What is known of a backup whose own list cannot be read.
+    pub fn beside(folder: &Path) -> Facts {
+        Facts::of(folder, &Value::Null)
+    }
 }
 
 struct Entry {

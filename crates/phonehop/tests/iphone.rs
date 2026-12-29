@@ -58,6 +58,86 @@ fn the_list_says_what_each_backup_is() {
     assert!(text(&o).contains("Encrypt local backup"), "{}", text(&o));
 }
 
+/// One that cannot be read is there all the same: "No iPhone backups here" would be wrong.
+#[test]
+fn the_list_names_the_backups_that_cannot_be_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Where Finder and iTunes keep them; Linux has no such folder.
+    let place = match cfg!(windows) {
+        true => "Apple Computer/MobileSync/Backup",
+        false => "Library/Application Support/MobileSync/Backup",
+    };
+    let all = tmp.path().join(place);
+    std::fs::create_dir_all(&all).unwrap();
+    let old = made(&all, "old", None);
+    std::fs::rename(old.join("Manifest.db"), old.join("Manifest.mbdb")).unwrap();
+    let too_old = "from iOS 9 or older, which phonehop cannot read";
+    let none = "phonehop cannot read any of the iPhone backups here.";
+
+    let said = text(&run(&["iphone"], &all));
+    for part in [
+        none,
+        too_old,
+        "iPhone 8 · 2026-12-29",
+        "Encrypt local backup",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(!said.contains("No iPhone backups here"), "{said}");
+
+    let damaged = made(&all, "damaged", None);
+    std::fs::write(damaged.join("Manifest.plist"), b"no").unwrap();
+    made(&all, "good", None);
+    let home = |json: &[&str]| {
+        let mut c = bin();
+        c.args(json).arg("iphone").env("HOME", tmp.path());
+        let o = within_time(c.env("APPDATA", tmp.path()).env("USERPROFILE", tmp.path()));
+        assert!(o.status.success(), "{}", text(&o));
+        o
+    };
+    let mut lists = vec![run(&["iphone"], &all)];
+    if cfg!(any(windows, target_os = "macos")) {
+        lists.push(home(&[]));
+    }
+    for said in lists.iter().map(text) {
+        for part in ["iOS 18.5", "good", too_old, "old", " · damaged"] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert!(!said.contains(none), "{said}");
+    }
+
+    let v = json(&run(&["--json", "iphone"], &all));
+    assert_eq!(v["backups"].as_array().unwrap().len(), 1);
+    assert_eq!(v["more_folders"], false);
+    let unreadable = v["unreadable"].as_array().unwrap();
+    let reasons: Vec<_> = unreadable.iter().map(|u| u["reason"].clone()).collect();
+    assert_eq!(reasons, ["damaged", too_old]);
+    assert_eq!(unreadable[0]["model"], "iPhone 8");
+    assert_eq!(unreadable[0]["made_at"], "2026-12-29T08:00:00Z");
+    assert!(unreadable[1]["folder"].as_str().unwrap().ends_with("old"));
+}
+
+#[test]
+fn a_huge_folder_says_that_the_rest_was_not_searched() {
+    let tmp = tempfile::tempdir().unwrap();
+    for i in 0..=2000 {
+        std::fs::create_dir(tmp.path().join(i.to_string())).unwrap();
+    }
+    let rest =
+        "More than 2,000 folders are here. phonehop searched 2,000 of them and not the rest.";
+    assert!(text(&run(&["iphone"], tmp.path())).contains(rest));
+    assert_eq!(
+        json(&run(&["--json", "iphone"], tmp.path()))["more_folders"],
+        true
+    );
+    let o = run(&["inspect"], tmp.path());
+    assert!(
+        !o.status.success() && text(&o).contains(rest),
+        "{}",
+        text(&o)
+    );
+}
+
 #[test]
 fn a_restore_brings_what_the_iphone_has() {
     let tmp = tempfile::tempdir().unwrap();
