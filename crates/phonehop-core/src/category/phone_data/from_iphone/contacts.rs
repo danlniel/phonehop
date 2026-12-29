@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::Result;
 use crate::category::phone_data::from_iphone::accounts::Accounts;
-use crate::category::phone_data::from_iphone::{database, note, of_other_servers};
+use crate::category::phone_data::from_iphone::{database, left_out, note, of_other_servers};
 use crate::category::phone_data::text_files::TextFiles;
 use crate::category::phone_data::vcard::{self, Contact, ITEM};
 use crate::category::phone_data::{Copied, Count, Row};
@@ -220,7 +220,14 @@ fn texts(d: &Database, table: &str) -> Result<HashMap<i64, String>> {
 }
 
 /// The values with labels, by the number of their contact.
-fn labelled(d: &Database) -> Result<HashMap<i64, Vec<Row>>> {
+#[derive(Default)]
+struct Values {
+    rows: HashMap<i64, Vec<Row>>,
+    /// How many have something in them that phonehop does not know.
+    unknown: HashMap<i64, u64>,
+}
+
+fn labelled(d: &Database) -> Result<Values> {
     let labels = texts(d, "ABMultiValueLabel")?;
     let names = texts(d, "ABMultiValueEntryKey")?;
     let mut parts: HashMap<i64, BTreeMap<String, String>> = HashMap::new();
@@ -232,7 +239,7 @@ fn labelled(d: &Database) -> Result<HashMap<i64, Vec<Row>>> {
         }
         Ok(())
     })?;
-    let mut all: HashMap<i64, Vec<Row>> = HashMap::new();
+    let mut all = Values::default();
     let wanted = ["record_id", "property", "label", "value"];
     d.each("ABMultiValue", &wanted, |r| {
         let (Some(of), Some(property)) = (r.int("record_id"), r.int("property")) else {
@@ -242,8 +249,11 @@ fn labelled(d: &Database) -> Result<HashMap<i64, Vec<Row>>> {
         let label = d.shared(label.map_or("", |l| plain(l)))?;
         let empty = BTreeMap::new();
         let parts = parts.get(&r.id).unwrap_or(&empty);
-        if let Some(row) = value(property, &label, &r.text("value"), parts) {
-            all.entry(of).or_default().push(row);
+        let text = r.text("value");
+        match value(property, &label, &text, parts) {
+            Some(row) => all.rows.entry(of).or_default().push(row),
+            None if text.is_empty() && parts.values().all(String::is_empty) => {}
+            None => *all.unknown.entry(of).or_default() += 1,
         }
         Ok(())
     })?;
@@ -405,7 +415,7 @@ pub fn count(b: &IphoneBackup) -> Result<u64> {
     let d = database(b, "the contacts", BOOK)?;
     let (values, mut n) = (labelled(&d)?, 0);
     d.each_of_main("ABPerson", &PERSON, |r| {
-        n += u64::from(values.contains_key(&r.id) || !own_rows(r).is_empty());
+        n += u64::from(values.rows.contains_key(&r.id) || !own_rows(r).is_empty());
         Ok(())
     })?;
     Ok(n)
@@ -423,12 +433,15 @@ pub fn copy(b: &IphoneBackup, w: &mut PartSeriesWriter, count: &mut Count) -> Re
     };
     let mut files = TextFiles::new("contacts", "vcf");
     let mut copied = Copied::default();
+    let (mut without_anything, mut unknown) = (0, 0);
     d.each_of_main("ABPerson", &PERSON, |r| {
         let mut rows = own_rows(r);
-        rows.extend(values.remove(&r.id).unwrap_or_default());
+        rows.extend(values.rows.remove(&r.id).unwrap_or_default());
         if rows.is_empty() {
+            without_anything += 1;
             return Ok(());
         }
+        unknown += values.unknown.get(&r.id).copied().unwrap_or(0);
         let contact = Contact {
             account: r
                 .int("StoreID")
@@ -453,6 +466,16 @@ pub fn copy(b: &IphoneBackup, w: &mut PartSeriesWriter, count: &mut Count) -> Re
         pictures.map_or(0, |p| p.unknown),
         ["contact", "contacts"],
         "came without the picture: phonehop does not know its format",
+    ));
+    copied.warnings.extend(left_out(
+        unknown,
+        ["entry", "entries"],
+        "of contacts, of a kind that phonehop does not know",
+    ));
+    copied.warnings.extend(left_out(
+        without_anything,
+        ["contact", "contacts"],
+        "without anything that phonehop knows",
     ));
     Ok(copied)
 }
@@ -517,7 +540,8 @@ mod tests {
             copied.warnings,
             [
                 "the contacts of another server (Verein) go to the phone itself; an account for that server on the new phone would bring them a second time",
-                "2 contacts came without the picture: phonehop does not know its format"
+                "2 contacts came without the picture: phonehop does not know its format",
+                "left out: 1 contact without anything that phonehop knows"
             ]
         );
         let cards = vcard::read(std::str::from_utf8(&files[0].1).unwrap()).unwrap();
@@ -553,6 +577,36 @@ mod tests {
         assert_eq!(of(&cards[1], "name")[0]["data1"], "王小明");
         assert_eq!(of(&cards[1], "contact_event")[0]["data1"], "1984-07-10");
         assert_eq!(cards[2].account.as_deref(), Some("com.google"));
+    }
+
+    /// Such as a kind of a newer iOS: the iPhone shows it, and Android would not have it.
+    #[test]
+    fn what_phonehop_does_not_know_is_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Of contact 1: one of a kind that nobody knows, an empty one, a day that is none, and one
+        // that has only parts. Contact 6 has nothing else, and there is no contact 77.
+        let more = "INSERT INTO ABPerson (ROWID, StoreID) VALUES (6, 0);
+            INSERT INTO ABMultiValue VALUES (20, 1, 99, 0, NULL, 'x'), (21, 1, 99, 0, NULL, NULL), (22, 1, 12, 0, NULL, 'soon'),
+                (23, 1, 98, 0, NULL, NULL), (24, 6, 99, 0, NULL, 'x'), (25, 77, 99, 0, NULL, 'x');
+            INSERT INTO ABMultiValueEntry VALUES (23, 2, 'x');";
+        TestBackup::new()
+            .database(HOME, BOOK, &format!("{SQL}{more}"))
+            .write(tmp.path());
+        let b = IphoneBackup::open(tmp.path(), None, &Default::default()).unwrap();
+        let (copied, _) = written(CategoryId::Contacts, &b, "UTC");
+        assert_eq!((copied.count, count(&b).unwrap()), (3, 3));
+        let told: Vec<&String> = copied
+            .warnings
+            .iter()
+            .filter(|w| w.starts_with("left out"))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                "left out: 3 entries of contacts, of a kind that phonehop does not know",
+                "left out: 2 contacts without anything that phonehop knows",
+            ]
+        );
     }
 
     #[test]

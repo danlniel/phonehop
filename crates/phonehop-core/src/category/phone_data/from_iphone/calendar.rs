@@ -199,6 +199,9 @@ struct Of {
     left_out: HashMap<i64, Vec<i64>>,
     reminders: HashMap<i64, Vec<i64>>,
     guests: HashMap<i64, Vec<Value>>,
+    /// How many reminders and guests an event has that Android cannot take.
+    other_reminders: HashMap<i64, u64>,
+    other_guests: HashMap<i64, u64>,
 }
 
 impl Of {
@@ -210,6 +213,8 @@ impl Of {
             left_out: HashMap::new(),
             reminders: HashMap::new(),
             guests: HashMap::new(),
+            other_reminders: HashMap::new(),
+            other_guests: HashMap::new(),
         };
         d.each("Location", &["title", "address"], |r| {
             let (title, address) = (r.text("title"), r.text("address"));
@@ -261,16 +266,19 @@ impl Of {
             "trigger_interval",
             "calendaritem_owner_id",
             "disabled",
+            "orig_alarm_id",
         ];
         d.each("Alarm", &wanted, |r| {
-            let before = r
-                .int("trigger_interval")
-                .filter(|n| (-366 * DAY..=0).contains(n));
-            let is_on = r.int("disabled").unwrap_or(0) == 0 && r.real("trigger_date").is_none();
-            if let (Some(owner), Some(before), true) =
-                (r.int("calendaritem_owner_id"), before, is_on)
-            {
-                of.reminders.entry(owner).or_default().push(-before / 60);
+            // Snoozing one makes another one that names it.
+            let is_on = ["disabled", "orig_alarm_id"].map(|c| r.int(c).unwrap_or(0)) == [0, 0];
+            let (Some(owner), true) = (r.int("calendaritem_owner_id"), is_on) else {
+                return Ok(());
+            };
+            let before = r.int("trigger_interval");
+            let before = before.filter(|n| (-366 * DAY..=0).contains(n));
+            match (before, r.real("trigger_date")) {
+                (Some(before), None) => of.reminders.entry(owner).or_default().push(-before / 60),
+                _ => *of.other_reminders.entry(owner).or_default() += 1,
             }
             Ok(())
         })?;
@@ -287,9 +295,14 @@ impl Of {
                 e if e.is_empty() => address.strip_prefix("mailto:").unwrap_or("").into(),
                 e => e,
             };
-            if let (Some(owner), true) = (r.int("owner_id"), email.contains('@')) {
+            let Some(owner) = r.int("owner_id") else {
+                return Ok(());
+            };
+            if email.contains('@') {
                 let guest = json!({"name": name, "email": email});
                 of.guests.entry(owner).or_default().push(guest);
+            } else {
+                *of.other_guests.entry(owner).or_default() += 1;
             }
             Ok(())
         })?;
@@ -308,6 +321,10 @@ struct Notes {
     not_shown: u64,
     without_calendar: u64,
     more_rules: u64,
+    /// Dates that a series leaves out, without that series.
+    cancelled_alone: u64,
+    other_reminders: u64,
+    other_guests: u64,
 }
 
 /// One event of a calendar, before it is clear which others of that calendar come.
@@ -332,6 +349,14 @@ impl Event {
 
 /// The events of one calendar, now that all of them are known.
 fn finish(mut events: Vec<Event>, of: &Of, notes: &mut Notes) -> Vec<Value> {
+    let series = events.iter().filter(|e| e.instead_of.is_none());
+    let series: HashSet<i64> = series.map(|e| e.id).collect();
+    events.retain(|e| {
+        let is_there = e.instead_of.is_some_and(|(of, _)| series.contains(&of));
+        let is_alone = e.is_cancelled_date() && !is_there;
+        notes.cancelled_alone += u64::from(is_alone);
+        !is_alone
+    });
     // A date that was changed is not left out: the one that replaced it says where it was.
     let mut changed: HashMap<i64, HashSet<i64>> = HashMap::new();
     for (series, date) in events.iter().filter_map(|e| e.instead_of) {
@@ -348,7 +373,10 @@ fn finish(mut events: Vec<Event>, of: &Of, notes: &mut Notes) -> Vec<Value> {
         if !e.is_cancelled_date() {
             notes.unknown_zones += u64::from(e.unknown_zone);
             notes.unknown_rules += u64::from(e.unknown_rule);
-            notes.more_rules += of.more_rules.get(&e.id).copied().unwrap_or(0);
+            let n = |all: &HashMap<i64, u64>| all.get(&e.id).copied().unwrap_or(0);
+            notes.more_rules += n(&of.more_rules);
+            notes.other_reminders += n(&of.other_reminders);
+            notes.other_guests += n(&of.other_guests);
         }
     }
     let events = events.into_iter();
@@ -586,11 +614,34 @@ fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
     ] {
         told.extend(left_out(n, ["event", "events"], why));
     }
-    told.extend(left_out(
-        notes.more_rules,
-        ["more rule", "more rules"],
-        "of events that repeat by several (Android takes one)",
-    ));
+    let cancelled = match notes.cancelled_alone {
+        1 => "of a repeated event that does not come",
+        _ => "of repeated events that do not come",
+    };
+    for (n, one_and_many, why) in [
+        (
+            notes.cancelled_alone,
+            ["cancelled date", "cancelled dates"],
+            cancelled,
+        ),
+        (
+            notes.more_rules,
+            ["more rule", "more rules"],
+            "of events that repeat by several (Android takes one)",
+        ),
+        (
+            notes.other_reminders,
+            ["reminder", "reminders"],
+            "at a fixed time or after the start of the event: Android has only those before it",
+        ),
+        (
+            notes.other_guests,
+            ["guest", "guests"],
+            "without an e-mail address",
+        ),
+    ] {
+        told.extend(left_out(n, one_and_many, why));
+    }
     Ok((files, told))
 }
 
@@ -712,9 +763,13 @@ mod tests {
     fn calendars_as_android_keeps_them() {
         let (copied, files) = copied();
         assert_eq!((copied.count, copied.in_accounts, files.len()), (6, 1, 2));
-        assert_eq!(copied.warnings.len(), 2, "{:?}", copied.warnings);
+        assert_eq!(copied.warnings.len(), 3, "{:?}", copied.warnings);
         assert!(copied.warnings[0].ends_with("on the new phone: https://example.com/f.ics"));
         assert!(copied.warnings[1].starts_with("1 event had a time zone"));
+        assert_eq!(
+            copied.warnings[2],
+            "left out: 2 reminders at a fixed time or after the start of the event: Android has only those before it"
+        );
         let own = &files[0];
         for line in [
             "X-APPLE-CALENDAR-COLOR:#FF2D55",
@@ -791,8 +846,12 @@ mod tests {
             INSERT INTO ExceptionDate VALUES (7, 15, 1e300), (8, 15, -1e300);",
         );
         assert_eq!(copied.count, before.count + 1, "only the series");
-        let last = copied.warnings.last().unwrap();
-        assert_eq!(last, "left out: 4 events without a usable date");
+        let told = "left out: 4 events without a usable date";
+        assert!(
+            copied.warnings.contains(&told.into()),
+            "{:?}",
+            copied.warnings
+        );
     }
 
     #[test]
@@ -854,6 +913,42 @@ mod tests {
         assert_eq!(more, ["left out: 1 event without a usable date"]);
     }
 
+    /// Only what the iPhone shows, of events that come.
+    #[test]
+    fn parts_of_events_that_do_not_come_are_counted() {
+        let (before, _) = copied();
+        let (copied, files) = copied_with(
+            "ALTER TABLE Alarm ADD COLUMN orig_alarm_id INTEGER;
+            INSERT INTO CalendarItem VALUES
+            (11, 'Versteckt', NULL, NULL, 806922000, 'UTC', 806925600, 0, 1, 0, NULL, 0, 0, NULL, 'uid-11', 1, 2, 0),
+            (12, 'Fällt aus', NULL, NULL, 796982400, 'UTC', 796982400, 0, 1, 1, 796978800, 3, 0, NULL, 'uid-1', 0, 2, 0),
+            (13, 'Serie versteckt', NULL, NULL, 806922000, 'UTC', 806925600, 0, 1, 11, 806922000, 3, 0, NULL, 'uid-11', 0, 2, 0),
+            (14, 'Serie weg', NULL, NULL, 806922000, 'UTC', 806925600, 0, 1, 99, 806922000, 3, 0, NULL, 'uid-99', 0, 2, 0),
+            (15, 'Serie weg, verschoben', NULL, NULL, 806922000, 'UTC', 806925600, 0, 1, 99, 807008400, 1, 0, NULL, 'uid-99', 0, 2, 0);
+            INSERT INTO Alarm VALUES
+            (11, NULL, 600, 7, 0, 0), (12, 795160000, NULL, 7, 1, 0), (13, 795160000, NULL, 7, 0, 1),
+            (14, NULL, 600, 11, 0, 0), (15, NULL, 600, 12, 0, 0), (16, NULL, 600, 88, 0, 0);
+            INSERT INTO Identity VALUES ('Cy', 'tel:+4930123');
+            INSERT INTO Participant VALUES (11, 1, NULL, 2), (12, 7, '', NULL), (13, 11, NULL, 2), (14, 12, NULL, 2);",
+        );
+        assert_eq!(copied.count, before.count + 1, "{files:#?}");
+        assert!(!files[0].contains("Serie weg\r\n"));
+        let more: Vec<&String> = copied
+            .warnings
+            .iter()
+            .filter(|w| !before.warnings.contains(w))
+            .collect();
+        assert_eq!(
+            more,
+            [
+                "left out: 1 event that the iPhone does not show either",
+                "left out: 2 cancelled dates of repeated events that do not come",
+                "left out: 3 reminders at a fixed time or after the start of the event: Android has only those before it",
+                "left out: 2 guests without an e-mail address",
+            ]
+        );
+    }
+
     /// Writing them reads no database, which would see the stop.
     #[test]
     fn a_stop_ends_the_writing_of_many_calendars() {
@@ -885,10 +980,11 @@ mod tests {
         let first = "RRULE:FREQ=WEEKLY;UNTIL=20261122T002640Z;BYDAY=SA;WKST=MO";
         assert_eq!(rules, [first], "the rule with the lowest number");
         assert_eq!(copied.count, before.count);
-        let more = copied.warnings.last().unwrap();
-        assert_eq!(
-            more,
-            "left out: 2 more rules of events that repeat by several (Android takes one)"
+        let told = "left out: 2 more rules of events that repeat by several (Android takes one)";
+        assert!(
+            copied.warnings.contains(&told.into()),
+            "{:?}",
+            copied.warnings
         );
         assert_eq!(copied.warnings.len(), before.warnings.len() + 1);
     }
