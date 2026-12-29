@@ -148,7 +148,8 @@ impl Database {
     /// that name does not count: reading it could run anything.
     pub fn columns(&self, table: &str) -> Result<HashSet<String>> {
         let read = || -> rusqlite::Result<HashSet<String>> {
-            let sql = "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = ?1 AND sql NOT LIKE 'CREATE VIRTUAL%'";
+            // SQLite itself writes these words in front of every real table, spelled like this.
+            let sql = "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = ?1 AND sql LIKE 'CREATE TABLE%'";
             let there: i64 = self.conn.query_row(sql, [table], |r| r.get(0))?;
             if there == 0 {
                 return Ok(HashSet::new());
@@ -292,6 +293,22 @@ mod tests {
         let d = open(tmp.path(), "db").unwrap();
         assert!(d.columns("t").unwrap().is_empty());
         assert_eq!(numbers(&d).unwrap(), []);
+    }
+
+    /// Reading one runs code of its module on what the backup says, however it is spelled.
+    #[test]
+    fn a_virtual_table_is_no_table() {
+        for spelled in ["CREATE VIRTUAL", "CREATE /**/ VIRTUAL", "create\tvirtual"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let conn = Connection::open(tmp.path().join("db")).unwrap();
+            conn.execute_batch("CREATE VIRTUAL TABLE t USING fts5(a, b); INSERT INTO t VALUES (1, 'x'); PRAGMA writable_schema = ON;").unwrap();
+            let sql = "UPDATE sqlite_schema SET sql = replace(sql, 'CREATE VIRTUAL', ?1) WHERE name = 't'";
+            assert_eq!(conn.execute(sql, [spelled]).unwrap(), 1);
+            drop(conn);
+            let d = open(tmp.path(), "db").unwrap();
+            assert!(d.columns("t").unwrap().is_empty(), "{spelled}");
+            assert_eq!(numbers(&d).unwrap(), [], "{spelled}");
+        }
     }
 
     /// Every damaged page is an error or fewer rows; nothing hangs.
