@@ -31,6 +31,10 @@ const DAY: i64 = 86_400;
 /// Other programs need the changes of the clock up to some year.
 const LAST_CHANGE: i64 = 2_145_916_800; // 2038
 
+/// How many calendars with events are copied. An iPhone has a few dozen. Each takes some memory and
+/// becomes a file, and a small database can name any number.
+const MOST_CALENDARS: usize = 1000;
+
 /// The kinds of `Store.type` that no phone keeps as its own events.
 const SUBSCRIBED: i64 = 4;
 const BIRTHDAYS: i64 = 5;
@@ -320,6 +324,9 @@ struct Notes {
     /// The iPhone keeps them, but its calendar does not show them.
     not_shown: u64,
     without_calendar: u64,
+    /// Events of calendars beyond `MOST_CALENDARS`, and those calendars.
+    of_too_many: u64,
+    too_many: HashSet<i64>,
     more_rules: u64,
     /// Dates that a series leaves out, without that series.
     cancelled_alone: u64,
@@ -488,12 +495,28 @@ fn color(raw: &str) -> Option<i64> {
     i64::from_str_radix(raw.strip_prefix('#')?.get(..6)?, 16).ok()
 }
 
-/// One calendar of the iPhone.
+/// One calendar of the iPhone. Small, since most of a crafted database can be calendars.
 struct Calendar {
     /// The list that it is in.
     store: Option<i64>,
-    columns: Value,
+    title: String,
+    color: Option<i64>,
     events: Vec<Event>,
+}
+
+impl Calendar {
+    /// As Android keeps it.
+    fn columns(&self, account: &str, here: &str) -> Value {
+        let mut columns = json!({
+            "calendar_displayName": self.title,
+            "account_type": account,
+            "calendar_timezone": here,
+        });
+        if let Some(color) = self.color {
+            columns["calendar_color"] = color.into();
+        }
+        columns
+    }
 }
 
 /// One calendar as a file of its own.
@@ -523,12 +546,8 @@ fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
     let wanted = ["store_id", "title", "color", "subcal_url"];
     d.each("Calendar", &wanted, |r| {
         let store = r.int("store_id");
-        let of = store.and_then(|s| stores.get(&s));
-        let kind = of.map_or(0, |(kind, ..)| *kind);
-        let account = match of {
-            Some((_, Whose::Account(account), _)) => account,
-            _ => LOCAL,
-        };
+        let kind = store.and_then(|s| stores.get(&s));
+        let kind = kind.map_or(0, |(kind, ..)| *kind);
         let title = r.text("title");
         if matches!(kind, SUBSCRIBED | BIRTHDAYS | REMINDERS) {
             stay.insert(r.id);
@@ -537,19 +556,11 @@ fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
             SUBSCRIBED => subscribed.push((title, r.text("subcal_url"))),
             BIRTHDAYS | REMINDERS => {}
             _ => {
-                let mut columns = json!({
-                    "calendar_displayName": title,
-                    "account_type": account,
-                    "calendar_timezone": here,
-                });
-                if let Some(color) = color(&r.text("color")) {
-                    columns["calendar_color"] = color.into();
-                }
-                let events = Vec::new();
                 let calendar = Calendar {
                     store,
-                    columns,
-                    events,
+                    title,
+                    color: color(&r.text("color")),
+                    events: Vec::new(),
                 };
                 calendars.insert(r.id, calendar);
             }
@@ -562,6 +573,7 @@ fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
         here: here.into(),
     };
     let mut notes = Notes::default();
+    let mut filled = 0;
     d.each_of_main("CalendarItem", &ITEM, |r| {
         let is = |column: &str| r.int(column).unwrap_or(0) != 0;
         let of_calendar = r.int("calendar_id");
@@ -577,24 +589,39 @@ fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
             notes.without_calendar += 1;
             return Ok(());
         };
+        if calendar.events.is_empty() && filled == MOST_CALENDARS {
+            notes.of_too_many += 1;
+            notes.too_many.extend(of_calendar);
+            return Ok(());
+        }
         let place = r.int("location_id").and_then(|l| of.places.get(&l));
         let place = d.shared(place.map_or("", String::as_str))?;
         match event(r, place, &of, &mut zones) {
-            Some(event) => calendar.events.push(event),
+            Some(event) => {
+                filled += usize::from(calendar.events.is_empty());
+                calendar.events.push(event);
+            }
             None => notes.without_date += 1,
         }
         Ok(())
     })?;
     let now = utc_iso(now_secs()).replace(['-', ':'], "");
     let mut files = Vec::new();
-    for c in calendars.into_values() {
-        let events = finish(c.events, &of, &mut notes);
-        if !events.is_empty() {
-            if let Some((_, whose, name)) = c.store.and_then(|s| stores.get(&s)) {
-                servers.add(whose, name);
-            }
-            files.push(file(b, &c.columns, &events, &mut zones, &now)?);
+    for mut c in calendars.into_values() {
+        let events = finish(std::mem::take(&mut c.events), &of, &mut notes);
+        if events.is_empty() {
+            continue;
         }
+        let store = c.store.and_then(|s| stores.get(&s));
+        if let Some((_, whose, name)) = store {
+            servers.add(whose, name);
+        }
+        let account = match store {
+            Some((_, Whose::Account(account), _)) => account,
+            _ => LOCAL,
+        };
+        let columns = c.columns(account, here);
+        files.push(file(b, &columns, &events, &mut zones, &now)?);
     }
     let mut told = servers.notes("the calendars");
     for (title, link) in subscribed {
@@ -624,6 +651,13 @@ fn files(b: &IphoneBackup, here: &str) -> Result<(Vec<File>, Vec<String>)> {
     ] {
         told.extend(left_out(n, ["event", "events"], why));
     }
+    let too_many = match notes.too_many.len() {
+        1 => "1 more calendar".into(),
+        n => format!("{n} more calendars"),
+    };
+    let too_many =
+        format!("of {too_many}: phonehop copies {MOST_CALENDARS} calendars of an iPhone");
+    told.extend(left_out(notes.of_too_many, ["event", "events"], &too_many));
     let cancelled = match notes.cancelled_alone {
         1 => "of a repeated event that does not come",
         _ => "of repeated events that do not come",
@@ -921,6 +955,40 @@ mod tests {
             .filter(|w| !before.warnings.contains(w))
             .collect();
         assert_eq!(more, ["left out: 1 event without a usable date"]);
+    }
+
+    /// Each costs memory and a file, and a small database can have any number. Empty ones do not
+    /// count: they do not come anyway.
+    #[test]
+    fn of_too_many_calendars_the_rest_is_counted() {
+        let many = |table: &str, from: usize, n: usize, row: &str| {
+            format!(
+                "WITH RECURSIVE r(n) AS (SELECT {from} UNION ALL SELECT n + 1 FROM r LIMIT {n}) INSERT INTO {table} SELECT {row} FROM r;"
+            )
+        };
+        let event = "n, 'e', NULL, NULL, 806922000, 'UTC', 806925600, 0, n, 0, NULL, 0, 0, NULL, 'uid-' || n, 0, 2, 0";
+        // Two calendars of `SQL` have events already.
+        let more = [
+            many("Calendar", 100, 50, "n, 1, 'leer', NULL, NULL"),
+            many("Calendar", 1000, MOST_CALENDARS, "n, 1, 'c' || n, NULL, NULL"),
+            many("CalendarItem", 1000, MOST_CALENDARS, event),
+            "INSERT INTO CalendarItem VALUES (9000, 'x', NULL, NULL, 806922000, 'UTC', 806925600, 0, 1000, 0, NULL, 0, 0, NULL, 'a', 0, 2, 0);".into(),
+            format!(
+                "INSERT INTO CalendarItem VALUES (9001, 'x', NULL, NULL, 806922000, 'UTC', 806925600, 0, {}, 0, NULL, 0, 0, NULL, 'b', 0, 2, 0);",
+                1000 + MOST_CALENDARS - 1
+            ),
+        ];
+        let (before, _) = copied();
+        let (copied, files) = copied_with(&more.concat());
+        assert_eq!(files.len(), MOST_CALENDARS);
+        assert_eq!(copied.count, before.count + MOST_CALENDARS as u64 - 1);
+        let told =
+            "left out: 3 events of 2 more calendars: phonehop copies 1000 calendars of an iPhone";
+        assert!(
+            copied.warnings.contains(&told.into()),
+            "{:?}",
+            copied.warnings
+        );
     }
 
     /// As for contacts: the calendar of an unknown account comes, and may come twice.
