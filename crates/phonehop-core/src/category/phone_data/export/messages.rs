@@ -472,7 +472,13 @@ mod tests {
             names: &names,
         };
         let mut book = Conversations::default();
-        for (date, name) in [(2, Some("Hiking <3")), (1, Some("Old")), (3, None)] {
+        // Who takes the name away again leaves a blank one.
+        for (date, name) in [
+            (2, Some("Hiking <3")),
+            (1, Some("Old")),
+            (3, None),
+            (4, Some(" \n")),
+        ] {
             let mut m: Mms = serde_json::from_value(json!({
                 "mms": {"date": date, "msg_box": 2}, "thread": [ADA, "bo@example.com"],
             }))

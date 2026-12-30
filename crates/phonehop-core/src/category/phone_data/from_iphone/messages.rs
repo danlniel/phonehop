@@ -747,7 +747,7 @@ impl Left {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::category::phone_data::from_iphone::tests::written;
+    use crate::category::phone_data::from_iphone::tests::{written, written_while};
     use crate::iphone::HOME;
     use crate::iphone::test_backup::TestBackup;
     use crate::model::category::CategoryId;
@@ -1048,20 +1048,66 @@ mod tests {
         );
     }
 
+    /// The columns say what came of a message, and what is none.
+    #[test]
+    fn what_an_iphone_notes_about_a_message_counts() {
+        let of = |columns: &str, values: &str| {
+            let (_tmp, b) = with(&format!(
+                "INSERT INTO handle VALUES (2, 'urn:biz:1', 'iMessage');
+                INSERT INTO message (guid, text, date, {columns}) VALUES ('a', 'x', 1, {values});"
+            ));
+            let (all, mut said) = came(&b);
+            said.retain(|s| s.starts_with("left out: "));
+            assert_eq!(all.len() + said.len(), 1, "{columns}: {values}: {said:?}");
+            said.pop().unwrap_or_default()
+        };
+        // From 3000 on somebody takes the reaction back. 1000 is a sticker on a message.
+        for (kind, comes) in [
+            (1000, true),
+            (2000, false),
+            (2999, false),
+            (3000, false),
+            (3999, false),
+            (4000, true),
+        ] {
+            let said = of("handle_id, associated_message_type", &format!("1, {kind}"));
+            assert_eq!(said.is_empty(), comes, "{kind}: {said}");
+            assert!(comes || said.contains("1 reaction"), "{kind}: {said}");
+        }
+        for (sent, delivered, error, comes) in [
+            (1, 0, 0, true),
+            (1, 0, 22, false),
+            (0, 0, 0, false),
+            (0, 1, 22, true),
+        ] {
+            let columns = "handle_id, is_from_me, is_sent, is_delivered, error";
+            let said = of(columns, &format!("1, 1, {sent}, {delivered}, {error}"));
+            assert_eq!(said.is_empty(), comes, "{sent} {delivered} {error}: {said}");
+            assert!(comes || said.contains("never left the iPhone"), "{said}");
+        }
+        let said = of("handle_id, group_action_type", "1, 1");
+        assert!(said.contains("1 note in a conversation"), "{said}");
+        // Not in any chat.
+        let said = of("handle_id", "2");
+        assert!(said.contains("mostly of companies"), "{said}");
+    }
+
     /// Otherwise a newer backup would bring it a second time, in the other form.
     #[test]
     fn what_is_an_mms_stays_one() {
         let (_tmp, b) = with(&format!(
-            "INSERT INTO chat (ROWID, style) VALUES (2, 43), (3, 45); INSERT INTO chat_handle_join VALUES (2, 1), (3, 1);
-            {A_MESSAGE} VALUES ('group', 'only one is left', 1, 1), ('file', 'look', 1, 2), ('text', 'hi', 1, 3), ('link', 'https://example.com', 1, 4);
-            INSERT INTO chat_message_join VALUES (2, 1), (3, 2), (3, 3), (3, 4);
+            "INSERT INTO handle VALUES (2, 'bo@example.com', 'iMessage');
+            INSERT INTO chat (ROWID, style) VALUES (2, 43), (3, 45), (4, 45); INSERT INTO chat_handle_join VALUES (2, 1), (3, 1), (4, 2);
+            {A_MESSAGE} VALUES ('group', 'only one is left', 1, 1), ('file', 'look', 1, 2), ('text', 'hi', 1, 3), ('link', 'https://example.com', 1, 4), ('mail', 'an SMS has a number', 2, 5);
+            INSERT INTO chat_message_join VALUES (2, 1), (3, 2), (3, 3), (3, 4), (4, 5);
             INSERT INTO attachment (ROWID, filename, transfer_name) VALUES (1, '~/Library/SMS/only-in-icloud.jpg', 'a.jpg'), (2, '~/Library/SMS/x', 'x.pluginPayloadAttachment');
             INSERT INTO message_attachment_join VALUES (2, 1), (4, 2);"
         ));
         let (all, said) = came(&b);
         let kinds: Vec<bool> = all.iter().map(|m| m.get("mms").is_some()).collect();
-        assert_eq!(kinds, [false, false, true, true]);
+        assert_eq!(kinds, [false, false, true, true, true]);
         assert_eq!(all[2]["mms"]["m_id"], "group");
+        assert_eq!(all[4]["mms"]["m_id"], "mail");
         assert_eq!(
             said,
             [
@@ -1146,6 +1192,62 @@ mod tests {
                 "left out: 1 message of files only, and none of them could be copied: not in the backup (often only in iCloud), over 64 MB, or damaged",
                 "left out: 1 file of a message that could not be read",
             ]
+        );
+    }
+
+    /// The room was counted with the size that it had.
+    #[test]
+    fn a_file_that_grows_meanwhile_is_not_read_further() {
+        let (tmp, b) = with_files(
+            &format!(
+                "{A_MESSAGE} VALUES ('a', 'first', 1, 1), ('b', 'look', 1, 2);
+                INSERT INTO attachment (ROWID, filename) VALUES (1, '~/Library/SMS/a.png');
+                INSERT INTO message_attachment_join VALUES (2, 1);"
+            ),
+            &[("a.png", b"png")],
+            None,
+        );
+        // The second file of the test's backup.
+        let stored = tmp.path().join("07").join(format!("07{:038x}", 1));
+        assert_eq!(std::fs::read(&stored).unwrap(), b"png");
+        let grow = &mut |n| {
+            if n == 1 {
+                std::fs::write(&stored, b"png, and more").unwrap();
+            }
+        };
+        let (copied, files) = written_while(CategoryId::Messages, &b, "UTC", grow);
+        assert_eq!(copied.count, 2);
+        let (_, content) = files.last().unwrap();
+        assert_eq!(std::str::from_utf8(content).unwrap(), "png");
+    }
+
+    /// One message can have a thousand files.
+    #[test]
+    fn a_stop_counts_before_each_file() {
+        let rows = format!(
+            "{A_MESSAGE} VALUES ('a', 'look', 1, 1);
+            INSERT INTO attachment (ROWID, filename) VALUES (1, '~/Library/SMS/a.png');
+            INSERT INTO message_attachment_join VALUES (1, 1);"
+        );
+        let (tmp, _) = with_files(&rows, &[("a.png", b"png")], None);
+        let stop = crate::stop::StopFlag::default();
+        let b = IphoneBackup::open(tmp.path(), None, &stop).unwrap();
+        let d = database(&b, "the messages", STORE).unwrap();
+        let around = Around::read(&d, &b).unwrap();
+        let mut ended = None;
+        let _ = d.each_of_main("message", &MESSAGE, |r| {
+            let m = message(r, &around, &mut Pass::default()).unwrap();
+            stop.stop();
+            let to = tempfile::tempdir().unwrap();
+            let kind = CategoryId::Messages;
+            let spec = crate::test_support::part_spec(to.path(), kind.id(), kind);
+            let w = &mut PartSeriesWriter::new(spec);
+            ended = Some(m.write(&b, w, "mms/000001", &mut Left::default()));
+            Ok(())
+        });
+        assert!(
+            matches!(ended, Some(Err(crate::Error::Stopped))),
+            "{ended:?}"
         );
     }
 
@@ -1284,12 +1386,13 @@ mod tests {
         );
     }
 
-    /// Each message has the name of its group again: a small file could fill the disk.
+    /// Each message has the name of its group again: a small file could fill the disk. A text
+    /// has it in the backup, too.
     #[test]
     fn a_long_name_in_many_messages_is_damage() {
-        let many = |n: u32| {
+        let many = |style: i64, n: u32| {
             let (_tmp, b) = with(&format!(
-                "INSERT INTO chat (ROWID, style, display_name) VALUES (2, 43, CAST(zeroblob(200000) AS TEXT));
+                "INSERT INTO chat (ROWID, style, display_name) VALUES (2, {style}, CAST(zeroblob(200000) AS TEXT));
                 INSERT INTO chat_handle_join VALUES (2, 1);
                 WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT {n})
                 {A_MESSAGE} SELECT n, 'x', 1, n FROM r;
@@ -1300,9 +1403,12 @@ mod tests {
             let spec = crate::test_support::part_spec(tmp.path(), kind.id(), kind);
             copy(&b, &mut PartSeriesWriter::new(spec), &mut |_| {})
         };
-        assert_eq!(many(3).unwrap().count, 3);
-        let e = many(400).err().unwrap().to_string();
-        assert!(e.contains("the database is damaged"), "{e}");
+        for (style, pictures) in [(GROUP, 3), (45, 0)] {
+            let few = many(style, 3).unwrap();
+            assert_eq!((few.count, few.picture_messages), (3, Some(pictures)));
+            let e = many(style, 400).err().unwrap().to_string();
+            assert!(e.contains("the database is damaged"), "{e}");
+        }
     }
 
     /// Else a small file could keep phonehop busy for an hour.

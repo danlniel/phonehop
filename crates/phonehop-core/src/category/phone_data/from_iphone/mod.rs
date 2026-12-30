@@ -106,9 +106,19 @@ mod tests {
         b: &IphoneBackup,
         here: &str,
     ) -> (Copied, Vec<(String, Vec<u8>)>) {
+        written_while(kind, b, here, &mut |_| {})
+    }
+
+    /// `count` is told after each entry, and can do something meanwhile.
+    pub fn written_while(
+        kind: CategoryId,
+        b: &IphoneBackup,
+        here: &str,
+        count: &mut Count,
+    ) -> (Copied, Vec<(String, Vec<u8>)>) {
         let tmp = tempfile::tempdir().unwrap();
         let mut w = PartSeriesWriter::new(part_spec(tmp.path(), kind.id(), kind));
-        let copied = copy(kind, b, &mut w, &mut |_| {}, here).unwrap();
+        let copied = copy(kind, b, &mut w, count, here).unwrap();
         let parts = w.finish().unwrap();
         let series = SeriesReader::new(tmp.path(), &parts, None);
         let mut files = Vec::new();
