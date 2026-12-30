@@ -66,7 +66,7 @@ impl Writer<'_> {
         let to = place(&path, self.category, date, self.zone);
         let mut file = match self.out.begin(&to) {
             Ok(file) => file,
-            // Too long, for example. Nobody can give a file in a backup another name.
+            // The drive takes the file under no name: its folder can have too long a path.
             Err(e) if self.out.refused(&e) => {
                 self.done.refused.push(path);
                 return Ok(());

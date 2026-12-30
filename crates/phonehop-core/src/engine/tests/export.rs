@@ -287,39 +287,97 @@ fn a_character_that_the_drive_refuses_changes_the_name() {
     assert!(!lacks.contains(" → "), "{readme}");
 }
 
-/// Nobody can give a file in a backup another name, and a plain one can be refused, too.
+/// A plain name can be refused, too, whatever the reason. It costs nothing: neither the file nor
+/// all messages or events.
 #[test]
-fn a_name_that_the_drive_refuses_costs_only_that_file() {
+fn a_plain_name_that_the_drive_refuses_costs_nothing() {
+    const LONG: &str = "a name of plain letters that is too long for this drive";
     let dev = FakeDevice::android(34);
-    for name in ["a", "b", "bä", "c", "d"] {
-        dev.put_file(&format!("{R}/DCIM/Camera/{name}.jpg"), b"x", 1);
+    for name in ["a", LONG] {
+        dev.put_file(&format!("{R}/DCIM/{LONG}/{name}.jpg"), name.as_bytes(), 1);
+    }
+    let kind = |k: &str| format!("vnd.android.cursor.item/{k}");
+    let ada = json!({"account_type": null, "starred": 0, "groups": [], "data": [
+        {"mimetype": kind("name"), "data1": LONG, "data2": LONG},
+        {"mimetype": kind("phone_v2"), "data1": "+491705551234", "data2": 2},
+    ]});
+    let calendar = json!({
+        "account_type": "LOCAL", "calendar_displayName": LONG,
+        "calendar_timezone": "Europe/Berlin",
+    });
+    let day = json!({
+        "_id": 1, "title": "All day", "start": {"text": "20260501"},
+        "end": {"text": "20260502"}, "reminders": [], "guests": [],
+    });
+    dev.set_phone_data(PhoneData {
+        contacts: vec![(ada, Vec::new())],
+        sms: vec![
+            json!({"address": "+491705551234", "date": 1000, "type": 1, "read": 1, "body": "hello"}),
+        ],
+        calendars: vec![(calendar, vec![day])],
+        ..PhoneData::default()
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&dev, tmp.path(), None);
+    let to = tmp.path().join("out");
+    std::fs::create_dir(&to).unwrap();
+    // The folder of the export has 40 bytes.
+    let disk = SmallDisk::with_longest_name(&to, 45);
+    let (dir, report) = export(&backup, &to, None);
+    drop(disk);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    assert_eq!(
+        tree(&dir),
+        [
+            "Calendar/file.ics",
+            "Contacts/Phone.vcf",
+            "Messages/file.html",
+            "Messages/index.html",
+            "Photos/DCIM/folder/1970-01/a.jpg",
+            "Photos/DCIM/folder/1970-01/file.jpg",
+            "README.txt"
+        ]
+    );
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+    assert_eq!(read("Photos/DCIM/folder/1970-01/file.jpg"), LONG);
+    let link = format!("<a href=\"file.html\"><bdi>{LONG}</bdi></a>");
+    assert!(read("Messages/index.html").contains(&link));
+    let changed = format!("Messages/{LONG}.html → file.html");
+    assert!(read("README.txt").contains(&changed));
+}
+
+/// A drive that takes a file under no name at all: that costs only this file.
+#[test]
+fn a_file_that_the_drive_takes_under_no_name_costs_only_itself() {
+    let dev = FakeDevice::android(34);
+    for name in ["a.jpg", "b.jpg", "c.mp4", "d.mp4"] {
+        dev.put_file(&format!("{R}/DCIM/Camera/{name}"), b"x", 1);
     }
     let tmp = tempfile::tempdir().unwrap();
     let backup = backup_of(&dev, tmp.path(), None);
     let to = tmp.path().join("out");
     std::fs::create_dir(&to).unwrap();
-    let disk = SmallDisk::with_refused_name(&to, "b");
+    let disk = SmallDisk::with_refused_name(&to, ".mp4");
     let (dir, report) = export(&backup, &to, None);
     drop(disk);
     assert_eq!(report.exit_code(), 2, "{report:?}");
     let says = says(&report, "photos:DCIM");
     assert!(
         says.contains("2 file(s) have a name or a path that this drive does not take")
-            && says.contains("(DCIM/Camera/b.jpg, DCIM/Camera/bä.jpg)")
-            && says.contains("the rest was exported: 3 file(s)"),
+            && says.contains("(DCIM/Camera/c.mp4, DCIM/Camera/d.mp4)")
+            && says.contains("the rest was exported: 2 file(s)"),
         "{says}"
     );
     assert_eq!(
         tree(&dir),
         [
             "Photos/DCIM/Camera/1970-01/a.jpg",
-            "Photos/DCIM/Camera/1970-01/c.jpg",
-            "Photos/DCIM/Camera/1970-01/d.jpg",
+            "Photos/DCIM/Camera/1970-01/b.jpg",
             "README.txt"
         ]
     );
     let readme = std::fs::read_to_string(dir.join("README.txt")).unwrap();
-    assert!(readme.contains("DCIM/Camera/b.jpg"), "{readme}");
+    assert!(readme.contains("DCIM/Camera/c.mp4"), "{readme}");
 }
 
 /// eCryptfs, in some encrypted folders of a NAS, takes names of up to 143 bytes: a long download

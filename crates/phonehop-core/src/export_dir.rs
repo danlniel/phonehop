@@ -67,6 +67,18 @@ fn plain_name(name: &str) -> String {
     safe_name(&shortened(&plain, SHORTER))
 }
 
+/// The name to try when a drive refused the plain one, too: one that phonehop makes up. It keeps
+/// a plain ending, so that the file still opens.
+fn made_up_name(name: &str, is_folder: bool) -> String {
+    let ending = split_ending(name).1;
+    let plain = ending.chars().skip(1).all(|c| c.is_ascii_alphanumeric());
+    match (is_folder, plain) {
+        (true, _) => "folder".into(),
+        (false, true) => format!("file{ending}"),
+        (false, false) => "file".into(),
+    }
+}
+
 /// `("a", ".jpg")`. A name without an ending has an empty one.
 fn split_ending(name: &str) -> (&str, &str) {
     match name.rfind('.') {
@@ -264,7 +276,8 @@ impl ExportDir {
 
     /// Makes a file or a folder called `name` in `folder` with `make`, and gives its path. No
     /// drive takes every name: macOS refuses characters that it does not know, and eCryptfs long
-    /// names. Such a name gets plain characters, and fewer of them.
+    /// names. Such a name gets plain characters, and fewer of them. If the drive refuses that,
+    /// too, whatever its reason, phonehop makes a name up.
     fn make<T>(
         &mut self,
         folder: &str,
@@ -273,27 +286,36 @@ impl ExportDir {
         make: impl Fn(&Path) -> Result<T>,
     ) -> Result<(String, T)> {
         let (path, key) = self.free(folder, name);
-        match make(&self.on_disk(&path)) {
+        let mut refused = match make(&self.on_disk(&path)) {
             Ok(made) => {
                 self.names.insert(key, (path.clone(), is_folder));
-                Ok((path, made))
+                return Ok((path, made));
             }
-            Err(e) if self.refused(&e) => {
-                let other = plain_name(name);
-                if other == name {
-                    return Err(e);
+            Err(e) => e,
+        };
+        let mut tried = vec![name.to_string()];
+        for other in [plain_name(name), made_up_name(name, is_folder)] {
+            if !self.refused(&refused) {
+                break;
+            }
+            if tried.contains(&other) {
+                continue;
+            }
+            let (there, there_key) = self.free(folder, &other);
+            match make(&self.on_disk(&there)) {
+                Ok(made) => {
+                    let new = there.rsplit('/').next().unwrap_or_default();
+                    self.renamed.push(format!("{path} → {new}"));
+                    self.names.insert(there_key, (there.clone(), is_folder));
+                    // What comes next for the refused folder goes into the same one.
+                    self.names.insert(key, (there.clone(), is_folder));
+                    return Ok((there, made));
                 }
-                let (plain, plain_key) = self.free(folder, &other);
-                let made = make(&self.on_disk(&plain))?;
-                let new = plain.rsplit('/').next().unwrap_or_default();
-                self.renamed.push(format!("{path} → {new}"));
-                self.names.insert(plain_key, (plain.clone(), is_folder));
-                // What comes next for the refused folder goes into the same one.
-                self.names.insert(key, (plain.clone(), is_folder));
-                Ok((plain, made))
+                Err(e) => refused = e,
             }
-            Err(e) => Err(e),
+            tried.push(other);
         }
+        Err(refused)
     }
 
     /// The path of the folder `name` in `folder`. One that is there is used again.
@@ -539,12 +561,38 @@ mod tests {
         );
     }
 
-    /// A name that the drive refuses whatever its length is still refused, and costs only itself.
+    /// A drive can refuse a short and plain name, too. Then phonehop makes one up.
     #[test]
-    fn a_short_plain_name_that_the_drive_refuses_stays_refused() {
+    fn a_plain_name_that_the_drive_refuses_gets_a_made_up_one() {
         let (_tmp, mut out) = new();
         let _disk = SmallDisk::with_refused_name(out.root(), "b");
-        assert!(out.begin("Files/b.txt").is_err());
+        assert_eq!(put(&mut out, "Files/b.txt", "1"), "Files/file.txt");
+        assert_eq!(put(&mut out, "Files/bä.txt", "2"), "Files/file (2).txt");
+        assert_eq!(put(&mut out, "Files/b/a.txt", "3"), "Files/folder/a.txt");
+        assert_eq!(put(&mut out, "Files/b/c.txt", "4"), "Files/folder/c.txt");
+        assert_eq!(
+            put(&mut out, "Files/file.txt", "5"),
+            "Files/file (3).txt",
+            "nothing is written over"
+        );
+        assert_eq!(
+            out.renamed(),
+            [
+                "Files/b.txt → file.txt",
+                "Files/bä.txt → file (2).txt",
+                "Files/b → folder",
+            ]
+        );
+    }
+
+    /// One that takes no name with this ending takes no name for the file, and that costs only
+    /// this file.
+    #[test]
+    fn a_file_that_the_drive_takes_under_no_name_stays_refused() {
+        let (_tmp, mut out) = new();
+        let _disk = SmallDisk::with_refused_name(out.root(), "b");
+        assert!(out.begin("Files/a.pub").is_err());
+        assert!(out.begin("Files/file.pub").is_err());
         assert_eq!(put(&mut out, "Files/a.txt", "a"), "Files/a.txt");
         assert!(out.renamed().is_empty());
     }
