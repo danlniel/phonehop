@@ -592,6 +592,10 @@ impl PhoneData {
                         continue; // Android says "done" and writes nothing
                     }
                     let row = line["sms"].clone();
+                    let body = row["body"].as_str().unwrap_or_default();
+                    if 2 * body.encode_utf16().count() > ONE_CALL {
+                        continue; // it does not get through, and Android says nothing
+                    }
                     let seen = self.shows(&row, "type");
                     self.sms.push(row);
                     if !seen {

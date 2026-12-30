@@ -22,9 +22,9 @@ use crate::plist::{APPLE_EPOCH, unix};
 pub const STORE: &str = "Library/SMS/sms.db";
 /// The files of one message together. The helper on the phone holds a whole message in memory.
 const MOST_IN_FILES: u64 = 64 * 1024 * 1024;
-/// The words of one message, with the names of everybody in it. An app on Android cannot read a
-/// row of more than 2 MB.
-const MOST_IN_WORDS: u64 = 1024 * 1024;
+/// The words of one message, with the names of everybody in it. They go to Android in one call,
+/// which takes about 1 MB, and there a letter has two bytes.
+const MOST_IN_WORDS: u64 = 256 * 1024;
 /// So many files and pieces of text in one message. An iPhone sends some 20 at once.
 const MOST_PIECES: usize = 1000;
 /// What `message.json` says of a person, beside the number.
@@ -710,7 +710,7 @@ impl Left {
             left_out(
                 self.too_long,
                 messages,
-                "too long for Android (over 1 MB of text, or over 1,000 files)",
+                "too long for Android (over 256 KB of text, or over 1,000 files)",
             ),
             left_out(self.twice, messages, "that the backup has twice"),
             left_out(
@@ -1289,7 +1289,7 @@ mod tests {
     fn a_long_name_in_many_messages_is_damage() {
         let many = |n: u32| {
             let (_tmp, b) = with(&format!(
-                "INSERT INTO chat (ROWID, style, display_name) VALUES (2, 43, CAST(zeroblob(1000000) AS TEXT));
+                "INSERT INTO chat (ROWID, style, display_name) VALUES (2, 43, CAST(zeroblob(200000) AS TEXT));
                 INSERT INTO chat_handle_join VALUES (2, 1);
                 WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT {n})
                 {A_MESSAGE} SELECT n, 'x', 1, n FROM r;
@@ -1301,7 +1301,7 @@ mod tests {
             copy(&b, &mut PartSeriesWriter::new(spec), &mut |_| {})
         };
         assert_eq!(many(3).unwrap().count, 3);
-        let e = many(100).err().unwrap().to_string();
+        let e = many(400).err().unwrap().to_string();
         assert!(e.contains("the database is damaged"), "{e}");
     }
 

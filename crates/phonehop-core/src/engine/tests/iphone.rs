@@ -527,6 +527,32 @@ fn a_newer_backup_brings_a_photo_of_the_same_second() {
     assert_eq!(pictures(&dev), ["photo 1", "photo 2"]);
 }
 
+/// Android takes about 1 MB in one call, and does not say when it was more. A letter takes two
+/// bytes on its way.
+#[test]
+fn a_text_that_android_cannot_take_is_left_out_and_said() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sql = "CREATE TABLE message (guid, text, handle_id, date);
+         CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id);
+         CREATE TABLE chat (x); CREATE TABLE attachment (x);
+         CREATE TABLE chat_message_join (x); CREATE TABLE chat_handle_join (x);
+         CREATE TABLE message_attachment_join (x);
+         INSERT INTO handle VALUES (1, '+15550000001');
+         WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 20)
+         INSERT INTO message SELECT 'M' || n, printf('%.*c', n * 50000, 'x'), 1, n FROM r;";
+    let backup = TestBackup::new().database(HOME, "Library/SMS/sms.db", sql);
+    let backup = written(backup, tmp.path());
+    let dev = FakeDevice::android(34);
+    let (r, _) = restore(restore_job(&dev, &backup, None));
+    assert_eq!(says(&r, "messages"), "5 messages added");
+    let item = r.items.iter().find(|i| i.item == "messages").unwrap();
+    assert!(
+        item.warnings[0].starts_with("left out: 15 messages too long for Android (over 256 KB"),
+        "{:?}",
+        item.warnings
+    );
+}
+
 /// The words about iMessage are for those who get messages.
 #[test]
 fn a_restore_without_messages_does_not_speak_of_imessage() {
