@@ -1,6 +1,6 @@
 //! SMS and MMS. Android 10 or newer.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 
 use serde::{Deserialize, Serialize};
@@ -144,24 +144,37 @@ fn sms_key(row: &Row) -> String {
     )
 }
 
-/// Any of them in common means the same message.
-fn mms_keys(mms: &Row, addrs: &[Row], texts: &[String]) -> Vec<String> {
-    let mut who: Vec<String> = addrs
-        .iter()
-        .map(|a| keys::number(&text(a, "address")))
-        .collect();
-    who.sort();
-    let of_box = number(mms, "msg_box");
-    let content = format!(
-        "{}|{of_box}|{}|{}",
-        text(mms, "date"),
-        who.join(","),
-        texts.concat()
-    );
-    let id = text(mms, "m_id");
-    // The helper writes the addresses last: a message without them may be half of one.
-    let id = (!id.is_empty() && !addrs.is_empty()).then(|| format!("id|{of_box}|{id}"));
-    id.into_iter().chain([content]).collect()
+/// What a picture message is known by.
+struct MmsKey {
+    id: Option<String>,
+    content: String,
+}
+
+/// The messages that the phone has.
+#[derive(Default)]
+struct OnPhone {
+    sms: HashSet<String>,
+    ids: HashSet<String>,
+    /// What is in the picture messages, and whether one with just that has no id.
+    contents: HashMap<String, bool>,
+}
+
+impl OnPhone {
+    fn add(&mut self, key: MmsKey) {
+        *self.contents.entry(key.content).or_default() |= key.id.is_none();
+        self.ids.extend(key.id);
+    }
+
+    /// Two ids tell two messages apart, however alike they are: photos that somebody picked
+    /// together are messages of the same second without a word. What is in them counts only
+    /// when one of the two has no id.
+    fn has(&self, key: &MmsKey) -> bool {
+        let alike = self.contents.get(&key.content);
+        match &key.id {
+            Some(id) => self.ids.contains(id) || alike == Some(&true),
+            None => alike.is_some(),
+        }
+    }
 }
 
 /// Android shows adb's shell only messages that were received or sent. If a phone has others all
@@ -284,16 +297,15 @@ fn read_mms(line: &Value, lines: &mut Lines, unread: &mut u64) -> Result<(Mms, F
     Ok((message, data))
 }
 
-/// The messages that the phone has.
-fn on_phone(helper: &Helper) -> Result<HashSet<String>> {
-    let mut there = HashSet::new();
+fn on_phone(helper: &Helper) -> Result<OnPhone> {
+    let mut there = OnPhone::default();
     helper.export(CategoryId::Messages, false, |lines| {
         while let Some(line) = lines.line()? {
             if let Some(row) = line["sms"].as_object() {
-                there.insert(sms_key(row));
+                there.sms.insert(sms_key(row));
             } else if line.get("mms").is_some() {
                 let (m, _) = read_mms(&line, lines, &mut 0)?;
-                there.extend(m.keys());
+                there.add(m.key());
             }
         }
         Ok(())
@@ -302,13 +314,23 @@ fn on_phone(helper: &Helper) -> Result<HashSet<String>> {
 }
 
 impl Mms {
-    fn keys(&self) -> Vec<String> {
-        let texts: Vec<String> = self
-            .parts
-            .iter()
-            .map(|p| text(&p.columns, "text"))
-            .collect();
-        mms_keys(&self.mms, &self.addrs, &texts)
+    fn key(&self) -> MmsKey {
+        let of_addresses = self.addrs.iter().map(|a| text(a, "address"));
+        let mut who: Vec<String> = of_addresses.map(|a| keys::number(&a)).collect();
+        who.sort();
+        let texts = self.parts.iter().map(|p| text(&p.columns, "text"));
+        let of_box = number(&self.mms, "msg_box");
+        let id = text(&self.mms, "m_id");
+        MmsKey {
+            // The helper writes the addresses last: a message without them may be half of one.
+            id: (!id.is_empty() && !who.is_empty()).then(|| format!("{of_box}|{id}")),
+            content: format!(
+                "{}|{of_box}|{}|{}",
+                text(&self.mms, "date"),
+                who.join(","),
+                texts.collect::<String>()
+            ),
+        }
     }
 
     /// Sends the message as the helper takes it.
@@ -355,7 +377,7 @@ fn for_any_sim(row: &mut Row) {
 
 /// Counts and sends what the phone does not have.
 struct Sender<'a, 'b> {
-    there: HashSet<String>,
+    there: OnPhone,
     r: Restored,
     seen: u64,
     sent: u64,
@@ -364,25 +386,28 @@ struct Sender<'a, 'b> {
 }
 
 impl Sender<'_, '_> {
-    /// Whether this one goes to the phone.
-    fn wants(&mut self, row: &Row, of_box: &str, keys: &[String]) -> bool {
+    /// Whether this one goes to the phone. `there`: the phone has it.
+    fn wants(&mut self, row: &Row, of_box: &str, there: bool) -> bool {
         self.seen += 1;
         (self.count)(self.seen);
         if !is_settled(row, of_box) {
             self.unsent += 1;
             return false;
         }
-        let new = !keys.iter().any(|k| self.there.contains(k));
-        self.sent += u64::from(new);
-        self.r.already += u64::from(!new);
-        new
+        self.sent += u64::from(!there);
+        self.r.already += u64::from(there);
+        !there
     }
 
     fn mms(&mut self, message: Option<Mms>, files: &mut Files, send: &mut Send) -> Result<()> {
         let files = std::mem::take(files);
-        match message {
-            Some(m) if self.wants(&m.mms, "msg_box", &m.keys()) => m.send(files, send),
-            _ => Ok(()),
+        let Some(m) = message else {
+            return Ok(());
+        };
+        let there = self.there.has(&m.key());
+        match self.wants(&m.mms, "msg_box", there) {
+            true => m.send(files, send),
+            false => Ok(()),
         }
     }
 }
@@ -406,7 +431,8 @@ pub fn restore(helper: &Helper, series: &SeriesReader, count: &mut Count) -> Res
             if is_ours(name, "sms", "jsonl") {
                 for line in read_text(file)?.lines() {
                     let mut row = keep(&serde_json::from_str(line)?, SMS);
-                    if s.wants(&row, "type", &[sms_key(&row)]) {
+                    let there = s.there.sms.contains(&sms_key(&row));
+                    if s.wants(&row, "type", there) {
                         for_any_sim(&mut row);
                         send(&json!({ "sms": row }), &[])?;
                     }
@@ -623,6 +649,75 @@ mod tests {
         });
         let r = put_back(&new, tmp.path(), &parts).unwrap();
         assert_eq!((r.added, r.already), (5, 0));
+    }
+
+    /// A picture message with this id and nothing but a picture. None: it has no id.
+    fn only_a_picture(id: Option<&str>) -> (Value, BTreeMap<usize, Vec<u8>>) {
+        let mut m = mms(id.unwrap_or_default(), 20, 1, "", b"jpeg");
+        m.0["parts"].as_array_mut().unwrap().remove(0);
+        m.1 = BTreeMap::from([(0, b"jpeg".to_vec())]);
+        if id.is_none() {
+            m.0["mms"].as_object_mut().unwrap().remove("m_id");
+        }
+        m
+    }
+
+    /// Photos that somebody picked together leave one by one within a second, without a word:
+    /// all that tells them apart is their id. Without one on either side, what is in them has to
+    /// do.
+    #[test]
+    fn pictures_of_the_same_second_are_told_apart_by_their_ids() {
+        for (there, in_backup, added) in [
+            (&[Some("a")][..], &[Some("a"), Some("b"), Some("c")][..], 2),
+            (&[Some("b")], &[Some("a"), Some("b")], 1),
+            (&[None], &[Some("a")], 0),
+            (&[Some("a")], &[None], 0),
+            (&[None], &[None], 0),
+            // One of them has no id, and could be any of them.
+            (&[Some("a"), None], &[Some("b")], 0),
+            (&[], &[Some("a"), None], 2),
+        ] {
+            let phone_with = |ids: &[Option<&str>]| {
+                let dev = FakeDevice::android(34);
+                dev.set_phone_data(PhoneData {
+                    mms: ids.iter().map(|id| only_a_picture(*id)).collect(),
+                    ..PhoneData::default()
+                });
+                dev
+            };
+            let tmp = tempfile::tempdir().unwrap();
+            let (_, parts) = back_up(&phone_with(in_backup), tmp.path());
+            let new = phone_with(there);
+            let all = in_backup.len() as u64;
+            let r = put_back(&new, tmp.path(), &parts).unwrap();
+            assert_eq!(
+                (r.added, r.already),
+                (added, all - added),
+                "{there:?} {in_backup:?}"
+            );
+            let r = put_back(&new, tmp.path(), &parts).unwrap();
+            assert_eq!((r.added, r.already), (0, all), "again: {in_backup:?}");
+        }
+    }
+
+    /// Nothing says who it is from, so it looks like half of one. The same one is there all the
+    /// same, and must not come again with every restore.
+    #[test]
+    fn a_picture_message_without_addresses_comes_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut m = only_a_picture(Some("a"));
+        m.0["addrs"] = json!([]);
+        let old = FakeDevice::android(34);
+        old.set_phone_data(PhoneData {
+            mms: vec![m],
+            ..PhoneData::default()
+        });
+        let (_, parts) = back_up(&old, tmp.path());
+        let new = FakeDevice::android(34);
+        for added in [1, 0] {
+            let r = put_back(&new, tmp.path(), &parts).unwrap();
+            assert_eq!((r.added, r.already), (added, 1 - added));
+        }
     }
 
     /// The names in the backup come from phonehop, not from whoever sent the picture.

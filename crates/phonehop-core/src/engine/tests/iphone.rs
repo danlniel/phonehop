@@ -9,7 +9,7 @@ use crate::fake_phone::FakeDevice;
 use crate::format::Password;
 use crate::iphone::made_up::iphone;
 use crate::iphone::test_backup::TestBackup;
-use crate::iphone::{CAMERA_ROLL, HOME};
+use crate::iphone::{CAMERA_ROLL, HOME, MEDIA};
 use crate::journal::Journal;
 use crate::local_time::Zone;
 use crate::model::category::CategoryId;
@@ -437,6 +437,94 @@ fn a_damaged_database_fails_alone() {
     assert!(contacts.starts_with("FAILED: "), "{contacts}");
     assert_eq!(says(&r, "calls"), "3 calls added");
     assert!(says(&r, "photos:DCIM").starts_with("3 files restored"));
+}
+
+/// Photos that somebody picked together: each a message of its own without a text, all of one
+/// second. `missing`: the file of this one is only in iCloud.
+fn photos_of_one_second(count: u32, missing: Option<u32>) -> TestBackup {
+    let mut sql = String::from(
+        "CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid, handle_id, date, is_from_me, is_sent, cache_has_attachments);
+         CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id);
+         CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, display_name);
+         CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, guid, filename, mime_type, transfer_name);
+         CREATE TABLE chat_message_join (chat_id, message_id);
+         CREATE TABLE chat_handle_join (chat_id, handle_id);
+         CREATE TABLE message_attachment_join (message_id, attachment_id);
+         INSERT INTO handle VALUES (1, '+15550000001');
+         INSERT INTO chat VALUES (1, '');
+         INSERT INTO chat_handle_join VALUES (1, 1);",
+    );
+    let mut b = TestBackup::new();
+    for n in 1..=count {
+        let at = 800_000_000_000_000_000_u64 + u64::from(n) * 1_000_000;
+        sql += &format!(
+            "INSERT INTO message VALUES ({n}, 'M{n}', 1, {at}, 1, 1, 1);
+             INSERT INTO chat_message_join VALUES (1, {n});
+             INSERT INTO attachment VALUES ({n}, 'F{n}', '~/Library/SMS/Attachments/{n}.jpg', 'image/jpeg', '{n}.jpg');
+             INSERT INTO message_attachment_join VALUES ({n}, {n});"
+        );
+        if missing != Some(n) {
+            let path = format!("Library/SMS/Attachments/{n}.jpg");
+            b = b.file(MEDIA, &path, format!("photo {n}").as_bytes(), 1);
+        }
+    }
+    b.database(HOME, "Library/SMS/sms.db", &sql)
+}
+
+/// What the pictures on the phone are, each once.
+fn pictures(dev: &FakeDevice) -> Vec<String> {
+    let there = dev.phone_data().mms;
+    let files = there.into_iter().flat_map(|(_, files)| files.into_values());
+    let mut all: Vec<String> = files.map(|f| String::from_utf8(f).unwrap()).collect();
+    all.sort();
+    all
+}
+
+/// The cable comes loose in the middle of them. The same run brings the rest, and the next one
+/// has nothing to add.
+#[test]
+fn photos_of_one_second_all_come_after_a_lost_phone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = written(photos_of_one_second(10, None), tmp.path());
+    let mut all: Vec<String> = (1..=10).map(|n| format!("photo {n}")).collect();
+    all.sort();
+    for after in 1..=9 {
+        let dev = FakeDevice::android(34);
+        dev.lose_import_after(after);
+        let (r, _) = restore(restore_job(&dev, &backup, None));
+        let rest = 10 - after;
+        let word = if rest == 1 { "message" } else { "messages" };
+        assert_eq!(
+            says(&r, "messages"),
+            format!("{rest} {word} added, {after} already on the phone")
+        );
+        assert_eq!(pictures(&dev), all, "lost after {after}");
+        let (r, _) = restore(restore_job(&dev, &backup, None));
+        assert_eq!(
+            says(&r, "messages"),
+            "0 messages added, 10 already on the phone"
+        );
+        assert_eq!(pictures(&dev), all, "lost after {after}, again");
+    }
+}
+
+/// In the older backup it was only in iCloud, and another one of the same second was not.
+#[test]
+fn a_newer_backup_brings_a_photo_of_the_same_second() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = FakeDevice::android(34);
+    for (name, missing, said) in [
+        ("older", Some(2), "1 message added"),
+        ("newer", None, "1 message added, 1 already on the phone"),
+        ("again", None, "0 messages added, 2 already on the phone"),
+    ] {
+        let dir = tmp.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        let backup = written(photos_of_one_second(2, missing), &dir);
+        let (r, _) = restore(restore_job(&dev, &backup, None));
+        assert_eq!(says(&r, "messages"), said, "{name}");
+    }
+    assert_eq!(pictures(&dev), ["photo 1", "photo 2"]);
 }
 
 /// The words about iMessage are for those who get messages.
