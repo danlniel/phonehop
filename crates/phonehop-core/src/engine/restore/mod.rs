@@ -211,6 +211,11 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     for note in backup.photo_notes_for(job.only.as_deref()) {
         run.notice(note);
     }
+    if plan.phone_data.contains_key(&CategoryId::Messages) {
+        if let Some(words) = backup.before_messages() {
+            run.notice(words.into());
+        }
+    }
     // What this restore would have done, had the backup held it.
     let planned: Vec<String> = plan.items().into_iter().map(|(item, _)| item).collect();
     let picked_app = |item: &str| {

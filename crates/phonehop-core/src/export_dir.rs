@@ -75,7 +75,8 @@ fn split_ending(name: &str) -> (&str, &str) {
     }
 }
 
-fn shortened(name: &str, longest: usize) -> String {
+/// At most so many bytes of it. It keeps its ending.
+pub fn shortened(name: &str, longest: usize) -> String {
     if name.len() <= longest {
         return name.into();
     }

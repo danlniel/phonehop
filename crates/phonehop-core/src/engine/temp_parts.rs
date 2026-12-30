@@ -1,8 +1,9 @@
 //! Parts that pass through this computer: a series is written when the new phone needs it, and
 //! deleted right after.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use crate::engine::job_run::megabytes;
 use crate::format::part_reader::SeriesReader;
 use crate::format::part_writer::{DEFAULT_SPLIT_BYTES, PartSeriesWriter};
 use crate::format::{BackupDir, PartInfo, Password};
@@ -24,6 +25,30 @@ pub(super) fn stand_in(series: &str, category: CategoryId, bytes: u64) -> Vec<Pa
         entries: 0,
         uncompressed_bytes: bytes,
     }]
+}
+
+/// Kept free on this computer beside what passes through.
+pub const STAGING_RESERVE_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Why `bytes` of messages cannot pass through `folder`. None: there is room.
+pub(super) fn no_room_for_messages(
+    bytes: u64,
+    folder: &Path,
+    free_space: fn(&Path) -> Result<u64>,
+) -> Result<Option<String>> {
+    if bytes == 0 {
+        return Ok(None);
+    }
+    let needed = bytes.saturating_add(STAGING_RESERVE_BYTES);
+    let here = free_space(folder)?;
+    Ok((needed > here).then(|| {
+        format!(
+            "this computer needs {} free in {} for the messages to pass through, and has {}",
+            megabytes(needed),
+            folder.display(),
+            megabytes(here)
+        )
+    }))
 }
 
 pub(super) struct TempParts {
@@ -58,6 +83,10 @@ impl TempParts {
             source,
             _lock: lock,
         })
+    }
+
+    pub fn folder(&self) -> &Path {
+        &self.folder
     }
 
     /// Writes the parts of one series with `read`.

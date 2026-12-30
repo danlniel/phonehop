@@ -13,6 +13,7 @@ use crate::category::phone_data::{Count, Row, keys, number, text};
 use crate::export_dir::{ExportDir, Exported, OpenFile, safe_name};
 use crate::format::part_reader::SeriesReader;
 use crate::html::{escape, text_of_html};
+use crate::stop::StopFlag;
 
 /// More on one page makes a browser slow.
 const PER_PAGE: usize = 5000;
@@ -44,11 +45,16 @@ struct Attachment {
 struct Conversation {
     /// The numbers of the others.
     members: Vec<String>,
+    /// What an iPhone called the group last, and when.
+    name: Option<(i64, String)>,
     messages: Vec<Message>,
 }
 
 impl Conversation {
     fn title(&self, pages: &Pages) -> String {
+        if let Some((_, name)) = &self.name {
+            return name.clone();
+        }
         let names: Vec<String> = self.members.iter().map(|m| pages.names.who(m)).collect();
         match names.is_empty() {
             true => "Unknown".into(),
@@ -112,6 +118,7 @@ impl Conversations {
                 alike.push(self.all.len());
                 self.all.push(Conversation {
                     members,
+                    name: None,
                     messages: Vec::new(),
                 });
                 self.all.len() - 1
@@ -172,7 +179,16 @@ impl Conversations {
             text,
             files,
         };
-        self.add(members, message)
+        let date = message.date;
+        let at = self.add(members, message);
+        let name = m.group_name.as_ref().filter(|n| !n.trim().is_empty());
+        let c = &mut self.all[at.0];
+        // A group that all but one have left stands beside the texts of that one person.
+        let is_newer = c.name.as_ref().is_none_or(|(d, _)| *d <= date);
+        if let Some(name) = name.filter(|_| c.members.len() > 1 && is_newer) {
+            c.name = Some((date, name.clone()));
+        }
+        at
     }
 }
 
@@ -290,6 +306,7 @@ fn write_pages(
     out: &mut ExportDir,
     pages: &Pages,
     with_numbers: bool,
+    stop: &StopFlag,
 ) -> Result<(i64, String)> {
     let title = c.title(pages);
     let name = safe_name(&title.chars().take(TITLE).collect::<String>());
@@ -305,6 +322,7 @@ fn write_pages(
     let names: Vec<String> = files.iter().map(|f| beside_the_pages(f.path())).collect();
     let of_days: Vec<String> = chunks.iter().map(|m| days(m, pages)).collect();
     for (here, (mut file, messages)) in files.into_iter().zip(chunks).enumerate() {
+        stop.look()?;
         let nav = navigation(&names, &of_days, here);
         file.write_all(conversation_page(c, messages, &nav, pages).as_bytes())?;
         out.finish(file, None)?;
@@ -332,6 +350,7 @@ pub fn export(
     out: &mut ExportDir,
     pages: &Pages,
     count: &mut Count,
+    stop: &StopFlag,
 ) -> Result<Exported> {
     // Begun first, so that no conversation gets its name.
     let mut index = out.begin(&format!("{FOLDER}index.html"))?;
@@ -342,6 +361,7 @@ pub fn export(
     let damaged = each_sound_file(series, |name, file| {
         if is_ours(name, "sms", "jsonl") {
             for line in read_text(file)?.lines() {
+                stop.look()?;
                 book.sms(&serde_json::from_str(line)?);
                 n += 1;
                 count(n);
@@ -352,6 +372,7 @@ pub fn export(
         let Some((folder, name)) = mms else {
             return Ok(()); // sims.json
         };
+        stop.look()?;
         if name == "message.json" {
             let at = book.mms(&serde_json::from_slice(&read_all(file)?)?);
             open = Some((folder.into(), at));
@@ -385,7 +406,7 @@ pub fn export(
     let mut rows = Vec::new();
     for (c, title) in book.all.iter_mut().zip(&titles) {
         c.messages.sort_by_key(|m| m.date);
-        rows.push(write_pages(c, out, pages, times[title.as_str()] > 1)?);
+        rows.push(write_pages(c, out, pages, times[title.as_str()] > 1, stop)?);
     }
     rows.sort_by_key(|(last, _)| Reverse(*last));
     let rows: String = rows.into_iter().map(|(_, row)| row).collect();
@@ -440,6 +461,56 @@ mod tests {
             ..Contact::default()
         });
         names
+    }
+
+    /// Only an iPhone knows the names of groups.
+    #[test]
+    fn a_group_with_a_name_has_it_as_its_title() {
+        let (zone, names) = (Zone::from_rule("UTC0"), names());
+        let pages = Pages {
+            zone: &zone,
+            names: &names,
+        };
+        let mut book = Conversations::default();
+        // Who takes the name away again leaves a blank one.
+        for (date, name) in [
+            (2, Some("Hiking <3")),
+            (1, Some("Old")),
+            (3, None),
+            (4, Some(" \n")),
+        ] {
+            let mut m: Mms = serde_json::from_value(json!({
+                "mms": {"date": date, "msg_box": 2}, "thread": [ADA, "bo@example.com"],
+            }))
+            .unwrap();
+            m.group_name = name.map(str::to_string);
+            book.mms(&m);
+        }
+        assert_eq!(book.all.len(), 1);
+        let c = &book.all[0];
+        assert_eq!(c.title(&pages), "Hiking <3");
+        let page = conversation_page(c, &c.messages, "", &pages);
+        assert!(page.contains("<h1><bdi>Hiking &lt;3</bdi></h1>"), "{page}");
+        assert!(page.contains("bo@example.com"), "{page}");
+    }
+
+    /// All but one have left the group: its messages stand beside those of that one person.
+    #[test]
+    fn a_talk_with_one_person_has_the_name_of_the_person() {
+        let (zone, names) = (Zone::from_rule("UTC0"), names());
+        let pages = Pages {
+            zone: &zone,
+            names: &names,
+        };
+        let mut book = Conversations::default();
+        sms(&mut book, ADA, 1, 1, "only to you");
+        let mut m: Mms =
+            serde_json::from_value(json!({"mms": {"date": 2, "msg_box": 2}, "thread": [ADA]}))
+                .unwrap();
+        m.group_name = Some("Trip to Rome".into());
+        book.mms(&m);
+        assert_eq!((book.all.len(), book.all[0].messages.len()), (1, 2));
+        assert_eq!(book.all[0].title(&pages), "Ada");
     }
 
     #[test]
@@ -618,6 +689,7 @@ mod tests {
     #[test]
     fn the_ending_of_an_attachment_is_never_the_senders() {
         assert_eq!(safe_ending("1.jpg"), "1.jpg");
+        assert_eq!(safe_ending("1.txt"), "1.txt");
         assert_eq!(safe_ending("1.html"), "1.html.bin");
         assert_eq!(safe_ending("run"), "run.bin");
     }

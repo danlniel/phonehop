@@ -4,12 +4,15 @@ use std::path::{Path, PathBuf};
 
 use crate::Error;
 use crate::device::STORAGE_ROOT as R;
-use crate::engine::{AnyBackup, Conflict, ExportJob, look, run_export, run_restore};
+use crate::engine::temp_parts::STAGING_RESERVE_BYTES;
+use crate::engine::{
+    AnyBackup, Conflict, EXPORT_RESERVE_BYTES, ExportJob, look, run_export, run_restore,
+};
 use crate::fake_phone::FakeDevice;
 use crate::format::Password;
 use crate::iphone::made_up::iphone;
 use crate::iphone::test_backup::TestBackup;
-use crate::iphone::{CAMERA_ROLL, HOME};
+use crate::iphone::{CAMERA_ROLL, HOME, MEDIA};
 use crate::journal::Journal;
 use crate::local_time::Zone;
 use crate::model::category::CategoryId;
@@ -59,11 +62,13 @@ fn an_iphone_goes_to_the_new_phone_once() {
         assert_eq!(says(&r, "contacts"), "40 contacts added");
         assert_eq!(says(&r, "calls"), "40 calls added");
         assert_eq!(says(&r, "calendar"), "40 events added");
+        assert_eq!(says(&r, "messages"), "50 messages added");
         let photos = says(&r, "photos:DCIM");
         assert!(photos.starts_with("40 files restored"), "{photos}");
         let has = |part: &str| notices.iter().any(|n| n.contains(part));
         assert!(has("1 photo in the Hidden album"), "{notices:?}");
         assert!(has("1 photo in Recently Deleted"), "{notices:?}");
+        assert!(has("turn off iMessage"), "{notices:?}");
         assert!(dev.exists(&format!("{R}/DCIM/100APPLE/IMG_0001.PNG")));
 
         let (r, _) = restore(restore_job(&dev, &backup, pw));
@@ -75,6 +80,10 @@ fn an_iphone_goes_to_the_new_phone_once() {
         assert_eq!(
             says(&r, "calendar"),
             "0 events added, 40 already on the phone"
+        );
+        assert_eq!(
+            says(&r, "messages"),
+            "0 messages added, 50 already on the phone"
         );
         assert!(says(&r, "photos:DCIM").starts_with("0 files restored (0.0 MB), 40 already"));
         let passed = tmp.path().join(".state/iphone");
@@ -120,6 +129,7 @@ fn what_an_iphone_does_not_have_is_said() {
         "Only an encrypted iPhone backup has it: switch on \"Encrypt local backup\" and back up again"
     );
     assert_eq!(of(CategoryId::Contacts), "Not in this iPhone backup");
+    assert_eq!(of(CategoryId::Messages), "Not in this iPhone backup");
     assert_eq!(of(CategoryId::Photos), "Not in this iPhone backup");
 }
 
@@ -432,6 +442,151 @@ fn a_damaged_database_fails_alone() {
     assert!(says(&r, "photos:DCIM").starts_with("3 files restored"));
 }
 
+/// Photos that somebody picked together: each a message of its own without a text, all of one
+/// second. `missing`: the file of this one is only in iCloud.
+fn photos_of_one_second(count: u32, missing: Option<u32>) -> TestBackup {
+    let mut sql = String::from(
+        "CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid, handle_id, date, is_from_me, is_sent, cache_has_attachments);
+         CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id);
+         CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, display_name);
+         CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, guid, filename, mime_type, transfer_name);
+         CREATE TABLE chat_message_join (chat_id, message_id);
+         CREATE TABLE chat_handle_join (chat_id, handle_id);
+         CREATE TABLE message_attachment_join (message_id, attachment_id);
+         INSERT INTO handle VALUES (1, '+15550000001');
+         INSERT INTO chat VALUES (1, '');
+         INSERT INTO chat_handle_join VALUES (1, 1);",
+    );
+    let mut b = TestBackup::new();
+    for n in 1..=count {
+        let at = 800_000_000_000_000_000_u64 + u64::from(n) * 1_000_000;
+        sql += &format!(
+            "INSERT INTO message VALUES ({n}, 'M{n}', 1, {at}, 1, 1, 1);
+             INSERT INTO chat_message_join VALUES (1, {n});
+             INSERT INTO attachment VALUES ({n}, 'F{n}', '~/Library/SMS/Attachments/{n}.jpg', 'image/jpeg', '{n}.jpg');
+             INSERT INTO message_attachment_join VALUES ({n}, {n});"
+        );
+        if missing != Some(n) {
+            let path = format!("Library/SMS/Attachments/{n}.jpg");
+            b = b.file(MEDIA, &path, format!("photo {n}").as_bytes(), 1);
+        }
+    }
+    b.database(HOME, "Library/SMS/sms.db", &sql)
+}
+
+/// What the pictures on the phone are, each once.
+fn pictures(dev: &FakeDevice) -> Vec<String> {
+    let there = dev.phone_data().mms;
+    let files = there.into_iter().flat_map(|(_, files)| files.into_values());
+    let mut all: Vec<String> = files.map(|f| String::from_utf8(f).unwrap()).collect();
+    all.sort();
+    all
+}
+
+/// The cable comes loose in the middle of them. The same run brings the rest, and the next one
+/// has nothing to add.
+#[test]
+fn photos_of_one_second_all_come_after_a_lost_phone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = written(photos_of_one_second(10, None), tmp.path());
+    let mut all: Vec<String> = (1..=10).map(|n| format!("photo {n}")).collect();
+    all.sort();
+    for after in 1..=9 {
+        let dev = FakeDevice::android(34);
+        dev.lose_import_after(after);
+        let (r, _) = restore(restore_job(&dev, &backup, None));
+        let rest = 10 - after;
+        let word = if rest == 1 { "message" } else { "messages" };
+        assert_eq!(
+            says(&r, "messages"),
+            format!("{rest} {word} added, {after} already on the phone")
+        );
+        assert_eq!(pictures(&dev), all, "lost after {after}");
+        let (r, _) = restore(restore_job(&dev, &backup, None));
+        assert_eq!(
+            says(&r, "messages"),
+            "0 messages added, 10 already on the phone"
+        );
+        assert_eq!(pictures(&dev), all, "lost after {after}, again");
+    }
+}
+
+/// In the older backup it was only in iCloud, and another one of the same second was not.
+#[test]
+fn a_newer_backup_brings_a_photo_of_the_same_second() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dev = FakeDevice::android(34);
+    for (name, missing, said) in [
+        ("older", Some(2), "1 message added"),
+        ("newer", None, "1 message added, 1 already on the phone"),
+        ("again", None, "0 messages added, 2 already on the phone"),
+    ] {
+        let dir = tmp.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        let backup = written(photos_of_one_second(2, missing), &dir);
+        let (r, _) = restore(restore_job(&dev, &backup, None));
+        assert_eq!(says(&r, "messages"), said, "{name}");
+    }
+    assert_eq!(pictures(&dev), ["photo 1", "photo 2"]);
+}
+
+/// Android takes about 1 MB in one call, and does not say when it was more. A letter takes two
+/// bytes on its way.
+#[test]
+fn a_text_that_android_cannot_take_is_left_out_and_said() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sql = "CREATE TABLE message (guid, text, handle_id, date);
+         CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id);
+         CREATE TABLE chat (x); CREATE TABLE attachment (x);
+         CREATE TABLE chat_message_join (x); CREATE TABLE chat_handle_join (x);
+         CREATE TABLE message_attachment_join (x);
+         INSERT INTO handle VALUES (1, '+15550000001');
+         WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 20)
+         INSERT INTO message SELECT 'M' || n, printf('%.*c', n * 50000, 'x'), 1, n FROM r;";
+    let backup = TestBackup::new().database(HOME, "Library/SMS/sms.db", sql);
+    let backup = written(backup, tmp.path());
+    let dev = FakeDevice::android(34);
+    let (r, _) = restore(restore_job(&dev, &backup, None));
+    assert_eq!(says(&r, "messages"), "5 messages added");
+    let item = r.items.iter().find(|i| i.item == "messages").unwrap();
+    assert!(
+        item.warnings[0].starts_with("left out: 15 messages too long for Android (over 256 KB"),
+        "{:?}",
+        item.warnings
+    );
+}
+
+/// The words about iMessage are for those who get messages.
+#[test]
+fn a_restore_without_messages_does_not_speak_of_imessage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = written(iphone(2, 0), tmp.path());
+    let dev = FakeDevice::android(34);
+    let mut j = restore_job(&dev, &backup, None);
+    j.only = Some(vec![CategoryId::Contacts]);
+    let (_, notices) = restore(j);
+    assert!(
+        !notices.iter().any(|n| n.contains("iMessage")),
+        "{notices:?}"
+    );
+
+    // Nor when there are none: an iPhone always has the file for them.
+    let tmp = tempfile::tempdir().unwrap();
+    let none = "CREATE TABLE message (guid, text, handle_id, date);
+         CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id);
+         CREATE TABLE chat (x); CREATE TABLE attachment (x);
+         CREATE TABLE chat_message_join (x); CREATE TABLE chat_handle_join (x);
+         CREATE TABLE message_attachment_join (x);";
+    let backup = TestBackup::new().database(HOME, "Library/SMS/sms.db", none);
+    let backup = written(backup, tmp.path());
+    let (r, notices) = restore(restore_job(&dev, &backup, None));
+    assert_eq!(says(&r, "messages"), "0 messages added");
+    assert!(
+        !notices.iter().any(|n| n.contains("iMessage")),
+        "{notices:?}"
+    );
+}
+
 #[test]
 fn hidden_photos_come_only_when_chosen() {
     let tmp = tempfile::tempdir().unwrap();
@@ -503,6 +658,30 @@ fn a_folder_with_one_backup_is_that_backup() {
     assert!(why.contains("not a phonehop backup"), "{why}");
 }
 
+/// The messages of an iPhone pass through the state folder. When that is on the same disk, both
+/// need room at once: without it, the job ended at the messages, after hours of photos.
+#[test]
+fn an_export_to_the_disk_of_the_state_folder_asks_for_the_sum() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = written(iphone(3, 1), tmp.path());
+    let with = |only: Option<Vec<CategoryId>>| {
+        let mut j = export_job(&backup, tmp.path(), None);
+        j.only = only;
+        j.free_space = |_| Ok(50 << 20);
+        run_export(j, &mut |_: &Event| {})
+    };
+    let needed = match with(None) {
+        Err(Error::NoSpace { needed, .. }) => needed,
+        other => panic!("{other:?}"),
+    };
+    let reserves = EXPORT_RESERVE_BYTES + STAGING_RESERVE_BYTES;
+    assert!((reserves..reserves + (1 << 20)).contains(&needed));
+    let written = std::fs::read_dir(tmp.path().join("out")).unwrap();
+    assert_eq!(written.count(), 0);
+    // Photos go straight to their place.
+    assert!(with(Some(vec![CategoryId::Photos])).is_ok());
+}
+
 fn export_job(backup: &Path, tmp: &Path, pw: Option<&str>) -> ExportJob {
     let mut j = ExportJob::new(backup.into(), tmp.join("out"));
     j.password = pw.map(Password::new);
@@ -560,10 +739,16 @@ fn an_iphone_is_exported_like_a_phone() {
         assert_eq!(says(&r, "contacts"), "3 contacts");
         assert_eq!(says(&r, "calls"), "3 calls");
         assert_eq!(says(&r, "calendar"), "3 events");
+        assert_eq!(says(&r, "messages"), "5 messages");
         assert!(says(&r, "photos:DCIM").starts_with("3 file(s)"));
         let text = |path: &str| std::fs::read_to_string(dir.join(path)).unwrap();
         assert_eq!(text("Contacts/Phone.vcf").matches("BEGIN:VCARD").count(), 3);
         assert!(text("Calls.html").contains("Person 0001"));
+        assert!(text("Messages/index.html").contains("Person 0001"));
+        let files = std::fs::read_dir(dir.join("Messages/files")).unwrap();
+        let mut files: Vec<_> = files.map(|f| f.unwrap().file_name()).collect();
+        files.sort();
+        assert_eq!(files, ["000001-1.png", "000001-2.txt", "000002-1.png"]);
         assert!(
             dir.join("Photos/DCIM/100APPLE/2026-01/IMG_0001.PNG")
                 .is_file()

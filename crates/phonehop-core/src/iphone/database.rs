@@ -51,7 +51,7 @@ pub struct Database {
     stop: StopFlag,
     /// By the name of the table.
     columns: RefCell<HashMap<String, Rc<HashSet<String>>>>,
-    /// How many bytes `shared` gave.
+    /// How many bytes `spend` counted.
     shared: Cell<u64>,
 }
 
@@ -226,10 +226,16 @@ impl Database {
     /// A copy of a text that rows of another table name, such as a label: for each of them. A
     /// long one that many name would fill the memory.
     pub fn shared(&self, text: &str) -> Result<String> {
-        self.shared.set(self.shared.get() + text.len() as u64);
+        self.spend(text.len() as u64)?;
+        Ok(text.into())
+    }
+
+    /// The same for texts of so many bytes that are not copied here, but written each time.
+    pub fn spend(&self, bytes: u64) -> Result<()> {
+        self.shared.set(self.shared.get().saturating_add(bytes));
         match self.shared.get() > self.most_bytes() {
             true => Err(damaged(&self.name)),
-            false => Ok(text.into()),
+            false => Ok(()),
         }
     }
 

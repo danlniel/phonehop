@@ -49,6 +49,9 @@ pub struct Offer {
     pub contacts_to_account: bool,
     /// Said when there are so many picture messages that they take a while.
     pub slow_messages: Option<String>,
+    /// For a restore: what to do about messages before the SIM moves. Who comes from an iPhone
+    /// has to know it on Confirm, and again on Done.
+    pub before_messages: Option<&'static str>,
     /// For an export: what stays in the backup, and why.
     pub stays: Vec<String>,
     /// How many photos an iPhone backup has in the Hidden album.
@@ -863,7 +866,7 @@ impl Flow {
     }
 
     /// What this job leaves behind and why: locked rows, rows left out, and what phonehop
-    /// never copies from an Android phone.
+    /// never copies from an Android phone. Begins with an empty line; empty when all of it comes.
     pub fn staying_behind(&self) -> Vec<String> {
         let head = match self.spec.kind {
             Kind::Backup => "Not in this backup:",
@@ -871,7 +874,7 @@ impl Flow {
             Kind::Transfer => "Not moved:",
             Kind::Export => "Not exported:",
         };
-        let mut v = vec![head.to_string()];
+        let mut v = Vec::new();
         for r in &self.offer.rows {
             let why = match self.availability(r).reason() {
                 // The sentence below names them.
@@ -889,6 +892,9 @@ impl Flow {
             Kind::Export => v.extend(self.offer.stays.iter().cloned()),
             _ if self.offer.from_iphone => {}
             _ => v.extend(not_copied_in_two()),
+        }
+        if !v.is_empty() {
+            v.splice(0..0, [String::new(), head.into()]);
         }
         v
     }
@@ -927,6 +933,9 @@ impl Flow {
         let s = &self.spec;
         let mut v = self.offer.warnings.clone();
         v.extend(self.move_warnings());
+        if self.picked(CategoryId::Messages) {
+            v.extend(self.offer.before_messages.map(String::from));
+        }
         if s.writes() && self.asks_about_contacts() {
             v.push(if s.contacts_to_google {
                 "Contacts go to the account that the phone uses for new ones, such as Google. That uploads them.".into()
@@ -981,7 +990,6 @@ impl Flow {
                 v.extend(self.offer.slow_messages.clone());
             }
         }
-        v.push(String::new());
         v.extend(self.staying_behind());
         v
     }
@@ -1043,7 +1051,6 @@ impl Flow {
             let stopped = self.reports.iter().any(|r| r.stopped.is_some());
             v.push(crate::render::export_line(folder, stopped));
         }
-        v.push(String::new());
         v.extend(self.staying_behind());
         let now = self.what_to_do_now();
         if !now.is_empty() {
@@ -1063,10 +1070,17 @@ impl Flow {
         if wrote.peek().is_none() {
             return v;
         }
-        let messages = wrote.flat_map(|r| &r.items).any(|i| {
-            i.category == CategoryId::Messages && matches!(i.outcome, Outcome::Done { .. })
-        });
-        if messages {
+        let mut items = wrote.flat_map(|r| &r.items);
+        let messages = items.find(|i| i.category == CategoryId::Messages);
+        let messages = messages.map(|i| &i.outcome);
+        // Some can be on the phone after a failure, too.
+        if matches!(
+            messages,
+            Some(Outcome::Done { .. } | Outcome::Failed { .. })
+        ) {
+            v.extend(self.offer.before_messages.map(String::from));
+        }
+        if matches!(messages, Some(Outcome::Done { .. })) {
             v.push("Open your messaging app. If the old messages do not show yet, close it and open it again.".into());
         }
         if self.spec.kind == Kind::Transfer {

@@ -48,8 +48,6 @@ pub enum Reason {
     /// The backup of an iPhone: the photos in it are in the Hidden album, and nobody chose those.
     /// Never written.
     OnlyInTheHiddenAlbum,
-    /// phonehop cannot take this from an iPhone yet. Never written.
-    NotYetFromAnIphone,
     /// Any other value: a newer phonehop wrote it. Never written.
     #[serde(other)]
     Other,
@@ -89,7 +87,6 @@ impl Reason {
             Reason::OnlyInTheHiddenAlbum => {
                 "The only photos in this iPhone backup are in the Hidden album, and those come only when you choose them"
             }
-            Reason::NotYetFromAnIphone => "Coming in a later version of phonehop",
         }
     }
 
@@ -101,7 +98,6 @@ impl Reason {
                 | Reason::NotInIphoneBackup
                 | Reason::OnlyInIcloud
                 | Reason::OnlyInTheHiddenAlbum
-                | Reason::NotYetFromAnIphone
         )
     }
 

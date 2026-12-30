@@ -11,6 +11,7 @@ use crate::export_dir::{ExportDir, Exported, OpenFile, safe_name};
 use crate::format::part_reader::SeriesReader;
 use crate::local_time::Zone;
 use crate::model::category::CategoryId;
+use crate::stop::StopFlag;
 
 mod calls;
 mod messages;
@@ -31,12 +32,13 @@ pub fn export(
     out: &mut ExportDir,
     pages: &Pages,
     count: &mut Count,
+    stop: &StopFlag,
 ) -> Result<Exported> {
     match kind {
         CategoryId::Contacts => contacts(series, out, count),
         CategoryId::Calendar => calendars(series, out, count),
         CategoryId::Calls => calls::export(series, out, pages, count),
-        CategoryId::Messages => messages::export(series, out, pages, count),
+        CategoryId::Messages => messages::export(series, out, pages, count, stop),
         other => Err(not_ours(other)),
     }
 }

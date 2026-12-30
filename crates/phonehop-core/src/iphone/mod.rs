@@ -25,6 +25,7 @@ pub mod made_up;
 pub mod places;
 mod record;
 pub mod stored_file;
+pub mod styled_text;
 #[cfg(any(test, feature = "fake"))]
 pub mod test_backup;
 mod wal;
@@ -208,10 +209,7 @@ impl IphoneBackup {
 
     /// `Stopped` when the user wants it: for long work that reads no database.
     pub fn look_for_a_stop(&self) -> Result<()> {
-        match self.stop.is_set() {
-            true => Err(Error::Stopped),
-            false => Ok(()),
-        }
+        self.stop.look()
     }
 
     fn entry(&self, domain: &str, path: &str) -> Option<&Entry> {

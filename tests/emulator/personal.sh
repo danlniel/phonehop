@@ -20,10 +20,6 @@ SDK="$(sdk "$S")"
 KINDS=()
 while read -r kind; do KINDS+=("$kind"); done <<<"$(kinds "$S")"
 ONLY="$(IFS=,; echo "${KINDS[*]}")"
-# How many of a kind `seed_personal` makes. The cancelled dates of the weekly event are not
-# events of their own, but its moved date is.
-made() { if [ "$1" = messages ]; then echo $((COUNT + PICTURES)); else echo "$COUNT"; fi; }
-
 wipe_personal "$S"
 seed_personal "$S" "$COUNT" "$PICTURES" "${KINDS[@]}"
 export_personal "$S" "$OUT/before" "${KINDS[@]}"

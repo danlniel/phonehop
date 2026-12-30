@@ -20,7 +20,7 @@ HIDDEN="/sdcard/Pictures/iPhone hidden"
 
 wait_for_shell "$S"
 KINDS=()
-while read -r kind; do KINDS+=("$kind"); done <<<"$(kinds "$S" | grep -v messages)"
+while read -r kind; do KINDS+=("$kind"); done <<<"$(kinds "$S")"
 
 (umask 077 && printf 'e2e password\n' > "$OUT/pw")
 "$MAKE" "$OUT/iphone" "$COUNT" "$PICTURES" 'e2e password'
@@ -31,7 +31,7 @@ echo "== the iPhone backup goes to the empty phone"
 "$PH" --json restore -d "$S" --yes --password-file "$OUT/pw" "$OUT/iphone" > "$OUT/first.json"
 nothing_left "$S"
 for kind in "${KINDS[@]}"; do
-  expect "$OUT/first.json" "$kind" "$(entries "$kind" "$COUNT") added"
+  expect "$OUT/first.json" "$kind" "$(entries "$kind" "$(made "$kind")") added"
 done
 photos="$(answer "$OUT/first.json" photos:DCIM)"
 grep -q "^$COUNT files restored" <<<"$photos" || fail "photos: $photos"
@@ -43,12 +43,18 @@ grep -q "Person 0001 Example" <<<"$names" || fail "Person 0001 is not in the con
 rule="$(on "$S" "content query --uri content://com.android.calendar/events --projection rrule --where \"title='Event 1' AND deleted=0\"")"
 grep -q "BYDAY=FR;BYSETPOS=1" <<<"$rule" || fail "the first Friday of a month is: $rule"
 if compgen -G "$OUT/state/iphone/*/" > /dev/null; then fail "something of the iPhone is left on the computer"; fi
+if [[ " ${KINDS[*]} " == *" messages "* ]]; then
+  # Android makes no file for a part of the type text/plain: such a one costs the whole message.
+  export_personal "$S" "$OUT/there" messages
+  grep -aq '"name":"notes.txt"' "$OUT/there/messages" || fail "the text file of a message has lost its name"
+  grep -aq '^made-up notes$' "$OUT/there/messages" || fail "the text file of a message is not on the phone"
+fi
 
 echo "== again: nothing new"
 "$PH" --json restore -d "$S" --yes --password-file "$OUT/pw" "$OUT/iphone" > "$OUT/again.json"
 nothing_left "$S"
 for kind in "${KINDS[@]}"; do
-  expect "$OUT/again.json" "$kind" "$(entries "$kind" 0) added, $(entries "$kind" "$COUNT" | cut -d ' ' -f 1) already on the phone"
+  expect "$OUT/again.json" "$kind" "$(entries "$kind" 0) added, $(made "$kind") already on the phone"
 done
 photos="$(answer "$OUT/again.json" photos:DCIM)"
 grep -q "^0 files restored (0.0 MB), $COUNT already there" <<<"$photos" || fail "photos: $photos"

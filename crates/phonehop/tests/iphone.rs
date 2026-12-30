@@ -174,10 +174,10 @@ fn a_restore_brings_what_the_iphone_has() {
     let o = within_time(restore(&mut c, &backup, phone.path()));
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     let items = outcomes(&o);
-    for item in ["contacts", "calls", "calendar", "photos:DCIM"] {
+    for item in ["contacts", "calls", "calendar", "messages", "photos:DCIM"] {
         assert_eq!(items[item], "done", "{items:?}");
     }
-    assert_eq!(items["messages"], "skipped", "{items:?}");
+    assert!(text(&o).contains("turn off iMessage"), "{}", text(&o));
     assert!(!items.contains_key("apps"), "{items:?}");
 }
 
@@ -229,6 +229,7 @@ fn inspect_shows_an_iphone_backup() {
     for part in [
         "Backup of iPhone 8 · iOS 18.5",
         "3 contacts",
+        "3 messages",
         "3 files",
         "1 photo in the Hidden album",
         "nothing that Android can use here",

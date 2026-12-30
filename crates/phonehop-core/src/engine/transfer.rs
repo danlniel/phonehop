@@ -22,7 +22,8 @@ use crate::engine::job_run::{JobRun, ROOT_ONLY_NOW, megabytes, root_only_now};
 use crate::engine::restore::parts::Parts;
 use crate::engine::restore::{Folders, restore_steps};
 use crate::engine::selection::{nothing_to_do, root_helps, select};
-use crate::engine::temp_parts::{TempParts, stand_in};
+pub use crate::engine::temp_parts::STAGING_RESERVE_BYTES;
+use crate::engine::temp_parts::{TempParts, no_room_for_messages, stand_in};
 use crate::engine::{BackupJob, RestoreJob, RestorePlan, disk_free, run_backup, run_restore};
 use crate::format::part_reader::SeriesReader;
 use crate::format::part_writer::PartSeriesWriter;
@@ -36,9 +37,6 @@ use crate::model::report::{ItemReport, Outcome, Report};
 use crate::model::source::Source;
 use crate::stop::StopFlag;
 use crate::{Error, Result};
-
-/// Free space kept on the computer beside the largest series that passes through it.
-pub const STAGING_RESERVE_BYTES: u64 = 100 * 1024 * 1024;
 
 /// Room for one picture message on the computer. Android does not say their size beforehand.
 const PICTURE_MESSAGE_BYTES: u64 = 300 * 1024;
@@ -518,18 +516,11 @@ fn messages_without_room(
         return Ok(None);
     }
     std::fs::create_dir_all(&job.staging)?;
-    let needed = bytes.saturating_add(STAGING_RESERVE_BYTES);
-    let here = (job.free_space)(&job.staging)?;
-    if needed <= here {
+    let Some(why) = no_room_for_messages(bytes, &job.staging, job.free_space)? else {
         return Ok(None);
-    }
+    };
     plan.restore.phone_data.remove(&kind);
-    let error = format!(
-        "this computer needs {} free in {} for the messages to pass through, and has {}. Make room, then run the same move again",
-        megabytes(needed),
-        job.staging.display(),
-        megabytes(here)
-    );
+    let error = format!("{why}. Make room, then run the same move again");
     Ok(Some(ItemReport {
         item: kind.id().into(),
         category: kind,

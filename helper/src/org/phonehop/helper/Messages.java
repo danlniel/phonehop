@@ -21,7 +21,6 @@ import org.json.JSONObject;
 final class Messages {
     private static final Uri SMS = Uri.parse("content://sms");
     private static final Uri MMS = Uri.parse("content://mms");
-    private static final int BATCH = 500;
     /** A larger attachment is left out and named: it has to fit into memory. */
     private static final int LARGEST_FILE = 64 << 20;
 
@@ -123,13 +122,10 @@ final class Messages {
         ContentResolver cr = phone.getContentResolver();
         Set<String> smsColumns = Rows.columns(cr, SMS);
         Set<String> mmsColumns = Rows.columns(cr, MMS);
-        List<ContentValues> batch = new ArrayList<>();
+        Batch texts = new Batch(cr, SMS, wire);
         for (JSONObject o = wire.read(); o != null; o = wire.read()) {
             if (o.has("sms")) {
-                batch.add(Rows.values(o.getJSONObject("sms"), smsColumns));
-                if (batch.size() == BATCH) {
-                    Calls.insert(cr, SMS, batch, wire);
-                }
+                texts.add(Rows.values(o.getJSONObject("sms"), smsColumns));
                 continue;
             }
             byte[][] files = new byte[o.getJSONArray("parts").length()][];
@@ -144,7 +140,7 @@ final class Messages {
                 wire.failed(e);
             }
         }
-        Calls.insert(cr, SMS, batch, wire);
+        texts.write();
         wire.endImport();
     }
 

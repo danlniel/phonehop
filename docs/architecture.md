@@ -119,6 +119,7 @@ crates/phonehop-core/src/
     record.rs         what the backup says of one file
     database.rs       reads an SQLite database from memory, never from a file
     wal.rs            what SQLite had not yet put into the database
+    styled_text.rs    the text of a message and the places of its files, as newer iPhones keep them
     test_backup.rs, made_up.rs   write a backup, only in tests
 
   journal/
@@ -294,7 +295,7 @@ Restore and export run the steps above. Only where the parts come from is differ
 | 1. Find the backup: the folder itself, or the only one in Finder's folder. With several, or one that cannot be read, phonehop lists them and asks | `iphone/places`, `engine/any_backup` |
 | 2. Make the keys from the password. A wrong one is known here | `iphone/keys` |
 | 3. Read the list of files, and count what each category has | `iphone`, `engine/iphone_source` |
-| 4. Contacts, calls, calendar: read their database from memory, write the same series that a backup has | `category/phone_data/from_iphone`, `engine/temp_parts` |
+| 4. Contacts, calls, calendar, messages: read their database from memory, write the same series that a backup has | `category/phone_data/from_iphone`, `engine/temp_parts` |
 | 5. Photos go straight from the backup to the phone or into the export | `category/shared_storage` |
 
 ```
@@ -349,6 +350,8 @@ It is started with `export` or `import` and a kind: `contacts`, `calls`, `calend
 | every import | `{"end": {"written", "failed", "why", "without_photo"}}` | The answer: how many, the first five reasons without anybody's data, and how many of the written contacts have lost their photo |
 
 Without its last line, an answer is cut: the phone counts as lost, and the job tries again. The next try reads what the phone has now, so an entry that arrived is not sent twice.
+
+Calls and text messages are written many at once. Android takes about 1 MB in one call, and says nothing when it was more: then none of them is written. So the helper writes after 500 rows or 200 KB, whichever comes first.
 
 **The helper can outlive phonehop.** When the cable comes out, or phonehop is killed, it still writes what it has received, for up to about 20 seconds in our tests. Somebody who looks at the phone in that time does not see all of it, and would add the rest twice. So `device/helper_process.rs` waits for it before the next try, before the job takes the helper away, and before an earlier run's changes are undone. It waits for at most a minute, then it ends the helper. It finds the helper by its exact command line, so nothing else on the phone is touched.
 

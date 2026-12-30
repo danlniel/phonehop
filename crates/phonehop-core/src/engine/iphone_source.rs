@@ -7,8 +7,9 @@ use std::path::Path;
 use crate::category::phone_data::from_iphone;
 use crate::category::shared_storage::iphone::{self as photos, Photos};
 use crate::category::shared_storage::{Entries, IphoneFolder};
+use crate::engine::disk_free;
 use crate::engine::restore::parts::Parts;
-use crate::engine::temp_parts::{TempParts, stand_in};
+use crate::engine::temp_parts::{TempParts, no_room_for_messages, stand_in};
 use crate::format::header::FORMAT_VERSION;
 use crate::format::part_reader::SeriesReader;
 use crate::format::{BackupOptions, CategoryRecord, Manifest, PartInfo, Password, SeriesKind};
@@ -24,6 +25,9 @@ use crate::stop::StopFlag;
 use crate::time::utc_iso;
 use crate::{Error, Result};
 
+/// Said before messages go to the phone.
+pub(super) const IMESSAGE: &str = "Before you move the SIM: on the iPhone, open Settings > Apps > Messages and turn off iMessage, then Settings > Apps > FaceTime and turn off FaceTime. Otherwise texts from other iPhones may still go to the iPhone.";
+
 pub struct IphoneSource {
     backup: IphoneBackup,
     folder: std::path::PathBuf,
@@ -37,6 +41,7 @@ pub struct IphoneSource {
     /// Made when the first series passes through.
     temp: OnceCell<TempParts>,
     warnings: RefCell<Vec<String>>,
+    free_space: fn(&Path) -> Result<u64>,
 }
 
 impl IphoneSource {
@@ -62,6 +67,7 @@ impl IphoneSource {
             stop: stop.clone(),
             temp: OnceCell::new(),
             warnings: RefCell::default(),
+            free_space: disk_free,
         })
     }
 
@@ -112,16 +118,20 @@ fn manifest(b: &IphoneBackup, photos: &Photos, here: &str) -> Result<Manifest> {
     let (mut categories, mut parts) = (Vec::new(), Vec::new());
     for category in CategoryId::ALL {
         let mut lacks = None;
-        let mut count = None;
+        let mut found = None;
         match category {
-            CategoryId::Contacts | CategoryId::Calls | CategoryId::Calendar => {
+            CategoryId::Contacts
+            | CategoryId::Calls
+            | CategoryId::Calendar
+            | CategoryId::Messages => {
                 match from_iphone::count(category, b, here) {
                     Err(Error::Stopped) => return Err(Error::Stopped),
                     Ok(None) => lacks = Some(missing(category, facts, photos)),
                     // What is wrong with a damaged one is said when it is read.
-                    found => {
-                        count = found.ok().flatten();
-                        parts.extend(stand_in(category.id(), category, 0));
+                    counted => {
+                        found = counted.ok().flatten();
+                        let bytes = found.map_or(0, |c| c.bytes);
+                        parts.extend(stand_in(category.id(), category, bytes));
                     }
                 }
             }
@@ -143,10 +153,12 @@ fn manifest(b: &IphoneBackup, photos: &Photos, here: &str) -> Result<Manifest> {
                     lacks = Some(missing(category, facts, photos));
                 }
             }
-            CategoryId::Messages => lacks = Some(Reason::NotYetFromAnIphone),
             _ => lacks = Some(Reason::NotOnAnIphone),
         }
-        categories.push(CategoryRecord::new(category, lacks.is_none(), lacks).counting(count));
+        let record = CategoryRecord::new(category, lacks.is_none(), lacks);
+        let mut record = record.counting(found.map(|c| c.all));
+        record.picture_messages = found.and_then(|c| c.pictures);
+        categories.push(record);
     }
     let made_at = facts.made_at.map(utc_iso);
     Ok(Manifest {
@@ -180,7 +192,14 @@ impl Parts for IphoneSource {
         };
         self.warnings.borrow_mut().clear(); // an earlier try's
         let kind = first.category;
-        self.temp()?.write(&first.series, kind, |w| {
+        let temp = self.temp()?;
+        let bytes = planned.iter().map(|p| p.uncompressed_bytes).sum();
+        if let Some(why) = no_room_for_messages(bytes, temp.folder(), self.free_space)? {
+            return Err(Error::Usage(format!(
+                "{why}. Make room, then run this again"
+            )));
+        }
+        temp.write(&first.series, kind, |w| {
             w.stops_on(self.stop.clone());
             let copied = from_iphone::copy(kind, &self.backup, w, &mut |_| {}, &self.here)?;
             self.warnings.borrow_mut().extend(copied.warnings);
@@ -212,5 +231,32 @@ impl Parts for IphoneSource {
     }
     fn source(&self) -> Source {
         Source::Backup
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::iphone::made_up::iphone;
+
+    /// The files of messages can be many GB. Contacts and the others are small.
+    #[test]
+    fn messages_need_room_on_this_computer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("iphone");
+        std::fs::create_dir(&folder).unwrap();
+        iphone(2, 1).write(&folder);
+        let journal = Journal::new(tmp.path().join(".state"));
+        let mut source =
+            IphoneSource::open(&folder, None, false, &journal, &StopFlag::default()).unwrap();
+        let m = source.manifest().clone();
+        assert_eq!(m.picture_messages(), Some(1));
+        source.free_space = |_| Ok(1000);
+        let e = source.get(&m.parts_of("messages"), &mut |_| {});
+        let why = e.unwrap_err().to_string();
+        assert!(why.contains("for the messages to pass through"), "{why}");
+        assert!(source.get(&m.parts_of("contacts"), &mut |_| {}).is_ok());
+        source.free_space = |_| Ok(u64::MAX);
+        assert!(source.get(&m.parts_of("messages"), &mut |_| {}).is_ok());
     }
 }

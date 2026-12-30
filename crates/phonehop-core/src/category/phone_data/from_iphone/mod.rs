@@ -1,4 +1,4 @@
-//! Contacts, calls and calendars of an iPhone, as phonehop writes those of a phone: a
+//! Contacts, calls, calendars and messages of an iPhone, as phonehop writes those of a phone: a
 //! restore and an export see no difference.
 
 use crate::category::phone_data::{Copied, Count};
@@ -11,26 +11,41 @@ mod accounts;
 pub mod calendar;
 pub mod calls;
 pub mod contacts;
+pub mod messages;
 mod repeats;
 
-/// How many of one kind `copy` will write. None: the backup has none of this kind, not even an
-/// empty list. `here`: the zone of this computer.
-pub fn count(kind: CategoryId, b: &IphoneBackup, here: &str) -> Result<Option<u64>> {
+/// How many of one kind `copy` will write.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Counted {
+    pub all: u64,
+    /// Of messages: how many become an MMS, and the size of their files.
+    pub pictures: Option<u64>,
+    pub bytes: u64,
+}
+
+/// None: the backup has none of this kind, not even an empty list. `here`: the zone of this
+/// computer.
+pub fn count(kind: CategoryId, b: &IphoneBackup, here: &str) -> Result<Option<Counted>> {
     let store = match kind {
         CategoryId::Contacts => contacts::BOOK,
         CategoryId::Calls => calls::HISTORY,
         CategoryId::Calendar => calendar::CALENDARS,
+        CategoryId::Messages => messages::STORE,
         _ => return Ok(None),
     };
     if !b.has(HOME, store) {
         return Ok(None);
     }
-    let count = match kind {
-        CategoryId::Contacts => contacts::count(b),
-        CategoryId::Calls => calls::count(b),
-        _ => calendar::count(b, here),
+    let all = match kind {
+        CategoryId::Contacts => contacts::count(b)?,
+        CategoryId::Calls => calls::count(b)?,
+        CategoryId::Calendar => calendar::count(b, here)?,
+        _ => return messages::count(b).map(Some),
     };
-    count.map(Some)
+    Ok(Some(Counted {
+        all,
+        ..Counted::default()
+    }))
 }
 
 /// Puts everything of one kind into its series.
@@ -45,6 +60,7 @@ pub fn copy(
         CategoryId::Contacts => contacts::copy(b, w, count),
         CategoryId::Calls => calls::copy(b, w, count),
         CategoryId::Calendar => calendar::copy(b, w, count, here),
+        CategoryId::Messages => messages::copy(b, w, count),
         other => Err(Error::Usage(format!(
             "{} does not come from an iPhone backup",
             other.id()
@@ -90,9 +106,19 @@ mod tests {
         b: &IphoneBackup,
         here: &str,
     ) -> (Copied, Vec<(String, Vec<u8>)>) {
+        written_while(kind, b, here, &mut |_| {})
+    }
+
+    /// `count` is told after each entry, and can do something meanwhile.
+    pub fn written_while(
+        kind: CategoryId,
+        b: &IphoneBackup,
+        here: &str,
+        count: &mut Count,
+    ) -> (Copied, Vec<(String, Vec<u8>)>) {
         let tmp = tempfile::tempdir().unwrap();
         let mut w = PartSeriesWriter::new(part_spec(tmp.path(), kind.id(), kind));
-        let copied = copy(kind, b, &mut w, &mut |_| {}, here).unwrap();
+        let copied = copy(kind, b, &mut w, count, here).unwrap();
         let parts = w.finish().unwrap();
         let series = SeriesReader::new(tmp.path(), &parts, None);
         let mut files = Vec::new();
@@ -110,7 +136,7 @@ mod tests {
     }
 
     /// Without these columns, something people care about would be missing.
-    const NEEDED: [(&str, &str, &[&str]); 16] = [
+    const NEEDED: [(&str, &str, &[&str]); 21] = [
         (
             "AddressBook/AddressBook.sqlitedb",
             "ABPerson",
@@ -211,6 +237,32 @@ mod tests {
             &["ZIDENTIFIER"],
         ),
         (
+            "SMS/sms.db",
+            "message",
+            &[
+                "guid",
+                "text",
+                "attributedBody",
+                "handle_id",
+                "date",
+                "is_from_me",
+                "is_read",
+                "associated_message_type",
+            ],
+        ),
+        ("SMS/sms.db", "handle", &["id"]),
+        ("SMS/sms.db", "chat_handle_join", &["chat_id", "handle_id"]),
+        (
+            "SMS/sms.db",
+            "chat_message_join",
+            &["chat_id", "message_id"],
+        ),
+        (
+            "SMS/sms.db",
+            "attachment",
+            &["guid", "filename", "mime_type", "transfer_name"],
+        ),
+        (
             "../Media/PhotoData/Photos.sqlite",
             "ZASSET",
             &[
@@ -251,7 +303,7 @@ mod tests {
             wrong.extend(lacks.map(|c| format!("{file}: {table}.{c}")));
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
-        assert!(seen > 8, "only {seen} tables were there");
+        assert!(seen > 10, "only {seen} tables were there");
     }
 
     #[test]
@@ -266,9 +318,14 @@ mod tests {
                 CategoryId::Contacts,
                 CategoryId::Calls,
                 CategoryId::Calendar,
+                CategoryId::Messages,
             ] {
                 let (copied, _) = written(kind, &b, "Europe/Berlin");
-                assert_eq!(copied.count, 40);
+                let (all, pictures) = match kind {
+                    CategoryId::Messages => (50, Some(10)),
+                    _ => (40, None),
+                };
+                assert_eq!((copied.count, copied.picture_messages), (all, pictures));
                 assert!(copied.warnings.is_empty(), "{:?}", copied.warnings);
             }
             let found = photos::list(&b, false).unwrap();
@@ -295,6 +352,34 @@ mod tests {
             let mut w = PartSeriesWriter::new(part_spec(tmp.path(), kind.id(), kind));
             let copied = copy(kind, &b, &mut w, &mut |_| {}, "UTC").err().unwrap();
             assert_eq!(copied.to_string(), counted);
+        }
+    }
+
+    /// Without its people, a group would become many texts of one person; without its files, a
+    /// message would come as if it had none.
+    #[test]
+    fn messages_need_all_of_their_tables() {
+        const TABLES: [&str; 7] = [
+            "message",
+            "handle",
+            "chat",
+            "chat_handle_join",
+            "chat_message_join",
+            "attachment",
+            "message_attachment_join",
+        ];
+        for missing in [None].into_iter().chain(TABLES.map(Some)) {
+            let there = TABLES.iter().filter(|t| Some(**t) != missing);
+            let sql: String = there.map(|t| format!("CREATE TABLE {t} (x);")).collect();
+            let tmp = tempfile::tempdir().unwrap();
+            let backup = TestBackup::new().database(HOME, messages::STORE, &sql);
+            backup.write(tmp.path());
+            let b = IphoneBackup::open(tmp.path(), None, &StopFlag::default()).unwrap();
+            let counted = count(CategoryId::Messages, &b, "UTC");
+            assert_eq!(counted.is_ok(), missing.is_none(), "{missing:?}");
+            if let Err(e) = counted {
+                assert!(e.to_string().contains("does not know the layout"), "{e}");
+            }
         }
     }
 
@@ -384,6 +469,7 @@ mod tests {
             (CategoryId::Contacts, 9),
             (CategoryId::Calls, 22),
             (CategoryId::Calendar, 4),
+            (CategoryId::Messages, 43),
         ] {
             let (copied, _) = written(kind, &b, "America/New_York");
             println!("{kind:?}: {:?}", copied.warnings);
