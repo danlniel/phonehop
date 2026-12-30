@@ -670,7 +670,7 @@ fn add_mms(data: &mut PhoneData, from: &mut Cursor<Vec<u8>>, mut line: Value, sd
         return Err("FileNotFoundException: App op not allowed");
     }
     // Android's `MmsProvider` keeps these two in the row and makes no file for them (its source
-    // for Android 10, 14 and 17).
+    // for Android 10 and 14, and the main branch).
     if only_text {
         return Err("FileNotFoundException: Column _data not found.");
     }

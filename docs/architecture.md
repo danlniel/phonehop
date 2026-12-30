@@ -351,6 +351,8 @@ It is started with `export` or `import` and a kind: `contacts`, `calls`, `calend
 
 Without its last line, an answer is cut: the phone counts as lost, and the job tries again. The next try reads what the phone has now, so an entry that arrived is not sent twice.
 
+Calls and text messages are written many at once. Android takes about 1 MB in one call, and says nothing when it was more: then none of them is written. So the helper writes after 500 rows or 200 KB, whichever comes first.
+
 **The helper can outlive phonehop.** When the cable comes out, or phonehop is killed, it still writes what it has received, for up to about 20 seconds in our tests. Somebody who looks at the phone in that time does not see all of it, and would add the rest twice. So `device/helper_process.rs` waits for it before the next try, before the job takes the helper away, and before an earlier run's changes are undone. It waits for at most a minute, then it ends the helper. It finds the helper by its exact command line, so nothing else on the phone is touched.
 
 ## Changes that must be undone
