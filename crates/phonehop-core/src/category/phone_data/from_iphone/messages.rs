@@ -281,6 +281,8 @@ struct Left {
     deleted: u64,
     junk: u64,
     of_apps: u64,
+    blank: u64,
+    /// The backup does not say with whom, or who in a group wrote it.
     of_nobody: u64,
     without_date: u64,
     too_long: u64,
@@ -438,8 +440,10 @@ fn message<'a>(r: &db::Row, a: &'a Around, pass: &mut Pass) -> Option<Message<'a
             out(&mut left.texts_unread)
         } else if lost || had_files {
             out(&mut left.only_files)
-        } else {
+        } else if of_app {
             out(&mut left.of_apps)
+        } else {
+            out(&mut left.blank)
         };
     }
 
@@ -451,7 +455,8 @@ fn message<'a>(r: &db::Row, a: &'a Around, pass: &mut Pass) -> Option<Message<'a
         (None, Some(one)) => (std::slice::from_ref(one), one.len() as u64, is_company(one)),
         (None, None) => return out(&mut left.of_nobody),
     };
-    if without_number {
+    let nobody_knows_who = !sent && from.is_none() && others.len() > 1;
+    if without_number || nobody_knows_who {
         return out(&mut left.of_nobody);
     }
     let Some(date) = r.int("date").and_then(millis) else {
@@ -695,6 +700,7 @@ impl Left {
             left_out(self.unsent, messages, "that never left the iPhone"),
             left_out(self.taken_back, messages, "that the sender took back"),
             left_out(self.of_apps, messages, "of apps (games, polls, payments)"),
+            left_out(self.blank, messages, "without any text or file"),
             left_out(
                 self.of_nobody,
                 messages,
@@ -767,7 +773,7 @@ mod tests {
         849f9ea19f02868686";
 
     const TABLES: &str = "
-        CREATE TABLE message (ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT UNIQUE NOT NULL, text TEXT, attributedBody BLOB, handle_id INTEGER DEFAULT 0, subject TEXT, date INTEGER, is_from_me INTEGER DEFAULT 0, is_read INTEGER DEFAULT 0, is_sent INTEGER DEFAULT 0, is_delivered INTEGER DEFAULT 0, error INTEGER DEFAULT 0, item_type INTEGER DEFAULT 0, associated_message_type INTEGER DEFAULT 0, is_spam INTEGER DEFAULT 0, date_retracted INTEGER, date_edited INTEGER, cache_has_attachments INTEGER DEFAULT 0);
+        CREATE TABLE message (ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT UNIQUE NOT NULL, text TEXT, attributedBody BLOB, handle_id INTEGER DEFAULT 0, subject TEXT, date INTEGER, is_from_me INTEGER DEFAULT 0, is_read INTEGER DEFAULT 0, is_sent INTEGER DEFAULT 0, is_delivered INTEGER DEFAULT 0, error INTEGER DEFAULT 0, item_type INTEGER DEFAULT 0, associated_message_type INTEGER DEFAULT 0, is_spam INTEGER DEFAULT 0, date_retracted INTEGER, date_edited INTEGER, cache_has_attachments INTEGER DEFAULT 0, balloon_bundle_id TEXT, group_action_type INTEGER DEFAULT 0);
         CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT, service TEXT);
         CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, display_name TEXT, style INTEGER);
         CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, guid TEXT, filename TEXT, mime_type TEXT, transfer_name TEXT, hide_attachment INTEGER DEFAULT 0);
@@ -987,13 +993,15 @@ mod tests {
         let (_tmp, b) = with(&format!("
             {A_MESSAGE} VALUES ('a', 'hello', 1, 0), ('b', NULL, 1, 0), ('c', 'who?', 0, 0), ('d', 'when?', 1, NULL), ('e', '\u{fffc}', 1, 0);
             INSERT INTO message (guid, attributedBody, handle_id, date) VALUES ('f', x'040b', 1, 0);
-            INSERT INTO message (guid, text, handle_id, date, cache_has_attachments) VALUES ('g', NULL, 1, 0, 1);"));
+            INSERT INTO message (guid, text, handle_id, date, cache_has_attachments) VALUES ('g', NULL, 1, 0, 1);
+            INSERT INTO message (guid, text, handle_id, date, balloon_bundle_id) VALUES ('h', '\u{fffd}', 1, 0, 'com.example.game'), ('i', ' \n', 1, 0, NULL), ('j', '', 1, 0, '');"));
         let (all, said) = came(&b);
         assert_eq!(all.len(), 1);
         assert_eq!(
             said,
             [
                 "left out: 1 message of apps (games, polls, payments)",
+                "left out: 3 messages without any text or file",
                 "left out: 1 message without a number or an address (mostly of companies)",
                 "left out: 1 message without a date",
                 "left out: 2 messages of files only, and none of them could be copied: not in the backup (often only in iCloud), over 64 MB, or damaged",
@@ -1014,6 +1022,30 @@ mod tests {
         let texts: Vec<&str> = all.iter().map(|m| m["body"].as_str().unwrap()).collect();
         assert_eq!(texts, ["hello", "x", "y"]);
         assert_eq!(said, ["left out: 1 message that the backup has twice"]);
+    }
+
+    /// It must not put words into the mouth of somebody else in the group. With one other person
+    /// it can only be from that one.
+    #[test]
+    fn a_message_of_a_group_from_nobody_knows_whom_is_left_out() {
+        let (_tmp, b) = with(&format!(
+            "INSERT INTO handle VALUES (2, '112', 'SMS'); INSERT INTO chat (ROWID, style) VALUES (2, 43), (3, 45);
+            INSERT INTO chat_handle_join VALUES (2, 1), (2, 2), (3, 1);
+            {A_MESSAGE} VALUES ('nobody', 'a', 0, 1), ('a stranger', 'b', 99, 2), ('known', 'c', 2, 3), ('one to one', 'd', 0, 4);
+            INSERT INTO message (guid, text, handle_id, date, is_from_me, is_sent) VALUES ('mine', 'e', 0, 5, 1, 1);
+            INSERT INTO chat_message_join VALUES (2, 1), (2, 2), (2, 3), (3, 4), (2, 5);"
+        ));
+        let (all, said) = came(&b);
+        let from: Vec<&str> = all
+            .iter()
+            .map(|m| m["addrs"][0]["address"].as_str().or(m["address"].as_str()))
+            .map(Option::unwrap)
+            .collect();
+        assert_eq!(from, ["110", "112", OWN_NUMBER]);
+        assert_eq!(
+            said,
+            ["left out: 2 messages without a number or an address (mostly of companies)"]
+        );
     }
 
     /// Otherwise a newer backup would bring it a second time, in the other form.
