@@ -42,7 +42,7 @@ pub struct ExportJob {
     pub only: Option<Vec<CategoryId>>,
     pub zone: Zone,
     pub free_space: fn(&Path) -> Result<u64>,
-    /// The user's word to stop: looked at between two files, and between two kinds of data.
+    /// The user's word to stop: looked at between two files, two messages and two kinds of data.
     pub stop: StopFlag,
     /// Beside it, what passes through from an iPhone backup has its folder.
     pub journal: Journal,
@@ -380,8 +380,8 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
                     step(StepProgress::Count { done, total });
                 };
                 let series = src.reader(&got);
-                let done =
-                    phone_data::export::export(planned.category, &series, out, &pages, count);
+                let kind = planned.category;
+                let done = phone_data::export::export(kind, &series, out, &pages, count, &job.stop);
                 src.done_with(&got);
                 let mut done = done?;
                 done.warnings.extend(src.warnings());

@@ -209,10 +209,7 @@ impl IphoneBackup {
 
     /// `Stopped` when the user wants it: for long work that reads no database.
     pub fn look_for_a_stop(&self) -> Result<()> {
-        match self.stop.is_set() {
-            true => Err(Error::Stopped),
-            false => Ok(()),
-        }
+        self.stop.look()
     }
 
     fn entry(&self, domain: &str, path: &str) -> Option<&Entry> {

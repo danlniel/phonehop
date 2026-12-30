@@ -13,6 +13,7 @@ use crate::category::phone_data::{Count, Row, keys, number, text};
 use crate::export_dir::{ExportDir, Exported, OpenFile, safe_name};
 use crate::format::part_reader::SeriesReader;
 use crate::html::{escape, text_of_html};
+use crate::stop::StopFlag;
 
 /// More on one page makes a browser slow.
 const PER_PAGE: usize = 5000;
@@ -305,6 +306,7 @@ fn write_pages(
     out: &mut ExportDir,
     pages: &Pages,
     with_numbers: bool,
+    stop: &StopFlag,
 ) -> Result<(i64, String)> {
     let title = c.title(pages);
     let name = safe_name(&title.chars().take(TITLE).collect::<String>());
@@ -320,6 +322,7 @@ fn write_pages(
     let names: Vec<String> = files.iter().map(|f| beside_the_pages(f.path())).collect();
     let of_days: Vec<String> = chunks.iter().map(|m| days(m, pages)).collect();
     for (here, (mut file, messages)) in files.into_iter().zip(chunks).enumerate() {
+        stop.look()?;
         let nav = navigation(&names, &of_days, here);
         file.write_all(conversation_page(c, messages, &nav, pages).as_bytes())?;
         out.finish(file, None)?;
@@ -347,6 +350,7 @@ pub fn export(
     out: &mut ExportDir,
     pages: &Pages,
     count: &mut Count,
+    stop: &StopFlag,
 ) -> Result<Exported> {
     // Begun first, so that no conversation gets its name.
     let mut index = out.begin(&format!("{FOLDER}index.html"))?;
@@ -357,6 +361,7 @@ pub fn export(
     let damaged = each_sound_file(series, |name, file| {
         if is_ours(name, "sms", "jsonl") {
             for line in read_text(file)?.lines() {
+                stop.look()?;
                 book.sms(&serde_json::from_str(line)?);
                 n += 1;
                 count(n);
@@ -367,6 +372,7 @@ pub fn export(
         let Some((folder, name)) = mms else {
             return Ok(()); // sims.json
         };
+        stop.look()?;
         if name == "message.json" {
             let at = book.mms(&serde_json::from_slice(&read_all(file)?)?);
             open = Some((folder.into(), at));
@@ -400,7 +406,7 @@ pub fn export(
     let mut rows = Vec::new();
     for (c, title) in book.all.iter_mut().zip(&titles) {
         c.messages.sort_by_key(|m| m.date);
-        rows.push(write_pages(c, out, pages, times[title.as_str()] > 1)?);
+        rows.push(write_pages(c, out, pages, times[title.as_str()] > 1, stop)?);
     }
     rows.sort_by_key(|(last, _)| Reverse(*last));
     let rows: String = rows.into_iter().map(|(_, row)| row).collect();

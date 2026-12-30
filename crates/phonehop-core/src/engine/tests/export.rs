@@ -760,8 +760,37 @@ fn contacts_by_account_and_one_file_for_each_calendar() {
     assert_eq!(says(&report, "calendar"), "1 event");
 }
 
-/// Contacts, calls and messages are not files: the stop counts once the kind that is being
-/// written is whole.
+/// There can be hundreds of thousands: nobody waits for the last. No half page stays.
+#[test]
+fn an_export_stops_between_two_messages_and_two_conversations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = people_backup(tmp.path());
+    // After the fourth, the last, the pages come.
+    for at in 1..=4 {
+        let to = tmp.path().join(format!("out{at}"));
+        let mut job = export_job(&backup, &to, Some("pw"));
+        job.only = Some(vec![CategoryId::Messages]);
+        let stop = job.stop.clone();
+        let mut last = 0;
+        let mut sink = |e: &Event| {
+            if let Event::Counted { done, .. } = e {
+                last = *done;
+                if *done == at {
+                    stop.stop();
+                }
+            }
+        };
+        let (dir, report) = run_export(job, &mut sink).unwrap();
+        assert_eq!(last, at);
+        assert_eq!(report.stopped.as_deref(), Some("stopped by you"));
+        assert_eq!(says(&report, "messages"), "FAILED: stopped by you");
+        let pages = tree(&dir).into_iter().filter(|f| f.ends_with(".html"));
+        assert_eq!(pages.count(), 0);
+    }
+}
+
+/// Contacts and calls are not files: the stop counts once the kind that is being written is
+/// whole.
 #[test]
 fn an_export_stops_between_two_kinds_of_data() {
     let tmp = tempfile::tempdir().unwrap();
