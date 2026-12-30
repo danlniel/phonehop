@@ -19,7 +19,8 @@ fn number(n: u32) -> String {
 }
 
 /// `count` contacts, calls, events and photos, and `pictures` more messages with a picture than
-/// the `count` texts. One photo more is in the Hidden album, one in Recently Deleted.
+/// the `count` texts, the first of them with a file of text beside it. One photo more is in the
+/// Hidden album, one in Recently Deleted.
 pub fn iphone(count: u32, pictures: u32) -> TestBackup {
     let people = rows(count, |n| format!("({n}, 'Person {n:04}', 'Example', 0)"));
     let numbers = rows(count, |n| format!("({n}, {n}, 3, 0, 1, '{}')", number(n)));
@@ -97,8 +98,16 @@ pub fn iphone(count: u32, pictures: u32) -> TestBackup {
             format!("({n}, 'F{n}', '~/Library/SMS/Attachments/{n}.png', 'image/png', '{n}.png')")
         });
         let of = rows(pictures, |n| format!("({}, {n})", count + n));
+        let (first, notes) = (count + 1, pictures + 1);
         messages += &format!(
-            "INSERT INTO attachment VALUES {files}; INSERT INTO message_attachment_join VALUES {of};"
+            "INSERT INTO attachment VALUES {files}, ({notes}, 'F{notes}', '~/Library/SMS/Attachments/notes.txt', 'text/plain', 'notes.txt');
+             INSERT INTO message_attachment_join VALUES {of}, ({first}, {notes});"
+        );
+        b = b.file(
+            MEDIA,
+            "Library/SMS/Attachments/notes.txt",
+            b"made-up notes\n",
+            1,
         );
         for n in 1..=pictures {
             b = b.file(MEDIA, &format!("Library/SMS/Attachments/{n}.png"), PNG, 1);

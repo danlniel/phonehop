@@ -650,17 +650,23 @@ fn add_contact(
 }
 
 fn add_mms(data: &mut PhoneData, from: &mut Cursor<Vec<u8>>, mut line: Value, sdk: u32) -> Added {
-    let mut files = BTreeMap::new();
+    let (mut files, mut only_text) = (BTreeMap::new(), false);
     for _ in 0..line["files"].as_u64().unwrap_or(0) {
         let part = next_line(from).expect("a part");
         let index = part["part"].as_u64().unwrap() as usize;
         files.insert(index, bytes_of(from, &part));
         if let Some(row) = line["parts"].get_mut(index) {
+            only_text |= row["ct"] == "text/plain" || row["ct"] == "application/smil";
             row["_data"] = json!("/data/app_parts/x");
         }
     }
     if !data.may_write_messages(sdk) {
         return Err("FileNotFoundException: App op not allowed");
+    }
+    // Android's `MmsProvider` keeps these two in the row and makes no file for them (its source
+    // for Android 10, 14 and 17).
+    if only_text {
+        return Err("FileNotFoundException: Column _data not found.");
     }
     if line["thread"] == json!([]) {
         return Err("IllegalArgumentException: Unable to find or allocate a thread ID.");

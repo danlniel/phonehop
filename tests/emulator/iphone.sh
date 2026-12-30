@@ -43,6 +43,12 @@ grep -q "Person 0001 Example" <<<"$names" || fail "Person 0001 is not in the con
 rule="$(on "$S" "content query --uri content://com.android.calendar/events --projection rrule --where \"title='Event 1' AND deleted=0\"")"
 grep -q "BYDAY=FR;BYSETPOS=1" <<<"$rule" || fail "the first Friday of a month is: $rule"
 if compgen -G "$OUT/state/iphone/*/" > /dev/null; then fail "something of the iPhone is left on the computer"; fi
+if [[ " ${KINDS[*]} " == *" messages "* ]]; then
+  # Android makes no file for a part of the type text/plain: such a one costs the whole message.
+  export_personal "$S" "$OUT/there" messages
+  grep -aq '"name":"notes.txt"' "$OUT/there/messages" || fail "the text file of a message has lost its name"
+  grep -aq '^made-up notes$' "$OUT/there/messages" || fail "the text file of a message is not on the phone"
+fi
 
 echo "== again: nothing new"
 "$PH" --json restore -d "$S" --yes --password-file "$OUT/pw" "$OUT/iphone" > "$OUT/again.json"

@@ -677,7 +677,9 @@ fn an_iphone_is_exported_like_a_phone() {
         assert!(text("Calls.html").contains("Person 0001"));
         assert!(text("Messages/index.html").contains("Person 0001"));
         let files = std::fs::read_dir(dir.join("Messages/files")).unwrap();
-        assert_eq!(files.count(), 2);
+        let mut files: Vec<_> = files.map(|f| f.unwrap().file_name()).collect();
+        files.sort();
+        assert_eq!(files, ["000001-1.png", "000001-2.txt", "000002-1.png"]);
         assert!(
             dir.join("Photos/DCIM/100APPLE/2026-01/IMG_0001.PNG")
                 .is_file()

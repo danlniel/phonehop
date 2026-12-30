@@ -75,6 +75,9 @@ pub(super) const SENT: i64 = 2;
 const NOT_DOWNLOADED: i64 = 130;
 /// Stands for the phone's own number in an MMS.
 pub(super) const OWN_NUMBER: &str = "insert-address-token";
+/// Android keeps a part of these types as text and makes no file for it. One that has a file
+/// goes to the phone under another type, or the whole message would be refused.
+const TEXT_IN_THE_ROW: [&str; 2] = ["text/plain", "application/smil"];
 /// What Android says about an attachment when the app op is missing.
 const NOT_ALLOWED: &str = "App op not allowed";
 /// The first Android that hides some messages from other apps.
@@ -124,14 +127,15 @@ pub(super) fn ending(kind: &str) -> &str {
         "audio/x-caf" => "caf",
         "text/x-vcard" | "text/vcard" => "vcf",
         "application/pdf" => "pdf",
+        "text/plain" => "txt",
         _ => "bin",
     }
 }
 
 /// Every ending that `ending` gives.
-pub(super) const ENDINGS: [&str; 14] = [
+pub(super) const ENDINGS: [&str; 15] = [
     "jpg", "png", "gif", "webp", "heic", "mp4", "3gp", "mov", "amr", "m4a", "caf", "vcf", "pdf",
-    "bin",
+    "txt", "bin",
 ];
 
 fn sms_key(row: &Row) -> String {
@@ -349,6 +353,10 @@ impl Mms {
         let mut data = Vec::new();
         for (i, part) in self.parts.iter_mut().enumerate() {
             if let Some(name) = part.file.take() {
+                if TEXT_IN_THE_ROW.contains(&text(&part.columns, "ct").as_str()) {
+                    let any = "application/octet-stream";
+                    part.columns.insert("ct".into(), any.into());
+                }
                 let bytes = files.remove(&name);
                 data.push((
                     i,
@@ -720,6 +728,38 @@ mod tests {
         }
     }
 
+    /// Android keeps these two types as text and makes no file for them: the whole message would
+    /// be refused.
+    #[test]
+    fn a_file_of_text_comes_as_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut m = mms("id-1", 20, 1, "look", b"some notes");
+        let file = |kind: &str| json!({"ct": kind, "name": "a.txt", "cl": "a.txt", "_data": "/x"});
+        let words = m.0["parts"][0].clone();
+        m.0["parts"] = json!([words, file("text/plain"), file("application/smil")]);
+        m.1.insert(2, b"some notes".to_vec());
+        let old = FakeDevice::android(34);
+        old.set_phone_data(PhoneData {
+            mms: vec![m],
+            ..PhoneData::default()
+        });
+        let (_, parts) = back_up(&old, tmp.path());
+        let new = FakeDevice::android(34);
+        let r = put_back(&new, tmp.path(), &parts).unwrap();
+        assert_eq!((r.added, r.failed), (1, 0), "{:?}", r.why);
+        let (there, files) = &new.phone_data().mms[0];
+        assert_eq!(there["parts"][0]["ct"], "text/plain", "its words stay text");
+        for i in [1, 2] {
+            let part = &there["parts"][i];
+            assert_eq!(part["ct"], "application/octet-stream");
+            assert_eq!(
+                (&part["name"], &part["cl"]),
+                (&json!("a.txt"), &json!("a.txt"))
+            );
+            assert_eq!(files[&i], b"some notes");
+        }
+    }
+
     /// The names in the backup come from phonehop, not from whoever sent the picture.
     #[test]
     fn a_picture_message_is_a_folder_with_its_files() {
@@ -875,11 +915,13 @@ mod tests {
             "audio/amr",
             "audio/mp4",
             "text/x-vcard",
+            "text/plain",
             "text/html",
         ] {
             assert!(ENDINGS.contains(&ending(kind)), "{kind}");
         }
         assert_eq!(ending("application/pdf"), "pdf");
+        assert_eq!(ending("text/plain"), "txt");
         assert!(ENDINGS.contains(&"pdf"));
     }
 }

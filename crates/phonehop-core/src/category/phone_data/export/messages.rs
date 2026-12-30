@@ -656,6 +656,7 @@ mod tests {
     #[test]
     fn the_ending_of_an_attachment_is_never_the_senders() {
         assert_eq!(safe_ending("1.jpg"), "1.jpg");
+        assert_eq!(safe_ending("1.txt"), "1.txt");
         assert_eq!(safe_ending("1.html"), "1.html.bin");
         assert_eq!(safe_ending("run"), "run.bin");
     }

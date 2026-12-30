@@ -131,6 +131,7 @@ fn mime(of_file: &str, name: &str) -> String {
         "m4a" => "audio/mp4",
         "pdf" => "application/pdf",
         "vcf" => "text/x-vcard",
+        "txt" => "text/plain",
         _ => "application/octet-stream",
     };
     known.into()
@@ -1287,6 +1288,7 @@ mod tests {
     fn a_type_is_one_or_goes_by_the_name() {
         assert_eq!(mime("Image/PNG", "a.jpg"), "image/png");
         assert_eq!(mime("image", "a.jpg"), "image/jpeg");
+        assert_eq!(mime("", "a.txt"), "text/plain");
         assert_eq!(mime("text/x-vlocation", "CL.loc.vcf"), "text/x-vcard");
         assert_eq!(mime("a/\n", "a"), "application/octet-stream");
         assert_eq!(
