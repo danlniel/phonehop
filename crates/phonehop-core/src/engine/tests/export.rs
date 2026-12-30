@@ -980,6 +980,45 @@ fn two_people_with_one_name_are_told_apart_in_the_index() {
     assert!(index.contains("<bdi>Bob</bdi></a></td>"), "{index}");
 }
 
+/// Nobody sees the hidden character, so the rows would look the same. Where the name is all that
+/// a sender has, the note shows the character.
+#[test]
+fn a_hidden_character_in_a_name_is_told_apart_in_the_index() {
+    let dev = FakeDevice::android(34);
+    let kind = |k: &str| format!("vnd.android.cursor.item/{k}");
+    let person = |name: &str, number: &str| {
+        let card = json!({"account_type": null, "starred": 0, "groups": [], "data": [
+            {"mimetype": kind("name"), "data1": name, "data2": name},
+            {"mimetype": kind("phone_v2"), "data1": number, "data2": 2},
+        ]});
+        (card, Vec::new())
+    };
+    let (one, other) = ("+491705551234", "+491605559876");
+    let from = [one, other, "Bank", "Ban\u{200b}k"];
+    let sms = |n: usize| json!({"address": from[n], "date": (n + 1) * 1000, "type": 1, "read": 1, "body": "hi"});
+    dev.set_phone_data(PhoneData {
+        contacts: vec![person("Ada", one), person("Ada\u{200b}", other)],
+        sms: (0..4).map(sms).collect(),
+        ..PhoneData::default()
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let mut j = job(&dev, tmp.path());
+    j.only = Some(vec![CategoryId::Contacts, CategoryId::Messages]);
+    let backup = run_backup(j, &mut |_: &Event| {}).unwrap().0;
+    let (dir, _) = export(&backup, &tmp.path().join("out"), None);
+    let index = std::fs::read_to_string(dir.join("Messages/index.html")).unwrap();
+    for (title, note) in [
+        ("Ada", one),
+        ("Ada\u{200b}", other),
+        ("Bank", "Bank"),
+        ("Ban\u{200b}k", "Ban&lt;U+200B&gt;k"),
+    ] {
+        let row =
+            format!("<bdi>{title}</bdi></a> <span class=\"note\"><bdi>{note}</bdi></span></td>");
+        assert!(index.contains(&row), "{row:?}: {index:?}");
+    }
+}
+
 /// A picture and its message can be in two parts of the backup, and either can be damaged.
 #[test]
 fn a_picture_and_its_message_do_not_need_each_other() {

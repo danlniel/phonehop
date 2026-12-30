@@ -13,6 +13,7 @@ use crate::category::phone_data::{Count, Row, keys, number, text};
 use crate::export_dir::{ExportDir, Exported, OpenFile, safe_name};
 use crate::format::part_reader::SeriesReader;
 use crate::html::{escape, text_of_html};
+use crate::model::clean::{clean, seen};
 use crate::stop::StopFlag;
 
 /// More on one page makes a browser slow.
@@ -332,7 +333,7 @@ fn write_pages(
     let numbers = match with_numbers && !numbers.trim().is_empty() {
         true => format!(
             " <span class=\"note\"><bdi>{}</bdi></span>",
-            escape(&numbers)
+            escape(&clean(&numbers))
         ),
         false => String::new(),
     };
@@ -394,11 +395,12 @@ pub fn export(
         }
         Ok(())
     })?;
-    // Two people with one name, or one with two numbers, would look the same in the index.
+    // Two people with one name, or one with two numbers, would look the same in the index. So
+    // would two names that differ only in a hidden character.
     let titles: Vec<String> = book
         .all
         .iter()
-        .map(|c| keys::words(&c.title(pages)))
+        .map(|c| keys::words(&seen(&c.title(pages))))
         .collect();
     let mut times: HashMap<&str, usize> = HashMap::new();
     for title in &titles {
