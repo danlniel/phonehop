@@ -1172,14 +1172,14 @@ mod tests {
         }
     }
 
-    /// A folder switched off is left out by name: a `*` or `?` in it is no wildcard.
+    /// A folder switched off is left out by name: a `*` or `?` in it is no wildcard. The new phone
+    /// refuses both characters, so these folders have another name there.
     #[test]
     fn a_folder_switched_off_leaves_out_itself_alone() {
         for off in ["Mus*", "Musi?"] {
             let tmp = tempfile::tempdir().unwrap();
             let phones = old_and_new();
-            let names = ["Mus*", "Musi?"];
-            for name in names {
+            for name in ["Mus*", "Musi?"] {
                 phones.0[0].put_file(&format!("{R}/{name}/x.mp3"), b"mp3", 100);
             }
             let stop = Mutex::default();
@@ -1190,12 +1190,13 @@ mod tests {
             drive(&mut app, &w, &[&format!("{keys}\n\n")]);
             all_fine(&app);
             let new = &phones.0[1];
-            for name in names.iter().chain(&["Music"]) {
-                let there = new.exists(&format!(
-                    "{R}/{name}/{}",
-                    if *name == "Music" { "m.mp3" } else { "x.mp3" }
-                ));
-                assert_eq!(there, *name != off, "{off} off: {name}");
+            for (name, there) in [
+                ("Mus*", "Mus_-643FD96D/x.mp3"),
+                ("Musi?", "Musi_-056A2553/x.mp3"),
+                ("Music", "Music/m.mp3"),
+            ] {
+                let there = new.exists(&format!("{R}/{there}"));
+                assert_eq!(there, name != off, "{off} off: {name}");
             }
         }
     }

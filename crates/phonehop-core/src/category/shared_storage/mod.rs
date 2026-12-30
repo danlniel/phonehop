@@ -21,6 +21,7 @@ mod exclude;
 mod export;
 pub mod gallery;
 pub mod iphone;
+mod names;
 mod restore;
 mod resume;
 mod sent;
@@ -31,6 +32,7 @@ pub use exclude::{
     PhoneSkips, exact_rule, excludes_all_below, plan_excludes, rule_covers_all_below,
 };
 pub use export::export;
+pub use names::new_path;
 pub use restore::{
     Conflict, Entries, IphoneFolder, PhoneFolder, RestoreRules, RestoreStats, SendLog, Taken,
     restore,
@@ -201,6 +203,14 @@ pub fn list_paths(dev: &dyn Device, top: &str) -> Result<Vec<(String, u64, u64)>
         Some((rel, s.size, s.mtime))
     });
     Ok(files.collect())
+}
+
+/// What the phone has where a restore of this folder puts its files: in the folder itself and,
+/// when the phone refuses its name, in the one with the new name, too.
+pub fn list_target(dev: &dyn Device, folder: &str) -> Result<PhoneFiles> {
+    let new = new_path(folder, dev.info().sdk);
+    let folders: Vec<String> = new.into_iter().chain([folder.to_string()]).collect();
+    list_files(dev, &folders)
 }
 
 /// The files and folders in these folders of the phone.

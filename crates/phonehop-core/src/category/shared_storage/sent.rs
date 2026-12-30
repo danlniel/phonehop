@@ -14,10 +14,20 @@ use crate::model::category::item_folder;
 
 struct SentFile {
     path: String,
+    /// Its path where it comes from: another one when the phone refuses that (see `new_path`).
+    from: String,
     size: u64,
     mtime: u64,
     /// The phone's file it was to replace.
     was: Option<(u64, u64)>,
+}
+
+/// A file that the phone got something else for (see `SentFiles::got_wrong`).
+pub(super) struct Wrong {
+    pub path: String,
+    /// Its path where it comes from.
+    pub from: String,
+    pub size: u64,
 }
 
 #[derive(Default)]
@@ -167,6 +177,7 @@ impl SentFiles {
         &mut self,
         key: String,
         path: &str,
+        from: &str,
         size: u64,
         mtime: u64,
         was: Option<(u64, u64)>,
@@ -178,6 +189,7 @@ impl SentFiles {
         let path = path.to_string();
         let file = SentFile {
             path,
+            from: from.to_string(),
             size,
             mtime,
             was,
@@ -202,10 +214,10 @@ impl SentFiles {
     }
 
     /// Of the files this job sent, in any try, those that `wrong` says the phone got something
-    /// else for. They are not this job's any more, and wait to be deleted on the phone. Returns
-    /// their paths and sizes.
-    pub(super) fn got_wrong(&mut self, wrong: impl Fn(&str) -> bool) -> Vec<(String, u64)> {
-        let sent = self.files.iter().filter(|(_, f)| wrong(&f.path));
+    /// else for, by their path where they come from. They are not this job's any more, and wait
+    /// to be deleted on the phone.
+    pub(super) fn got_wrong(&mut self, wrong: impl Fn(&str) -> bool) -> Vec<Wrong> {
+        let sent = self.files.iter().filter(|(_, f)| wrong(&f.from));
         let keys: Vec<String> = sent.map(|(key, _)| key.clone()).collect();
         let mut wrong = Vec::new();
         for key in keys {
@@ -218,7 +230,11 @@ impl SentFiles {
                 self.writing = None;
             }
             self.not_theirs.insert(f.path.clone());
-            wrong.push((f.path, f.size));
+            wrong.push(Wrong {
+                path: f.path,
+                from: f.from,
+                size: f.size,
+            });
         }
         wrong
     }

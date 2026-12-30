@@ -75,6 +75,15 @@ phonehop compares name, size and date:
 
 It looks at each folder right before it sends it. So a file that an app made while the restore was busy with something else is kept, too.
 
+### Names that your phone refuses
+
+Android 11 and later take no new file with a line break, another control character or one of `" * : < > ? \ |` in its name, or in the name of its folder. Android 9 and 10 do. So on a phone with Android 11 or later:
+
+- **The file gets another name, and the report says which:** `10:30.jpg` is then `10_30-C53EB117.jpg`. A folder gets one, too, and is named once.
+- **No file takes the place of another.** The end of the name is made from the old name, so `10:30.jpg` and `10?30.jpg` stay two files.
+- **The next restore finds it again,** because the new name is always the same.
+- **A phone that was updated from Android 10 or older can still have the old name.** The same file there counts as "already there". A different one stays, even with `--overwrite`: the backup's file then comes under the new name, beside it.
+
 ### After a restore that stopped
 
 The phone writes one file after the other, so at most the file it was writing is cut short. phonehop notes on the computer which file it sends. The next restore of the same backup:
@@ -242,6 +251,7 @@ Where each part is, and tests that show it. Paths are below `crates/phonehop-cor
 | An archive that ends early is a lost phone | `category/phone_tar/copy.rs` | `engine/tests/interrupted.rs` |
 | What the phone has, right before a folder is sent | `category/shared_storage/restore.rs` | `engine/tests/changed_meanwhile.rs` |
 | Which names are one file for the phone (`A` and `a`, `é` in both spellings) | `model/storage_name.rs` | `device/storage.rs`, `fake_phone/tree.rs`, `engine/tests/restore_files.rs` |
+| Names that Android 11 and later refuse, and the new ones | `category/shared_storage/names.rs` | in the same file, `engine/tests/restore_files.rs`, `engine/tests/transfer.rs`, and `tests/emulator/run.sh` with a real Android |
 | Which file was cut short | `journal/restore_log.rs`, `category/shared_storage/resume.rs` | `engine/tests/resumed_restore.rs` |
 | Sizes after a restore | `category/phone_tar/check.rs`, `category/shared_storage/sent.rs` | `engine/tests/interrupted.rs` |
 | App data | `category/app_data/restore.rs` | in the same file |

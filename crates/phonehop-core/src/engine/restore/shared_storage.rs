@@ -107,7 +107,7 @@ impl Folders {
         for (series, parts) in &plan.media {
             let (folder, category) = (folder_of(series), parts[0].category);
             let item = category.folder_item(&folder);
-            match shared_storage::list_files(dev, &[folder]) {
+            match shared_storage::list_target(dev, &folder) {
                 Ok(found) => on_phone.extend(found),
                 Err(e @ Error::Command { .. }) if category == CategoryId::AppMedia => {
                     refused.insert(item.clone(), e);
@@ -209,7 +209,8 @@ impl Folders {
             }
             let total = size_of(parts);
             run.started(item, total);
-            let top = storage_key(&folder_of(&parts[0].series), dev.info().sdk);
+            let (top, sdk) = (folder_of(&parts[0].series), dev.info().sdk);
+            let top = storage_key(&shared_storage::new_path(&top, sdk).unwrap_or(top), sdk);
             let others = taken.remove(&top).unwrap_or_default();
             let rules = RestoreRules {
                 on_phone: &self.on_phone,

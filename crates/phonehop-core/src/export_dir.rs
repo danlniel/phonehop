@@ -80,7 +80,7 @@ fn made_up_name(name: &str, is_folder: bool) -> String {
 }
 
 /// `("a", ".jpg")`. A name without an ending has an empty one.
-fn split_ending(name: &str) -> (&str, &str) {
+pub(crate) fn split_ending(name: &str) -> (&str, &str) {
     match name.rfind('.') {
         Some(at) if at > 0 && name.len() - at <= LONGEST_ENDING => name.split_at(at),
         _ => (name, ""),

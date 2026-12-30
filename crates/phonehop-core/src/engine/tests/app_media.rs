@@ -75,6 +75,32 @@ fn app_media_is_backed_up_and_restored_without_root() {
     }
 }
 
+/// A name that Android 11 and later refuse is changed below the folder of an app, too.
+#[test]
+fn app_media_gets_a_name_that_the_phone_takes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = chat_phone(29);
+    old.put_file(&media(CHAT, "Chat: 1/a.jpg"), b"a", 1_600_000_003);
+    let backup = backup_of(&old, tmp.path(), None);
+    let target = FakeDevice::android(34).with_serial("NEW01");
+    for says in ["2 files restored", "0 files restored (0.0 MB), 2 already"] {
+        let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+        let chat = item(&report, CHAT_ITEM);
+        let Outcome::Done { detail } = &chat.outcome else {
+            panic!("{chat:#?}");
+        };
+        assert!(detail.starts_with(says), "{detail}");
+        let folder = "Android/media/com.example.chat/Chat";
+        let is_told = |w: &&String| w.starts_with(&format!("{folder}: 1 is now {folder}_ 1-"));
+        assert_eq!(chat.warnings.iter().filter(is_told).count(), 1, "{chat:#?}");
+        let has = target.paths_under(&media(CHAT, "")[..media(CHAT, "").len() - 1]);
+        let files = has.iter().filter_map(|path| target.file(path));
+        let data: Vec<Vec<u8>> = files.map(|(data, _)| data).collect();
+        assert_eq!(data.len(), 2, "{has:#?}");
+        assert!(data.contains(&b"a".to_vec()), "{has:#?}");
+    }
+}
+
 /// A phone without the folder has no app media, and that is no error.
 #[test]
 fn a_phone_without_app_media_backs_up_the_rest() {

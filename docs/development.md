@@ -109,6 +109,7 @@ It is meant to be as strict as a real phone of its Android version, so `FakeDevi
 - A locked phone shows an empty storage, and `ls` ends with 0.
 - Android 17 says `RUNNING_UNLOCKED` 1 to 1.5 seconds before it takes new files in shared storage. Until then they fail with "Operation not permitted".
 - `ls -1a` of shared storage shows no `.` and `..` from Android 11 on. So only an answer with nothing in it is a lost one.
+- From Android 11 on, shared storage refuses a new file with a control character or one of `" * : < > ? \ |` anywhere in its path ("Operation not permitted"). A folder with such a name can be made, and what is there already can be read. Nothing is refused below `/data/media`.
 - A name can hold everything but `/` and a NUL byte, line breaks too. So phonehop reads no list of names line by line: `find … -print0` ends each name with a NUL byte, and `stat -c '%s %Y %n//'` ends each path with `//`.
 
 `faults.rs` is the way to test bad moments. Some examples:

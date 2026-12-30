@@ -138,7 +138,7 @@ impl FakeDevice {
     }
 
     /// `path` and every path below it.
-    pub(super) fn paths_under(&self, path: &str) -> Vec<String> {
+    pub(crate) fn paths_under(&self, path: &str) -> Vec<String> {
         let st = self.state.lock().unwrap();
         st.fs.under(path).map(|(p, _)| p.clone()).collect()
     }
