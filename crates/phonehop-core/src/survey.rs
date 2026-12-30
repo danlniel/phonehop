@@ -206,8 +206,8 @@ mod tests {
                 (&"com.maker.gallery".to_string(), &1024)
             ]
         );
-        let says = format!("ls: {media}: Permission denied");
-        dev.fail_next(&format!("ls -1a {media}"), 1, &says);
+        let says = format!("find: {media}: Permission denied");
+        dev.fail_next(&format!("find {media} -mindepth"), 1, &says);
         let refused = survey(&dev).unwrap();
         assert_eq!(refused.bytes(CategoryId::AppMedia), None);
         let state = refused.states.iter();
@@ -235,8 +235,9 @@ mod tests {
         let media = format!("{STORAGE_ROOT}/Android/media");
         dev.put_file(&format!("{media}/com.example.chat/a.jpg"), &[1; 100], 1);
         assert_eq!(survey(&dev).unwrap().media_gap, None);
-        let says = format!("ls: {media}/com.odd: Permission denied\n");
-        dev.answer_next(&format!("ls -1a {media}"), 1, "com.example.chat\n", &says);
+        let says = format!("find: {media}/com.odd: Permission denied\n");
+        let names = format!("{media}/com.example.chat\0");
+        dev.answer_next(&format!("find {media} -mindepth"), 1, &names, &says);
         let found = survey(&dev).unwrap();
         assert_eq!(found.bytes(CategoryId::AppMedia), Some(1024));
         assert!(
@@ -263,12 +264,14 @@ mod tests {
         assert_eq!(
             of_media,
             [
-                &format!("ls -1a {STORAGE_ROOT}/Android; echo @end $?"),
-                &format!("ls -1a {media}; echo @end $?"),
+                &format!(
+                    "find {STORAGE_ROOT}/Android -mindepth 1 -maxdepth 1 -print0; echo @end $?"
+                ),
+                &format!("find {media} -mindepth 1 -maxdepth 1 -print0; echo @end $?"),
                 &format!("du -s -k {media}/com.example.chat {media}/com.maker.gallery"),
             ]
         );
-        assert!(log.iter().all(|c| !c.starts_with("find")), "{log:?}");
+        assert!(log.iter().all(|c| !c.contains("-type f")), "{log:?}");
     }
 
     #[test]

@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::device::cmd::{CONFIRMATION, Cmd, END_MARK};
+use crate::device::parse::LIST_NAMES;
 use crate::device::{CmdOutput, Device, STORAGE_ROOT, SinkStream, SourceStream};
 use crate::model::phone::{DeviceInfo, RootMode};
 use crate::{Error, Result};
@@ -150,9 +151,9 @@ impl FakeDevice {
     }
 
     /// The answer about a path that only the first unlock makes readable. `ls`, `du`, `df`,
-    /// `mkdir` and `tar` look for themselves.
+    /// `mkdir`, `tar` and a `find` for the names in a folder look for themselves.
     fn still_locked(&self, a: &[&str]) -> Option<CmdOutput> {
-        let looks = ["ls", "du", "df", "mkdir", "tar"].contains(&a[0]);
+        let looks = ["ls", "du", "df", "mkdir", "tar"].contains(&a[0]) || a.ends_with(&LIST_NAMES);
         if looks || !self.state.lock().unwrap().fs.locked {
             return None;
         }

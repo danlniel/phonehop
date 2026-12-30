@@ -177,6 +177,31 @@ exclude_round_trip() {
   echo "exclude round trip OK"
 }
 
+# A name can end with a space and hold line breaks. Each folder is one folder, and a second
+# restore finds every file on the phone again.
+odd_names_round_trip() {
+  local B before after
+  local look="cd $R && find 'ph e2e'* -type f -exec stat -c '%s %Y %n' {} + | sort; cat 'ph e2e'*/*"
+  sh_phone "cd $R && rm -rf 'ph e2e'* && for d in 'ph e2e ' \$'ph e2e\\nDCIM' \$'ph e2e\\r'; do
+    mkdir \"\$d\" && echo 1 > \"\$d\"/\$'a\\nb.txt' && echo 2 > \"\$d\"/\$'c\\r.txt' && echo 3 > \"\$d/ d \" || exit 1; done"
+  before="$(sh_phone "$look")"
+  [ "$(sh_phone "cd $R && find 'ph e2e'* -type f -print0" | tr -cd '\0' | wc -c | tr -d ' ')" = 9 ] || {
+    echo "FAIL: could not make files with odd names: $before"; exit 1
+  }
+  "$PH" backup -d "$S" --to "$OUT/odd" --only files --no-encrypt
+  B="$(ls -d "$OUT/odd"/phonehop_*)"
+  sh_phone "rm -rf $R/'ph e2e'*"
+  restore "$B"
+  after="$(sh_phone "$look")"
+  diff <(echo "$before") <(echo "$after") || { echo "FAIL: files with odd names differ"; exit 1; }
+  restore "$B" | tee "$OUT/odd.log"
+  if ! grep -q ' 0 files restored' "$OUT/odd.log" || grep -E '[1-9][0-9]* files restored' "$OUT/odd.log"; then
+    echo "FAIL: a second restore sent files again"; exit 1
+  fi
+  sh_phone "rm -rf $R/'ph e2e'*"
+  echo "round trip of odd names OK"
+}
+
 # Waits until adb can talk to the phone, at most a minute.
 wait_for_phone() {
   local i
@@ -266,6 +291,7 @@ export PHONEHOP_PASSWORD="e2e secret"
 round_trip encrypted
 unset PHONEHOP_PASSWORD
 exclude_round_trip
+odd_names_round_trip
 big_file_round_trip
 wipe
 echo "E2E OK"

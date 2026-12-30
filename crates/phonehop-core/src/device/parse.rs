@@ -87,15 +87,83 @@ fn names(out: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn parse_du_k(out: &str) -> Vec<(String, u64)> {
-    out.lines()
-        .filter_map(|l| {
-            let l = l.trim_end();
-            let idx = l.find(char::is_whitespace)?;
-            let kb = l[..idx].parse().ok()?;
-            Some((l[idx..].trim_start().to_string(), kb))
-        })
+/// For `find`: the names directly in a folder, for `parse_names`.
+pub const LIST_NAMES: [&str; 5] = ["-mindepth", "1", "-maxdepth", "1", "-print0"];
+
+/// For `find`: a folder and those below it, for `parse_paths`.
+pub const LIST_FOLDERS: [&str; 3] = ["-type", "d", "-print0"];
+
+/// The paths that `find … -print0` printed. A name can hold line breaks, but no NUL byte.
+pub fn parse_paths(out: &str) -> impl Iterator<Item = &str> {
+    out.split_terminator('\0')
+}
+
+/// The names that `find <folder>` printed with `LIST_NAMES`.
+pub fn parse_names(out: &str, folder: &str) -> Vec<String> {
+    parse_paths(out)
+        .filter_map(|path| path.strip_prefix(folder)?.strip_prefix('/'))
+        .map(str::to_string)
         .collect()
+}
+
+/// One line of `du -s -k` without its line break: the size in KB, and the path.
+fn du_line(line: &str) -> Option<(u64, &str)> {
+    let (kb, path) = line.split_once(['\t', ' '])?;
+    Some((kb.parse().ok()?, path))
+}
+
+/// What `du -s -k` says of these paths, in KB; without those that it could not find. A path can
+/// hold line breaks: only one that phonehop asked for is one.
+pub fn du_sizes(out: &str, asked: &[String]) -> BTreeMap<String, u64> {
+    let read = |out: &str| {
+        let mut sizes = BTreeMap::new();
+        let mut rest = out;
+        while !rest.is_empty() {
+            let known = du_line(rest).and_then(|(kb, from)| {
+                let is_here = |p: &&String| from[p.len().min(from.len())..].starts_with('\n');
+                let here = asked.iter().filter(|p| from.starts_with(p.as_str()));
+                let path = here.filter(is_here).max_by_key(|p| p.len())?;
+                Some((path, kb, &from[path.len() + 1..]))
+            });
+            rest = match known {
+                Some((path, kb, after)) => {
+                    sizes.insert(path.clone(), kb);
+                    after
+                }
+                None => rest.split_once('\n').map_or("", |(_, after)| after),
+            };
+        }
+        sizes
+    };
+    let mut sizes = read(out);
+    if sizes.len() < asked.len() && out.contains("\r\n") {
+        // adb on Windows, or a name that ends in a `\r`: here both can be.
+        let mut others = read(&out.replace("\r\n", "\n"));
+        others.append(&mut sizes);
+        sizes = others;
+    }
+    sizes
+}
+
+/// The sum of what `du -s -k` says of the paths below `folder`, in KB.
+pub fn du_sum_below(out: &str, folder: &str) -> u64 {
+    let sizes = out.lines().filter_map(du_line);
+    let below = sizes.filter(|(_, p)| p.strip_prefix(folder).is_some_and(|p| p.starts_with('/')));
+    below.fold(0, |sum, (kb, _)| sum.saturating_add(kb))
+}
+
+/// Does `find`, or the `stat` that it runs, complain only about files that are gone? With a line
+/// break in a name, one message has several lines.
+pub fn says_only_gone(stderr: &str) -> bool {
+    let mut ended = true;
+    for line in stderr.lines() {
+        let begins = line.starts_with("find: ") || line.starts_with("stat: ");
+        if begins && !ended {
+            return false;
+        }
+        ended = line.ends_with("No such file or directory");
+    }
+    ended && !stderr.trim().is_empty()
 }
 
 pub fn parse_df_available_kb(out: &str) -> Result<u64> {
@@ -122,30 +190,26 @@ pub struct FileStat {
     pub mtime: u64,
 }
 
-/// Output of `stat -c '%s %Y %n'`, one file per line. A line that is not `size mtime path`
-/// is the rest of the previous name: file names can contain newlines.
+/// For `stat -c`: size, date and path. A name can hold line breaks, but no `/`, so `//` is in no
+/// path and ends each one.
+pub const STAT_FORMAT: &str = "%s %Y %n//";
+
+/// For `find`: the files in a folder and below it, for `parse_stat_listing`.
+#[rustfmt::skip]
+pub const LIST_FILES: [&str; 8] = ["-type", "f", "-exec", "stat", "-c", STAT_FORMAT, "{}", "+"];
+
+/// What `stat -c` printed with `STAT_FORMAT`, without a last file whose end did not arrive. A
+/// file dated before 1970 counts as dated 1970.
 pub fn parse_stat_listing(out: &str) -> Vec<FileStat> {
-    // Every path is a full one, so a line of a name that holds a line break does not start
-    // a file of its own. A file dated before 1970 counts as dated 1970.
-    let record = |l: &str| {
-        let mut it = l.splitn(3, ' ');
+    let record = |r: &str| {
+        let mut it = r.splitn(3, ' ');
         let size = it.next()?.parse().ok()?;
         let mtime = it.next()?.parse::<i64>().ok()?.max(0).unsigned_abs();
         let path = it.next().filter(|p| p.starts_with('/'))?.to_string();
         Some(FileStat { path, size, mtime })
     };
-    let mut files: Vec<FileStat> = Vec::new();
-    for l in out.strip_suffix('\n').unwrap_or(out).split('\n') {
-        match (record(l), files.last_mut()) {
-            (Some(f), _) => files.push(f),
-            (None, Some(prev)) => {
-                prev.path.push('\n');
-                prev.path.push_str(l);
-            }
-            (None, None) => {}
-        }
-    }
-    files
+    let whole = out.rsplit_once("//\n").map_or("", |(whole, _)| whole);
+    whole.split("//\n").filter_map(record).collect()
 }
 
 pub fn is_root_id(out: &str) -> bool {
@@ -213,18 +277,11 @@ mod tests {
         );
         assert_eq!(parse_ls(".\n..\n"), Some(vec![]));
         assert_eq!(parse_ls(""), None);
-        assert_eq!(
-            parse_du_k("12\t/sdcard/DCIM\n3 /sdcard/My Music\n"),
-            vec![
-                ("/sdcard/DCIM".to_string(), 12),
-                ("/sdcard/My Music".to_string(), 3)
-            ]
-        );
         let df = "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/fuse 61202244 3400000 57802244 6% /storage/emulated\n";
         assert_eq!(parse_df_available_kb(df).unwrap(), 57802244);
         let wrapped = "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/block/very-long-name\n 61202244 3400000 57802244 6% /data\n";
         assert_eq!(parse_df_available_kb(wrapped).unwrap(), 57802244);
-        let s = parse_stat_listing("bad line\n6 1577934245 /sdcard/Spike/with space/f é.txt\n");
+        let s = parse_stat_listing("6 1577934245 /sdcard/Spike/with space/f é.txt//\n");
         assert_eq!(
             s,
             vec![FileStat {
@@ -233,10 +290,12 @@ mod tests {
                 mtime: 1577934245
             }]
         );
-        // A name with a newline arrives as two lines: the second one continues the path.
-        let s = parse_stat_listing("4 5 /sdcard/DCIM/a\nb.jpg\n6 7 /sdcard/DCIM/c.jpg\n");
+        let s = parse_stat_listing("4 5 /sdcard/DCIM/a\n1 2 /b.jpg//\n6 7 /sdcard/c.jpg\n//\n");
         let paths: Vec<&str> = s.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(paths, vec!["/sdcard/DCIM/a\nb.jpg", "/sdcard/DCIM/c.jpg"]);
+        assert_eq!(paths, vec!["/sdcard/DCIM/a\n1 2 /b.jpg", "/sdcard/c.jpg\n"]);
+        // The phone was lost in the middle of a name.
+        assert_eq!(parse_stat_listing("4 5 /s/a.jpg//\n4 5 /s/b.j").len(), 1);
+        assert_eq!(parse_stat_listing("4 5 /s/a.jpg"), vec![]);
         assert!(is_root_id("uid=0(root) gid=0(root)"));
         assert!(!is_root_id("uid=2000(shell)"));
     }
@@ -244,16 +303,52 @@ mod tests {
     /// A file dated before 1970 is still a file of the phone, and so is the one before it.
     #[test]
     fn a_date_before_1970_keeps_both_files_in_the_list() {
-        let s = parse_stat_listing("5 1600000000 /sdcard/a.txt\n3 -86400 /sdcard/b.txt\n");
+        let s = parse_stat_listing("5 1600000000 /sdcard/a.txt//\n3 -86400 /sdcard/b.txt//\n");
         let files: Vec<(&str, u64)> = s.iter().map(|f| (f.path.as_str(), f.mtime)).collect();
         assert_eq!(
             files,
             vec![("/sdcard/a.txt", 1_600_000_000), ("/sdcard/b.txt", 0)]
         );
-        // A line of a name is not a file of its own unless it holds a whole path.
-        let s = parse_stat_listing("4 5 /sdcard/a\n12 34 b.jpg\n");
-        let paths: Vec<&str> = s.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(paths, vec!["/sdcard/a\n12 34 b.jpg"]);
+    }
+
+    #[test]
+    fn du_is_read_by_the_paths_that_were_asked_for() {
+        let asked = ["/s/a", "/s/a\nb", "/s/c ", "/s/d\r", "/s/gone"].map(String::from);
+        let want = [("/s/a", 1), ("/s/a\nb", 2), ("/s/c ", 3), ("/s/d\r", 4)];
+        let want: BTreeMap<String, u64> = want.map(|(p, kb)| (p.to_string(), kb)).into();
+        let out = "1\t/s/a\n2\t/s/a\nb\n9\t/s/other\n3 /s/c \n4\t/s/d\r\n";
+        assert_eq!(du_sizes(out, &asked), want);
+        // As adb on Windows writes it.
+        assert_eq!(du_sizes(&out.replace('\n', "\r\n"), &asked), want);
+        assert_eq!(du_sizes("", &asked), BTreeMap::new());
+        assert_eq!(du_sum_below("5\t/d/a\n7\t/d/b\n5\tc\n9\t/dd/x\n", "/d"), 12);
+    }
+
+    #[test]
+    fn a_complaint_can_have_several_lines() {
+        let gone = "No such file or directory";
+        for (says, only) in [
+            (
+                format!("find: '/s/a': {gone}\nstat: '/s/b\nc': {gone}\n"),
+                true,
+            ),
+            (
+                format!("stat: '/s/a\nb': {gone}\nfind: /s/c: {gone}\n"),
+                true,
+            ),
+            (
+                format!("find: '/s/a': Permission denied\nstat: '/s/b': {gone}\n"),
+                false,
+            ),
+            (
+                format!("stat: '/s/b': {gone}\nfind: '/s/a': Permission denied\n"),
+                false,
+            ),
+            (format!("stat: '/s/b': {gone}\nKilled\n"), false),
+            (" \n".into(), false),
+        ] {
+            assert_eq!(says_only_gone(&says), only, "{says}");
+        }
     }
 
     #[test]
@@ -286,16 +381,15 @@ mod tests {
                     .any(|n| n == "DCIM"),
                 "{name}"
             );
-            assert!(!parse_du_k(&read("du.txt")).is_empty(), "{name}");
+            let du = read("du.txt");
+            assert!(du.lines().all(|l| du_line(l).is_some()), "{name}: {du}");
             assert!(
                 parse_df_available_kb(&read("df.txt")).unwrap() > 0,
                 "{name}"
             );
-            assert_eq!(
-                parse_stat_listing(&read("stat-listing.txt")).len(),
-                1,
-                "{name}"
-            );
+            // Recorded before `//` ended each path.
+            let files = read("stat-listing.txt").replace('\n', "//\n");
+            assert_eq!(parse_stat_listing(&files).len(), 1, "{name}");
             seen += 1;
         }
         assert!(seen >= 3, "expected fixtures for at least 3 API levels");

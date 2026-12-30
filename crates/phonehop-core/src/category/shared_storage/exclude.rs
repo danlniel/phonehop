@@ -6,7 +6,7 @@ use crate::Result;
 use crate::category::phone_tar::{MAX_PATTERN_BYTES, pattern_bytes, tar_pattern};
 use crate::category::shared_storage::TopFolder;
 use crate::device::cmd::Cmd;
-use crate::device::parse::parse_stat_listing;
+use crate::device::parse::{LIST_FILES, parse_stat_listing};
 use crate::device::{Device, STORAGE_ROOT};
 
 /// One piece of a rule.
@@ -164,7 +164,7 @@ pub fn plan_excludes(
     }
     let find = Cmd::new("find")
         .arg(format!("{STORAGE_ROOT}/{}", top.name))
-        .args(["-type", "f", "-exec", "stat", "-c", "%s %Y %n", "{}", "+"]);
+        .args(LIST_FILES);
     let out = dev.run(&find)?;
     if out.code != 0 && out.stdout.is_empty() {
         let skips = PhoneSkips {
@@ -179,7 +179,7 @@ pub fn plan_excludes(
     let mut left_out: HashMap<(String, bool), (u64, u64)> = HashMap::new();
     let mut folders: HashSet<String> = HashSet::new();
     let mut idle: Vec<&String> = excludes.iter().collect();
-    for f in parse_stat_listing(&out.text()) {
+    for f in parse_stat_listing(&out.exact_text()) {
         let Some(rel) = f.path.strip_prefix(&prefix) else {
             continue;
         };
@@ -206,8 +206,8 @@ pub fn plan_excludes(
         saved.0 += f.size;
         saved.1 += 1;
     }
-    // A line break in a name can make a folder look like a file, and a pattern takes along
-    // everything below its path.
+    // Two names that are no valid text can look the same, a folder like a file, and a pattern
+    // takes along everything below its path.
     left_out.retain(|(path, inside), _| {
         *inside || !folders.contains(path) || excludes_all_below(path, excludes)
     });

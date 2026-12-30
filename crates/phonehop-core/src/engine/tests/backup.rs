@@ -80,6 +80,7 @@ fn backup_writes_everything_and_reports_done() {
                 || cmd.starts_with("content query ")
                 || cmd.starts_with("ls ")
                 || cmd.starts_with("du ")
+                || (cmd.starts_with("find ") && cmd.contains(" -print0; echo @end "))
                 || cmd.starts_with("tar -c")
                 || cmd.starts_with("pm list packages")
                 || cmd == "getprop sys.boot_completed"

@@ -8,10 +8,11 @@
 use std::collections::BTreeMap;
 
 use crate::category::phone_tar::is_going_away;
-use crate::category::shared_storage::{LIST_FILES, TopFolder, measure, no_storage_yet};
+use crate::category::shared_storage::{TopFolder, measure, no_storage_yet};
 use crate::device::cmd::Cmd;
-use crate::device::parse::{parse_ls, parse_stat_listing};
-use crate::device::{CmdOutput, Device, STORAGE_ROOT};
+use crate::device::listing::{list_names, whole_answer};
+use crate::device::parse::{LIST_FILES, parse_names, parse_stat_listing, says_only_gone};
+use crate::device::{Device, STORAGE_ROOT};
 use crate::error::one_line;
 use crate::model::category::{APP_MEDIA_DIR, CategoryId};
 use crate::{Error, Result};
@@ -40,32 +41,10 @@ enum Names {
     Refused,
 }
 
-/// What the phone answers to `cmd` and the exit code of `cmd`, for an answer that arrived
-/// whole. An empty folder shows nothing at all from Android 11 on, and a command that failed
-/// can still have listed all it could.
-fn whole_answer(dev: &dyn Device, cmd: Cmd) -> Result<(String, CmdOutput)> {
-    let cmd = cmd.end_marked();
-    let mut out = dev.run(&cmd)?;
-    if let Some((list, code)) = out.end_mark() {
-        out.code = code;
-        return Ok((list, out));
-    }
-    // adb before 35.0.1 lost the phone and did not say so.
-    if out.code == 0 {
-        return Err(Error::DeviceGone(dev.info().serial.clone()));
-    }
-    Err(Error::Command {
-        cmd: cmd.render(),
-        code: out.code,
-        stderr: out.stderr,
-    })
-}
-
 /// The names in a folder of the phone.
 fn names_in(dev: &dyn Device, folder: &str) -> Result<Names> {
-    let ls = Cmd::new("ls").args(["-1a", folder]);
-    let (list, out) = whole_answer(dev, ls.clone())?;
-    let names = parse_ls(&list).unwrap_or_default();
+    let (list, out) = whole_answer(dev, list_names(folder))?;
+    let names = parse_names(&list, folder);
     if out.code == 0 {
         return Ok(Names::Listed(names, None));
     }
@@ -83,7 +62,7 @@ fn names_in(dev: &dyn Device, folder: &str) -> Result<Names> {
         Ok(Names::Refused)
     } else {
         Err(Error::Command {
-            cmd: ls.render(),
+            cmd: list_names(folder).render(),
             code: out.code,
             stderr: out.stderr,
         })
@@ -174,9 +153,8 @@ impl Look {
             return Err(Error::DeviceGone(dev.info().serial.clone()));
         }
         // An app deleted a file while `find` listed the folder: `find` went on to its end.
-        let gone = |line: &str| line.ends_with("No such file or directory");
-        let only_gone = !out.stderr.trim().is_empty() && out.stderr.lines().all(gone);
-        let whole = out.code == 0 || (out.code == 1 && only_gone && !list.is_empty());
+        let only_gone = out.code == 1 && says_only_gone(&out.stderr);
+        let whole = out.code == 0 || (only_gone && !list.is_empty());
         let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
         for file in parse_stat_listing(&list) {
             let below = file.path.strip_prefix(&root);
@@ -226,7 +204,7 @@ pub fn list_app_media(dev: &dyn Device) -> Result<Option<AppMedia>> {
         }
     }
     let Look { sizes, whole, .. } = look;
-    // `ls` shows a name with a line break as two.
+    // An app can have been installed since the names were listed.
     let more: Vec<String> = sizes
         .keys()
         .filter(|n| !names.contains(n))
@@ -260,6 +238,10 @@ mod tests {
         d.put_dir(&format!("{R}/Android/media/com.empty/files"), 1);
         d.put_file(&format!("{R}/Android/data/com.a.chat/secret"), b"s", 1);
         d
+    }
+
+    fn list_files() -> String {
+        format!("find {R}/Android/media -type f")
     }
 
     fn found(d: &FakeDevice) -> Option<Vec<(String, u64)>> {
@@ -309,8 +291,8 @@ mod tests {
         for sdk in [28, 34] {
             let d = phone(sdk);
             let want = found(&d);
-            let says = format!("ls: {R}/Android: No such file or directory");
-            d.fail_next(&format!("ls -1a {R}/Android;"), 1, &says);
+            let says = format!("find: {R}/Android: No such file or directory");
+            d.fail_next(&format!("find {R}/Android -mindepth"), 1, &says);
             assert_eq!(found(&d), want, "{sdk}");
         }
     }
@@ -320,17 +302,16 @@ mod tests {
     fn a_phone_that_hides_android_refuses() {
         for (code, says) in [
             (0, String::new()),
-            (1, format!("ls: {R}/Android: Permission denied\n")),
+            (1, format!("find: {R}/Android: Permission denied\n")),
         ] {
             let d = phone(34);
             d.put_file(&format!("{R}/DCIM/a.jpg"), b"a", 1);
             let d = without_android(d);
-            let names = if code == 0 {
-                "Android\nDCIM\n"
-            } else {
-                "DCIM\n"
+            let names = match code {
+                0 => format!("{R}/Android\0{R}/DCIM\0"),
+                _ => format!("{R}/DCIM\0"),
             };
-            d.answer_next(&format!("ls -1a {R};"), code, names, &says);
+            d.answer_next(&format!("find {R} -mindepth"), code, &names, &says);
             assert_eq!(found(&d), None, "{says}");
         }
     }
@@ -362,7 +343,8 @@ mod tests {
         for why in ["Permission denied", "No such file or directory"] {
             let d = phone(34);
             let path = format!("{R}/Android/media");
-            d.fail_next(&format!("ls -1a {path}"), 1, &format!("ls: {path}: {why}"));
+            let says = format!("find: {path}: {why}");
+            d.fail_next(&format!("find {path} -mindepth"), 1, &says);
             assert_eq!(found(&d), None, "{why}");
         }
     }
@@ -376,14 +358,17 @@ mod tests {
         assert_eq!(found(&d), Some(want));
     }
 
-    /// `ls` shows such a name as two.
     #[test]
-    fn a_folder_with_a_line_break_in_its_name_is_not_dropped() {
+    fn a_folder_with_a_line_break_in_its_name_is_one_folder() {
         let d = FakeDevice::android(34);
         d.put_file(&format!("{R}/Android/media/a\nb/1.jpg"), b"1", 1);
         d.put_file(&format!("{R}/Android/media/org.b/2.jpg"), b"22", 1);
+        let want = ["Android/media/a\nb", "Android/media/org.b"];
         let names: Vec<String> = found(&d).unwrap().into_iter().map(|(n, _)| n).collect();
-        assert_eq!(names, ["Android/media/org.b", "Android/media/a\nb"]);
+        assert_eq!(names, want);
+        let measured = measure_app_media(&d).unwrap().unwrap().folders;
+        let sizes: Vec<(&str, u64)> = measured.iter().map(|f| (&*f.name, f.bytes)).collect();
+        assert_eq!(sizes, want.map(|n| (n, 1024)));
     }
 
     /// The storage stopped after the phone had shown `Android`, as in a restart.
@@ -391,8 +376,8 @@ mod tests {
     fn a_storage_that_stops_is_not_a_phone_that_refuses() {
         let d = phone(34);
         let path = format!("{R}/Android/media");
-        let says = format!("ls: {path}: No such file or directory");
-        d.fail_next(&format!("ls -1a {path}"), 1, &says);
+        let says = format!("find: {path}: No such file or directory");
+        d.fail_next(&format!("find {path} -mindepth"), 1, &says);
         d.has_no_storage_for(1);
         let err = list_app_media(&d).unwrap_err();
         assert!(matches!(err, Error::DeviceGone(_)), "{err:?}");
@@ -412,20 +397,20 @@ mod tests {
         assert_eq!(names(&found(&d).unwrap()), names(&before));
         assert!(d.file(&thumb).is_none(), "it did not vanish");
         // It has other files, so nothing can be hidden: a second list of a chat app takes long.
-        let looks = d.log().iter().filter(|c| c.starts_with("find")).count();
+        let looks = d.log().iter().filter(|c| c.contains("-type f")).count();
         assert_eq!(looks, 2, "one for each `found`");
     }
 
-    /// `ls` showed the app's folder, then the storage stopped for a moment: `find` calls the
+    /// The phone showed the app's folder, then the storage stopped for a moment: `find` calls the
     /// folder missing, or all that is in it. The backup would not have the app, and not say so.
     #[test]
     fn an_app_that_is_missing_for_a_moment_is_not_left_out() {
         for missing in ["org.b", "org.b/v.opus", "org.b/files"] {
             let d = phone(34);
             let want = found(&d);
-            let list = format!("3 1 {R}/Android/media/com.a.chat/x/1.jpg\n");
+            let list = format!("3 1 {R}/Android/media/com.a.chat/x/1.jpg//\n");
             let says = format!("find: {R}/Android/media/{missing}: No such file or directory\n");
-            d.answer_next("find", 1, &list, &says);
+            d.answer_next(&list_files(), 1, &list, &says);
             assert_eq!(found(&d), want, "{missing}");
         }
     }
@@ -436,15 +421,15 @@ mod tests {
     fn an_app_that_one_of_two_looks_saw_is_not_left_out() {
         let says = |name: &str, why: &str| format!("find: {R}/Android/media/{name}: {why}\n");
         let gone = "No such file or directory";
-        // `ls` shows a name with a line break as two, so only a list of files has it.
+        // Installed after the names were listed, so only a list of files has it.
         let odd = "Android/media/a\nb";
         for why in [gone, "Permission denied"] {
             let d = phone(34);
             let mut want = found(&d).unwrap();
             want.push((odd.into(), 2));
-            let list = format!("2 1 {R}/{odd}/z.opus\n");
+            let list = format!("2 1 {R}/{odd}/z.opus//\n");
             let missed = says("com.a.chat", gone) + &says("org.b", gone);
-            d.answer_next("find", 1, &list, &missed);
+            d.answer_next(&list_files(), 1, &list, &missed);
             d.find_also_says(&says("com.odd", why));
             let got = found(&d).unwrap();
             let lost: Vec<_> = want.iter().filter(|w| !got.contains(w)).collect();
@@ -459,9 +444,9 @@ mod tests {
         let want = found(&d);
         let path = format!("{R}/Android/media");
         d.answer_next(
-            &format!("ls -1a {path}"),
+            &format!("find {path} -mindepth"),
             0,
-            "com.a.chat\norg.b\norg.gone\n",
+            &format!("{path}/com.a.chat\0{path}/org.b\0{path}/org.gone\0"),
             "",
         );
         d.find_also_says(&format!(
@@ -470,13 +455,14 @@ mod tests {
         assert_eq!(found(&d), want);
     }
 
-    /// `ls` names what it cannot look at, shows the rest and ends with 1.
+    /// `find` names what it cannot look at, shows the rest and ends with 1.
     #[test]
     fn one_folder_the_phone_cannot_show_does_not_hide_the_others() {
         let d = phone(34);
         let path = format!("{R}/Android/media");
-        let says = format!("ls: {path}/com.odd: Permission denied\n");
-        d.answer_next(&format!("ls -1a {path}"), 1, "com.a.chat\norg.b\n", &says);
+        let says = format!("find: {path}/com.odd: Permission denied\n");
+        let names = format!("{path}/com.a.chat\0{path}/org.b\0");
+        d.answer_next(&format!("find {path} -mindepth"), 1, &names, &says);
         let media = list_app_media(&d).unwrap().unwrap();
         assert_eq!(media.folders.len(), 2);
         assert!(media.unseen.unwrap().contains("com.odd"));
@@ -484,9 +470,9 @@ mod tests {
 
     #[test]
     fn a_lost_answer_is_not_a_phone_without_app_media() {
-        for command in ["ls -1a", "find"] {
+        for command in ["find".to_string(), list_files()] {
             let d = phone(34);
-            d.cut_next_answer_to(command, 0, 0);
+            d.cut_next_answer_to(&command, 0, 0);
             let err = list_app_media(&d).unwrap_err();
             assert!(matches!(err, Error::DeviceGone(_)), "{command}: {err:?}");
         }
@@ -497,7 +483,7 @@ mod tests {
     #[test]
     fn a_list_with_gaps_keeps_every_folder() {
         let d = phone(34);
-        d.fail_next("find", 1, "find: a.tmp: No such file or directory");
+        d.fail_next(&list_files(), 1, "find: a.tmp: No such file or directory");
         assert_eq!(found(&d).unwrap().len(), 3);
     }
 
@@ -505,9 +491,9 @@ mod tests {
     #[test]
     fn a_storage_that_stops_during_the_list_is_a_lost_phone() {
         let d = phone(34);
-        let list = format!("1 1 {R}/Android/media/com.a.chat/1.jpg\n");
+        let list = format!("1 1 {R}/Android/media/com.a.chat/1.jpg//\n");
         let says = format!("find: {R}/Android/media/org.b: No such file or directory\n");
-        d.answer_next("find", 1, &list, &says);
+        d.answer_next(&list_files(), 1, &list, &says);
         d.has_no_storage_for(1);
         let err = list_app_media(&d).unwrap_err();
         assert!(matches!(err, Error::DeviceGone(_)), "{err:?}");

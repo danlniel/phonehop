@@ -7,6 +7,7 @@ use super::{FakeDevice, packages};
 use crate::category::app_data::READ_LINKS_SCRIPT;
 use crate::category::phone_tar::{CAN_OPEN_SCRIPT, READ_SIZES_SCRIPT};
 use crate::checksum::sha256;
+use crate::device::parse::STAT_FORMAT;
 use crate::device::{CmdOutput, STORAGE_ROOT};
 
 impl FakeDevice {
@@ -196,6 +197,10 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
             missing("ls", STORAGE_ROOT, "Transport endpoint is not connected")
         }
         ["ls", "-1a", STORAGE_ROOT] if dev.is_locked() => FakeDevice::out(0, ".\n..\n", ""),
+        ["find", STORAGE_ROOT, "-mindepth", ..] if dev.storage_is_gone() => {
+            missing("find", STORAGE_ROOT, "Transport endpoint is not connected")
+        }
+        ["find", STORAGE_ROOT, "-mindepth", ..] if dev.is_locked() => FakeDevice::out(0, "", ""),
         ["du", "-s", "-k", STORAGE_ROOT] if dev.is_locked() => {
             FakeDevice::out(0, format!("0\t{STORAGE_ROOT}\n"), "")
         }
@@ -229,6 +234,24 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
                 }
             }
             FakeDevice::out(0, s, "")
+        }
+        ["find", dir, "-mindepth", "1", "-maxdepth", "1", "-print0"] => {
+            let st = dev.state.lock().unwrap();
+            let real = match st.fs.look(dir) {
+                Ok((real, _)) => real,
+                Err(why) => return Some(missing("find", dir, why)),
+            };
+            let below = format!("{real}/");
+            let names = st
+                .fs
+                .under(&real)
+                .filter_map(|(p, _)| p.strip_prefix(&below));
+            let names = names.filter(|n| !n.contains('/'));
+            FakeDevice::out(
+                0,
+                names.map(|n| format!("{dir}/{n}\0")).collect::<String>(),
+                "",
+            )
         }
         // A path that is not there is an error; the others are still measured.
         ["du", "-s", "-k", paths @ ..] => {
@@ -273,7 +296,7 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
             "-exec",
             "stat",
             "-c",
-            "%s %Y %n",
+            STAT_FORMAT,
             "{}",
             "+",
         ] => {
@@ -302,7 +325,7 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
                     let below = shown_name(&p[real.len()..], p, &st.faults.raw_names);
                     let size = st.faults.old_sizes.get(p).copied();
                     let size = size.unwrap_or(data.len() as u64);
-                    s.push_str(&format!("{size} {mtime} {dir}{below}\n"));
+                    s.push_str(&format!("{size} {mtime} {dir}{below}//\n"));
                 }
             }
             if let Some(gone) = gone_after {
@@ -361,7 +384,7 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
             }
             FakeDevice::out(i32::from(!gone.is_empty()), links, "")
         }
-        ["find", dir, "-type", "d"] => {
+        ["find", dir, "-type", "d", "-print0"] => {
             let st = dev.state.lock().unwrap();
             let real = match st.fs.look(dir) {
                 Ok((real, _)) => real,
@@ -371,8 +394,8 @@ pub(super) fn run(dev: &FakeDevice, a: &[&str]) -> Option<CmdOutput> {
                 .fs
                 .under(&real)
                 .filter(|(_, n)| matches!(n, Node::Dir { .. }));
-            let lines = folders.map(|(p, _)| format!("{dir}{}\n", &p[real.len()..]));
-            FakeDevice::out(0, lines.collect::<String>(), "")
+            let paths = folders.map(|(p, _)| format!("{dir}{}\0", &p[real.len()..]));
+            FakeDevice::out(0, paths.collect::<String>(), "")
         }
         ["sh", "-c", script, "sh", files @ ..] if *script == READ_SIZES_SCRIPT => {
             let st = dev.state.lock().unwrap();
@@ -477,13 +500,13 @@ mod tests {
             "-exec",
             "stat",
             "-c",
-            "%s %Y %n",
+            STAT_FORMAT,
             "{}",
             "+",
         ]);
         assert_eq!(
             d.run(&find).unwrap().text(),
-            format!("3 1600000001 {R}/Download/b c.pdf\n")
+            format!("3 1600000001 {R}/Download/b c.pdf//\n")
         );
     }
 

@@ -313,8 +313,9 @@ mod tests {
         let media = format!("{STORAGE_ROOT}/Android/media");
         phone.put_file(&format!("{media}/com.a.chat/a.jpg"), b"1", 1);
         assert!(not_known(&survey(&phone).unwrap()).is_empty());
-        let says = format!("ls: {media}/com.odd: Permission denied\n");
-        phone.answer_next(&format!("ls -1a {media}"), 1, "com.a.chat\n", &says);
+        let says = format!("find: {media}/com.odd: Permission denied\n");
+        let names = format!("{media}/com.a.chat\0");
+        phone.answer_next(&format!("find {media} -mindepth"), 1, &names, &says);
         let notices = not_known(&survey(&phone).unwrap());
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].contains("com.odd: Permission denied"));

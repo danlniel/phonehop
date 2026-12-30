@@ -12,6 +12,7 @@ pub mod clock;
 pub mod cmd;
 pub mod framework;
 pub mod helper_process;
+pub mod listing;
 pub mod packages;
 pub mod parse;
 pub mod quote;
@@ -32,6 +33,15 @@ impl CmdOutput {
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).replace('\r', "")
     }
+    /// The answer as the phone gave it, for names: one can hold a `\r`. adb on Windows writes a
+    /// `\r` before each line break, also before the one that phonehop's own commands end with.
+    pub fn exact_text(&self) -> String {
+        let text = String::from_utf8_lossy(&self.stdout);
+        match text.ends_with("\r\n") {
+            true => text.replace("\r\n", "\n"),
+            false => text.into_owned(),
+        }
+    }
     /// The phone said that a `Cmd::confirmed` command ended well.
     pub fn is_confirmed(&self) -> bool {
         self.code == 0 && self.text().trim_end().ends_with(cmd::CONFIRMATION)
@@ -39,18 +49,18 @@ impl CmdOutput {
     /// The answer to a `Cmd::end_marked` command without its end mark, and the command's exit
     /// code; None when the answer was cut off before the mark.
     pub fn end_mark(&self) -> Option<(String, i32)> {
-        let text = self.text();
+        let text = self.exact_text();
         let body = text.strip_suffix('\n')?;
-        let (before, last) = match body.rsplit_once('\n') {
-            Some((before, last)) => (format!("{before}\n"), last),
-            None => (String::new(), body),
+        let (before, last) = match body.rfind(['\n', '\0']) {
+            Some(at) => body.split_at(at + 1),
+            None => ("", body),
         };
         let code = last
             .strip_prefix(cmd::END_MARK)?
             .strip_prefix(' ')?
             .parse()
             .ok()?;
-        Some((before, code))
+        Some((before.to_string(), code))
     }
     pub fn check(self, cmd: &Cmd) -> Result<CmdOutput> {
         if self.code == 0 {

@@ -445,3 +445,34 @@ fn a_folder_can_be_left_out() {
     assert!(matches!(e, crate::Error::Usage(_)), "{e:?}");
     assert!(e.to_string().contains("Music"), "{e}");
 }
+
+/// A name can hold everything but `/` and a NUL byte: a second restore finds the file again.
+#[test]
+fn a_file_with_a_line_break_in_its_name_is_sent_once() {
+    for name in [
+        "a\nb.jpg",
+        "a\rb.jpg",
+        "a.jpg\r",
+        "a.jpg\r\n",
+        " a.jpg ",
+        // Its second line looks like the line of another file.
+        "a\n1 2 /storage/emulated/0/DCIM/b.jpg",
+        "a\n@end 0\nb.jpg",
+        "sub\r\nfolder /a.jpg",
+    ] {
+        let phone = FakeDevice::android(34);
+        phone.put_file(&format!("{R}/DCIM/{name}"), b"jpeg", 1_600_000_000);
+        phone.put_file(&format!("{R}/DCIM/z.jpg"), b"z", 1_600_000_000);
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = backup_of(&phone, tmp.path(), None);
+        let target = FakeDevice::android(34).with_serial("NEW01");
+        for says in ["2 files restored", "0 files restored (0.0 MB), 2 already"] {
+            let job = restore_job(&target, &backup, None);
+            let report = run_restore(job, &mut |_: &Event| {}).unwrap();
+            let Outcome::Done { detail } = &report.items[0].outcome else {
+                panic!("{name:?}: {report:?}");
+            };
+            assert!(detail.starts_with(says), "{name:?}: {detail}");
+        }
+    }
+}

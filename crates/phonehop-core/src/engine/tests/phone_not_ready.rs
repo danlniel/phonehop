@@ -626,7 +626,7 @@ fn a_file_that_cannot_be_read_is_no_lost_phone() {
 fn a_cable_pulled_between_two_streams_of_a_backup_is_waited_for() {
     let dump = format!("dumpsys package {CHAT} && echo @ok");
     for command in [
-        "ls -1a /storage/emulated/0",
+        "find /storage/emulated/0 -mindepth 1 -maxdepth 1 -print0; echo @end $?",
         "du -s -k /storage/emulated/0/DCIM /storage/emulated/0/Download",
         "pm list packages --user 0 -3 -i -U --show-versioncode",
         dump.as_str(),

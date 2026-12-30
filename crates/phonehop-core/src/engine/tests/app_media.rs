@@ -91,8 +91,8 @@ fn a_phone_without_app_media_backs_up_the_rest() {
 /// The phone does not let phonehop look into the folder.
 fn refuses(d: &FakeDevice) {
     let path = format!("{R}/Android/media");
-    let says = format!("ls: {path}: Permission denied");
-    d.fail_next(&format!("ls -1a {path}"), 1, &says);
+    let says = format!("find: {path}: Permission denied");
+    d.fail_next(&format!("find {path} -mindepth"), 1, &says);
 }
 
 fn backed_up(j: BackupJob<'_>) -> (PathBuf, Report) {
@@ -522,8 +522,8 @@ fn an_app_of_the_phone_named_on_a_phone_that_refuses_is_no_wrong_name() {
     assert!(run_backup(j, &mut |_: &Event| {}).is_err());
     // The same after an odd error there.
     let path = format!("{R}/Android/media");
-    let says = format!("ls: {path}: Input/output error");
-    d.fail_next(&format!("ls -1a {path}"), 1, &says);
+    let says = format!("find: {path}: Input/output error");
+    d.fail_next(&format!("find {path} -mindepth"), 1, &says);
     let mut j = job(&d, tmp.path());
     j.apps = Some(vec!["com.maker.gallery".into()]);
     let (_, report) = backed_up(j);
@@ -537,9 +537,14 @@ fn what_the_phone_could_not_show_makes_the_backup_incomplete() {
     let tmp = tempfile::tempdir().unwrap();
     let d = chat_phone(34);
     let path = format!("{R}/Android/media");
-    let line = |name: &str| format!("ls: {path}/{name}: Permission denied\n");
+    let line = |name: &str| format!("find: {path}/{name}: Permission denied\n");
     let says = line("com.odd") + &line("com.new");
-    d.answer_next(&format!("ls -1a {path}"), 1, "com.example.chat\n", &says);
+    d.answer_next(
+        &format!("find {path} -mindepth"),
+        1,
+        &format!("{path}/{CHAT}\0"),
+        &says,
+    );
     let (backup, report) = backed_up(job(&d, tmp.path()));
     assert_eq!(report.exit_code(), 2, "{report:?}");
     assert!(is_done(&report, CHAT_ITEM), "{report:?}");
@@ -558,15 +563,20 @@ fn what_the_phone_could_not_show_makes_the_backup_incomplete() {
 #[test]
 fn a_folder_the_phone_cannot_show_is_no_error_for_other_apps() {
     let path = format!("{R}/Android/media");
-    let says = format!("ls: {path}/com.maker.gallery: Permission denied\n");
+    let says = format!("find: {path}/com.maker.gallery: Permission denied\n");
     for (apps, code) in [(vec![CHAT], 0), (vec![CHAT, "com.maker.gallery"], 2)] {
         let tmp = tempfile::tempdir().unwrap();
         let d = chat_phone(34);
         let mut gallery = FakeApp::new("com.maker.gallery", 1);
         gallery.system = true;
         d.install_app(gallery);
-        d.answer_next(&format!("ls -1a {path}"), 1, &format!("{CHAT}\n"), &says);
-        d.find_also_says(&says.replace("ls:", "find:"));
+        d.answer_next(
+            &format!("find {path} -mindepth"),
+            1,
+            &format!("{path}/{CHAT}\0"),
+            &says,
+        );
+        d.find_also_says(&says);
         let mut j = job(&d, tmp.path());
         j.apps = Some(apps.into_iter().map(String::from).collect());
         let (_, report) = backed_up(j);
@@ -693,8 +703,8 @@ fn an_odd_error_in_android_media_fails_app_media_only() {
     let d = chat_phone(34);
     let path = format!("{R}/Android/media");
     let breaks = || {
-        let says = format!("ls: {path}: Input/output error");
-        d.fail_next(&format!("ls -1a {path}"), 1, &says);
+        let says = format!("find: {path}: Input/output error");
+        d.fail_next(&format!("find {path} -mindepth"), 1, &says);
     };
     for apps in [None, Some(vec![CHAT.to_string()])] {
         breaks();

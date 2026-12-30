@@ -1228,7 +1228,7 @@ fn an_android_that_returns_late_has_its_device_ids() {
 fn a_lost_list_of_folders_is_asked_for_again() {
     let tmp = tempfile::tempdir().unwrap();
     let dev = source_phone();
-    dev.cut_next_answer_to("ls -1a", 0, 0);
+    dev.cut_next_answer_to(&format!("find {R} -mindepth"), 0, 0);
     let mut j = job(&dev, tmp.path());
     j.only = Some(vec![CategoryId::Photos]);
     let (_, report) = run_backup(j, &mut |_: &Event| {}).unwrap();

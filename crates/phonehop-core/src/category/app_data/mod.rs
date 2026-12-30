@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use crate::device::cmd::Cmd;
-use crate::device::parse::{parse_du_k, parse_ls};
+use crate::device::listing::{list_names, whole_answer};
+use crate::device::parse::{du_sizes, parse_names};
 use crate::device::root_shell::{root_cmd, run_ok};
 use crate::device::{Device, STORAGE_ROOT};
 use crate::error::one_line;
@@ -146,15 +147,14 @@ fn need_root(dev: &dyn Device) -> Result<()> {
 /// The names in a folder, or None when there is no such folder. Every other failure is an
 /// error: a folder that cannot be listed is not an empty one.
 fn list_folder(dev: &dyn Device, folder: &str) -> Result<Option<Vec<String>>> {
-    let ls = dev.run(&root_cmd("ls", &["-1a", folder]))?;
-    if ls.code == 0 {
-        let lost = || Error::DeviceGone(dev.info().serial.clone());
-        return parse_ls(&ls.text()).ok_or_else(lost).map(Some);
+    let (list, out) = whole_answer(dev, list_names(folder).root())?;
+    if out.code == 0 {
+        return Ok(Some(parse_names(&list, folder)));
     }
-    if ls.stderr.contains("No such file or directory") {
+    if out.stderr.contains("No such file or directory") {
         return Ok(None);
     }
-    Err(cannot_list(folder, &ls.stderr))
+    Err(cannot_list(folder, &out.stderr))
 }
 
 fn cannot_list(folder: &str, why: &str) -> Error {
@@ -189,9 +189,10 @@ pub fn sizes(dev: &dyn Device, packages: &[String]) -> Result<BTreeMap<String, u
             .flat_map(|p| DataFolder::ALL.map(|l| l.places(p, sdk)))
             .flatten()
             .collect();
-        let cmd = Cmd::new("du").args(["-s", "-k"]).args(paths).root();
+        let cmd = Cmd::new("du").args(["-s", "-k"]);
+        let out = dev.run(&cmd.args(paths.clone()).root())?;
         // du exits non-zero for a folder that does not exist and still prints the others.
-        for (path, kb) in parse_du_k(&dev.run(&cmd)?.text()) {
+        for (path, kb) in du_sizes(&String::from_utf8_lossy(&out.stdout), &paths) {
             if let Some(pkg) = chunk.iter().find(|p| {
                 let mut folders = DataFolder::ALL.iter();
                 folders.any(|l| l.places(p, sdk).contains(&path))

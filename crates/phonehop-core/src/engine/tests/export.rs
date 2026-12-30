@@ -149,7 +149,7 @@ fn app_media_keeps_the_folders_of_each_app() {
     );
 }
 
-/// `ls` of the storage and of `Android/media` lists files, too, so a backup has them.
+/// The storage and `Android/media` can hold files beside the folders, so a backup has them.
 #[test]
 fn a_file_beside_the_folders_is_exported_too() {
     let dev = source_phone();

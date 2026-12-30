@@ -149,6 +149,18 @@ mod tests {
         assert_eq!(out("x\ny\n@end 1\n").end_mark(), Some(("x\ny\n".into(), 1)));
         assert_eq!(out("@end 0\n").end_mark(), Some((String::new(), 0)));
         assert_eq!(out("x\ny\n").end_mark(), None);
+        // A name can hold a `\r`. adb on Windows writes one before each line break.
+        assert_eq!(out("x\r\n\r@end 0\n").end_mark(), None);
+        assert_eq!(out("x\r\n@end 0\n").end_mark(), Some(("x\r\n".into(), 0)));
+        assert_eq!(
+            out("x\r\r\ny\r\n@end 0\r\n").end_mark(),
+            Some(("x\r\ny\n".into(), 0))
+        );
+        // After names that each end in a NUL byte.
+        assert_eq!(
+            out("x\ny\0z\0@end 0\n").end_mark(),
+            Some(("x\ny\0z\0".into(), 0))
+        );
     }
 
     #[test]

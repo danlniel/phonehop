@@ -195,15 +195,14 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let d = rooted(34);
             seed(&d);
-            d.fail_next(&format!("ls -1a /data/data/{P}"), code, why);
+            d.fail_next(&format!("find /data/data/{P} -mindepth"), code, why);
             let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
             let err = backup(&d, P, &mut w, &mut |_| {}).unwrap_err().to_string();
             assert!(err.contains(why) && err.contains("/data/data/"), "{err}");
         }
     }
 
-    /// adb before 35.0.1 ends with 0 when it loses the phone. A folder that is there always has
-    /// `.` and `..` in it.
+    /// adb before 35.0.1 ends with 0 when it loses the phone.
     #[test]
     fn a_list_without_anything_is_a_lost_phone_not_an_empty_folder() {
         for folder in [
@@ -215,7 +214,7 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let d = rooted(34);
             seed(&d);
-            d.cut_next_answer_to(&format!("ls -1a {folder}"), 0, 0);
+            d.cut_next_answer_to(&format!("find {folder} -mindepth"), 0, 0);
             let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
             let result = backup(&d, P, &mut w, &mut |_| {});
             assert!(
@@ -223,6 +222,19 @@ mod tests {
                 "{folder}"
             );
         }
+    }
+
+    #[test]
+    fn a_folder_with_a_line_break_in_its_name_is_backed_up() {
+        let d = rooted(34);
+        seed(&d);
+        d.put_file(&format!("/data/data/{P}/a\nb\r/x.db"), b"x", 1);
+        let tmp = tempfile::tempdir().unwrap();
+        let (before, _) = backup_of(&d, tmp.path());
+        d.put_file(&format!("/data/data/{P}/a\nb\r/y.db"), b"y", 1);
+        let tmp = tempfile::tempdir().unwrap();
+        let (after, _) = backup_of(&d, tmp.path());
+        assert_eq!(after.files, before.files + 1, "{after:?}");
     }
 
     /// Not every app has the other three folders. That they are not there is fine, that the
@@ -238,22 +250,22 @@ mod tests {
             let d = rooted(34);
             seed(&d);
             d.fail_next(
-                &format!("ls -1a {folder}"),
+                &format!("find {folder} -mindepth"),
                 1,
-                &format!("ls: {folder}: No such file or directory"),
+                &format!("find: {folder}: No such file or directory"),
             );
             let (stats, _) = backup_of(&d, tmp.path());
             assert!(stats.files >= 2 && stats.warnings.is_empty(), "{stats:?}");
 
             let tmp = tempfile::tempdir().unwrap();
             d.fail_next(
-                &format!("ls -1a {folder}"),
+                &format!("find {folder} -mindepth"),
                 1,
-                &format!("ls: {folder}: Permission denied\nls: .: I/O error\n"),
+                &format!("find: {folder}: Permission denied\nfind: .: I/O error\n"),
             );
             let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
             let err = backup(&d, P, &mut w, &mut |_| {}).unwrap_err().to_string();
-            let said = "Permission denied ls: .: I/O error";
+            let said = "Permission denied find: .: I/O error";
             assert!(err.ends_with(said), "one line: {folder}: {err:?}");
         }
     }
@@ -471,7 +483,7 @@ mod tests {
             let dev = rooted(29);
             seed(&dev);
             dev.put_link(&format!("/data/data/{P}/files/link"), &"t".repeat(300));
-            dev.cut_next_answer_to("find", bytes, 0);
+            dev.cut_next_answer_to(&format!("find /data/data/{P} -type l"), bytes, 0);
             let tmp = tempfile::tempdir().unwrap();
             let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
             let r = backup(&dev, P, &mut w, &mut |_| {});
@@ -488,7 +500,8 @@ mod tests {
                 seed(&dev);
                 dev.put_link(&format!("/data/data/{P}/files/link"), target);
                 dev.tar_cannot_open(&format!("/data/data/{P}/files/{unreadable}"));
-                dev.fail_next("find", 1, "find: no memory\nfind: stopped\n");
+                let looks = format!("find /data/data/{P} -type l");
+                dev.fail_next(&looks, 1, "find: no memory\nfind: stopped\n");
                 let tmp = tempfile::tempdir().unwrap();
                 let mut w = writer(tmp.path(), &format!("apps/{P}/data"));
                 backup(&dev, P, &mut w, &mut |_| {})
@@ -550,7 +563,7 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             backup_of(&dev, tmp.path());
             let log = dev.log();
-            let sent = log.iter().filter(|c| c.starts_with("find ")).count();
+            let sent = log.iter().filter(|c| c.contains(" -type l ")).count();
             assert_eq!(sent, finds, "{sdk}: {log:?}");
         }
     }
