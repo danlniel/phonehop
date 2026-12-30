@@ -220,15 +220,16 @@ fn attachment(file: &Attachment) -> String {
 }
 
 fn message_item(m: &Message, c: &Conversation, pages: &Pages) -> String {
-    let (class, who) = match (m.sent, c.members.as_slice()) {
-        (true, _) => ("out", "You".to_string()),
-        (false, [one]) => (
+    let from = match c.members.as_slice() {
+        // Others may have left this group: what they wrote before is still theirs.
+        [one] if m.from.is_empty() || keys::fit(&m.from, one).is_some() => one,
+        _ => &m.from,
+    };
+    let (class, who) = match m.sent {
+        true => ("out", "You".to_string()),
+        false => (
             "in",
-            format!("<bdi>{}</bdi>", escape(&pages.names.who(one))),
-        ),
-        (false, _) => (
-            "in",
-            format!("<bdi>{}</bdi>", escape(&pages.names.who(&m.from))),
+            format!("<bdi>{}</bdi>", escape(&pages.names.who(from))),
         ),
     };
     let mut item = format!(
@@ -511,6 +512,33 @@ mod tests {
         book.mms(&m);
         assert_eq!((book.all.len(), book.all[0].messages.len()), (1, 2));
         assert_eq!(book.all[0].title(&pages), "Ada");
+    }
+
+    /// All but Ada have left the group. What Bo wrote before stays Bo's.
+    #[test]
+    fn who_left_a_group_keeps_their_words() {
+        let (zone, names) = (Zone::from_rule("UTC0"), names());
+        let pages = Pages {
+            zone: &zone,
+            names: &names,
+        };
+        let mut book = Conversations::default();
+        for (date, from) in [(1, "+491609876543"), (2, "0170 5551234"), (3, "")] {
+            let mms = json!({
+                "mms": {"date": date, "msg_box": 1}, "thread": [ADA],
+                "addrs": [{"address": from, "type": 137}],
+            });
+            book.mms(&serde_json::from_value(mms).unwrap());
+        }
+        assert_eq!(book.all.len(), 1);
+        let c = &book.all[0];
+        let page = conversation_page(c, &c.messages, "", &pages);
+        let senders: Vec<&str> = page
+            .split("<p class=\"when\">")
+            .skip(1)
+            .map(|m| m.split(['>', '<']).nth(2).unwrap())
+            .collect();
+        assert_eq!(senders, ["+491609876543", "Ada", "Ada"], "{page}");
     }
 
     #[test]
