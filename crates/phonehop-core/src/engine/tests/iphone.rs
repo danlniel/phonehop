@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 
 use crate::Error;
 use crate::device::STORAGE_ROOT as R;
-use crate::engine::{AnyBackup, Conflict, ExportJob, look, run_export, run_restore};
+use crate::engine::temp_parts::STAGING_RESERVE_BYTES;
+use crate::engine::{
+    AnyBackup, Conflict, EXPORT_RESERVE_BYTES, ExportJob, look, run_export, run_restore,
+};
 use crate::fake_phone::FakeDevice;
 use crate::format::Password;
 use crate::iphone::made_up::iphone;
@@ -653,6 +656,30 @@ fn a_folder_with_one_backup_is_that_backup() {
     let none = tempfile::tempdir().unwrap();
     let why = look(none.path()).unwrap_err().to_string();
     assert!(why.contains("not a phonehop backup"), "{why}");
+}
+
+/// The messages of an iPhone pass through the state folder. When that is on the same disk, both
+/// need room at once: without it, the job ended at the messages, after hours of photos.
+#[test]
+fn an_export_to_the_disk_of_the_state_folder_asks_for_the_sum() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = written(iphone(3, 1), tmp.path());
+    let with = |only: Option<Vec<CategoryId>>| {
+        let mut j = export_job(&backup, tmp.path(), None);
+        j.only = only;
+        j.free_space = |_| Ok(50 << 20);
+        run_export(j, &mut |_: &Event| {})
+    };
+    let needed = match with(None) {
+        Err(Error::NoSpace { needed, .. }) => needed,
+        other => panic!("{other:?}"),
+    };
+    let reserves = EXPORT_RESERVE_BYTES + STAGING_RESERVE_BYTES;
+    assert!((reserves..reserves + (1 << 20)).contains(&needed));
+    let written = std::fs::read_dir(tmp.path().join("out")).unwrap();
+    assert_eq!(written.count(), 0);
+    // Photos go straight to their place.
+    assert!(with(Some(vec![CategoryId::Photos])).is_ok());
 }
 
 fn export_job(backup: &Path, tmp: &Path, pw: Option<&str>) -> ExportJob {

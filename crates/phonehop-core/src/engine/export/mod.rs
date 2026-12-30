@@ -13,6 +13,7 @@ use crate::engine::job_run::megabytes;
 use crate::engine::restore::incomplete::Incomplete;
 use crate::engine::restore::parts::Parts;
 use crate::engine::selection::nothing_to_do;
+use crate::engine::temp_parts::STAGING_RESERVE_BYTES;
 use crate::engine::ticker::Ticker;
 use crate::export_dir::{ExportDir, Exported};
 use crate::format::{Manifest, Password, SeriesKind};
@@ -124,6 +125,35 @@ fn real_path(folder: &Path) -> Result<PathBuf> {
         }
     }
     Ok(real)
+}
+
+/// The disk of a folder. Two folders with the same one share its free space.
+#[cfg(unix)]
+fn disk_of(folder: &Path) -> Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let real = real_path(folder)?;
+    let there = real.ancestors().find(|f| f.exists());
+    Ok(fs::metadata(there.unwrap_or(&real))?.dev())
+}
+
+/// The same on Windows: its drive, or its share on a network.
+#[cfg(not(unix))]
+fn disk_of(folder: &Path) -> Result<Option<std::ffi::OsString>> {
+    let real = real_path(folder)?;
+    let first = real.components().next();
+    Ok(first.map(|drive| drive.as_os_str().to_ascii_lowercase()))
+}
+
+/// How much of the drive that `job` writes to is needed for a moment beside the files: messages
+/// of an iPhone pass through the state folder.
+fn to_pass_through(job: &ExportJob, plan: &ExportPlan, backup: &AnyBackup) -> Result<u64> {
+    let messages = plan.items.iter().filter(|i| i.folder.is_none());
+    let bytes = messages.map(Planned::bytes).fold(0, u64::saturating_add);
+    let passes = backup.iphone().is_some() && bytes > 0;
+    if !passes || disk_of(&job.to)? != disk_of(job.journal.dir())? {
+        return Ok(0);
+    }
+    Ok(bytes.saturating_add(STAGING_RESERVE_BYTES))
 }
 
 fn list(names: &[String]) -> String {
@@ -314,6 +344,7 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
     ExportDir::make_parent(&job.to)?;
     let bytes = plan.items.iter().map(Planned::bytes);
     let needed = bytes.fold(EXPORT_RESERVE_BYTES, u64::saturating_add);
+    let needed = needed.saturating_add(to_pass_through(&job, &plan, &backup)?);
     let available = (job.free_space)(&job.to)?;
     if needed > available {
         return Err(Error::NoSpace { needed, available });
@@ -432,4 +463,21 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
         export: Some(out.root().display().to_string()),
     });
     Ok((out.root().to_path_buf(), report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_that_are_not_there_yet_have_a_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let here = disk_of(tmp.path()).unwrap();
+        assert_eq!(disk_of(&tmp.path().join("a/b/../c")).unwrap(), here);
+        // Not on every computer another one, but on Macs and on Linux.
+        #[cfg(unix)]
+        assert_ne!(disk_of(Path::new("/dev")).unwrap(), here);
+        #[cfg(windows)]
+        assert_ne!(disk_of(Path::new(r"Q:\a")).unwrap(), here);
+    }
 }
