@@ -203,9 +203,15 @@ impl AnyBackup {
         }
     }
 
-    /// Said once when messages go to the phone.
-    pub(super) fn before_messages(&self) -> Option<&'static str> {
-        self.iphone().map(|_| IMESSAGE)
+    /// Said when messages go to the phone. None: nothing to do first, or there are no messages.
+    pub fn before_messages(&self) -> Option<&'static str> {
+        let AnyBackup::Iphone(i) = self else {
+            return None;
+        };
+        let mut kinds = i.manifest().categories.iter();
+        let messages = kinds.find(|c| c.category == CategoryId::Messages)?;
+        // Without a count they could not be read, and a restore says why.
+        (messages.included && messages.count != Some(0)).then_some(IMESSAGE)
     }
 
     pub(super) fn parts(&self) -> &dyn Parts {

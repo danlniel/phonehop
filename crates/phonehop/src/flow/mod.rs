@@ -49,6 +49,9 @@ pub struct Offer {
     pub contacts_to_account: bool,
     /// Said when there are so many picture messages that they take a while.
     pub slow_messages: Option<String>,
+    /// For a restore: what to do about messages before the SIM moves. Who comes from an iPhone
+    /// has to know it on Confirm, and again on Done.
+    pub before_messages: Option<&'static str>,
     /// For an export: what stays in the backup, and why.
     pub stays: Vec<String>,
     /// How many photos an iPhone backup has in the Hidden album.
@@ -930,6 +933,9 @@ impl Flow {
         let s = &self.spec;
         let mut v = self.offer.warnings.clone();
         v.extend(self.move_warnings());
+        if self.picked(CategoryId::Messages) {
+            v.extend(self.offer.before_messages.map(String::from));
+        }
         if s.writes() && self.asks_about_contacts() {
             v.push(if s.contacts_to_google {
                 "Contacts go to the account that the phone uses for new ones, such as Google. That uploads them.".into()
@@ -1064,10 +1070,17 @@ impl Flow {
         if wrote.peek().is_none() {
             return v;
         }
-        let messages = wrote.flat_map(|r| &r.items).any(|i| {
-            i.category == CategoryId::Messages && matches!(i.outcome, Outcome::Done { .. })
-        });
-        if messages {
+        let mut items = wrote.flat_map(|r| &r.items);
+        let messages = items.find(|i| i.category == CategoryId::Messages);
+        let messages = messages.map(|i| &i.outcome);
+        // Some can be on the phone after a failure, too.
+        if matches!(
+            messages,
+            Some(Outcome::Done { .. } | Outcome::Failed { .. })
+        ) {
+            v.extend(self.offer.before_messages.map(String::from));
+        }
+        if matches!(messages, Some(Outcome::Done { .. })) {
             v.push("Open your messaging app. If the old messages do not show yet, close it and open it again.".into());
         }
         if self.spec.kind == Kind::Transfer {

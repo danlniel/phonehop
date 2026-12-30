@@ -566,6 +566,22 @@ fn a_restore_without_messages_does_not_speak_of_imessage() {
         !notices.iter().any(|n| n.contains("iMessage")),
         "{notices:?}"
     );
+
+    // Nor when there are none: an iPhone always has the file for them.
+    let tmp = tempfile::tempdir().unwrap();
+    let none = "CREATE TABLE message (guid, text, handle_id, date);
+         CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id);
+         CREATE TABLE chat (x); CREATE TABLE attachment (x);
+         CREATE TABLE chat_message_join (x); CREATE TABLE chat_handle_join (x);
+         CREATE TABLE message_attachment_join (x);";
+    let backup = TestBackup::new().database(HOME, "Library/SMS/sms.db", none);
+    let backup = written(backup, tmp.path());
+    let (r, notices) = restore(restore_job(&dev, &backup, None));
+    assert_eq!(says(&r, "messages"), "0 messages added");
+    assert!(
+        !notices.iter().any(|n| n.contains("iMessage")),
+        "{notices:?}"
+    );
 }
 
 #[test]

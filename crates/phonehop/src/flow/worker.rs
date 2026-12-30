@@ -184,6 +184,7 @@ impl<'a> Worker<'a> {
         offer.notes = backup.photo_notes();
         offer.hidden_photos = backup.hidden_photos();
         offer.from_iphone = backup.iphone().is_some();
+        offer.before_messages = backup.before_messages();
         for row in offer.rows.iter_mut().filter(|r| r.only_hidden()) {
             row.note = hidden_note(offer.hidden_photos);
         }
@@ -829,6 +830,50 @@ mod tests {
         let folder = app.exported_to.clone().unwrap();
         assert!(Path::new(&folder).join("Calls.html").is_file(), "{folder}");
         assert!(Path::new(&folder).join("Messages/index.html").is_file());
+    }
+
+    /// Who moves the SIM first gets no texts from other iPhones. So it stands where people decide
+    /// and where they read what is left to do, but only when messages come.
+    #[test]
+    fn a_restore_of_messages_says_to_turn_off_imessage_before_and_after() {
+        let tmp = tempfile::tempdir().unwrap();
+        let phones = old_and_new();
+        let stop = Mutex::default();
+        let w = worker(&phones, tmp.path(), &stop);
+        let made = tmp.path().join("iphone");
+        std::fs::create_dir(&made).unwrap();
+        iphone(2, 0).write(&made);
+        let at = |lines: &[String]| {
+            let of = |l: &String| l.contains("turn off iMessage") && l.contains("SIM");
+            assert!(lines.iter().filter(|l| of(l)).count() < 2, "{lines:#?}");
+            lines.iter().position(of)
+        };
+        for with_messages in [true, false] {
+            let mut app = App::new(phones.list().unwrap(), tmp.path().join("out"));
+            keys(&mut app, "v\nv\n");
+            type_in(&mut app, made.to_str().unwrap());
+            drive(&mut app, &w, &["\n"]);
+            let is_messages = |r: &Row| r.state.category == CategoryId::Messages;
+            let row = app.offer.rows.iter().position(is_messages).unwrap();
+            app.pick_row(row, with_messages);
+            drive(&mut app, &w, &["\n"]);
+            assert_eq!(app.screen, Screen::Confirm);
+            // Right after the warnings, in sight in a small window too.
+            let warnings = app.offer.warnings.len();
+            assert_eq!(at(&app.confirm_lines()), with_messages.then_some(warnings));
+            drive(&mut app, &w, &["\n"]);
+            all_fine(&app);
+            let lines = app.summary();
+            let now = lines.iter().position(|l| l == "What to do now:");
+            assert_eq!(at(&lines).is_some(), with_messages, "{lines:#?}");
+            assert!(!with_messages || at(&lines) > now, "{lines:#?}");
+        }
+
+        let mut app = App::new(Vec::new(), tmp.path().join("exports"));
+        keys(&mut app, "vvv\n");
+        type_in(&mut app, made.to_str().unwrap());
+        drive(&mut app, &w, &["\n", "\n"]);
+        assert_eq!(at(&app.confirm_lines()), None, "nothing goes to a phone");
     }
 
     /// A made-up iPhone whose photos all have these values of `ZHIDDEN` and `ZCLOUDLOCALSTATE`.
