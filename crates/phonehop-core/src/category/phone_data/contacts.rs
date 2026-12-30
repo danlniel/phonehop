@@ -118,27 +118,60 @@ pub fn backup(helper: &Helper, w: &mut PartSeriesWriter, count: &mut Count) -> R
     Ok(copied)
 }
 
-/// What people know a contact by: its name, and its numbers and addresses. Without any of
-/// them: everything that is written in it.
-fn known_by(c: &Contact) -> (String, HashSet<String>) {
+/// How people reach a contact. Without a name, a number or an address: everything that is
+/// written in it.
+#[derive(Default)]
+struct Reach {
+    /// By `keys::number`, so that only a few are compared.
+    numbers: HashMap<String, Vec<String>>,
+    words: HashSet<String>,
+}
+
+impl Reach {
+    fn is_empty(&self) -> bool {
+        self.numbers.is_empty() && self.words.is_empty()
+    }
+
+    /// Whether both have a number or an address in common, or neither has one.
+    fn meets(&self, other: &Reach) -> bool {
+        let alike = |(end, of_self): (&String, &Vec<String>)| {
+            let of_other = other.numbers.get(end).into_iter().flatten();
+            let mut pairs = of_other.flat_map(|b| of_self.iter().map(move |a| (a, b)));
+            pairs.any(|(a, b)| keys::same_number(a, b))
+        };
+        (self.is_empty() && other.is_empty())
+            || !self.words.is_disjoint(&other.words)
+            || self.numbers.iter().any(alike)
+    }
+}
+
+/// What people know a contact by: its name, and how they reach it.
+fn known_by(c: &Contact) -> (String, Reach) {
     let of = |kind: &str| {
         let kind = format!("{ITEM}{kind}");
         let rows = c.rows.iter().filter(move |r| text(r, "mimetype") == kind);
         rows.map(|r| text(r, "data1"))
     };
     let name = keys::words(&of("name").next().unwrap_or_default());
-    let mut reach: HashSet<String> = of("phone_v2").map(|n| keys::number(&n)).collect();
-    reach.extend(of("email_v2").map(|a| keys::words(&a)));
-    if name.is_empty() && reach.is_empty() {
-        reach.extend(c.rows.iter().map(|r| keys::words(&text(r, "data1"))));
+    let mut reach = Reach::default();
+    for number in of("phone_v2") {
+        let same_end = reach.numbers.entry(keys::number(&number)).or_default();
+        same_end.push(number);
     }
-    reach.remove(""); // an empty column is nothing in common
+    reach.words.extend(of("email_v2").map(|a| keys::words(&a)));
+    if name.is_empty() && reach.is_empty() {
+        let all = c.rows.iter().map(|r| keys::words(&text(r, "data1")));
+        reach.words.extend(all);
+    }
+    // An empty column is nothing in common.
+    reach.numbers.remove("");
+    reach.words.remove("");
     (name, reach)
 }
 
 /// The contacts of the phone, by name.
 #[derive(Default)]
-struct OnPhone(HashMap<String, Vec<HashSet<String>>>);
+struct OnPhone(HashMap<String, Vec<Reach>>);
 
 impl OnPhone {
     fn read(helper: &Helper) -> Result<OnPhone> {
@@ -153,10 +186,8 @@ impl OnPhone {
 
     fn has(&self, contact: &Contact) -> bool {
         let (name, reach) = known_by(contact);
-        let same = |other: &HashSet<String>| {
-            !other.is_disjoint(&reach) || (other.is_empty() && reach.is_empty())
-        };
-        self.0.get(&name).is_some_and(|all| all.iter().any(same))
+        let mut same_name = self.0.get(&name).into_iter().flatten();
+        same_name.any(|other| other.meets(&reach))
     }
 }
 
@@ -389,6 +420,32 @@ mod tests {
             "Ada has no number here, and one there"
         );
         assert_eq!(put_back(&new, tmp.path(), &parts, false).added, 0);
+    }
+
+    /// One company, one name, two cities: only the area code tells them apart. Another spelling
+    /// of the number is still the same number.
+    #[test]
+    fn a_number_with_another_area_code_is_another_contact() {
+        for (backup, there, same) in [
+            ("+49 89 5551234", "+49 30 5551234", false),
+            ("089 5551234", "030/5551234", false),
+            ("+62 21 5551234", "0812 5551234", false),
+            ("+62 812 5551234", "0812 5551234", true),
+            ("5551234", "+49 30 5551234", true),
+            ("+49 (0)30 5551234", "+49 30 5551234", true),
+            ("8 912 345-67-89", "+7 912 345 67 89", true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (_, parts) = back_up(
+                &phone(vec![line("Office", backup, Value::Null)]),
+                tmp.path(),
+            );
+            let new = phone(vec![line("Office", there, Value::Null)]);
+            let r = put_back(&new, tmp.path(), &parts, false);
+            assert_eq!(r.already == 1, same, "{backup} {there}");
+            let r = put_back(&new, tmp.path(), &parts, false);
+            assert_eq!((r.added, r.already), (0, 1), "{backup}: nothing twice");
+        }
     }
 
     /// An empty number is not a number in common.

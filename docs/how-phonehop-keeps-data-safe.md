@@ -109,7 +109,7 @@ phonehop only adds what the phone does not have yet. **It never changes or delet
 | Call | the same time, number, kind (such as missed) and length |
 | Event | the same ID; or the same calendar, start and title. For a changed date of a repeated event, also the same date of the series |
 
-Two phone numbers are the same when their last 7 digits are, as for Android's own caller ID.
+Two phone numbers are the same when the longer one ends with the shorter one. Spaces, signs and zeros in front do not count, and the shorter one needs at least 7 digits: `+49 170 5551234` is `0170 5551234`, but not `+49 30 5551234`. Two numbers that both start with a country code must be equal. phonehop also knows some other ways to write one number, such as `+49 (0)170 …`, or `8 912 …` for `+7 912 …`. When it cannot be sure, it adds the entry: one that is there twice is better than one that is missing.
 
 - **Contacts and events of an account** are left out: they come back when you sign in to it. On Android 16 or newer a phone can be set to put every new contact into an account. phonehop then adds no contact before you agree, because that uploads it.
 - **Very large contact photos** are made smaller, to the size at which Android itself keeps them: it takes at most 1 MB at once. If Android cannot read a photo, the contact is added without it, and the summary says so.

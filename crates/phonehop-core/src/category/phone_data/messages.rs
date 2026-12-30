@@ -1,6 +1,6 @@
 //! SMS and MMS. Android 10 or newer.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 
 use serde::{Deserialize, Serialize};
@@ -138,34 +138,35 @@ pub(super) const ENDINGS: [&str; 15] = [
     "txt", "bin",
 ];
 
+/// What a text is known by, beside its number.
 fn sms_key(row: &Row) -> String {
-    let who = keys::number(&text(row, "address"));
-    format!(
-        "{}|{}|{who}|{}",
-        text(row, "date"),
-        number(row, "type"),
-        text(row, "body")
-    )
+    let (date, of_box) = (text(row, "date"), number(row, "type"));
+    format!("{date}|{of_box}|{}", text(row, "body"))
+}
+
+fn who(row: &Row) -> Vec<String> {
+    vec![text(row, "address")]
 }
 
 /// What a picture message is known by.
 struct MmsKey {
     id: Option<String>,
+    who: Vec<String>,
     content: String,
 }
 
 /// The messages that the phone has.
 #[derive(Default)]
 struct OnPhone {
-    sms: HashSet<String>,
+    sms: keys::Entries<()>,
     ids: HashSet<String>,
-    /// What is in the picture messages, and whether one with just that has no id.
-    contents: HashMap<String, bool>,
+    /// What is in the picture messages, and whether each has an id.
+    contents: keys::Entries<bool>,
 }
 
 impl OnPhone {
     fn add(&mut self, key: MmsKey) {
-        *self.contents.entry(key.content).or_default() |= key.id.is_none();
+        self.contents.add(&key.content, key.who, key.id.is_some());
         self.ids.extend(key.id);
     }
 
@@ -173,10 +174,10 @@ impl OnPhone {
     /// together are messages of the same second without a word. What is in them counts only
     /// when one of the two has no id.
     fn has(&self, key: &MmsKey) -> bool {
-        let alike = self.contents.get(&key.content);
+        let mut alike = self.contents.with(&key.content, key.who.clone());
         match &key.id {
-            Some(id) => self.ids.contains(id) || alike == Some(&true),
-            None => alike.is_some(),
+            Some(id) => self.ids.contains(id) || alike.any(|has_id| !has_id),
+            None => alike.next().is_some(),
         }
     }
 }
@@ -306,7 +307,7 @@ fn on_phone(helper: &Helper) -> Result<OnPhone> {
     helper.export(CategoryId::Messages, false, |lines| {
         while let Some(line) = lines.line()? {
             if let Some(row) = line["sms"].as_object() {
-                there.sms.insert(sms_key(row));
+                there.sms.add(&sms_key(row), who(row), ());
             } else if line.get("mms").is_some() {
                 let (m, _) = read_mms(&line, lines, &mut 0)?;
                 there.add(m.key());
@@ -319,19 +320,17 @@ fn on_phone(helper: &Helper) -> Result<OnPhone> {
 
 impl Mms {
     fn key(&self) -> MmsKey {
-        let of_addresses = self.addrs.iter().map(|a| text(a, "address"));
-        let mut who: Vec<String> = of_addresses.map(|a| keys::number(&a)).collect();
-        who.sort();
+        let who: Vec<String> = self.addrs.iter().map(|a| text(a, "address")).collect();
         let texts = self.parts.iter().map(|p| text(&p.columns, "text"));
         let of_box = number(&self.mms, "msg_box");
         let id = text(&self.mms, "m_id");
         MmsKey {
             // The helper writes the addresses last: a message without them may be half of one.
             id: (!id.is_empty() && !who.is_empty()).then(|| format!("{of_box}|{id}")),
+            who,
             content: format!(
-                "{}|{of_box}|{}|{}",
+                "{}|{of_box}|{}",
                 text(&self.mms, "date"),
-                who.join(","),
                 texts.collect::<String>()
             ),
         }
@@ -439,7 +438,7 @@ pub fn restore(helper: &Helper, series: &SeriesReader, count: &mut Count) -> Res
             if is_ours(name, "sms", "jsonl") {
                 for line in read_text(file)?.lines() {
                     let mut row = keep(&serde_json::from_str(line)?, SMS);
-                    let there = s.there.sms.contains(&sms_key(&row));
+                    let there = s.there.sms.has(&sms_key(&row), who(&row));
                     if s.wants(&row, "type", there) {
                         for_any_sim(&mut row);
                         send(&json!({ "sms": row }), &[])?;
@@ -705,6 +704,32 @@ mod tests {
             );
             let r = put_back(&new, tmp.path(), &parts).unwrap();
             assert_eq!((r.added, r.already), (0, all), "again: {in_backup:?}");
+        }
+    }
+
+    /// A text to two people at once has the same time and the same words.
+    #[test]
+    fn a_message_with_another_area_code_is_another_message() {
+        for (there, same) in [("+49 30 5551234", false), ("089 5551234", true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let phone = |number: &str| {
+                let (mut picture, files) = mms("", 20, 1, "look", b"jpeg");
+                picture["addrs"][0]["address"] = json!(number);
+                picture["thread"][0] = json!(number);
+                let dev = FakeDevice::android(34);
+                dev.set_phone_data(PhoneData {
+                    sms: vec![sms(number, 10, 2, "hello")],
+                    mms: vec![(picture, files)],
+                    ..PhoneData::default()
+                });
+                dev
+            };
+            let (_, parts) = back_up(&phone("+49 89 5551234"), tmp.path());
+            let new = phone(there);
+            let r = put_back(&new, tmp.path(), &parts).unwrap();
+            assert_eq!((r.already == 2, r.added == 2), (same, !same), "{there}");
+            let r = put_back(&new, tmp.path(), &parts).unwrap();
+            assert_eq!((r.added, r.already), (0, 2), "{there}");
         }
     }
 
