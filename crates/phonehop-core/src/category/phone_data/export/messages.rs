@@ -181,9 +181,11 @@ impl Conversations {
         let date = message.date;
         let at = self.add(members, message);
         let name = m.group_name.as_ref().filter(|n| !n.trim().is_empty());
-        let known = &mut self.all[at.0].name;
-        if let Some(name) = name.filter(|_| known.as_ref().is_none_or(|(d, _)| *d <= date)) {
-            *known = Some((date, name.clone()));
+        let c = &mut self.all[at.0];
+        // A group that all but one have left stands beside the texts of that one person.
+        let is_newer = c.name.as_ref().is_none_or(|(d, _)| *d <= date);
+        if let Some(name) = name.filter(|_| c.members.len() > 1 && is_newer) {
+            c.name = Some((date, name.clone()));
         }
         at
     }
@@ -478,6 +480,25 @@ mod tests {
         let page = conversation_page(c, &c.messages, "", &pages);
         assert!(page.contains("<h1><bdi>Hiking &lt;3</bdi></h1>"), "{page}");
         assert!(page.contains("bo@example.com"), "{page}");
+    }
+
+    /// All but one have left the group: its messages stand beside those of that one person.
+    #[test]
+    fn a_talk_with_one_person_has_the_name_of_the_person() {
+        let (zone, names) = (Zone::from_rule("UTC0"), names());
+        let pages = Pages {
+            zone: &zone,
+            names: &names,
+        };
+        let mut book = Conversations::default();
+        sms(&mut book, ADA, 1, 1, "only to you");
+        let mut m: Mms =
+            serde_json::from_value(json!({"mms": {"date": 2, "msg_box": 2}, "thread": [ADA]}))
+                .unwrap();
+        m.group_name = Some("Trip to Rome".into());
+        book.mms(&m);
+        assert_eq!((book.all.len(), book.all[0].messages.len()), (1, 2));
+        assert_eq!(book.all[0].title(&pages), "Ada");
     }
 
     #[test]
