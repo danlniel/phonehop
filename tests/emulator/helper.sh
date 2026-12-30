@@ -57,6 +57,9 @@ if [ "$SDK" -ge 29 ]; then
   # Only those with messages: the messaging app may keep empty ones of its own.
   THREADS="$(on "$S" "content query --uri 'content://mms-sms/conversations?simple=true' --projection _id --where 'message_count>0'" | grep -c '^Row' || true)"
   [ "$THREADS" = 41 ] || fail "$THREADS conversations instead of 40 people and 1 group"
+  echo "== many long texts: Android takes about 1 MB in one call, and says nothing when it was more"
+  data seed long_texts 500 | helper "$S" import messages > "$OUT/answer"
+  grep -q '"written":500,"failed":0' "$OUT/answer" || fail "500 long texts: $(cat "$OUT/answer")"
   op "$S" WRITE_SMS ignore
   [ "$(mode "$S" WRITE_SMS)" = ignore ] || fail "WRITE_SMS is $(mode "$S" WRITE_SMS), not ignore again"
 fi

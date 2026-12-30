@@ -3,6 +3,7 @@
 format, and a comparison of two exports.
 
 personal_data.py seed contacts|calls|messages|calendar COUNT [PICTURES] > lines
+personal_data.py seed long_texts COUNT > lines         for `import messages`
 personal_data.py check KIND EXPORT COUNT [PICTURES]    is what `seed` wrote in the export?
 personal_data.py compare KIND BEFORE AFTER             do two exports hold the same?
 """
@@ -99,6 +100,13 @@ def seed_messages(count, pictures):
                  {"seq": 1, "ct": "image/png", "name": "p.png", "cl": "p.png", "cid": "<p>"}]
         line({"mms": mms, "thread": people, "addrs": addrs, "parts": parts, "files": 1})
         line({"part": 1}, png(n))
+
+
+def seed_long_texts(count, _):
+    """Together more than Android takes in one call; the last is as long as phonehop allows."""
+    for n in range(count):
+        line({"sms": {"address": number(1), "date": START - n * 1000, "type": 1, "read": 1, "seen": 1,
+                      "body": "x" * (2000 if n < count - 1 else 256 * 1024)}})
 
 
 def seed_calendar(count, _):
