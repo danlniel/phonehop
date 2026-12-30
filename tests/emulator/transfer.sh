@@ -189,6 +189,24 @@ fi
 move --only photos
 same_files "a transfer that was killed"
 
+# From Android 11 on, shared storage refuses new files with a `:` in their path.
+ODD="$R/Download/ph odd"
+if [ "$(on "$OLD" "getprop ro.build.version.sdk")" -lt 30 ]; then
+  echo "== names that the new phone refuses"
+  remove "$NEW" "'$ODD'*"
+  on "$OLD" "mkdir -p '$ODD: 1' && echo 1 > '$ODD: 1/a:b.txt' && echo 2 > '$ODD: 1/a_b.txt'"
+  for MOVED in 2 0; do
+    move --only files > "$OUT/odd.log" 2>&1 || { cat "$OUT/odd.log"; fail "a move of odd names"; }
+    cat "$OUT/odd.log"
+    grep -q "files:Download  *$MOVED files moved" "$OUT/odd.log" || fail "not $MOVED files moved"
+    grep -q 'ph odd: 1/a:b.txt is now .*ph odd_ 1-.*/a_b-.*\.txt: ' "$OUT/odd.log" || fail "the report does not name the new name"
+    [ "$(on "$NEW" "cat '${ODD}_ 1-'*/a_b-*.txt '${ODD}_ 1-'*/a_b.txt" | tr -d '\r' | paste -s -d ' ' -)" = "1 2" ] ||
+      fail "the files with new names are not on the new phone"
+  done
+  remove "$OLD" "'$ODD'*"
+  remove "$NEW" "'$ODD'*"
+fi
+
 echo "== with a copy, which the new phone is restored from"
 on "$NEW" "rm $R/DCIM/Camera/big.mp4"
 move --keep-copy "$OUT/copy" --no-encrypt --only photos,files
