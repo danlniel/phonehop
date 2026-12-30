@@ -13,6 +13,7 @@ use crate::category::phone_data::from_iphone::{Counted, database, left_out};
 use crate::category::phone_data::messages::{Mms, OWN_NUMBER, Part, RECEIVED, SENT, ending};
 use crate::category::phone_data::text_files::{TextFiles, append};
 use crate::category::phone_data::{Copied, Count, Row};
+use crate::export_dir::shortened;
 use crate::format::part_writer::{PartSeriesWriter, append_json_entry};
 use crate::iphone::database::{self as db, Database};
 use crate::iphone::{IphoneBackup, MEDIA, styled_text};
@@ -33,6 +34,8 @@ const NONE: &str = "this iPhone backup has no messages for the phone; when Messa
 const MOST_IN_AN_ADDRESS: usize = 320;
 /// What an iPhone calls a file has some 40 letters. Each message that has the file compares it.
 const MOST_IN_A_FILES_ID: usize = 200;
+/// Android puts some 20 letters of its own before the name of a file, and takes 255 bytes.
+const MOST_IN_A_NAME: usize = 200;
 /// Stands in a text for a file, and for a message of an app.
 const FILE: char = '\u{fffc}';
 const APP: char = '\u{fffd}';
@@ -137,11 +140,11 @@ fn mime(of_file: &str, name: &str) -> String {
     known.into()
 }
 
-/// A name without folders: an app on the phone may save the file under it.
+/// A name without folders: Android, and an app on the phone, may save the file under it.
 fn plain_name(raw: &str) -> String {
     let last = raw.rsplit(['/', '\\']).next().unwrap_or_default();
-    let kept = last.chars().filter(|c| !c.is_control());
-    kept.take(120).collect::<String>().trim_matches('.').into()
+    let kept: String = last.chars().filter(|c| !c.is_control()).collect();
+    shortened(&kept, MOST_IN_A_NAME).trim_matches('.').into()
 }
 
 impl Around {
@@ -201,7 +204,8 @@ impl Around {
             "hide_attachment",
         ];
         d.each_of_main("attachment", &wanted, |r| {
-            let name = plain_name(&r.text("transfer_name"));
+            let whole_name = r.text("transfer_name");
+            let name = plain_name(&whole_name);
             let stored = place(&r.text("filename")).and_then(|path| {
                 let bytes = b.stored_bytes(MEDIA, &path)?;
                 Some((path, bytes))
@@ -215,7 +219,7 @@ impl Around {
                 stored,
                 mime: mime(&r.text("mime_type"), &name),
                 hidden: r.int("hide_attachment") == Some(1)
-                    || name.ends_with(".pluginPayloadAttachment"),
+                    || whole_name.ends_with(".pluginPayloadAttachment"),
                 name,
             };
             a.files.insert(r.id, file);
@@ -915,8 +919,26 @@ mod tests {
     fn names_of_files_have_no_folders() {
         assert_eq!(plain_name("../../a\\b/IMG.jpg"), "IMG.jpg");
         assert_eq!(plain_name("a/.."), "");
+        assert_eq!(plain_name("a\nb\u{1b}\u{85}.jpg"), "ab.jpg");
         assert_eq!(place("/etc/passwd"), None);
         assert_eq!(mime("", "a.CAF"), "audio/x-caf");
+    }
+
+    /// Android calls the file `PART_<milliseconds>_<name>` and takes 255 bytes: a letter can have
+    /// four of them. The ending says what kind of file it is.
+    #[test]
+    fn names_of_files_leave_room_for_androids_own() {
+        for letter in ["a", "ж", "照", "👋"] {
+            let name = plain_name(&format!("{}.jpg", letter.repeat(300)));
+            assert!(name.ends_with(&format!("{letter}.jpg")), "{name}");
+            assert!((190..=200).contains(&name.len()), "{}", name.len());
+        }
+        let hidden = format!("{}.pluginPayloadAttachment", "a".repeat(300));
+        let (_tmp, b) = with(&format!(
+            "INSERT INTO attachment (transfer_name) VALUES ('{hidden}');"
+        ));
+        let d = database(&b, "the messages", STORE).unwrap();
+        assert!(Around::read(&d, &b).unwrap().files[&1].hidden);
     }
 
     /// The backup of an iPhone with these rows, and one person and an empty group.

@@ -95,7 +95,9 @@ pub fn iphone(count: u32, pictures: u32) -> TestBackup {
     let mut b = TestBackup::new();
     if pictures > 0 {
         let files = rows(pictures, |n| {
-            format!("({n}, 'F{n}', '~/Library/SMS/Attachments/{n}.png', 'image/png', '{n}.png')")
+            // With its own additions, Android has no room for so long a name.
+            let name = format!("{}{n}.png", "ж".repeat(150));
+            format!("({n}, 'F{n}', '~/Library/SMS/Attachments/{n}.png', 'image/png', '{name}')")
         });
         let of = rows(pictures, |n| format!("({}, {n})", count + n));
         let (first, notes) = (count + 1, pictures + 1);

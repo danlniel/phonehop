@@ -650,13 +650,15 @@ fn add_contact(
 }
 
 fn add_mms(data: &mut PhoneData, from: &mut Cursor<Vec<u8>>, mut line: Value, sdk: u32) -> Added {
-    let (mut files, mut only_text) = (BTreeMap::new(), false);
+    let (mut files, mut only_text, mut long_name) = (BTreeMap::new(), false, false);
     for _ in 0..line["files"].as_u64().unwrap_or(0) {
         let part = next_line(from).expect("a part");
         let index = part["part"].as_u64().unwrap() as usize;
         files.insert(index, bytes_of(from, &part));
         if let Some(row) = line["parts"].get_mut(index) {
             only_text |= row["ct"] == "text/plain" || row["ct"] == "application/smil";
+            // Android calls the file `PART_<milliseconds>_<name>`.
+            long_name |= row["cl"].as_str().is_some_and(|name| 19 + name.len() > 255);
             row["_data"] = json!("/data/app_parts/x");
         }
     }
@@ -667,6 +669,9 @@ fn add_mms(data: &mut PhoneData, from: &mut Cursor<Vec<u8>>, mut line: Value, sd
     // for Android 10, 14 and 17).
     if only_text {
         return Err("FileNotFoundException: Column _data not found.");
+    }
+    if long_name {
+        return Err("IllegalStateException: Unable to create new partFile");
     }
     if line["thread"] == json!([]) {
         return Err("IllegalArgumentException: Unable to find or allocate a thread ID.");
