@@ -8,6 +8,7 @@ use std::num::NonZeroU32;
 
 use aws_lc_rs::key_wrap::{AES_256, AesKek, KeyWrap};
 use aws_lc_rs::pbkdf2;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::format::Password;
 use crate::{Error, Result};
@@ -72,6 +73,50 @@ fn unwrap(with: &Key, wrapped: &[u8]) -> Option<Key> {
     (len == key.len()).then_some(key)
 }
 
+/// The password as it was typed, then in the other ways that Unicode has to write the same
+/// letters: `ü` is one character, or a `u` with two dots behind it.
+fn spellings(password: &str) -> Vec<String> {
+    let mut all = vec![password.to_string()];
+    for other in [password.nfc().collect(), password.nfd().collect()] {
+        if !all.contains(&other) {
+            all.push(other);
+        }
+    }
+    all
+}
+
+/// The key that unwraps those of the classes.
+fn key_of(password: &str, first: (u32, &[u8]), second: (u32, &[u8])) -> Result<Key> {
+    let secret = password.as_bytes();
+    let [most_first, most_second] = MOST_ROUNDS;
+    let ((rounds, salt), (rounds_after, salt_after)) = (first, second);
+    let first = derive(pbkdf2::PBKDF2_HMAC_SHA256, most_first, rounds, salt, secret)?;
+    let kind = pbkdf2::PBKDF2_HMAC_SHA1;
+    derive(kind, most_second, rounds_after, salt_after, &first)
+}
+
+/// None: this key does not open them.
+fn class_keys(classes: &[(&[u8], &[u8])], key: &Key) -> Result<Option<BTreeMap<u32, Key>>> {
+    let mut keys = BTreeMap::new();
+    for class in classes.chunk_by(|_, next| next.0 != b"UUID") {
+        let of = |name: &[u8]| class.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
+        let (Some(id), Some(wrap), Some(wrapped)) = (of(b"CLAS"), of(b"WRAP"), of(b"WPKY")) else {
+            continue;
+        };
+        if number(wrap)? & BY_PASSWORD == 0 {
+            continue;
+        }
+        let Some(class_key) = unwrap(key, wrapped) else {
+            return Ok(None);
+        };
+        keys.insert(number(id)?, class_key);
+    }
+    match keys.is_empty() {
+        true => Err(damaged()),
+        false => Ok(Some(keys)),
+    }
+}
+
 impl ClassKeys {
     /// `list`: `BackupKeyBag` of `Manifest.plist`. A wrong password is known here, before any
     /// file is read.
@@ -87,30 +132,15 @@ impl ClassKeys {
             let found = about.iter().find(|(n, _)| *n == name);
             found.map(|(_, value)| *value).ok_or_else(damaged)
         };
-        let secret = password.text().as_bytes();
-        let [most_first, most_second] = MOST_ROUNDS;
-        let (rounds, salt) = (number(of(b"DPIC")?)?, of(b"DPSL")?);
-        let first = derive(pbkdf2::PBKDF2_HMAC_SHA256, most_first, rounds, salt, secret)?;
-        let (rounds, salt) = (number(of(b"ITER")?)?, of(b"SALT")?);
-        let key = derive(pbkdf2::PBKDF2_HMAC_SHA1, most_second, rounds, salt, &first)?;
-
-        let mut keys = BTreeMap::new();
-        for class in classes.chunk_by(|_, next| next.0 != b"UUID") {
-            let of = |name: &[u8]| class.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
-            let (Some(id), Some(wrap), Some(wrapped)) = (of(b"CLAS"), of(b"WRAP"), of(b"WPKY"))
-            else {
-                continue;
-            };
-            if number(wrap)? & BY_PASSWORD == 0 {
-                continue;
+        let first = (number(of(b"DPIC")?)?, of(b"DPSL")?);
+        let second = (number(of(b"ITER")?)?, of(b"SALT")?);
+        for password in spellings(password.text()) {
+            let key = key_of(&password, first, second)?;
+            if let Some(keys) = class_keys(classes, &key)? {
+                return Ok(ClassKeys(keys));
             }
-            let class_key = unwrap(&key, wrapped).ok_or(Error::WrongPassword)?;
-            keys.insert(number(id)?, class_key);
         }
-        match keys.is_empty() {
-            true => Err(damaged()),
-            false => Ok(ClassKeys(keys)),
-        }
+        Err(Error::WrongPassword)
     }
 
     /// The key of a file: the number of its class, its lowest digit first, and the wrapped key.
@@ -206,6 +236,33 @@ mod tests {
         assert!(keys.file_key(&wrapped[..43]).is_err());
         let wrong = ClassKeys::unlock(&list, &Password::new("grüße 1"));
         assert!(matches!(wrong, Err(Error::WrongPassword)));
+    }
+
+    /// `ü` is one character, or a `u` and two dots: nobody sees which one a keyboard or a file
+    /// with the password gives.
+    #[test]
+    fn a_password_opens_in_either_spelling() {
+        let (one, two) = ("Gr\u{fc}\u{df}e", "Gru\u{308}\u{df}e");
+        for (set, typed) in [(one, one), (one, two), (two, one), (two, two)] {
+            let list = lock::list(set, lock::ROUNDS);
+            let keys = ClassKeys::unlock(&list, &Password::new(typed));
+            assert!(keys.is_ok(), "{set:?} {typed:?}");
+        }
+        for wrong in ["Gru\u{df}e", "Gr\u{fc}sse", "GR\u{dc}\u{df}E"] {
+            let keys = ClassKeys::unlock(&lock::list(one, lock::ROUNDS), &Password::new(wrong));
+            assert!(matches!(keys, Err(Error::WrongPassword)), "{wrong:?}");
+        }
+    }
+
+    /// Each try takes about a second, so a password with one spelling is tried once.
+    #[test]
+    fn only_other_spellings_are_tried() {
+        let of = |text: &str| spellings(text);
+        assert_eq!(of("abc 1"), ["abc 1"]);
+        assert_eq!(of("a\u{fc}"), ["a\u{fc}", "au\u{308}"]);
+        assert_eq!(of("au\u{308}"), ["au\u{308}", "a\u{fc}"]);
+        let mixed = "\u{fc}u\u{308}";
+        assert_eq!(of(mixed), [mixed, "\u{fc}\u{fc}", "u\u{308}u\u{308}"]);
     }
 
     /// As many rounds as iOS asks for. In a build without optimizations this takes a while.
