@@ -8,6 +8,7 @@ ADB="${ADB:-adb}"
 . "$(dirname "$0")/personal_lib.sh"
 wait_for_emulator "$S"
 R=/storage/emulated/0
+SDK="$("$ADB" -s "$S" shell getprop ro.build.version.sdk | tr -d '\r')"
 OUT="$(mktemp -d)"
 # A real 8x8 JPEG (369 bytes): Android 9's scanner keeps undecodable "images"
 # out of MediaStore's image list (media_type 0), so a placeholder would fail.
@@ -177,27 +178,58 @@ exclude_round_trip() {
   echo "exclude round trip OK"
 }
 
-# A name can end with a space and hold line breaks. Each folder is one folder, and a second
-# restore finds every file on the phone again.
+# Whether a restore found the three files of each of the three folders on the phone.
+found_all_again() { # found_all_again LOG
+  ! grep -E '[1-9][0-9]* files restored' "$1" &&
+    [ "$(sed '1,/^Summary:/d' "$1" | grep -c 'ph e2e.* 0 files restored.* 3 already there')" = 3 ]
+}
+
+# Three folders of three files, with spaces at the ends, line breaks and carriage returns in their
+# names. From Android 11 on, shared storage refuses new files with a control character or one of
+# " * : < > ? \ | in their path, but it shows those that are there, from an older Android for
+# example. So root makes them where they are stored.
+make_odd_names() {
+  local in="$R" sh="sh"
+  [ "$SDK" -lt 30 ] || { in=/data/media/0; sh="su 0 sh"; }
+  # shellcheck disable=SC2086
+  "$ADB" -s "$S" shell $sh <<EOF
+cd $in || exit 1
+for d in 'ph e2e ' \$'ph e2e\nDCIM' \$'ph e2e\r'; do
+  mkdir "\$d" && echo 1 > "\$d"/\$'a\nb.txt' && echo 2 > "\$d"/\$'c\r.txt' && echo 3 > "\$d/ d " || exit 1
+done
+[ $SDK -lt 30 ] || { chown -R media_rw:media_rw 'ph e2e'* && chmod -R ug+rwX 'ph e2e'* && restorecon -R 'ph e2e'*; }
+EOF
+}
+
+# Each odd folder is one folder, and a second restore finds every file on the phone again.
 odd_names_round_trip() {
   local B before after
   local look="cd $R && find 'ph e2e'* -type f -exec stat -c '%s %Y %n' {} + | sort; cat 'ph e2e'*/*"
-  sh_phone "cd $R && rm -rf 'ph e2e'* && for d in 'ph e2e ' \$'ph e2e\\nDCIM' \$'ph e2e\\r'; do
-    mkdir \"\$d\" && echo 1 > \"\$d\"/\$'a\\nb.txt' && echo 2 > \"\$d\"/\$'c\\r.txt' && echo 3 > \"\$d/ d \" || exit 1; done"
+  sh_phone "rm -rf $R/'ph e2e'*"
+  make_odd_names
   before="$(sh_phone "$look")"
   [ "$(sh_phone "cd $R && find 'ph e2e'* -type f -print0" | tr -cd '\0' | wc -c | tr -d ' ')" = 9 ] || {
     echo "FAIL: could not make files with odd names: $before"; exit 1
   }
   "$PH" backup -d "$S" --to "$OUT/odd" --only files --no-encrypt
   B="$(ls -d "$OUT/odd"/phonehop_*)"
+  if [ "$SDK" -ge 30 ]; then
+    restore "$B" 2>&1 | tee "$OUT/odd.log"
+    found_all_again "$OUT/odd.log" || { echo "FAIL: a restore sent files that are there"; exit 1; }
+    sh_phone "rm -rf $R/'ph e2e'*"
+    echo "--- names that this Android refuses:"
+    "$PH" restore -d "$S" --yes "$B" || echo "exit $?"
+    sh_phone "cd $R && find 'ph e2e'* -print0" | tr '\0\n\r' '\n??'
+    sh_phone "rm -rf $R/'ph e2e'*"
+    echo "round trip of odd names OK"
+    return 0
+  fi
   sh_phone "rm -rf $R/'ph e2e'*"
   restore "$B"
   after="$(sh_phone "$look")"
   diff <(echo "$before") <(echo "$after") || { echo "FAIL: files with odd names differ"; exit 1; }
-  restore "$B" | tee "$OUT/odd.log"
-  if ! grep -q ' 0 files restored' "$OUT/odd.log" || grep -E '[1-9][0-9]* files restored' "$OUT/odd.log"; then
-    echo "FAIL: a second restore sent files again"; exit 1
-  fi
+  restore "$B" 2>&1 | tee "$OUT/odd.log"
+  found_all_again "$OUT/odd.log" || { echo "FAIL: a second restore sent files again"; exit 1; }
   sh_phone "rm -rf $R/'ph e2e'*"
   echo "round trip of odd names OK"
 }
