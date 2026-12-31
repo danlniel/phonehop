@@ -323,12 +323,14 @@ An export runs the steps above. A restore refuses these files so far. Only where
 
 | Step | Module |
 |---|---|
-| 1. Find the files: the one that was named, or all in a folder | `sms_backup`, `engine/any_backup` |
+| 1. Find the files: the one that was named, or all in a folder. The first tag says what a file is, and it must come within the first 1 MiB. A file without it is another program's, unless its name or its first lines say that the app wrote it: then it is damaged, and named | `sms_backup`, `engine/any_backup` |
 | 2. Read all of them once, and choose. Most people have many files, and each holds nearly all of the one before: every entry comes once. This also counts what comes, and says what stays behind and why | `category/phone_data/from_sms_backup` (`Survey`) |
-| 3. Read them a second time, and write what was chosen as the same series that a backup has | `category/phone_data/from_sms_backup` (`copy`), `engine/temp_parts` |
+| 3. Read them a second time, and write what was chosen as the same series that a backup has. A file that changed since the first reading ends the job | `category/phone_data/from_sms_backup` (`copy`), `engine/temp_parts` |
 | 4. The names for the pages of the export stand beside the numbers in the files | `engine/sms_backup_source` |
 
-The memory holds one message with its files at a time, and about a hundred bytes for each entry. So files of many GB can be read.
+The memory holds one message with its files at a time, and up to 300 bytes for each entry. So files of many GB can be read.
+
+Whatever does not come is counted or named. People join files (`cat sms.xml calls.xml`), and all of them are read: such a file is whole when each first tag has its end. Of a ZIP file with several XML files only the first is read, and phonehop says so. What several files repeat is a note and no warning, because nothing is missing then.
 
 ## How a move runs
 
