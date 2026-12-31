@@ -187,8 +187,11 @@ impl Record {
 /// How the reading of a file ended.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Ended {
-    /// The last tag closes the first one. If not, the file was cut off.
+    /// Each first tag has its end. If not, the file was cut off. Somebody can have joined files
+    /// into one, and then it has several.
     pub whole: bool,
+    /// How many entries it says that it has, in all of its first tags.
+    pub said: u64,
     /// Entries that nobody can read.
     pub broken: u64,
     /// All others.
@@ -202,6 +205,11 @@ fn known(list: &[(&'static str, usize)], name: &str) -> Option<(&'static str, Wa
 
 fn attributes(tag: Tag) -> Attributes {
     Attributes(tag.attributes)
+}
+
+/// How many entries a first tag says that there are.
+fn count(of: &Attributes) -> Option<u64> {
+    of.number("count")?.try_into().ok()
 }
 
 /// None: another kind of file.
@@ -219,7 +227,7 @@ pub fn head(from: &mut dyn Read, stop: &StopFlag) -> Result<Option<Head>> {
     let of = attributes(tag);
     Ok(Some(Head {
         kind,
-        count: of.number("count").and_then(|n| n.try_into().ok()),
+        count: count(&of),
         made_at: of.number("backup_date").filter(|at| *at > 0),
         set: of.text("backup_set").unwrap_or_default().into(),
     }))
@@ -237,6 +245,7 @@ pub fn each(
     let mut ended = Ended::default();
     let mut open: Option<Message> = None;
     let (mut words, mut bytes) = (MOST_IN_WORDS, MOST_IN_FILES);
+    let (mut first_tags, mut their_ends) = (0_u64, 0_u64);
     loop {
         let wants = |tag: &str, name: &str| match tag {
             "sms" => known(OF_A_TEXT, name),
@@ -249,6 +258,7 @@ pub fn each(
             }),
             "addr" => known(OF_AN_ADDRESS, name),
             "call" => known(OF_A_CALL, name),
+            "smses" | "calls" => known(OF_THE_FILE, name),
             _ => None,
         };
         let Some(event) = tags.next(&wants)? else {
@@ -290,13 +300,19 @@ pub fn each(
                     m.people.push(attributes(tag));
                 }
                 ("part" | "addr", Some(m)) => m.too_long = true,
+                ("smses" | "calls", _) => {
+                    first_tags += 1;
+                    their_ends += u64::from(tag.closed);
+                    let said = count(&attributes(tag)).unwrap_or(0);
+                    ended.said = ended.said.saturating_add(said);
+                }
                 _ => {}
             },
             Event::Close(name) => match name.as_str() {
                 "mms" => done = open.take().map(Record::Message),
                 "smses" | "calls" => {
-                    ended.whole = true;
-                    break;
+                    their_ends += 1;
+                    ended.broken += u64::from(open.take().is_some());
                 }
                 _ => {}
             },
@@ -306,9 +322,7 @@ pub fn each(
             each(record)?;
         }
     }
-    // The checksum of a ZIP file comes after its last byte.
-    while ended.whole && tags.next(&|_, _| None)?.is_some() {}
-    ended.whole &= !tags.damaged();
+    ended.whole = first_tags > 0 && first_tags == their_ends && !tags.damaged();
     ended.broken += u64::from(open.is_some());
     Ok(ended)
 }

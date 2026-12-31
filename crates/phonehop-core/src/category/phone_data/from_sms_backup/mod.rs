@@ -225,7 +225,7 @@ impl Survey {
             survey.kinds.push(kinds);
             *broken.entry(file.head.kind).or_insert(0) += ended.broken;
             // The app says first how many there are, and then writes them.
-            let said = file.head.count.unwrap_or(0);
+            let said = ended.said;
             let has = ended.entries + ended.broken;
             if !ended.whole {
                 let name = file.name();
@@ -548,6 +548,46 @@ mod tests {
         // And without a file of calls, its calls come all the same.
         let (survey, copied, _) = come(Kind::Calls, &files[..1]);
         assert_eq!((copied.count, survey.unfinished.len()), (3, 0));
+    }
+
+    /// `cat sms.xml calls.xml`: all of both come, and the file is whole.
+    #[test]
+    fn joined_files_are_read_to_the_end() {
+        let (texts, calls) = (made_up::messages(4, 1), made_up::calls(3));
+        let joined = format!("{texts}\n{calls}");
+        let (survey, copied, _) = come(Kind::Messages, &[("all.xml", &joined)]);
+        assert_eq!((copied.count, survey.unfinished.len()), (5, 0));
+        let (survey, copied, _) = come(Kind::Calls, &[("all.xml", &joined)]);
+        assert_eq!((copied.count, survey.unfinished.len()), (3, 0));
+
+        let other = "<smses count='2'><sms address='5' date='7' type='1' body='a'/><sms address='5' date='8' type='1' body='b'/></smses>";
+        let joined = format!("{texts}{other}");
+        let (survey, copied, _) = come(Kind::Messages, &[("all.xml", &joined)]);
+        assert_eq!((copied.count, survey.unfinished.len()), (7, 0));
+
+        // Each of them says how many it has, and each of them needs its end.
+        let fewer = joined.replace("count='2'", "count='3'");
+        let unfinished = |xml: &str| come(Kind::Messages, &[("all.xml", xml)]).0.unfinished;
+        assert_eq!(
+            unfinished(&fewer),
+            ["all.xml says that it has 8 entries, and has 7"]
+        );
+        let cut = "all.xml ends in the middle or is damaged";
+        assert_eq!(unfinished(&joined[..joined.len() - 1]), [cut]);
+        let first_is_cut = joined.replacen("</smses>", "", 1);
+        assert_eq!(unfinished(&first_is_cut), [cut]);
+    }
+
+    /// Android's own writer closes an empty tag like that.
+    #[test]
+    fn a_first_tag_without_entries_may_close_itself() {
+        let none = "<?xml version='1.0'?><calls count=\"0\" backup_date=\"1000\" />";
+        let (survey, copied, _) = come(Kind::Calls, &[("calls.xml", none)]);
+        assert_eq!(survey.counted(Kind::Calls), Some(Counted::default()));
+        assert_eq!((copied.count, survey.unfinished.len()), (0, 0));
+        let joined = format!("{none}{}", made_up::messages(2, 0));
+        let (survey, copied, _) = come(Kind::Messages, &[("all.xml", &joined)]);
+        assert_eq!((copied.count, survey.unfinished.len()), (2, 0));
     }
 
     /// One wrong byte, anywhere: what does not come is named or counted. Words can change, and
