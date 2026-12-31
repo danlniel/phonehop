@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 use crate::Result;
 use crate::category::phone_data::converted::{left_out, plain_name};
 use crate::category::phone_data::from_sms_backup::{
-    FilesLeft, Judged, Known, Numbers, address, key, millis, seconds, visible_name,
+    FilesLeft, Judged, Known, MOST_OWN_NUMBERS, Numbers, address, key, millis, seconds,
+    visible_name,
 };
 use crate::category::phone_data::messages::{
     Mms, NOT_DOWNLOADED, OWN_NUMBER, Part, RECEIVED, SENT, ending,
@@ -261,16 +262,20 @@ fn bytes_of(data: &Data) -> u64 {
     }
 }
 
-pub(super) fn judge(m: &Message, known: &mut Known) -> Judged<Why> {
+pub(super) fn judge(m: &Message, known: &mut Known, backup: usize) -> Judged<Why> {
     if let [one] = listed(m)[..] {
         known.talks_alone(one);
         known.name(Some(one), m.columns.text("contact_name"));
     }
     let of_box = m.columns.number("msg_box");
-    match own_number(m) {
-        Some(own) if of_box == Some(SENT) => known.sent_from(own),
-        Some(own) => known.may_be_sent_to(own),
-        None => {}
+    if let Some(own) = own_number(m) {
+        let phone = known.phone(backup);
+        // Whoever sent a message with this phone is its owner, also after a note to oneself.
+        let numbers = match of_box {
+            Some(SENT) => &mut phone.own,
+            _ => &mut phone.perhaps_own,
+        };
+        numbers.add(own, MOST_OWN_NUMBERS);
     }
     let is_layout = |p: &records::Part| kind_of(p) == LAYOUT;
     let mut parts = m.parts.iter().filter(|p| !is_layout(p));
@@ -385,7 +390,7 @@ fn message_row(m: &Message, only_text: bool) -> Row {
 }
 
 /// The others in the conversation, and the addresses of the message.
-fn conversation(m: &Message, known: &Known) -> (Vec<String>, Vec<Row>) {
+fn conversation(m: &Message, own: &Numbers) -> (Vec<String>, Vec<Row>) {
     let one = |who: &str, kind: i64, charset: i64| {
         row(json!({"address": who, "type": kind, "charset": charset}))
     };
@@ -396,7 +401,7 @@ fn conversation(m: &Message, known: &Known) -> (Vec<String>, Vec<Row>) {
     all.retain(|who| *who != OWN_NUMBER);
     let (mut others, mut there) = (Vec::new(), Numbers::default());
     for who in &all {
-        if !known.is_own(who) && !there.has(who) {
+        if !own.has(who) && !there.has(who) {
             there.add(who, records::MOST_PIECES);
             others.push(who.to_string());
         }
@@ -440,22 +445,16 @@ fn group_name(m: &Message) -> Option<String> {
 pub(super) struct Writer<'a, 'b> {
     w: &'a mut PartSeriesWriter,
     count: &'a mut Count<'b>,
-    known: &'a Known,
     files: TextFiles,
     copied: Copied,
     folders: u64,
 }
 
 impl<'a, 'b> Writer<'a, 'b> {
-    pub(super) fn new(
-        w: &'a mut PartSeriesWriter,
-        count: &'a mut Count<'b>,
-        known: &'a Known,
-    ) -> Self {
+    pub(super) fn new(w: &'a mut PartSeriesWriter, count: &'a mut Count<'b>) -> Self {
         Writer {
             w,
             count,
-            known,
             files: TextFiles::new("sms", "jsonl"),
             copied: Copied::default(),
             folders: 0,
@@ -474,10 +473,11 @@ impl<'a, 'b> Writer<'a, 'b> {
         Ok(())
     }
 
-    pub(super) fn message(&mut self, m: Message) -> Result<()> {
+    /// `own`: the numbers of the phone that it was on.
+    pub(super) fn message(&mut self, m: Message, own: &Numbers) -> Result<()> {
         self.folders += 1;
         let folder = format!("mms/{:06}", self.folders);
-        let (thread, addrs) = conversation(&m, self.known);
+        let (thread, addrs) = conversation(&m, own);
         let (mut parts, mut data) = (Vec::new(), Vec::new());
         for part in m.parts.iter().filter(|p| has_content(p)) {
             let kind = kind_of(part);
@@ -648,7 +648,6 @@ mod tests {
                 format!("<mms date='2000000' {attributes}>{WORDS}<addrs>{people}</addrs></mms>");
             mms(&format!("{one_to_one}{entry}")).remove(1)
         };
-        let addr = |who: &str, kind: i64| format!("<addr address='{who}' type='{kind}'/>");
         let group = [
             addr("+4930222", 137),
             addr("+4930999", 151),
@@ -728,6 +727,87 @@ mod tests {
             "<mms date='1000' msg_box='2' address='{own}'>{WORDS}<addrs><addr address='{own}' type='137'/><addr address='{own}' type='151'/></addrs></mms>"
         );
         assert_eq!(mms(&picture)[0].thread, [own]);
+    }
+
+    fn addr(who: &str, kind: i64) -> String {
+        format!("<addr address='{who}' type='{kind}'/>")
+    }
+
+    /// The conversations of the messages with this id, in the order of the files.
+    fn threads(files: &[(&str, &str)], id: &str) -> Vec<Vec<String>> {
+        let (_, _, written) = come(Kind::Messages, files);
+        let all = written
+            .iter()
+            .filter(|(name, _)| name.ends_with("message.json"));
+        let all = all.map(|(_, data)| serde_json::from_slice::<Mms>(data).unwrap());
+        let all = all.filter(|m| text(&m.mms, "m_id").starts_with(id));
+        all.map(|m| m.thread).collect()
+    }
+
+    /// Two people keep their files in one folder. In a group of both, each of them is the owner
+    /// in the own files and somebody to write to in those of the other one.
+    #[test]
+    fn two_people_with_their_files_in_one_folder() {
+        let (ada, bob, cy) = ("+49305550111", "+49305550222", "+49305550333");
+        let sent = |own: &str| {
+            let people = addr(own, 137) + &addr(cy, 151);
+            format!(
+                "<mms date='1000' msg_box='2' m_id='sent-{own}' address='{cy}'>{WORDS}<addrs>{people}</addrs></mms>"
+            )
+        };
+        let group = |own: &str| {
+            let people = [ada, bob, cy].map(|who| addr(who, if who == cy { 137 } else { 151 }));
+            format!(
+                "<mms date='2000' msg_box='1' m_id='group-{own}' address='{ada}~{bob}~{cy}'>{WORDS}<addrs>{}</addrs></mms>",
+                people.concat()
+            )
+        };
+        let file = |set: &str, entries: &[String]| {
+            format!("<smses backup_set='{set}'>{}</smses>", entries.concat())
+        };
+        for sets in [["a", "b"], ["", ""]] {
+            let of_ada = file(sets[0], &[sent(ada), group(ada)]);
+            let of_bob = file(sets[1], &[sent(bob), group(bob)]);
+            let files = [("a.xml", &*of_ada), ("b.xml", &*of_bob)];
+            let mut found = threads(&files, "group");
+            found.sort();
+            assert_eq!(found, [[ada, cy], [bob, cy]], "{sets:?}");
+        }
+        // Two files of one backup are of one phone.
+        let files = [
+            ("a.xml", &*file("a", &[sent(ada)])),
+            ("a-2.xml", &*file("a", &[group(ada)])),
+            ("b.xml", &*file("b", &[sent(bob)])),
+        ];
+        assert_eq!(threads(&files, "group"), [[bob, cy]]);
+        // A file that does not say whose it is: everybody stays, so that nobody is missing.
+        let files = [
+            ("a.xml", &*file("a", &[sent(ada)])),
+            ("b.xml", &*file("b", &[sent(bob)])),
+            ("c.xml", &*file("c", &[group(ada)])),
+        ];
+        assert_eq!(threads(&files, "group"), [[ada, bob, cy]]);
+    }
+
+    /// The files of one person help each other: one of a night can hold just a few messages.
+    #[test]
+    fn the_files_of_one_person_say_together_who_that_is() {
+        let (own, bob, cy) = ("+49305550111", "+49305550222", "+49305550333");
+        let sent = |own: &str| {
+            let people = addr(own, 137) + &addr(cy, 151);
+            format!(
+                "<smses backup_set='{own}'><mms date='1000' msg_box='2' m_id='sent-{own}' address='{cy}'>{WORDS}<addrs>{people}</addrs></mms></smses>"
+            )
+        };
+        let group = format!(
+            "<smses backup_set='g'><mms date='2000' msg_box='1' m_id='group' address='{own}~{bob}~{cy}'>{WORDS}</mms></smses>"
+        );
+        let files = [
+            ("1.xml", &*sent(own)),
+            ("2.xml", &*group),
+            ("3.xml", &*sent("030 5550111")),
+        ];
+        assert_eq!(threads(&files, "group"), [[bob, cy]]);
     }
 
     /// As many people as a message can have, many times. Each held against each other one took
