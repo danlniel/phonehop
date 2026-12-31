@@ -219,7 +219,9 @@ Without a terminal to ask in, a restore or a move starts right away, even withou
 | 2 | Finished, but some items failed. For `verify`: undamaged, but the backup is incomplete, or the password is needed to tell |
 | 64 | The command was not used correctly |
 
-**Password files.** A new backup refuses a password that starts or ends with a space, because you would not see the space when you type the password later. For an existing backup, phonehop tries the line without the invisible byte order mark that some Windows programs add, then the line exactly as it is, then without spaces around it, then with a byte order mark. So backups that an older phonehop made from such a file still open. Keep the file as it is while you have such a backup.
+**Password files.** A new backup refuses a password that starts or ends with a space, because you would not see the space when you type the password later. For an existing backup, phonehop tries the line without the invisible byte order mark that some Windows programs add, then the line exactly as it is, then without spaces around it, then with letters such as `ü` spelled the other way (see below), then with a byte order mark. So backups that an older phonehop made from such a file still open. Keep the file as it is while you have such a backup.
+
+**Letters such as `ü` or `é`** can be stored in two ways that look the same. If the password that you give does not open a backup, phonehop tries the other one, too, before it says "wrong password". Other programs, such as `age`, need the one that the backup was made with.
 
 **A password for a backup that has none** is an error with `--password-file`, and a warning with `PHONEHOP_PASSWORD`. If you did make that backup with a password, somebody has replaced it, so do not use it.
 

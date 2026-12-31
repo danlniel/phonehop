@@ -169,6 +169,33 @@ fn a_typed_password_opens_a_backup_made_with_a_byte_order_mark() {
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
 }
 
+/// `ü` is one character, or a `u` and two dots: nobody sees which one a keyboard or a password
+/// file gives.
+#[test]
+fn a_password_opens_a_backup_in_either_spelling() {
+    let (one, two) = ("Gr\u{fc}n", "Gru\u{308}n");
+    for (made_with, given) in [(one, two), (two, one)] {
+        let dest = tempfile::tempdir().unwrap();
+        let backup = make_backup(dest.path(), Some(made_with), false);
+        let file = password_file(dest.path(), given);
+        for cmd in ["verify", "inspect", "restore"] {
+            let out = read_with(cmd, &backup, &file);
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{cmd} {given:?}: {}",
+                text(&out)
+            );
+        }
+        let out = within_time(answering(&[given]).arg("inspect").arg(&backup));
+        assert_eq!(out.status.code(), Some(0), "{given:?}: {}", text(&out));
+        let file = password_file(dest.path(), "Grun");
+        let out = read_with("verify", &backup, &file);
+        assert_eq!(out.status.code(), Some(1), "{made_with:?}: {}", text(&out));
+        assert!(text(&out).contains("wrong password"), "{}", text(&out));
+    }
+}
+
 #[test]
 fn a_wrong_password_stays_wrong() {
     let tmp = tempfile::tempdir().unwrap();

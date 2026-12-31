@@ -221,6 +221,25 @@ fn the_password_is_the_one_for_local_backups() {
     );
 }
 
+/// `ü` is one character, or a `u` and two dots: nobody sees which one the computer took that
+/// made the backup.
+#[test]
+fn a_password_opens_an_iphone_backup_in_either_spelling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (one, two) = ("Gr\u{fc}n", "Gru\u{308}n");
+    for (name, made_with, typed, opens) in [
+        ("a", one, two, true),
+        ("b", two, one, true),
+        ("c", one, "Grun", false),
+    ] {
+        let backup = made(tmp.path(), name, Some(made_with));
+        let mut c = bin();
+        c.env("PHONEHOP_PASSWORD", typed).arg("inspect");
+        let o = within_time(c.arg(&backup));
+        assert_eq!(o.status.success(), opens, "{typed:?}: {}", text(&o));
+    }
+}
+
 #[test]
 fn inspect_shows_an_iphone_backup() {
     let tmp = tempfile::tempdir().unwrap();

@@ -77,16 +77,14 @@ fn from_env() -> Option<String> {
 
 /// What a given password can mean for an existing backup, the most likely reading first.
 /// Up to version 0.2.1, a new backup took the first line of a password file with every
-/// invisible character in it. The terminal UI tries the same readings.
+/// invisible character in it. The terminal UI and the page try the same readings.
 pub(crate) fn readings(given: &str) -> Vec<String> {
     let text = without_mark(given);
+    let as_written = [text, given, text.trim()].map(str::to_string);
+    let spelled = Password::spellings(text);
+    let marked = format!("{BYTE_ORDER_MARK}{text}");
     let mut all: Vec<String> = Vec::new();
-    for reading in [
-        text.to_string(),
-        given.to_string(),
-        text.trim().to_string(),
-        format!("{BYTE_ORDER_MARK}{text}"),
-    ] {
+    for reading in as_written.into_iter().chain(spelled).chain([marked]) {
         if !reading.is_empty() && !all.contains(&reading) {
             all.push(reading);
         }
@@ -329,5 +327,24 @@ mod tests {
             "without the mark, as written, trimmed"
         );
         assert_eq!(readings(" "), [" ", "\u{feff} "]);
+    }
+
+    /// Each reading takes seconds to try, so there are more only for a password with letters
+    /// that Unicode writes in two ways.
+    #[test]
+    fn only_a_password_with_two_spellings_is_tried_in_both() {
+        assert_eq!(readings("abc 1\u{df}").len(), 2, "as before");
+        let (one, two) = ("a\u{fc}", "au\u{308}");
+        let mark = |text: &str| format!("\u{feff}{text}");
+        assert_eq!(readings(one), [one, two, &mark(one)]);
+        assert_eq!(readings(two), [two, one, &mark(two)]);
+        assert_eq!(readings(&mark(one)), [one, &mark(one), two]);
+        assert_eq!(
+            readings("\u{fc} "),
+            ["\u{fc} ", "\u{fc}", "u\u{308} ", &mark("\u{fc} ")]
+        );
+        let mixed = "\u{fc}u\u{308}";
+        let (all_one, all_two) = ("\u{fc}\u{fc}", "u\u{308}u\u{308}");
+        assert_eq!(readings(mixed), [mixed, all_one, all_two, &mark(mixed)]);
     }
 }
