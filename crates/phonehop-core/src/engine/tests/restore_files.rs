@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::Error;
-use crate::category::shared_storage::Conflict;
+use crate::category::shared_storage::{Conflict, new_path};
 use crate::device::STORAGE_ROOT as R;
 use crate::engine::run_restore;
 use crate::fake_phone::FakeDevice;
@@ -688,6 +688,68 @@ fn another_version_under_the_old_name_is_never_lost() {
             assert!(detail.contains("1 already there, 0 kept"), "{detail}");
         }
     }
+}
+
+/// An updated phone can have a file under its old name and, after a restore with `--overwrite`,
+/// another one under the new name. A third phone has room for one of them only: the first
+/// stays in every run, and the report names both.
+#[test]
+fn of_two_files_that_get_one_name_the_first_comes_and_the_report_says_so() {
+    for (first, second) in [
+        ("DCIM/a:b.jpg", new_path("DCIM/a:b.jpg", 34).unwrap()),
+        // The one with the new name can come first, too.
+        (
+            &new_path("DCIM/a|b.jpg", 34).unwrap(),
+            "DCIM/a|b.jpg".into(),
+        ),
+        ("DCIM/T: x/a.jpg", new_path("DCIM/T: x/a.jpg", 34).unwrap()),
+    ] {
+        let there = new_path(first, 34).unwrap_or(first.to_string());
+        let updated = FakeDevice::android(30);
+        updated.put_file(&format!("{R}/{first}"), b"first", 1_600_000_000);
+        updated.put_file(&format!("{R}/{second}"), b"the second", 1_500_000_000);
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = backup_of(&updated, tmp.path(), None);
+        for conflict in [Conflict::KeepPhone, Conflict::Overwrite] {
+            let target = FakeDevice::android(34).with_serial("NEW01");
+            for says in ["1 files restored", "0 files restored (0.0 MB), 1 already"] {
+                let (detail, warnings) = restored(&target, &backup, conflict);
+                assert!(detail.starts_with(says), "{second}: {detail}");
+                let why = format!(
+                    "skipped {second}: on the phone it would have the same name as {first}, \
+                     which the backup has, too"
+                );
+                assert_eq!(
+                    warnings.iter().filter(|w| **w == why).count(),
+                    1,
+                    "{warnings:#?}"
+                );
+                let has = target.file(&format!("{R}/{there}")).unwrap();
+                assert_eq!(has, (b"first".to_vec(), 1_600_000_000), "{second}");
+            }
+        }
+    }
+}
+
+/// The same for two folders at the top of the storage: each is an item of its own.
+#[test]
+fn of_two_top_folders_that_get_one_name_the_report_says_so() {
+    let second = format!("{}/a.txt", new_path("Trip: Rome", 34).unwrap());
+    let updated = FakeDevice::android(30);
+    updated.put_file(&format!("{R}/Trip: Rome/a.txt"), b"first", 1_600_000_000);
+    updated.put_file(&format!("{R}/{second}"), b"the second", 1_500_000_000);
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&updated, tmp.path(), None);
+    let target = FakeDevice::android(34).with_serial("NEW01");
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    let why = format!(
+        "skipped {second}: on the phone it would have the same name as Trip: Rome/a.txt, \
+         which the backup has, too"
+    );
+    let all = report.items.iter().flat_map(|item| &item.warnings);
+    assert_eq!(all.filter(|w| **w == why).count(), 1, "{report:#?}");
+    let has = target.file(&format!("{R}/{second}")).unwrap();
+    assert_eq!(has, (b"first".to_vec(), 1_600_000_000));
 }
 
 /// Another version under the new name is the phone's own, as for any file.

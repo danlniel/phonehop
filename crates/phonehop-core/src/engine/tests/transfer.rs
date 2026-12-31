@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::Error;
 use crate::category::device_id::SSAID_PATH;
-use crate::category::shared_storage::Conflict;
+use crate::category::shared_storage::{Conflict, new_path};
 use crate::device::{Device, STORAGE_ROOT as R};
 use crate::engine::{
     RestoreJob, TransferJob, plan_transfer, run_transfer, run_transfer_with_copy, wait_for_phones,
@@ -1090,6 +1090,38 @@ fn a_second_move_finds_the_files_with_new_names() {
         assert_eq!(sorted(again), sorted(first), "{one_stream}");
         assert_eq!(new.paths_under(&format!("{R}/DCIM")), has, "{one_stream}");
         assert_eq!(old.bytes_read(), read, "{one_stream}");
+    }
+}
+
+/// Two files of the old phone that get one name on the new one: the first stays there, also
+/// when a later move replaces what differs.
+#[test]
+fn of_two_files_that_get_one_name_the_first_stays_in_every_move() {
+    let first = "DCIM/Camera/a:b.jpg";
+    let second = new_path(first, 35).unwrap();
+    for one_stream in [true, false] {
+        for over in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let old = photo_phone(30);
+            old.put_file(&format!("{R}/{first}"), b"first", 1_600_000_003);
+            old.put_file(&format!("{R}/{second}"), b"the second", 1_500_000_000);
+            let new = new_phone(one_stream);
+            for run_no in 1..=3 {
+                let report = match over {
+                    true => photos_over(&old, &new, tmp.path()),
+                    false => photos(&old, &new, tmp.path()).0,
+                };
+                let has = new.file(&format!("{R}/{second}")).unwrap();
+                let case = format!("one stream {one_stream}, over {over}, run {run_no}");
+                assert_eq!(has, (b"first".to_vec(), 1_600_000_003), "{case}");
+                let why = format!(
+                    "skipped {second}: on the new phone it would have the same name as {first}, \
+                     which the old phone has, too"
+                );
+                let warnings = &item(&report, "photos:DCIM").warnings;
+                assert_eq!(*warnings, [why, is_now(first, &second)], "{case}");
+            }
+        }
     }
 }
 

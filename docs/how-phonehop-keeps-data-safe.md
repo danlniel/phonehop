@@ -80,9 +80,10 @@ It looks at each folder right before it sends it. So a file that an app made whi
 Android 11 and later take no new file with a line break, another control character or one of `" * : < > ? \ |` in its name, or in the name of its folder. Android 9 and 10 do. So on a phone with Android 11 or later:
 
 - **The file gets another name, and the report says which:** `10:30.jpg` is then `10_30-C53EB117.jpg`. A folder gets one, too, and is named once.
-- **No file takes the place of another.** The end of the name is made from the old name, so `10:30.jpg` and `10?30.jpg` stay two files.
+- **Two such files stay two files.** The end of the name is made from the old name, so `10:30.jpg` and `10?30.jpg` do not meet.
 - **The next restore finds it again,** because the new name is always the same.
 - **A phone that was updated from Android 10 or older can still have the old name.** The same file there counts as "already there". A different one stays, even with `--overwrite`: the backup's file then comes under the new name, beside it.
+- **In one case only one of two files comes.** Such an updated phone can then have both `10:30.jpg` and `10_30-C53EB117.jpg`. If you back it up and restore that to a third phone, both would get the same name there. The first one comes, and a warning names the other, which stays in the backup.
 
 ### After a restore that stopped
 

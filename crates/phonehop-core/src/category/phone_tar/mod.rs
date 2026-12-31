@@ -23,7 +23,7 @@ pub use check::{CAN_OPEN_SCRIPT, READ_SIZES_SCRIPT};
 pub use copy::{
     AfterBreak, Copied, EntryError, copy, is_going_away, read_entries, sends_a_header_first, unread,
 };
-pub use names::{StoredNames, name_some, same_name_as};
+pub use names::{StoredNames, name_some};
 pub use pattern::{MAX_PATTERN_BYTES, pattern_bytes, tar_pattern};
 #[cfg(any(test, feature = "fake"))]
 pub use send::{MAKE_FOLDER_SCRIPT, MAKE_LINK_SCRIPT, WRITE_ONE_SCRIPT};

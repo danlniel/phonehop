@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::category::phone_tar::{
-    self, AfterBreak, BrokenFile, Copied, EntryError, Sender, Target, same_name_as,
+    self, AfterBreak, BrokenFile, Copied, EntryError, Sender, Target,
 };
 use crate::category::shared_storage::exclude::{PhoneSkips, is_excluded};
 use crate::category::shared_storage::iphone::Photo;
@@ -57,8 +57,8 @@ pub struct RestoreRules<'a> {
 }
 
 /// Names that the other series of a job put into one folder of the phone: an older
-/// phone told `Ä` and `ä` apart, a newer one does not. Path and whether it is a folder, by
-/// `storage_key`.
+/// phone told `Ä` and `ä` apart, a newer one does not. The path in the backup and whether it is
+/// a folder, by `storage_key` of its place on the phone.
 #[derive(Debug, Default)]
 pub struct Taken(HashMap<String, (String, bool)>);
 
@@ -76,15 +76,16 @@ impl Taken {
         }
     }
 
-    /// Why this entry cannot go where another series put a name already.
-    fn refuses(&self, key: &str, path: &str, is_folder: bool, source: Source) -> Option<String> {
+    /// Why this entry cannot go where another series put a name already. `from`: its path in the
+    /// backup.
+    fn refuses(&self, sender: &Sender, key: &str, from: &str, is_folder: bool) -> Option<String> {
         let above = key.match_indices('/').map(|(i, _)| &key[..i]);
         if let Some((other, _)) = above.filter_map(|k| self.0.get(k)).find(|(_, f)| !f) {
-            return Some(format!("{} has {other} as a file", source.the()));
+            return Some(format!("{} has {other} as a file", sender.source().the()));
         }
         match self.0.get(key) {
             Some((_, true)) if is_folder => None,
-            Some((other, _)) => Some(same_name_as(path, other)),
+            Some((other, _)) => Some(sender.same_name(from, other)),
             None => None,
         }
     }
@@ -159,7 +160,8 @@ pub struct RestoreStats {
     pub not_restored: u64,
     /// Files that are not whole on the phone after the end.
     pub broken: Vec<BrokenFile>,
-    /// Every entry this try took: key, path, and whether it is a folder (see `Taken`).
+    /// Every entry this try took: the key of its place on the phone, its path in the backup, and
+    /// whether it is a folder (see `Taken`).
     pub accepted: Vec<(String, String, bool)>,
     /// In a transfer: files of the old phone that the exclude rules left out.
     pub excluded: u64,
@@ -475,12 +477,12 @@ impl Stream<'_, '_> {
         let key = self.sender.key(&rel);
         // First: what another series of this job put there is not the phone's own.
         let source = self.sender.source();
-        let refused = rules.taken.refuses(&key, &rel, !is_file, source);
+        let refused = rules.taken.refuses(self.sender, &key, &from, !is_file);
         if refused.is_none() && self.blocked.block(rules.on_phone, &key, &rel, is_file) {
             stats.conflicts += u64::from(is_file);
             return Ok(());
         }
-        if let Some(why) = refused.or_else(|| self.sender.accept(&rel, &kind)) {
+        if let Some(why) = refused.or_else(|| self.sender.accept_as(&rel, &from, &kind)) {
             stats.warnings.push(format!("skipped {from}: {why}"));
             return Ok(());
         }
@@ -491,7 +493,7 @@ impl Stream<'_, '_> {
         if !is_file {
             self.folders.insert(key.clone());
         }
-        stats.accepted.push((key.clone(), rel.clone(), !is_file));
+        stats.accepted.push((key.clone(), from.clone(), !is_file));
         if let EntryKind::File { size } = kind {
             if rules.on_phone.folders.contains(&key) {
                 stats.conflicts += 1;
@@ -698,23 +700,18 @@ impl Stream<'_, '_> {
             let before = (!changed).then(|| self.rules.on_phone.files.get(&key).copied());
             let have = before.flatten().or_else(|| self.sent.new_on_phone(&key));
             // What an earlier run left not whole may have the size and date, too.
-            if have == Some((size, mtime)) && !self.rules.cut_short.contains(&key) {
-                self.stats.identical += 1;
-                if let Place::New(new) = self.new_place(&rel, Some((size, mtime))) {
-                    self.note_new_name(&rel, &new);
-                }
-                leaves_out = true;
-                continue;
-            }
+            let is_there = have == Some((size, mtime)) && !self.rules.cut_short.contains(&key);
             // What an earlier run left there is not the phone's own (see `send`).
             let is_own = |(have_size, _)| {
                 changed || !self.rules.cut_short.contains(&key) || have_size > size
             };
-            // The new phone keeps its own version: `send` says so, as when the file comes in
-            // the stream, and it is not read. A name that is no text is shown with a `�`, so it
-            // may only look like the new phone's: it is left out below, as before.
+            // The new phone has it, or keeps its own version: `send` says so, as when the file
+            // comes in the stream, and no other file gets its place. It is not read. A name that
+            // is no text is shown with a `�`, so it may only look like the new phone's: it is
+            // left out below, as before.
             let is_text = !rel.contains(char::REPLACEMENT_CHARACTER);
-            if self.rules.conflict == Conflict::KeepPhone && is_text && have.is_some_and(is_own) {
+            let keeps = self.rules.conflict == Conflict::KeepPhone && is_text;
+            if is_there || keeps && have.is_some_and(is_own) {
                 leaves_out = true;
                 let (kind, sent_before) = (EntryKind::File { size }, self.stats.files);
                 self.send(rel, mtime, 0o660, kind, &mut io::empty())?;
@@ -935,7 +932,7 @@ impl Stream<'_, '_> {
             stats.restored.retain(|rel| *rel != path);
             stats
                 .accepted
-                .retain(|(_, rel, folder)| *folder || *rel != path);
+                .retain(|(_, rel, folder)| *folder || *rel != from);
             stats.renamed.retain(|r| r.to != path);
             self.renamed.remove(&path);
             if self.has_file(&path) {
@@ -1782,14 +1779,14 @@ mod tests {
     /// Another folder of the backup put a file where this one has a folder.
     #[test]
     fn a_name_below_a_file_of_another_folder_is_refused() {
+        let dev = FakeDevice::android(34);
+        let sender = &Sender::new(&dev, R, Target::SharedStorage, Source::Backup);
         let mut taken = Taken::default();
         taken.add(&[("ä/x".into(), "Ä/x".into(), false)]);
-        let why = taken
-            .refuses("ä/x/y", "ä/x/y", false, Source::Backup)
-            .unwrap();
+        let why = taken.refuses(sender, "ä/x/y", "ä/x/y", false).unwrap();
         assert_eq!(why, "the backup has Ä/x as a file");
-        assert_eq!(taken.refuses("ä", "ä", true, Source::Backup), None);
-        assert!(taken.refuses("ä/x", "ä/x", true, Source::Backup).is_some());
+        assert_eq!(taken.refuses(sender, "ä", "ä", true), None);
+        assert!(taken.refuses(sender, "ä/x", "ä/x", true).is_some());
     }
 
     /// adb took every file, but only the first one arrived.

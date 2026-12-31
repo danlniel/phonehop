@@ -80,7 +80,8 @@ pub struct Sender<'a> {
     folder: String,
     target: Target,
     tar: Option<tar::Builder<Box<dyn SinkStream>>>,
-    /// The entries so far and the folders above them, by the name as the phone compares it.
+    /// The entries so far and the folders above them, by the name as the phone compares it: each
+    /// with the name it has where it comes from.
     accepted: HashMap<String, (String, Accepted)>,
     /// The entry that was accepted last, until it is sent.
     next: Option<String>,
@@ -248,6 +249,11 @@ impl<'a> Sender<'a> {
     /// every entry, also for one that is then not sent because the phone has it: a later one
     /// could take its place.
     pub fn accept(&mut self, path: &str, kind: &EntryKind) -> Option<String> {
+        self.accept_as(path, path, kind)
+    }
+
+    /// The same for an entry that is `from` where it comes from, and gets another name here.
+    pub fn accept_as(&mut self, path: &str, from: &str, kind: &EntryKind) -> Option<String> {
         let full = self.folder.len() + 1 + path.len();
         if full > MAX_PATH || path.split('/').any(|name| name.len() > MAX_NAME) {
             return Some("its name is too long for Android".into());
@@ -265,23 +271,23 @@ impl<'a> Sender<'a> {
         match blocked {
             None => {}
             Some((_, Accepted::Link)) => return Some("it would go through a link".into()),
-            Some((other, _)) if path == other => {
+            Some((other, _)) if from == other => {
                 return Some(format!(
                     "{} has this name twice, and the first one counts",
                     self.source.the()
                 ));
             }
             Some((other, _)) => {
-                return Some(if path.starts_with(&format!("{other}/")) {
+                return Some(if from.starts_with(&format!("{other}/")) {
                     format!("{} has {other} as a file", self.source.the())
                 } else {
-                    same_name_as(path, other)
+                    self.same_name(from, other)
                 });
             }
         }
-        for (key, path) in above(&key).zip(above(path)) {
+        for (key, from) in above(&key).zip(above(from)) {
             if !self.accepted.contains_key(key) {
-                let folder = (path.to_string(), Accepted::Folder);
+                let folder = (from.to_string(), Accepted::Folder);
                 self.accepted.insert(key.to_string(), folder);
             }
         }
@@ -290,9 +296,24 @@ impl<'a> Sender<'a> {
             EntryKind::File { .. } => Accepted::File,
             EntryKind::Symlink { .. } => Accepted::Link,
         };
-        self.accepted.insert(key, (path.to_string(), kind));
+        self.accepted.insert(key, (from.to_string(), kind));
         self.next = Some(path.to_string());
         None
+    }
+
+    /// Why `from` cannot come beside `other`: they would be one on the phone. Both are the names
+    /// where they come from.
+    pub fn same_name(&self, from: &str, other: &str) -> String {
+        let (key, others) = (self.key(from), self.key(other));
+        if key == others || key.starts_with(&format!("{others}/")) {
+            return same_name_as(from, other);
+        }
+        // One of them has a new name here, which is the other's.
+        format!(
+            "on {} it would have the same name as {other}, which {} has, too",
+            self.source.phone(),
+            self.source.the()
+        )
     }
 
     /// Sends one entry, usually the one just accepted. After an error nothing more can be sent.
