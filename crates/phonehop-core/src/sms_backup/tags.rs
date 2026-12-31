@@ -367,7 +367,14 @@ impl<'a> Tags<'a> {
                     text.refer(&reference);
                     text.long = text.bytes.len() > most;
                 }
-                _ => return Ok(Value::Text(text.end())),
+                _ => {
+                    // What is no letter grows when it is replaced.
+                    let text = text.end();
+                    return Ok(match text.len() <= most {
+                        true => Value::Text(text),
+                        false => Value::TooLong,
+                    });
+                }
             }
         }
     }
@@ -687,6 +694,25 @@ mod tests {
         let after = after.unwrap();
         assert!(matches!(&after[0], Event::Open(t) if t.attributes[1].1 == Value::Size(3)));
         assert!(matches!(&after[1], Event::Open(t) if t.attributes[0].1 == text("1")));
+    }
+
+    /// What is no letter becomes one of three bytes, and that is the length that counts.
+    #[test]
+    fn a_value_cannot_grow_over_its_limit() {
+        let of = |inside: &[u8]| {
+            let xml = [b"<a t='", inside, b"'/>"].concat();
+            let (mut from, stop) = (&xml[..], StopFlag::default());
+            let want = |_: &str, _: &str| Some(("t", Want::Text(9)));
+            let Ok(Some(Event::Open(mut tag))) = Tags::new(&mut from, &stop).next(&want) else {
+                panic!()
+            };
+            tag.attributes.remove(0).1
+        };
+        assert_eq!(of(b"\xff\xff\xff"), Value::Text("\u{fffd}".repeat(3)));
+        assert_eq!(of(b"\xff\xff\xff\xff"), Value::TooLong);
+        assert_eq!(of(b"&#0;&#0;&#0;"), Value::Text("\u{fffd}".repeat(3)));
+        assert_eq!(of(b"&#0;&#0;&#0;\0"), Value::TooLong);
+        assert_eq!(of(b"123456789"), Value::Text("123456789".into()));
     }
 
     #[test]
