@@ -463,18 +463,26 @@ fn many_silent_connections_do_not_stay() {
     g.start(Some("pw"));
     let connect = || TcpStream::connect((Ipv4Addr::LOCALHOST, g.port)).unwrap();
     let silent: Vec<TcpStream> = (0..40).map(|_| connect()).collect();
-    let began = Instant::now();
-    let closed = |s: &TcpStream| {
+    // A busy computer takes a while to get to all of them. Those within the limit have five
+    // seconds, so whatever is closed before that was beyond it.
+    let at_once = Instant::now() + Duration::from_secs(3);
+    let closed_by = |s: &TcpStream, end: Instant| loop {
         s.set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
         // Closed, with or without a word; not: nothing yet.
         let got = (&*s).read(&mut [0; 16]);
-        !got.is_err_and(|e| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
+        if !got.is_err_and(|e| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)) {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
     };
-    assert!(silent[34..].iter().all(closed), "beyond the limit");
-    assert!(began.elapsed() < Duration::from_secs(3));
+    let beyond = silent[34..].iter().all(|s| closed_by(s, at_once));
+    assert!(beyond, "beyond the limit");
     std::thread::sleep(Duration::from_secs(6));
-    assert!(silent.iter().all(closed), "after their time");
+    let now = Instant::now();
+    assert!(silent.iter().all(|s| closed_by(s, now)), "after their time");
     drop(silent);
     g.look();
     g.wait_for("Done");
