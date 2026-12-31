@@ -77,7 +77,26 @@ pub(super) const NOT_DOWNLOADED: i64 = 130;
 pub(super) const OWN_NUMBER: &str = "insert-address-token";
 /// Android keeps a part of these types as text and makes no file for it. One that has a file
 /// goes to the phone under another type, or the whole message would be refused.
-const TEXT_IN_THE_ROW: [&str; 2] = ["text/plain", "application/smil"];
+const TEXT_IN_THE_ROW: [&str; 2] = [PLAIN, "application/smil"];
+pub(super) const PLAIN: &str = "text/plain";
+/// The character sets that Android knows, by their numbers.
+const CHARSETS: [(&str, i64); 15] = [
+    ("us-ascii", 3),
+    ("iso-8859-1", 4),
+    ("iso-8859-2", 5),
+    ("iso-8859-3", 6),
+    ("iso-8859-4", 7),
+    ("iso-8859-5", 8),
+    ("iso-8859-6", 9),
+    ("iso-8859-7", 10),
+    ("iso-8859-8", 11),
+    ("iso-8859-9", 12),
+    ("shift_jis", 17),
+    ("utf-8", 106),
+    ("iso-10646-ucs-2", 1000),
+    ("utf-16", 1015),
+    ("big5", 2026),
+];
 /// What Android says about an attachment when the app op is missing.
 const NOT_ALLOWED: &str = "App op not allowed";
 /// The first Android that hides some messages from other apps.
@@ -109,6 +128,33 @@ pub(super) struct Part {
     /// The name of the file beside `message.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) file: Option<String>,
+}
+
+/// The kind of a part without what stands behind it: `Text/Plain; charset=utf-8` is `text/plain`.
+pub(super) fn bare_kind(kind: &str) -> String {
+    let bare = kind.split(';').next().unwrap_or_default();
+    bare.trim().to_ascii_lowercase()
+}
+
+/// The number of the character set that a kind names.
+fn charset_of(kind: &str) -> Option<i64> {
+    let mut more = kind.split(';').skip(1).filter_map(|m| m.split_once('='));
+    let (_, name) = more.find(|(what, _)| what.trim().eq_ignore_ascii_case("charset"))?;
+    let name = name.trim().trim_matches('"');
+    let known = CHARSETS.iter().find(|(c, _)| c.eq_ignore_ascii_case(name));
+    known.map(|(_, number)| *number)
+}
+
+/// Android's messages app shows words only when their kind is exactly this one.
+fn as_plain_words(part: &mut Row) {
+    let kind = text(part, "ct");
+    if bare_kind(&kind) != PLAIN {
+        return;
+    }
+    if let Some(charset) = charset_of(&kind).filter(|_| !part.contains_key("chset")) {
+        part.insert("chset".into(), charset.into());
+    }
+    part.insert("ct".into(), PLAIN.into());
 }
 
 /// Endings for the files of a backup that somebody unpacks. Never from the sender's name.
@@ -363,6 +409,8 @@ impl Mms {
                         Error::Format(format!("{name} of a message is not in the backup"))
                     })?,
                 ));
+            } else if part.columns.contains_key("text") {
+                as_plain_words(&mut part.columns);
             }
         }
         let mut line = serde_json::to_value(&self)?;
@@ -783,6 +831,68 @@ mod tests {
             );
             assert_eq!(files[&i], b"some notes");
         }
+    }
+
+    /// Android's messages app looks for exactly `text/plain`: under any other spelling the words
+    /// would be on the phone, and nobody would see them.
+    #[test]
+    fn words_come_under_the_kind_that_is_shown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kinds = [
+            // As written, its number of a charset, and that number on the new phone.
+            ("text/plain", None, None),
+            ("TEXT/PLAIN", None, None),
+            ("text/plain; charset=utf-8", None, Some(106)),
+            (
+                "Text/Plain;format=flowed; Charset=\"ISO-8859-1\"",
+                None,
+                Some(4),
+            ),
+            ("text/plain;charset=utf-8", Some(3), Some(3)),
+            ("text/plain; charset=of-nobody", None, None),
+        ];
+        let words =
+            kinds.map(|(kind, charset, _)| json!({"ct": kind, "chset": charset, "text": "hi"}));
+        let mut m = mms("id-1", 20, 1, "", b"some notes");
+        m.0["mms"].as_object_mut().unwrap().remove("m_id");
+        let others = [
+            json!({"ct": "text/html; charset=utf-8", "text": "<b>hi</b>"}),
+            json!({"ct": "TEXT/PLAIN", "name": "a.txt", "_data": "/x"}),
+        ];
+        m.0["parts"] = words.iter().chain(&others).cloned().collect();
+        let file = m.1.remove(&1).unwrap();
+        m.1.insert(kinds.len() + 1, file);
+        let old = FakeDevice::android(34);
+        old.set_phone_data(PhoneData {
+            mms: vec![m],
+            ..PhoneData::default()
+        });
+        let (_, parts) = back_up(&old, tmp.path());
+        let new = FakeDevice::android(34);
+        for added in [1, 0] {
+            let r = put_back(&new, tmp.path(), &parts).unwrap();
+            assert_eq!((r.added, r.already), (added, 1 - added), "{:?}", r.why);
+        }
+        let there = &new.phone_data().mms[0].0["parts"];
+        for (i, (kind, _, charset)) in kinds.iter().enumerate() {
+            let part = &there[i];
+            assert_eq!(
+                (&part["ct"], &part["text"]),
+                (&json!("text/plain"), &json!("hi")),
+                "{kind}"
+            );
+            assert_eq!(
+                part.get("chset"),
+                charset.map(|n| json!(n)).as_ref(),
+                "{kind}"
+            );
+        }
+        assert_eq!(there[kinds.len()]["ct"], "text/html; charset=utf-8");
+        assert_eq!(
+            there[kinds.len() + 1]["ct"],
+            "TEXT/PLAIN",
+            "a file stays one"
+        );
     }
 
     /// The names in the backup come from phonehop, not from whoever sent the picture.
