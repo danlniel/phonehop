@@ -79,24 +79,6 @@ pub(super) const OWN_NUMBER: &str = "insert-address-token";
 /// goes to the phone under another type, or the whole message would be refused.
 const TEXT_IN_THE_ROW: [&str; 2] = [PLAIN, "application/smil"];
 pub(super) const PLAIN: &str = "text/plain";
-/// The character sets that Android knows, by their numbers.
-const CHARSETS: [(&str, i64); 15] = [
-    ("us-ascii", 3),
-    ("iso-8859-1", 4),
-    ("iso-8859-2", 5),
-    ("iso-8859-3", 6),
-    ("iso-8859-4", 7),
-    ("iso-8859-5", 8),
-    ("iso-8859-6", 9),
-    ("iso-8859-7", 10),
-    ("iso-8859-8", 11),
-    ("iso-8859-9", 12),
-    ("shift_jis", 17),
-    ("utf-8", 106),
-    ("iso-10646-ucs-2", 1000),
-    ("utf-16", 1015),
-    ("big5", 2026),
-];
 /// What Android says about an attachment when the app op is missing.
 const NOT_ALLOWED: &str = "App op not allowed";
 /// The first Android that hides some messages from other apps.
@@ -141,25 +123,12 @@ pub(super) fn is_layout(bare_kind: &str) -> bool {
     matches!(bare_kind, "application/smil" | "application/smil+xml")
 }
 
-/// The number of the character set that a kind names.
-fn charset_of(kind: &str) -> Option<i64> {
-    let mut more = kind.split(';').skip(1).filter_map(|m| m.split_once('='));
-    let (_, name) = more.find(|(what, _)| what.trim().eq_ignore_ascii_case("charset"))?;
-    let name = name.trim().trim_matches('"');
-    let known = CHARSETS.iter().find(|(c, _)| c.eq_ignore_ascii_case(name));
-    known.map(|(_, number)| *number)
-}
-
-/// Android's messages app shows words only when their kind is exactly this one.
+/// Android's messages app shows words only when their kind is exactly this one. The words are
+/// Unicode, so a character set that the old kind named says nothing about them.
 fn as_plain_words(part: &mut Row) {
-    let kind = text(part, "ct");
-    if bare_kind(&kind) != PLAIN {
-        return;
+    if bare_kind(&text(part, "ct")) == PLAIN {
+        part.insert("ct".into(), PLAIN.into());
     }
-    if let Some(charset) = charset_of(&kind).filter(|_| !part.contains_key("chset")) {
-        part.insert("chset".into(), charset.into());
-    }
-    part.insert("ct".into(), PLAIN.into());
 }
 
 /// Endings for the files of a backup that somebody unpacks. Never from the sender's name.
@@ -843,21 +812,17 @@ mod tests {
     #[test]
     fn words_come_under_the_kind_that_is_shown() {
         let tmp = tempfile::tempdir().unwrap();
+        // The words are Unicode, whatever the kind says. Android's app turns them into bytes and
+        // back with `chset`: one that lacks a letter would make a `?` of it.
         let kinds = [
-            // As written, its number of a charset, and that number on the new phone.
-            ("text/plain", None, None),
-            ("TEXT/PLAIN", None, None),
-            ("text/plain; charset=utf-8", None, Some(106)),
-            (
-                "Text/Plain;format=flowed; Charset=\"ISO-8859-1\"",
-                None,
-                Some(4),
-            ),
-            ("text/plain;charset=utf-8", Some(3), Some(3)),
-            ("text/plain; charset=of-nobody", None, None),
+            ("text/plain", None),
+            ("TEXT/PLAIN", None),
+            ("text/plain; charset=us-ascii", None),
+            ("Text/Plain;format=flowed; Charset=\"ISO-8859-1\"", None),
+            ("text/plain;charset=us-ascii", Some(106)),
         ];
-        let words =
-            kinds.map(|(kind, charset, _)| json!({"ct": kind, "chset": charset, "text": "hi"}));
+        let hi = "Grüße 😀";
+        let words = kinds.map(|(kind, charset)| json!({"ct": kind, "chset": charset, "text": hi}));
         let mut m = mms("id-1", 20, 1, "", b"some notes");
         m.0["mms"].as_object_mut().unwrap().remove("m_id");
         let others = [
@@ -879,18 +844,13 @@ mod tests {
             assert_eq!((r.added, r.already), (added, 1 - added), "{:?}", r.why);
         }
         let there = &new.phone_data().mms[0].0["parts"];
-        for (i, (kind, _, charset)) in kinds.iter().enumerate() {
-            let part = &there[i];
+        for (part, (kind, charset)) in there.as_array().unwrap().iter().zip(kinds) {
             assert_eq!(
                 (&part["ct"], &part["text"]),
-                (&json!("text/plain"), &json!("hi")),
+                (&json!("text/plain"), &json!(hi)),
                 "{kind}"
             );
-            assert_eq!(
-                part.get("chset"),
-                charset.map(|n| json!(n)).as_ref(),
-                "{kind}"
-            );
+            assert_eq!(part["chset"].as_i64(), charset, "{kind}");
         }
         assert_eq!(there[kinds.len()]["ct"], "text/html; charset=utf-8");
         assert_eq!(
