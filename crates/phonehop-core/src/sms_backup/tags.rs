@@ -83,6 +83,8 @@ pub struct Tags<'a> {
     at: usize,
     ended: bool,
     damaged: bool,
+    /// There was a tag already.
+    inside: bool,
 }
 
 /// The value of a letter in base64, or one of these.
@@ -114,6 +116,7 @@ impl<'a> Tags<'a> {
             at: 0,
             ended: false,
             damaged: false,
+            inside: false,
         }
     }
 
@@ -230,12 +233,21 @@ impl<'a> Tags<'a> {
             b'?' => self.pass(b"?>").map(|()| None),
             b'!' => {
                 self.at += 1;
-                if self.take()? != b'-' || self.take()? != b'-' {
-                    // It could define names for texts, one inside the other, without an end.
-                    let why = "it declares a document type, which no such backup does";
-                    return Err(Halt::Failed(Error::Format(why.into())));
+                let first = self.peek()?;
+                if first == b'-' {
+                    self.at += 1;
+                    if self.peek()? == b'-' {
+                        self.at += 1;
+                        return self.pass(b"-->").map(|()| None);
+                    }
                 }
-                self.pass(b"-->").map(|()| None)
+                // Between other tags, one wrong letter of a tag can look like this.
+                if self.inside && first != b'D' && first != b'[' {
+                    return Err(Halt::Broken);
+                }
+                // It could define names for texts, one inside the other, without an end.
+                let why = "it declares a document type, which no such backup does";
+                Err(Halt::Failed(Error::Format(why.into())))
             }
             b'/' => {
                 self.at += 1;
@@ -246,7 +258,10 @@ impl<'a> Tags<'a> {
                     _ => Err(Halt::Broken),
                 }
             }
-            _ => self.tag(wants).map(|tag| Some(Event::Open(tag))),
+            _ => {
+                self.inside = true;
+                self.tag(wants).map(|tag| Some(Event::Open(tag)))
+            }
         }
     }
 
@@ -750,6 +765,8 @@ mod tests {
             "<!DOCTYPE r [<!ENTITY a \"b\">]>",
             "<![CDATA[x]]>",
             "<!-x-->",
+            "<r><!DOCTYPE r>",
+            "<r><![CDATA[x]]>",
         ] {
             let e = events(format!("{start}<r/>").as_bytes()).unwrap_err();
             assert!(e.to_string().contains("document type"), "{start}: {e}");
