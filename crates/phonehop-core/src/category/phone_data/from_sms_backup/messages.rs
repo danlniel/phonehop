@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 
 use crate::Result;
 use crate::category::phone_data::converted::{left_out, plain_name};
-use crate::category::phone_data::from_sms_backup::{Judged, Known, address, key, millis, seconds};
+use crate::category::phone_data::from_sms_backup::{
+    FilesLeft, Judged, Known, address, key, millis, seconds,
+};
 use crate::category::phone_data::messages::{
     Mms, NOT_DOWNLOADED, OWN_NUMBER, Part, RECEIVED, SENT, ending,
 };
@@ -80,6 +82,20 @@ pub(super) fn notes(left: &BTreeMap<Why, u64>) -> Vec<String> {
     left.iter().filter_map(note).collect()
 }
 
+pub(super) fn notes_on_files(left: FilesLeft<u64>) -> Vec<String> {
+    let rest = "the rest of the message comes";
+    let whys = [
+        format!("not in the backup (it can be made without them; {rest})"),
+        format!("with damaged data ({rest})"),
+        format!("(over 64 MB with the others of the same message; {rest})"),
+    ];
+    let files = ["file of a message", "files of messages"];
+    let notes = left.into_iter().zip(whys);
+    notes
+        .filter_map(|(n, why)| left_out(n, files, &why))
+        .collect()
+}
+
 fn is_settled(of_box: Option<i64>) -> bool {
     matches!(of_box, Some(RECEIVED | SENT))
 }
@@ -107,6 +123,7 @@ pub(super) fn judge_text(text: &Attributes, known: &mut Known) -> Judged<Why> {
         why,
         bytes: 0,
         picture: false,
+        files_left: [0; 3],
     }
 }
 
@@ -159,6 +176,18 @@ fn has_content(part: &records::Part) -> bool {
 fn is_lost(part: &records::Part) -> bool {
     let words = kind_of(part).starts_with("text/") || kind_of(part) == LAYOUT;
     !has_content(part) && (!words || part.data != Data::None)
+}
+
+fn files_left(m: &Message) -> FilesLeft<u16> {
+    let [mut lost, mut damaged, mut too_large] = FilesLeft::default();
+    for part in m.parts.iter().filter(|p| !has_content(p)) {
+        match part.data {
+            Data::Damaged => damaged += 1,
+            Data::TooLarge => too_large += 1,
+            _ => lost += u16::from(is_lost(part)),
+        }
+    }
+    [lost, damaged, too_large]
 }
 
 fn subject(m: &Message) -> Option<&str> {
@@ -240,6 +269,7 @@ pub(super) fn judge(m: &Message, known: &mut Known) -> Judged<Why> {
         why,
         bytes: m.parts.iter().map(|p| bytes_of(&p.data)).sum(),
         picture: true,
+        files_left: files_left(m),
     }
 }
 
@@ -375,9 +405,6 @@ pub(super) struct Writer<'a, 'b> {
     files: TextFiles,
     copied: Copied,
     folders: u64,
-    lost: u64,
-    damaged: u64,
-    too_large: u64,
 }
 
 impl<'a, 'b> Writer<'a, 'b> {
@@ -393,9 +420,6 @@ impl<'a, 'b> Writer<'a, 'b> {
             files: TextFiles::new("sms", "jsonl"),
             copied: Copied::default(),
             folders: 0,
-            lost: 0,
-            damaged: 0,
-            too_large: 0,
         }
     }
 
@@ -416,15 +440,7 @@ impl<'a, 'b> Writer<'a, 'b> {
         let folder = format!("mms/{:06}", self.folders);
         let (thread, addrs) = conversation(&m, self.known);
         let (mut parts, mut data) = (Vec::new(), Vec::new());
-        for part in &m.parts {
-            if !has_content(part) {
-                match part.data {
-                    Data::Damaged => self.damaged += 1,
-                    Data::TooLarge => self.too_large += 1,
-                    _ => self.lost += u64::from(is_lost(part)),
-                }
-                continue;
-            }
+        for part in m.parts.iter().filter(|p| has_content(p)) {
             let kind = kind_of(part);
             let mut columns =
                 row(json!({"seq": part.columns.number("seq").unwrap_or(0), "ct": kind}));
@@ -472,18 +488,6 @@ impl<'a, 'b> Writer<'a, 'b> {
         self.files.finish(self.w)?;
         self.copied.picture_messages = Some(self.folders);
         self.copied.warnings = left;
-        let files = ["file of a message", "files of messages"];
-        let rest = "the rest of the message was copied";
-        let lost = format!("not in the backup (it can be made without them; {rest})");
-        let damaged = format!("with damaged data ({rest})");
-        let large = format!("(over 64 MB with the others of the same message; {rest})");
-        for (n, why) in [
-            (self.lost, lost),
-            (self.damaged, damaged),
-            (self.too_large, large),
-        ] {
-            self.copied.warnings.extend(left_out(n, files, &why));
-        }
         Ok(self.copied)
     }
 }
@@ -705,7 +709,7 @@ mod tests {
                 "left out: 1 message too long for Android (over 256 KB of text, or over 1,000 files or people)",
                 "left out: 2 messages of files only, and none of them could be copied: not in the backup (it can be made without them), over 64 MB, or damaged",
                 "left out: 1 message without any text or file",
-                "left out: 1 file of a message with damaged data (the rest of the message was copied)",
+                "left out: 1 file of a message with damaged data (the rest of the message comes)",
             ]
         );
     }

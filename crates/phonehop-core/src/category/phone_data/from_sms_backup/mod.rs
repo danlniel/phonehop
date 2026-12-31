@@ -49,6 +49,10 @@ fn key(kind: &str, fields: &[&str]) -> Key {
     key
 }
 
+/// How many files stay behind although their message comes: those that are not in the backup,
+/// the damaged ones, and those that are too large.
+type FilesLeft<N> = [N; 3];
+
 /// An entry as it is judged at the first reading.
 struct Judged<W> {
     key: Key,
@@ -58,6 +62,7 @@ struct Judged<W> {
     bytes: u64,
     /// It becomes an MMS.
     picture: bool,
+    files_left: FilesLeft<u16>,
 }
 
 /// The entries of one kind, by their places in the files.
@@ -83,6 +88,7 @@ struct Chosen {
     counted: Counted,
     /// How many entries were there again.
     again: u64,
+    files_left: FilesLeft<u64>,
 }
 
 impl<W: Copy + Eq + Hash + Ord> Choice<W> {
@@ -115,6 +121,9 @@ impl<W: Copy + Eq + Hash + Ord> Choice<W> {
             }
             chosen.places.push(place);
             pictures += u64::from(entry.picture);
+            for (all, n) in chosen.files_left.iter_mut().zip(entry.files_left) {
+                *all += u64::from(n);
+            }
             chosen.counted.bytes = chosen.counted.bytes.saturating_add(entry.bytes);
         }
         chosen.places.sort_unstable();
@@ -257,6 +266,9 @@ impl Survey {
             survey
                 .messages_left
                 .extend(again(chosen.again, ["message", "messages"]));
+            survey
+                .messages_left
+                .extend(messages::notes_on_files(chosen.files_left));
             survey.messages = Some(chosen);
         }
         if has_calls {
@@ -394,6 +406,11 @@ mod tests {
         let said = survey.counted(kind).unwrap_or_default();
         assert_eq!(said.all, copied.count, "what is said before is what comes");
         assert_eq!(said.pictures, copied.picture_messages);
+        assert_eq!(
+            survey.left(kind),
+            copied.warnings,
+            "so is what stays behind"
+        );
         (survey, copied, written)
     }
 

@@ -43,6 +43,7 @@ pub(super) fn judge(call: &Attributes, known: &mut Known) -> Judged<Why> {
         why: (!is_one).then_some(Why::WithoutDate),
         bytes: 0,
         picture: false,
+        files_left: [0; 3],
     }
 }
 
