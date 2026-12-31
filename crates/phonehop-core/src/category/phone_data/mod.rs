@@ -15,7 +15,6 @@ mod converted;
 pub mod count;
 pub mod export;
 pub mod from_iphone;
-#[allow(dead_code)] // the next commit uses it
 pub mod from_sms_backup;
 pub mod helper;
 mod ical;

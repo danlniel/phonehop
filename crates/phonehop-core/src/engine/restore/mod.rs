@@ -187,6 +187,7 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         &job.journal,
         &job.stop,
     )?;
+    backup.can_be_restored()?;
     let manifest = backup.manifest()?;
     let mut plan = plan_restore(
         &info,

@@ -533,6 +533,47 @@ mod tests {
         assert_eq!((copied.count, survey.unfinished.len()), (3, 0));
     }
 
+    /// One wrong byte, anywhere: what does not come is named or counted. Words can change, and
+    /// nobody can see that.
+    #[test]
+    fn no_damage_loses_an_entry_without_a_word() {
+        const WRONG: &[u8; 13] = b"<\"x>&/!?- \0\xff'";
+        let whole = made_up::messages(1, 1).into_bytes();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a.xml");
+        for at in 0..whole.len() {
+            let (mut xml, wrong) = (whole.clone(), WRONG[at % WRONG.len()]);
+            xml[at] = wrong;
+            let what = format!("byte {at} as {:?}", char::from(wrong));
+            std::fs::write(&path, &xml).unwrap();
+            // Without its first tag, it is no file of the app, and that is said.
+            let Ok(Some(found)) = look(&path) else {
+                continue;
+            };
+            let stop = StopFlag::default();
+            let survey = match Survey::read(&found, &stop) {
+                Ok(survey) => survey,
+                Err(e) => {
+                    assert!(e.to_string().contains("a.xml: "), "{what}: {e}");
+                    continue;
+                }
+            };
+            let all = |kind| survey.counted(kind).unwrap_or_default().all;
+            let comes = all(Kind::Messages);
+            let said = !survey.unfinished.is_empty() || !survey.messages_left.is_empty();
+            assert!(comes == 2 || said, "{what}: {comes} come");
+            // The second reading finds the same. It waits for the disk, so not every time.
+            if at % 20 != 0 {
+                continue;
+            }
+            let copy = |w: &mut PartSeriesWriter| {
+                copy(Kind::Messages, &found, &survey, w, &mut |_| {}, &stop)
+            };
+            let (copied, _) = written_by(CategoryId::Messages, copy).unwrap();
+            assert_eq!(copied.count, comes, "{what}");
+        }
+    }
+
     #[test]
     fn a_kind_without_a_file_is_not_there() {
         let calls = made_up::calls(1);

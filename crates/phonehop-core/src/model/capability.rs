@@ -48,6 +48,12 @@ pub enum Reason {
     /// The backup of an iPhone: the photos in it are in the Hidden album, and nobody chose those.
     /// Never written.
     OnlyInTheHiddenAlbum,
+    /// Files of SMS Backup & Restore: the app keeps nothing else. Never written.
+    OnlyMessagesAndCalls,
+    /// The same: none of the files has messages. Never written.
+    NoFileWithMessages,
+    /// The same: none of the files has calls. Never written.
+    NoFileWithCalls,
     /// Any other value: a newer phonehop wrote it. Never written.
     #[serde(other)]
     Other,
@@ -87,10 +93,18 @@ impl Reason {
             Reason::OnlyInTheHiddenAlbum => {
                 "The only photos in this iPhone backup are in the Hidden album, and those come only when you choose them"
             }
+            Reason::OnlyMessagesAndCalls => "SMS Backup & Restore keeps only messages and calls",
+            Reason::NoFileWithMessages => {
+                "None of these files has messages: the app keeps them in a file of their own, such as sms-….xml"
+            }
+            Reason::NoFileWithCalls => {
+                "None of these files has calls: the app keeps them in a file of their own, such as calls-….xml"
+            }
         }
     }
 
-    pub fn is_about_an_iphone(self) -> bool {
+    /// Another program made the backup, and this is why it lacks something.
+    pub fn is_of_another_source(self) -> bool {
         matches!(
             self,
             Reason::NotOnAnIphone
@@ -98,7 +112,15 @@ impl Reason {
                 | Reason::NotInIphoneBackup
                 | Reason::OnlyInIcloud
                 | Reason::OnlyInTheHiddenAlbum
+                | Reason::OnlyMessagesAndCalls
+                | Reason::NoFileWithMessages
+                | Reason::NoFileWithCalls
         )
+    }
+
+    /// Nobody misses these where they come from, so a report does not name them.
+    pub fn is_never_missed(self) -> bool {
+        matches!(self, Reason::NotOnAnIphone | Reason::OnlyMessagesAndCalls)
     }
 
     /// phonehop 0.1.0 can parse this value in a manifest's `reason` field.
@@ -233,7 +255,7 @@ pub struct BackupFacts {
     /// Categories that the Android of the phone it was made of does not show.
     pub phone_too_old: Vec<CategoryId>,
     /// What the backup of an iPhone lacks, and why. Empty for a backup that phonehop made.
-    pub iphone_lacks: Vec<(CategoryId, Reason)>,
+    pub source_lacks: Vec<(CategoryId, Reason)>,
 }
 
 pub fn restore_states(facts: &BackupFacts, target: &DeviceInfo) -> Vec<CategoryState> {
@@ -248,7 +270,7 @@ pub fn restore_states_with(
     CategoryId::ALL
         .into_iter()
         .map(|c| {
-            let lacks = facts.iphone_lacks.iter().find(|(l, _)| *l == c);
+            let lacks = facts.source_lacks.iter().find(|(l, _)| *l == c);
             let availability = if let Some((_, why)) = lacks {
                 Availability::NotInBackup(*why)
             } else if !ready(c) {
@@ -377,7 +399,7 @@ mod tests {
             encrypted,
             unknown_to_maker: Vec::new(),
             phone_too_old: Vec::new(),
-            iphone_lacks: Vec::new(),
+            source_lacks: Vec::new(),
         }
     }
 
@@ -623,7 +645,7 @@ mod tests {
     #[test]
     fn an_iphone_says_what_it_lacks() {
         let mut f = facts(&[CategoryId::Contacts], false, false);
-        f.iphone_lacks = vec![
+        f.source_lacks = vec![
             (CategoryId::Calls, Reason::NeedsEncryptedIphoneBackup),
             (CategoryId::AppData, Reason::NotOnAnIphone),
             (CategoryId::Wifi, Reason::NotOnAnIphone),
@@ -631,9 +653,9 @@ mod tests {
         let s = restore_states(&f, &p14(RootMode::None));
         let state = |c| state(&s, c);
         assert_eq!(state(CategoryId::Contacts), Availability::Available);
-        for (c, why) in &f.iphone_lacks {
+        for (c, why) in &f.source_lacks {
             assert_eq!(state(*c), Availability::NotInBackup(*why));
-            assert!(why.is_about_an_iphone() && !why.known_to_v010());
+            assert!(why.is_of_another_source() && !why.known_to_v010());
         }
     }
 

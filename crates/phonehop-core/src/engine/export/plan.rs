@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 
 use crate::engine::restore::incomplete::Incomplete;
 use crate::format::{Manifest, PartInfo, SeriesKind};
-use crate::model::capability::Reason;
 use crate::model::category::CategoryId;
 use crate::model::report::{ItemReport, Outcome};
 use crate::{Error, Result};
@@ -142,12 +141,10 @@ impl ExportPlan {
             plan.left_out
                 .extend(reasons.map(|(c, why)| skipped(c.id(), c, why)));
         }
-        let lacks = manifest.iphone_lacks();
+        let lacks = manifest.source_lacks();
         if only.is_none() {
-            // Nobody misses apps in the export of an iPhone.
-            let named = lacks
-                .iter()
-                .filter(|(_, why)| *why != Reason::NotOnAnIphone);
+            // Nobody misses apps in the export of an iPhone, say.
+            let named = lacks.iter().filter(|(_, why)| !why.is_never_missed());
             plan.left_out
                 .extend(named.map(|(c, why)| skipped(c.id(), *c, why.message())));
         }

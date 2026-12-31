@@ -45,7 +45,7 @@ pub struct ExportJob {
     pub free_space: fn(&Path) -> Result<u64>,
     /// The user's word to stop: looked at between two files, two messages and two kinds of data.
     pub stop: StopFlag,
-    /// Beside it, what passes through from an iPhone backup has its folder.
+    /// Beside it, what passes through from another program's backup has its folder.
     pub journal: Journal,
     /// From the backup of an iPhone: also the photos of its Hidden album.
     pub hidden_photos: bool,
@@ -145,11 +145,11 @@ fn disk_of(folder: &Path) -> Result<Option<std::ffi::OsString>> {
 }
 
 /// How much of the drive that `job` writes to is needed for a moment beside the files: messages
-/// of an iPhone pass through the state folder.
+/// that phonehop did not back up pass through the state folder.
 fn to_pass_through(job: &ExportJob, plan: &ExportPlan, backup: &AnyBackup) -> Result<u64> {
     let messages = plan.items.iter().filter(|i| i.folder.is_none());
     let bytes = messages.map(Planned::bytes).fold(0, u64::saturating_add);
-    let passes = backup.iphone().is_some() && bytes > 0;
+    let passes = !backup.made_by_phonehop() && bytes > 0;
     if !passes || disk_of(&job.to)? != disk_of(job.journal.dir())? {
         return Ok(0);
     }
@@ -335,7 +335,10 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
         }
         return Err(nothing_to_do("export", &plan.left_out));
     }
-    if real_path(&job.to)?.starts_with(fs::canonicalize(backup.folder())?) {
+    // A new folder beside the files of another app changes none of them.
+    let is_a_folder_of_its_own = backup.sms_backup().is_none();
+    if is_a_folder_of_its_own && real_path(&job.to)?.starts_with(fs::canonicalize(backup.folder())?)
+    {
         return Err(Error::Usage(format!(
             "{} is inside the backup, which must stay as it is; choose another folder",
             job.to.display()
@@ -380,7 +383,10 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
     let mut names = Names::default();
     let with_names = [CategoryId::Calls, CategoryId::Messages];
     if plan.items.iter().any(|i| with_names.contains(&i.category)) {
-        let (found, all_read) = names_in(src, &manifest);
+        let (found, all_read) = match backup.sms_backup() {
+            Some(files) => (files.names(), true),
+            None => names_in(src, &manifest),
+        };
         names = found;
         if !all_read {
             run.notice("The contacts in this backup are damaged, so some calls and messages show a number instead of a name.".into());
@@ -437,7 +443,11 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
     if run.stopped.is_none() {
         let text = readme::text(
             &name,
-            backup.iphone().is_some(),
+            match &backup {
+                AnyBackup::Phonehop(_) => "a backup of an Android phone",
+                AnyBackup::Iphone(_) => "a backup of an iPhone",
+                AnyBackup::SmsBackup(_) => "files of SMS Backup & Restore",
+            },
             &manifest,
             &job.zone,
             &out,

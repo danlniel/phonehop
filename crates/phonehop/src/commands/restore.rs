@@ -22,6 +22,7 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
     let only = a.only.as_deref().map(parse_categories).transpose()?;
     let apps = a.apps.as_deref().map(parse_packages).transpose()?;
     let read = |b: &AnyBackup| {
+        b.can_be_restored()?;
         let name = match b.iphone() {
             Some(facts) => describe(facts),
             None => a.backup.display().to_string(),

@@ -16,7 +16,7 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
     let read = |b: &AnyBackup| {
         let header = match b {
             AnyBackup::Phonehop(dir) => Some(dir.header().clone()),
-            AnyBackup::Iphone(_) => None,
+            _ => None,
         };
         let photos = (b.photo_notes(), b.incomplete()?.sentence());
         Ok((

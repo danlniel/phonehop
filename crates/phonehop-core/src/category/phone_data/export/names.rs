@@ -47,7 +47,6 @@ impl Names {
     }
 
     /// A name that stands beside its number, without a contact.
-    #[allow(dead_code)] // the next commit uses it
     pub fn know(&mut self, number: &str, name: &str) {
         let same = self.0.entry(keys::number(number)).or_default();
         same.push((number.into(), name.into()));

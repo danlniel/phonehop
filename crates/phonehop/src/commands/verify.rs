@@ -25,6 +25,7 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
     let read = |b: &AnyBackup| match b {
         AnyBackup::Phonehop(dir) => Ok((dir.header().encrypted, verify(dir)?)),
         AnyBackup::Iphone(_) => Err(of_an_iphone(backup)),
+        AnyBackup::SmsBackup(_) => Err(Error::Usage("there are no checksums to verify".into())),
     };
     let (encrypted, r) = open_backup(cli, backup, password_file, Missing::Go, false, read)?;
     if cli.json {
