@@ -8,7 +8,7 @@ use crate::Result;
 use crate::category::phone_data::converted::left_out;
 use crate::category::phone_data::from_sms_backup::{Judged, Known, address, key, millis};
 use crate::category::phone_data::text_files::TextFiles;
-use crate::category::phone_data::{Copied, Count};
+use crate::category::phone_data::{Copied, Count, keys};
 use crate::format::part_writer::PartSeriesWriter;
 use crate::sms_backup::records::Attributes;
 
@@ -35,6 +35,10 @@ fn number(call: &Attributes) -> (&str, i64) {
     }
 }
 
+pub(super) fn who(call: &Attributes) -> &str {
+    number(call).0
+}
+
 /// Whether something stands there that is too long for a number.
 fn has_no_number(call: &Attributes) -> bool {
     let raw = call.text("number").unwrap_or_default();
@@ -42,7 +46,8 @@ fn has_no_number(call: &Attributes) -> bool {
 }
 
 pub(super) fn judge(call: &Attributes, known: &mut Known) -> Judged<Why> {
-    let field = |name| call.text(name).unwrap_or_default();
+    let field = |name| call.text(name).unwrap_or_default().as_bytes();
+    let end = keys::number(who(call));
     known.name(Some(number(call).0), call.text("contact_name"));
     let why = if millis(call.number("date")).is_none() || call.number("type").is_none() {
         Some(Why::WithoutDate)
@@ -50,7 +55,15 @@ pub(super) fn judge(call: &Attributes, known: &mut Known) -> Judged<Why> {
         has_no_number(call).then_some(Why::NoNumber)
     };
     Judged {
-        key: key("call", &["date", "type", "number", "duration"].map(field)),
+        key: key(
+            "call",
+            &[
+                field("date"),
+                field("type"),
+                end.as_bytes(),
+                field("duration"),
+            ],
+        ),
         why,
         bytes: 0,
         picture: false,

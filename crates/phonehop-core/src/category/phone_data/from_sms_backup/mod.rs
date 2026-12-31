@@ -4,7 +4,7 @@
 //! Most people have many files, and each holds nearly all of the one before. So every file is read
 //! once to choose the entries that come (`Survey::read`), and a second time to write them.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 
 use sha2::{Digest, Sha256};
@@ -26,6 +26,8 @@ const MOST_ENTRIES: usize = 5_000_000;
 /// More people than anybody writes with.
 const MOST_NAMES: usize = 100_000;
 const MOST_OWN_NUMBERS: usize = 100;
+/// People with the same last digits, who got the same words in the same moment.
+const MOST_ALIKE: usize = 10;
 /// Android's largest date, near enough: the year 9999.
 const LAST_DATE: i64 = 253_402_300_799_999;
 /// In milliseconds, this is a day in 1973; in seconds, the year 5138.
@@ -39,9 +41,9 @@ const NO_NAME: &str = "(Unknown)";
 type Key = [u8; 16];
 
 /// By the content alone, so that the same entry in two files is one.
-fn key(kind: &str, fields: &[&str]) -> Key {
+fn key(kind: &str, fields: &[&[u8]]) -> Key {
     let mut hash = Sha256::new();
-    for field in [kind].iter().chain(fields) {
+    for field in [kind.as_bytes()].iter().chain(fields) {
         hash.update((field.len() as u64).to_le_bytes());
         hash.update(field);
     }
@@ -66,10 +68,38 @@ struct Judged<W> {
     files_left: FilesLeft<u16>,
 }
 
+/// Numbers as they are written, each once: an entry keeps only the place of its own.
+#[derive(Default)]
+struct Spellings {
+    places: HashMap<String, u32>,
+    all: Vec<String>,
+}
+
+impl Spellings {
+    /// None: there are too many to keep.
+    fn place(&mut self, who: &str) -> Option<u32> {
+        if let Some(place) = self.places.get(who) {
+            return Some(*place);
+        }
+        let place = u32::try_from(self.all.len()).ok();
+        let place = place.filter(|_| self.all.len() < MOST_NAMES)?;
+        self.places.insert(who.into(), place);
+        self.all.push(who.into());
+        Some(place)
+    }
+
+    fn are_one(&self, a: u32, b: u32) -> bool {
+        a == b || keys::same_number(&self.all[a as usize], &self.all[b as usize])
+    }
+}
+
 /// The entries of one kind, by their places in the files.
 struct Choice<W> {
-    seen: HashMap<Key, (u64, Judged<W>)>,
+    seen: HashMap<Key, (u64, Option<u32>, Judged<W>)>,
     read: u64,
+    spellings: Spellings,
+    /// Of messages that are only files: what each would be in a backup without them.
+    only_files: HashSet<Key>,
 }
 
 impl<W> Default for Choice<W> {
@@ -77,6 +107,8 @@ impl<W> Default for Choice<W> {
         Choice {
             seen: HashMap::new(),
             read: 0,
+            spellings: Spellings::default(),
+            only_files: HashSet::new(),
         }
     }
 }
@@ -93,10 +125,32 @@ struct Chosen {
 }
 
 impl<W: Copy + Eq + Hash + Ord> Choice<W> {
-    fn add(&mut self, entry: Judged<W>) -> Result<()> {
+    /// A key has only the end of a number, because one number has several spellings. Of several
+    /// people with that end, each has a key of its own. This one gives that of `who`.
+    fn key_of(&mut self, of_all: Key, who: &str) -> (Key, Option<u32>) {
+        let spelling = self.spellings.place(who);
+        if let Some(spelling) = spelling {
+            let mut next = of_all;
+            for _ in 0..MOST_ALIKE {
+                match self.seen.get(&next) {
+                    Some((_, Some(there), _)) if !self.spellings.are_one(spelling, *there) => {
+                        next = key("next", &[&next]);
+                    }
+                    _ => return (next, Some(spelling)),
+                }
+            }
+        }
+        // Too many to hold against each other: only the same spelling is the same number.
+        (key("exactly", &[&of_all, who.as_bytes()]), spelling)
+    }
+
+    /// `who`: the number, as it is written.
+    fn add(&mut self, mut entry: Judged<W>, who: &str) -> Result<()> {
         let at = self.read;
         self.read += 1;
-        if let Some((place, there)) = self.seen.get_mut(&entry.key) {
+        let (key, spelling) = self.key_of(entry.key, who);
+        entry.key = key;
+        if let Some((place, _, there)) = self.seen.get_mut(&entry.key) {
             if entry.why.is_none() && (there.why.is_some() || entry.bytes > there.bytes) {
                 (*place, *there) = (at, entry);
             }
@@ -107,7 +161,7 @@ impl<W: Copy + Eq + Hash + Ord> Choice<W> {
                 "there are more than {MOST_ENTRIES} messages or calls in these files"
             )));
         }
-        self.seen.insert(entry.key, (at, entry));
+        self.seen.insert(entry.key, (at, spelling, entry));
         Ok(())
     }
 
@@ -115,7 +169,12 @@ impl<W: Copy + Eq + Hash + Ord> Choice<W> {
         let (mut chosen, mut left) = (Chosen::default(), BTreeMap::new());
         chosen.again = self.read - self.seen.len() as u64;
         let mut pictures = 0;
-        for (place, entry) in self.seen.into_values() {
+        for (place, _, entry) in self.seen.into_values() {
+            // Another file has it, with its files.
+            if entry.why.is_some() && self.only_files.contains(&entry.key) {
+                chosen.again += 1;
+                continue;
+            }
             if let Some(why) = entry.why {
                 *left.entry(why).or_default() += 1;
                 continue;
@@ -169,13 +228,11 @@ impl Numbers {
 
     fn has(&self, who: &str) -> bool {
         let first = (keys::number(who), String::new());
-        let with_this_end = self
+        let mut with_this_end = self
             .0
             .range(&first..)
             .take_while(|(end, _)| *end == first.0);
-        with_this_end
-            .into_iter()
-            .any(|(_, there)| keys::same_number(there, who))
+        with_this_end.any(|(_, there)| keys::same_number(there, who))
     }
 }
 
@@ -269,9 +326,19 @@ impl Survey {
             let ended = file.each(false, stop, &mut |record| {
                 kinds.insert(record.kind());
                 match &record {
-                    Record::Call(call) => calls.add(calls::judge(call, known)),
-                    Record::Text(text) => texts.add(messages::judge_text(text, known)),
-                    Record::Message(message) => texts.add(messages::judge(message, known)),
+                    Record::Call(call) => calls.add(calls::judge(call, known), calls::who(call)),
+                    Record::Text(text) => {
+                        texts.add(messages::judge_text(text, known), messages::who(text))
+                    }
+                    Record::Message(message) => {
+                        let judged = messages::judge(message, known);
+                        if judged.why.is_none() {
+                            texts
+                                .only_files
+                                .extend(messages::key_without_files(message));
+                        }
+                        texts.add(judged, "")
+                    }
                 }
             })?;
             survey.files.push((kinds, ended));
@@ -565,6 +632,75 @@ mod tests {
             "the words come all the same"
         );
         assert!(copied.warnings[0].starts_with("left out: 2 files of messages not in the backup"));
+    }
+
+    /// The same without words and without an id: nothing but its files says which one it is.
+    #[test]
+    fn a_picture_that_another_file_has_is_not_missed() {
+        let of = |data: &str, at: i64| {
+            format!(
+                "<smses backup_date='{at}'><mms date='1000' msg_box='1' address='5'><part ct='image/png' {data}/><part ct='image/png' {data}/></mms></smses>"
+            )
+        };
+        let (with, without) = (of("data='Zm9v'", 1000), of("", 2000));
+        for files in [
+            [("a.xml", &*with), ("b.xml", &*without)],
+            [("a.xml", &*without), ("b.xml", &*with)],
+        ] {
+            let (survey, copied, written) = come(Kind::Messages, &files);
+            assert_eq!((copied.count, written.len()), (1, 3));
+            assert!(copied.warnings.is_empty(), "{:?}", copied.warnings);
+            let again = survey.again(Kind::Messages).unwrap();
+            assert!(again.starts_with("1 message that"), "{again}");
+        }
+        // One that no file has is missed as before: somebody else's of the same second.
+        let other = without.replace("address='5'", "address='6'");
+        let (_, copied, _) = come(Kind::Messages, &[("a.xml", &with), ("b.xml", &other)]);
+        let warning = copied.warnings.concat();
+        assert_eq!(copied.count, 1);
+        assert!(
+            warning.starts_with("left out: 1 message of files only"),
+            "{warning:?}"
+        );
+    }
+
+    /// The old phone wrote `0170 …`, the new one `+49 170 …`. Somebody else can have the same
+    /// last digits, and got the same words in the same moment.
+    #[test]
+    fn two_spellings_of_a_number_are_one_and_two_numbers_are_two() {
+        let file = |at: i64, numbers: &[&str]| {
+            let mut texts = format!("<smses backup_date='{at}'>");
+            let mut calls = format!("<calls backup_date='{at}'>");
+            for who in numbers {
+                texts += &format!("<sms address='{who}' date='7' type='2' body='Happy new year'/>");
+                calls += &format!("<call number='{who}' date='7' type='3' duration='0'/>");
+            }
+            (texts + "</smses>", calls + "</calls>")
+        };
+        let of = |older: &[&str], newer: &[&str]| {
+            let (a, b) = (file(1000, older), file(2000, newer));
+            let texts = [("a.xml", &*a.0), ("b.xml", &*b.0)];
+            let calls = [("c.xml", &*a.1), ("d.xml", &*b.1)];
+            let numbers = |kind, files: &[(&str, &str)], column: &str| -> Vec<String> {
+                let all = lines(&come(kind, files).2);
+                all.iter()
+                    .map(|l| l[column].as_str().unwrap().to_string())
+                    .collect()
+            };
+            let of_texts = numbers(Kind::Messages, &texts, "address");
+            assert_eq!(of_texts, numbers(Kind::Calls, &calls, "number"));
+            of_texts
+        };
+        let (one, home, other) = ("+49 170 5551234", "0170/5551234", "+49 160 5551234");
+        assert_eq!(of(&[home], &[one]), [one]);
+        assert_eq!(of(&[one], &[home]), [home]);
+        assert_eq!(of(&[one, other], &[one, other]), [one, other]);
+        assert_eq!(of(&[home, other], &[other, one]), [other, one]);
+        assert_eq!(of(&["Bank"], &["BANK", "Bench"]), ["BANK", "Bench"]);
+        // More of them than anybody knows: each spelling still comes once.
+        let many: Vec<String> = (100..150).map(|n| format!("+49 {n} 5551234")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert_eq!(of(&many, &many), many);
     }
 
     #[test]

@@ -99,8 +99,13 @@ fn is_settled(of_box: Option<i64>) -> bool {
     matches!(of_box, Some(RECEIVED | SENT))
 }
 
+pub(super) fn who(text: &Attributes) -> &str {
+    text.text("address").and_then(address).unwrap_or_default()
+}
+
 pub(super) fn judge_text(text: &Attributes, known: &mut Known) -> Judged<Why> {
-    let field = |name| text.text(name).unwrap_or_default();
+    let field = |name| text.text(name).unwrap_or_default().as_bytes();
+    let end = keys::number(who(text));
     known.name(text.text("address"), text.text("contact_name"));
     if let Some(who) = text.text("address").and_then(address) {
         known.talks_alone(who);
@@ -118,7 +123,10 @@ pub(super) fn judge_text(text: &Attributes, known: &mut Known) -> Judged<Why> {
         None
     };
     Judged {
-        key: key("sms", &["date", "type", "address", "body"].map(field)),
+        key: key(
+            "sms",
+            &[field("date"), field("type"), end.as_bytes(), field("body")],
+        ),
         why,
         bytes: 0,
         picture: false,
@@ -205,32 +213,44 @@ fn subject(m: &Message) -> Option<&str> {
     (!subject.starts_with(PROTO)).then_some(subject)
 }
 
-fn key_of(m: &Message) -> super::Key {
+fn id_of(m: &Message) -> Option<&str> {
+    m.columns.text("m_id").or(m.columns.text("tr_id"))
+}
+
+/// Without a word, only the files say which message it is.
+fn is_only_files(m: &Message) -> bool {
+    let mut parts = m.parts.iter();
+    !parts.any(|p| kind_of(p) == PLAIN && has_content(p))
+}
+
+/// The key that this message has in a backup that was made without files.
+pub(super) fn key_without_files(m: &Message) -> Option<super::Key> {
+    let by_its_files = id_of(m).is_none() && is_only_files(m);
+    by_its_files.then(|| key_with(m, |_| 0))
+}
+
+fn key_with(m: &Message, size: impl Fn(&Data) -> u64) -> super::Key {
     let of_box = m.columns.text("msg_box").unwrap_or_default();
     let date = seconds(m.columns.number("date")).unwrap_or(0).to_string();
-    let id = m.columns.text("m_id").or(m.columns.text("tr_id"));
-    if let Some(id) = id {
-        return key("mms", &[of_box, &date, id]);
+    let all = |fields: &[&str]| {
+        let fields: Vec<&[u8]> = fields.iter().map(|f| f.as_bytes()).collect();
+        key("mms", &fields)
+    };
+    if let Some(id) = id_of(m) {
+        return all(&[of_box, &date, id]);
     }
     let mut who: Vec<&str> = people(m).map(|(who, _)| who).collect();
+    if who.is_empty() {
+        who.extend(m.columns.text("address"));
+    }
     who.sort_unstable();
     let who = who.join("~");
     let words = m.parts.iter().filter_map(|p| p.columns.text("text"));
     let words = words.collect::<Vec<_>>().join("\n");
     // Two pictures in one second without a word are two messages.
-    let only_files = !m
-        .parts
-        .iter()
-        .any(|p| kind_of(p) == PLAIN && has_content(p));
-    let sizes: Vec<String> = match only_files {
-        true => m
-            .parts
-            .iter()
-            .map(|p| bytes_of(&p.data).to_string())
-            .collect(),
-        false => Vec::new(),
-    };
-    key("mms", &[of_box, &date, &who, &words, &sizes.join(",")])
+    let sizes = m.parts.iter().filter(|_| is_only_files(m));
+    let sizes: Vec<String> = sizes.map(|p| size(&p.data).to_string()).collect();
+    all(&[of_box, &date, &who, &words, &sizes.join(",")])
 }
 
 fn bytes_of(data: &Data) -> u64 {
@@ -283,7 +303,7 @@ pub(super) fn judge(m: &Message, known: &mut Known) -> Judged<Why> {
             Some(Why::Blank)
         };
     Judged {
-        key: key_of(m),
+        key: key_with(m, bytes_of),
         why,
         bytes: m.parts.iter().map(|p| bytes_of(&p.data)).sum(),
         picture: true,
