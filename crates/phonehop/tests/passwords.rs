@@ -189,6 +189,10 @@ fn a_password_opens_a_backup_in_either_spelling() {
         }
         let out = within_time(answering(&[given]).arg("inspect").arg(&backup));
         assert_eq!(out.status.code(), Some(0), "{given:?}: {}", text(&out));
+        // Together with a space that somebody left at the end.
+        let file = password_file(dest.path(), format!("{given} "));
+        let out = read_with("verify", &backup, &file);
+        assert_eq!(out.status.code(), Some(0), "{given:?}: {}", text(&out));
         let file = password_file(dest.path(), "Grun");
         let out = read_with("verify", &backup, &file);
         assert_eq!(out.status.code(), Some(1), "{made_with:?}: {}", text(&out));

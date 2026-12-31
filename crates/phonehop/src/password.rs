@@ -81,7 +81,9 @@ fn from_env() -> Option<String> {
 pub(crate) fn readings(given: &str) -> Vec<String> {
     let text = without_mark(given);
     let as_written = [text, given, text.trim()].map(str::to_string);
-    let spelled = Password::spellings(text);
+    let spelled = [text, text.trim()]
+        .into_iter()
+        .flat_map(Password::spellings);
     let marked = format!("{BYTE_ORDER_MARK}{text}");
     let mut all: Vec<String> = Vec::new();
     for reading in as_written.into_iter().chain(spelled).chain([marked]) {
@@ -341,7 +343,14 @@ mod tests {
         assert_eq!(readings(&mark(one)), [one, &mark(one), two]);
         assert_eq!(
             readings("\u{fc} "),
-            ["\u{fc} ", "\u{fc}", "u\u{308} ", &mark("\u{fc} ")]
+            [
+                "\u{fc} ",
+                "\u{fc}",
+                "u\u{308} ",
+                "u\u{308}",
+                &mark("\u{fc} ")
+            ],
+            "the other one without the space, too"
         );
         let mixed = "\u{fc}u\u{308}";
         let (all_one, all_two) = ("\u{fc}\u{fc}", "u\u{308}u\u{308}");
