@@ -640,6 +640,34 @@ fn an_updated_phone_has_the_old_names_already() {
     }
 }
 
+/// An updated phone still has a folder under its old name, with some of the files. The others
+/// come into a folder with the new name, and the report says why there are two.
+#[test]
+fn a_folder_that_stays_under_its_old_name_is_told() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = FakeDevice::android(29);
+    for name in ["a", "b"] {
+        let path = format!("{R}/DCIM/Trip: Rome/{name}.jpg");
+        old.put_file(&path, name.as_bytes(), 1_600_000_000);
+    }
+    let backup = backup_of(&old, tmp.path(), None);
+    let updated = FakeDevice::android(30).with_serial("NEW01");
+    updated.put_file(&format!("{R}/DCIM/Trip: Rome/a.jpg"), b"a", 1_600_000_000);
+    for says in ["1 files restored", "0 files restored (0.0 MB), 2 already"] {
+        let (detail, warnings) = restored(&updated, &backup, Conflict::KeepPhone);
+        assert!(detail.starts_with(says), "{detail}");
+        let like = "DCIM/Trip: Rome is now DCIM/Trip_ Rome-########: Android 11 and later refuse its \
+                    old name. The phone's own DCIM/Trip: Rome stays, too";
+        assert!(
+            matches!(&warnings[..], [w] if is_like(w, like)),
+            "{warnings:#?}"
+        );
+        let has = files_in(&updated, "DCIM");
+        assert_eq!(has.len(), 2, "{has:#?}");
+        assert!(has.contains_key("Trip: Rome/a.jpg"), "{has:#?}");
+    }
+}
+
 /// Another version under the old name stays, like any other file of the phone. To replace it,
 /// tar would delete it first, and then not be allowed to write the new one: so the backup's
 /// comes under the other name, and the report says why there are two.

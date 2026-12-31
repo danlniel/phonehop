@@ -176,7 +176,8 @@ pub struct RestoreStats {
 pub struct Renamed {
     pub from: String,
     pub to: String,
-    /// The phone has another version under the old name: it got that before it was updated.
+    /// The phone has another version, or a folder, under the old name: it got that before it was
+    /// updated.
     keeps_old: bool,
 }
 
@@ -622,10 +623,11 @@ impl Stream<'_, '_> {
         for (from, to) in changes(from, to) {
             if self.renamed.insert(to.to_string()) {
                 let old = self.sender.key(from);
+                let on_phone = self.rules.on_phone;
                 self.stats.renamed.push(Renamed {
                     from: from.to_string(),
                     to: to.to_string(),
-                    keeps_old: self.rules.on_phone.files.contains_key(&old),
+                    keeps_old: on_phone.files.contains_key(&old) || on_phone.folders.contains(&old),
                 });
             }
         }
