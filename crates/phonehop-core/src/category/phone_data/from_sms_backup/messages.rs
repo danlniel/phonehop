@@ -11,7 +11,7 @@ use crate::category::phone_data::from_sms_backup::{
     seconds, visible_name,
 };
 use crate::category::phone_data::messages::{
-    Mms, NOT_DOWNLOADED, OWN_NUMBER, Part, RECEIVED, SENT, ending,
+    Mms, NOT_DOWNLOADED, OWN_NUMBER, PLAIN, Part, RECEIVED, SENT, bare_kind, ending, is_layout,
 };
 use crate::category::phone_data::text_files::{TextFiles, append};
 use crate::category::phone_data::{Copied, Count, Row, keys};
@@ -26,8 +26,6 @@ const TO: i64 = 151;
 /// What an MMS is: sent, or received and downloaded. The others are reports about one.
 const WAS_SENT: i64 = 128;
 const WAS_RECEIVED: i64 = 132;
-const LAYOUT: &str = "application/smil";
-const PLAIN: &str = "text/plain";
 /// Google Messages names an RCS group so, in place of the people in it. A company is
 /// `…@bot.rcs.google.com`, and that is its address.
 const RCS_GROUP: &str = "@rcs.google.com";
@@ -184,9 +182,8 @@ fn has_content(part: &records::Part) -> bool {
 /// Android keeps words and layout in the part itself. Everything else is a file, also when there
 /// are words beside it.
 fn is_words(part: &records::Part) -> bool {
-    let kind = kind_of(part).split(';').next().unwrap_or_default().trim();
-    let all = [PLAIN, "text/html", LAYOUT];
-    all.iter().any(|words| kind.eq_ignore_ascii_case(words))
+    let kind = bare_kind(kind_of(part));
+    kind == PLAIN || kind == "text/html" || is_layout(&kind)
 }
 
 /// A file that did not come: the backup was made without it, or it is damaged or too large.
@@ -296,8 +293,8 @@ pub(super) fn judge(m: &Message, known: &mut Known, backup: usize) -> Judged<Why
         };
         numbers.add(own, MOST_OWN_NUMBERS);
     }
-    let is_layout = |p: &records::Part| kind_of(p) == LAYOUT;
-    let mut parts = m.parts.iter().filter(|p| !is_layout(p));
+    let arranges = |p: &records::Part| is_layout(&bare_kind(kind_of(p)));
+    let mut parts = m.parts.iter().filter(|p| !arranges(p));
     let too_long = |name| m.columns.is_too_long(name);
     let why =
         if seconds(m.columns.number("date")).is_none() || of_box.is_none() || too_long("m_type") {
@@ -931,6 +928,34 @@ mod tests {
             let without = file(2000, &[who], false, lost);
             let (_, copied, _) = come(Kind::Messages, &[("a.xml", &with), ("b.xml", &without)]);
             assert_eq!((copied.count, copied.warnings.len()), (1, left), "{who}");
+        }
+    }
+
+    /// How a message is arranged is neither a word nor a file of it.
+    #[test]
+    fn a_layout_is_no_content() {
+        for kind in [
+            "application/smil",
+            "application/smil+xml",
+            "Application/SMIL",
+        ] {
+            let layout = format!("<part ct='{kind}' text='&lt;smil/>'/>");
+            let of = |more: &str| {
+                messages(&format!(
+                    "<mms date='1000' msg_box='1' address='5'><parts>{layout}{more}</parts></mms>"
+                ))
+                .0
+            };
+            let with_words = of("<part ct='text/plain' text='hi'/>");
+            assert_eq!(with_words.count, 1);
+            assert!(with_words.warnings.is_empty(), "{:?}", with_words.warnings);
+            let alone = of("");
+            assert_eq!(alone.count, 0, "{kind}");
+            assert_eq!(
+                alone.warnings,
+                ["left out: 1 message without any text or file"],
+                "{kind}"
+            );
         }
     }
 

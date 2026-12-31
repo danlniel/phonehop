@@ -7,7 +7,9 @@ use std::io::Write;
 use crate::Result;
 use crate::category::phone_data::export::Pages;
 use crate::category::phone_data::export::page::{link, page};
-use crate::category::phone_data::messages::{ENDINGS, Mms, OWN_NUMBER, RECEIVED};
+use crate::category::phone_data::messages::{
+    ENDINGS, Mms, OWN_NUMBER, RECEIVED, bare_kind, is_layout,
+};
 use crate::category::phone_data::text_files::{each_sound_file, is_ours, read_all, read_text};
 use crate::category::phone_data::{Count, Row, keys, number, text};
 use crate::export_dir::{ExportDir, Exported, OpenFile, safe_name};
@@ -153,9 +155,8 @@ impl Conversations {
         let sender = sender.map(|a| text(a, "address")).filter(others);
         let parts = || {
             m.parts.iter().map(|p| {
-                let kind = text(&p.columns, "ct").to_ascii_lowercase();
-                let kind = kind.split(';').next().unwrap_or_default().trim();
-                (kind.to_string(), text(&p.columns, "text"))
+                let kind = bare_kind(&text(&p.columns, "ct"));
+                (kind, text(&p.columns, "text"))
             })
         };
         // Some gateways send the text of a mail as HTML. When it comes as plain text too, that
@@ -163,7 +164,7 @@ impl Conversations {
         let is_html = parts().any(|(kind, _)| kind == "text/html");
         let is_plain = parts().any(|(kind, t)| kind == "text/plain" && !t.trim().is_empty());
         let words = parts().filter_map(|(kind, words)| match kind.as_str() {
-            "application/smil" => None,
+            kind if is_layout(kind) => None,
             "text/html" => (!is_plain).then(|| text_of_html(&words)),
             _ if is_html && words.trim().is_empty() => None,
             // Also words beside a picture.
@@ -522,9 +523,15 @@ mod tests {
         }
         let mut picture = part("image/png", "At the sea");
         picture["file"] = "p.png".into();
-        let layout = part("Application/SMIL", "<smil/>");
-        let all = json!([layout, picture, part("text/plain", "Look")]);
-        assert_eq!(words(all), ("At the sea\nLook".into(), 1));
+        for kind in [
+            "Application/SMIL",
+            "application/smil+xml",
+            "Application/SMIL+XML; charset=utf-8",
+        ] {
+            let layout = part(kind, "<smil/>");
+            let all = json!([layout, picture, part("text/plain", "Look")]);
+            assert_eq!(words(all), ("At the sea\nLook".into(), 1), "{kind}");
+        }
         // The same text as plain text and as HTML comes once, and not in place of the other.
         let html = part("text/html", "<p>Look</p>");
         assert_eq!(

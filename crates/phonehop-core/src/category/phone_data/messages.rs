@@ -136,6 +136,11 @@ pub(super) fn bare_kind(kind: &str) -> String {
     bare.trim().to_ascii_lowercase()
 }
 
+/// How the parts of a message are arranged. Nobody wrote it, and nobody is to read it.
+pub(super) fn is_layout(bare_kind: &str) -> bool {
+    matches!(bare_kind, "application/smil" | "application/smil+xml")
+}
+
 /// The number of the character set that a kind names.
 fn charset_of(kind: &str) -> Option<i64> {
     let mut more = kind.split(';').skip(1).filter_map(|m| m.split_once('='));
