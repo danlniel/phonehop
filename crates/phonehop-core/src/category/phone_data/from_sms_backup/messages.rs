@@ -104,12 +104,12 @@ pub(super) fn who(text: &Attributes) -> &str {
     text.text("address").and_then(address).unwrap_or_default()
 }
 
-pub(super) fn judge_text(text: &Attributes, known: &mut Known) -> Judged<Why> {
+pub(super) fn judge_text(text: &Attributes, known: &mut Known, backup: usize) -> Judged<Why> {
     let field = |name| text.text(name).unwrap_or_default().as_bytes();
     let end = keys::number(who(text));
     known.name(text.text("address"), text.text("contact_name"));
     if let Some(who) = text.text("address").and_then(address) {
-        known.talks_alone(who);
+        known.talks_alone(backup, who);
     }
     let of_box = text.number("type");
     let why = if millis(text.number("date")).is_none() || of_box.is_none() {
@@ -279,10 +279,14 @@ fn bytes_of(data: &Data) -> u64 {
 
 pub(super) fn judge(m: &Message, known: &mut Known, backup: usize) -> Judged<Why> {
     if let [one] = listed(m)[..] {
-        known.talks_alone(one);
+        known.talks_alone(backup, one);
         known.name(Some(one), m.columns.text("contact_name"));
     }
     let of_box = m.columns.number("msg_box");
+    if of_box == Some(RECEIVED) {
+        let from = people(m).filter(|(_, kind)| *kind == FROM);
+        from.for_each(|(who, _)| known.wrote(backup, who));
+    }
     if let Some(own) = own_number(m) {
         let phone = known.phone(backup);
         // Whoever sent a message with this phone is its owner, also after a note to oneself.
@@ -823,6 +827,66 @@ mod tests {
             ("3.xml", &*sent("030 5550111")),
         ];
         assert_eq!(threads(&files, "group"), [[bob, cy]]);
+        // Two numbers of one person, who wrote from one to the other.
+        let second = "+49305550444";
+        let both = sent(own).replace("</smses>", "") + sent(second).split_once('>').unwrap().1;
+        let note = format!("<sms address='{second}' date='5' type='2' body='milk'/>");
+        let all = format!("{own}~{second}~{bob}~{cy}");
+        let group = format!(
+            "{note}<mms date='2000' msg_box='1' m_id='group' address='{all}'>{WORDS}</mms></smses>"
+        );
+        let group = sent("030 5550111").replace("</smses>", &group);
+        let files = [("1.xml", &*both), ("2.xml", &*group)];
+        assert_eq!(threads(&files, "group"), [[bob, cy]]);
+    }
+
+    /// Many phones write no number of their own into a sent message. Then only the files of the
+    /// other person name an owner, and that is not the owner of these.
+    #[test]
+    fn the_owner_of_other_files_is_somebody_to_write_to() {
+        let (ada, bob, cy) = ("+49305550111", "+49305550222", "+49305550333");
+        let message = |of_box: i64, id: &str, address: &str, people: &[(&str, i64)]| {
+            let people: String = people.iter().map(|(who, kind)| addr(who, *kind)).collect();
+            format!(
+                "<mms date='1000' msg_box='{of_box}' m_id='{id}' address='{address}'>{WORDS}<addrs>{people}</addrs></mms>"
+            )
+        };
+        let text = |who: &str| format!("<sms address='{who}' date='500' type='1' body='x'/>");
+        let sent = |own: &str| message(2, &format!("sent-{own}"), cy, &[(own, 137), (cy, 151)]);
+        let everybody = format!("{ada}~{bob}~{cy}");
+        let group = |id: &str, from: &str| {
+            let kind = |who: &str| if who == from { 137 } else { 151 };
+            let people = [ada, bob, cy].map(|who| (who, kind(who)));
+            message(1, id, &everybody, &people)
+        };
+        let file = |set: &str, entries: &[String]| {
+            format!("<smses backup_set='{set}'>{}</smses>", entries.concat())
+        };
+        let of_bob = file("b", &[text(ada), sent(bob), group("group-b", cy)]);
+        let hidden = || vec![sent(OWN_NUMBER), group("group-a", cy)];
+        let from_bob = message(1, "from-bob", bob, &[(bob, 137), (ada, 151)]);
+        for (why, more) in [
+            ("they write to each other", vec![text(bob)]),
+            ("in another spelling", vec![text("030 5550222")]),
+            ("a picture that names both", vec![from_bob]),
+            ("Bob wrote in a group", vec![group("other", bob)]),
+        ] {
+            let of_ada = file("a", &[hidden(), more].concat());
+            for files in [
+                [("a.xml", &*of_ada), ("b.xml", &*of_bob)],
+                [("b.xml", &*of_ada), ("a.xml", &*of_bob)],
+            ] {
+                assert_eq!(threads(&files, "group-a"), [[ada, bob, cy]], "{why}");
+                assert_eq!(threads(&files, "group-b"), [[ada, cy]], "{why}");
+            }
+        }
+        // Texts and picture messages of one backup can be in two files.
+        let files = [
+            ("a.xml", &*file("a", &hidden())),
+            ("a-2.xml", &*file("a", &[text(bob)])),
+            ("b.xml", &*of_bob),
+        ];
+        assert_eq!(threads(&files, "group-a"), [[ada, bob, cy]]);
     }
 
     /// As with texts: two spellings of a number are one, and two people with the same last digits

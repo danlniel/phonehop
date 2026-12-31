@@ -26,6 +26,8 @@ const MOST_ENTRIES: usize = 5_000_000;
 /// More people than anybody writes with.
 const MOST_NAMES: usize = 100_000;
 const MOST_OWN_NUMBERS: usize = 100;
+/// Backups times the people in each: a file for every night of some years.
+const MOST_WRITERS: usize = 2_000_000;
 /// People with the same last digits, who got the same words in the same moment.
 const MOST_ALIKE: usize = 10;
 /// Android's largest date, near enough: the year 9999.
@@ -72,7 +74,7 @@ struct Judged<W> {
 
 /// Numbers as they are written, each once: an entry keeps only the place of its own. Those of
 /// several people are one text, as the app writes them: `+49170…~+49171…`.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Spellings {
     places: HashMap<String, u32>,
     all: Vec<String>,
@@ -290,10 +292,11 @@ struct Known {
     names: BTreeMap<String, String>,
     /// One for each backup.
     phones: Vec<Phone>,
-    /// The numbers of all of them, when they are one phone.
+    /// The numbers of all that are one phone.
     one_phone: Option<Numbers>,
     /// Who has a conversation alone with the phone. So none of these is a guess that is right.
     others: Numbers,
+    writers: Writers,
 }
 
 /// The phone that a backup was made of.
@@ -302,11 +305,53 @@ struct Phone {
     own: Numbers,
     /// The same, as far as a received message lets one guess.
     perhaps_own: Numbers,
+    /// Of `Known::one_phone`.
+    is_the_one: bool,
+}
+
+/// Who has a conversation alone with the phone of a backup, or wrote a message in it.
+#[derive(Debug, Default)]
+struct Writers {
+    people: Spellings,
+    /// A backup, and the place of somebody.
+    of: HashSet<(usize, u32)>,
+    /// Not all of them are here.
+    too_many: bool,
+}
+
+impl Writers {
+    fn add(&mut self, backup: usize, who: &str) {
+        match self.people.place(who) {
+            Some(place) if self.of.len() < MOST_WRITERS => {
+                self.of.insert((backup, place));
+            }
+            _ => self.too_many = true,
+        }
+    }
+
+    /// The backups in which one of these numbers is such a person.
+    fn backups_with(&self, numbers: &Numbers, stop: &StopFlag) -> Result<HashSet<usize>> {
+        let mut places = HashSet::new();
+        for (place, who) in (0_u32..).zip(&self.people.all) {
+            stop.look()?;
+            if numbers.has(who) {
+                places.insert(place);
+            }
+        }
+        let with = self.of.iter().filter(|(_, who)| places.contains(who));
+        Ok(with.map(|(backup, _)| *backup).collect())
+    }
 }
 
 impl Known {
-    fn talks_alone(&mut self, who: &str) {
+    fn talks_alone(&mut self, backup: usize, who: &str) {
         self.others.add(who, MOST_NAMES);
+        self.wrote(backup, who);
+    }
+
+    /// A message in this backup.
+    fn wrote(&mut self, backup: usize, who: &str) {
+        self.writers.add(backup, who);
     }
 
     /// The phone of this backup.
@@ -339,19 +384,31 @@ impl Known {
             stop.look()?;
             in_all.retain(|who| phone.own.has(who));
         }
-        if !in_all.is_empty() {
-            let mut all = Numbers::default();
-            for who in self.phones.iter().flat_map(|p| p.own.all()) {
-                all.add(who, 2 * MOST_OWN_NUMBERS);
-            }
-            self.one_phone = Some(all);
+        if in_all.is_empty() {
+            return Ok(());
         }
+        let mut all = Numbers::default();
+        for who in self.phones.iter().flat_map(|p| p.own.all()) {
+            all.add(who, 2 * MOST_OWN_NUMBERS);
+        }
+        // A backup without a number can be of somebody else, whose phone never says its own. If
+        // the owner of the others writes to that phone, everybody stays in its groups: one
+        // member too many is better than one missing. One case is left, and nothing in the files
+        // tells it: the owner of the others is only a silent member of a group there.
+        let of_somebody_else = self.writers.backups_with(&all, stop)?;
+        for (backup, phone) in self.phones.iter_mut().enumerate() {
+            let may_be = !self.writers.too_many && !of_somebody_else.contains(&backup);
+            phone.is_the_one = may_be || !phone.own.0.is_empty();
+        }
+        self.one_phone = Some(all);
         Ok(())
     }
 
     /// The numbers of the phone that this backup is of.
     fn own(&self, backup: usize) -> &Numbers {
-        self.one_phone.as_ref().unwrap_or(&self.phones[backup].own)
+        let phone = &self.phones[backup];
+        let all = self.one_phone.as_ref().filter(|_| phone.is_the_one);
+        all.unwrap_or(&phone.own)
     }
 
     fn name(&mut self, number: Option<&str>, name: Option<&str>) {
@@ -424,7 +481,8 @@ impl Survey {
                 match &record {
                     Record::Call(call) => calls.add(calls::judge(call, known), calls::who(call)),
                     Record::Text(text) => {
-                        texts.add(messages::judge_text(text, known), messages::who(text))
+                        let judged = messages::judge_text(text, known, backup);
+                        texts.add(judged, messages::who(text))
                     }
                     Record::Message(message) => {
                         let judged = messages::judge(message, known, backup);
@@ -705,6 +763,20 @@ mod tests {
         assert_eq!(texts.len(), 6);
         assert!(texts.iter().all(|t| t["read"] == 1), "{texts:?}");
         assert!(texts.iter().any(|t| t["body"] == "gone"));
+    }
+
+    /// Without all of them, nobody knows whether the owner is one of them.
+    #[test]
+    fn with_too_many_people_everybody_stays() {
+        for (people, takes) in [(10, true), (MOST_NAMES + 1, false)] {
+            let mut known = Known::default();
+            known.phone(0).own.add("+49305550111", MOST_OWN_NUMBERS);
+            known.phone(1);
+            (0..people).for_each(|n| known.wrote(1, &format!("+1555{n:07}")));
+            known.settle(&StopFlag::default()).unwrap();
+            assert!(known.own(0).has("030 5550111"));
+            assert_eq!(known.own(1).has("030 5550111"), takes, "{people}");
+        }
     }
 
     /// The app can leave the pictures out, and then the newest file has none.
