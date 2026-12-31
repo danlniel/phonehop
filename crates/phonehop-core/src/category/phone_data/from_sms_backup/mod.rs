@@ -1089,6 +1089,22 @@ mod tests {
         assert_eq!(named(" Ada ")["5"], "Ada");
     }
 
+    /// Each guess is held against all people, and there can be many of both.
+    #[test]
+    fn a_stop_ends_what_comes_after_the_first_reading() {
+        let stop = StopFlag::default();
+        stop.stop();
+        let mut guesses = Known::default();
+        guesses.phone(0).perhaps_own.add("+15550000001", 1);
+        assert!(matches!(guesses.settle(&stop), Err(Error::Stopped)));
+        let mut backups = Known::default();
+        for n in 0..2 {
+            backups.phone(n).own.add("+15550000001", 1);
+        }
+        assert!(matches!(backups.settle(&stop), Err(Error::Stopped)));
+        assert!(backups.settle(&StopFlag::default()).is_ok());
+    }
+
     #[test]
     fn a_stop_ends_both_readings() {
         let tmp = tempfile::tempdir().unwrap();

@@ -556,6 +556,22 @@ mod tests {
         assert!(e.contains("sms-1.xml: it declares a document type"), "{e}");
     }
 
+    /// Somebody writes to it while it is read: what came may be half of the old and half of the new.
+    #[test]
+    fn a_file_that_changes_while_it_is_read_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        made_up::write(tmp.path(), 1, 0).unwrap();
+        let path = tmp.path().join("calls-20260101020000.xml");
+        let found = look(&path).unwrap().unwrap();
+        let mut entries = 0;
+        let ended = found.files[0].each(false, &StopFlag::default(), &mut |_| {
+            entries += 1;
+            std::fs::write(&path, made_up::calls(2)).map_err(Error::Io)
+        });
+        let e = ended.unwrap_err().to_string();
+        assert!(e.contains("has changed since") && entries == 1, "{e}");
+    }
+
     #[test]
     fn a_file_that_changed_since_is_not_read() {
         let tmp = tempfile::tempdir().unwrap();

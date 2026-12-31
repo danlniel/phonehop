@@ -83,6 +83,8 @@ pub struct Tags<'a> {
     at: usize,
     ended: bool,
     damaged: bool,
+    /// How many times a file begins here: `<?xml …?>`.
+    declared: u64,
     /// There was a tag already.
     inside: bool,
 }
@@ -116,13 +118,20 @@ impl<'a> Tags<'a> {
             at: 0,
             ended: false,
             damaged: false,
+            declared: 0,
             inside: false,
         }
     }
 
-    /// The file could not be read to its end: a ZIP file with an error in it, say.
+    /// The file could not be read to its end: a ZIP file with an error in it, say. Or it ends
+    /// inside a tag or a remark.
     pub fn damaged(&self) -> bool {
         self.damaged
+    }
+
+    /// How many files say that they begin here. Each can also leave that out.
+    pub fn declared(&self) -> u64 {
+        self.declared
     }
 
     /// The next tag; None at the end of the file, also when that is in the middle of a tag.
@@ -229,8 +238,18 @@ impl<'a> Tags<'a> {
     fn event(&mut self, wants: &Wants) -> Step<Option<Event>> {
         self.run(|b| b == b'<', |_| {})?;
         self.at += 1;
+        let event = self.after_the_bracket(wants);
+        self.damaged |= matches!(event, Err(Halt::End));
+        event
+    }
+
+    fn after_the_bracket(&mut self, wants: &Wants) -> Step<Option<Event>> {
         match self.peek()? {
-            b'?' => self.pass(b"?>").map(|()| None),
+            b'?' => {
+                self.at += 1;
+                self.declared += u64::from(matches!(self.name(), Ok(n) if n == "xml"));
+                self.pass(b"?>").map(|()| None)
+            }
             b'!' => {
                 self.at += 1;
                 let first = self.peek()?;
