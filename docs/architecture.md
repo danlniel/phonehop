@@ -1,6 +1,6 @@
 # Architecture
 
-phonehop backs up an Android phone to a computer and restores the backup to a phone, over a cable or Wi-Fi. It also turns a backup into files that other programs open. Both can start from the backup of an iPhone, too.
+phonehop backs up an Android phone to a computer and restores the backup to a phone, over a cable or Wi-Fi. It also turns a backup into files that other programs open. Both can start from the backup of an iPhone, too, and an export from the files of the Android app SMS Backup & Restore.
 It is one program for the computer. It talks to the phone through `adb` and installs nothing on it; for personal data it runs [a small helper](#the-phone-helper) from a temporary file.
 
 This page is for people who want to change the code. It says where things are, what may use what, and where new code goes.
@@ -27,7 +27,8 @@ A module uses only modules below it.
           |
       category                how photos, apps, Wi-Fi … are read and written
       /      \
- journal    iphone            what to undo after a crash | the backup of an iPhone,
+ journal    iphone,           what to undo after a crash | the backup of an iPhone,
+     |      sms_backup,         the files of SMS Backup & Restore,
      |      format,             the backup on disk,
      |      export_dir          the folder of an export
      |         |
@@ -40,8 +41,8 @@ A module uses only modules below it.
 
 The rules:
 
-1. `format`, `iphone` and `export_dir` never use `device`. A backup can be read, checked and exported with no phone connected.
-2. `journal`, `format` and `export_dir` do not know each other. `iphone` uses only `format`, for its passwords.
+1. `format`, `iphone`, `sms_backup` and `export_dir` never use `device`. A backup can be read, checked and exported with no phone connected.
+2. `journal`, `format` and `export_dir` do not know each other. `iphone` uses only `format`, for its passwords. `sms_backup` uses only the small helpers.
 3. `model` holds data and simple rules. It opens no file and sends no command.
 4. Only `device`, `journal` and `category` build phone commands. `engine` calls them.
 5. A category never uses another category. What two of them need goes one layer down.
@@ -123,6 +124,14 @@ crates/phonehop-core/src/
     styled_text.rs    the text of a message and the places of its files, as newer iPhones keep them
     test_backup.rs, made_up.rs   write a backup, only in tests
 
+  sms_backup/         the files of the Android app SMS Backup & Restore, which are only read. They
+                      can be made up by somebody else, too, and can have many GB
+    mod.rs            finds the files, also inside a ZIP file, and says which of them nobody can read
+    tags.rs           a reader for XML that keeps only the attributes somebody asked for, each up
+                      to a limit, and goes on after damage
+    records.rs        the entries: texts, picture messages, calls
+    made_up.rs        writes such files, only in tests
+
   journal/
     mod.rs            the journal: changes on a phone that must be undone
     phone_lock.rs     one job per phone, and one page, at a time
@@ -142,7 +151,8 @@ crates/phonehop-core/src/
                       count (how many, without the helper); export/ (.vcf and .ics files, and
                       pages of calls and messages with the names from the contacts);
                       from_iphone/ (the databases of an iPhone, one file per kind, written as
-                      the files of a backup)
+                      the files of a backup); from_sms_backup/ (the same from the files of SMS
+                      Backup & Restore); converted (what these two share)
     permissions.rs
     wifi.rs
     device_id.rs
@@ -150,8 +160,10 @@ crates/phonehop-core/src/
   engine/
     job_run.rs        a running job: items, events, retries, waiting for the phone
     ticker.rs         the progress events of one item, not too many of them
-    any_backup.rs     opens what a restore or an export reads: a backup of phonehop or of an iPhone
+    any_backup.rs     opens what a restore or an export reads: a backup of phonehop or of an iPhone,
+                      or files of SMS Backup & Restore
     iphone_source.rs  the backup of an iPhone as the source of the same steps
+    sms_backup_source.rs   files of SMS Backup & Restore as the source of the same steps
     temp_parts.rs     parts that pass through this computer, encrypted, one series at a time
     selection.rs      which categories run
     backup/           run_backup, one file per category
@@ -304,6 +316,19 @@ database in the backup → decrypt → memory → SQLite → vCards, iCalendar, 
 ```
 
 A restore cannot tell these parts from those of a phone. So what is there already, what belongs to an account and what fails is decided in one place.
+
+## How files of SMS Backup & Restore are read
+
+An export runs the steps above. A restore refuses these files so far. Only where the parts come from is different:
+
+| Step | Module |
+|---|---|
+| 1. Find the files: the one that was named, or all in a folder | `sms_backup`, `engine/any_backup` |
+| 2. Read all of them once, and choose. Most people have many files, and each holds nearly all of the one before: every entry comes once. This also counts what comes, and says what stays behind and why | `category/phone_data/from_sms_backup` (`Survey`) |
+| 3. Read them a second time, and write what was chosen as the same series that a backup has | `category/phone_data/from_sms_backup` (`copy`), `engine/temp_parts` |
+| 4. The names for the pages of the export stand beside the numbers in the files | `engine/sms_backup_source` |
+
+The memory holds one message with its files at a time, and about a hundred bytes for each entry. So files of many GB can be read.
 
 ## How a move runs
 

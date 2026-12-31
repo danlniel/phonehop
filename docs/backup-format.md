@@ -159,7 +159,7 @@ Dates are milliseconds since 1970, except in an MMS: its `date` and `date_sent` 
 | `thread` | The others in the conversation |
 | `addrs` | Who it is from and to. `type` 137 is the sender, 151 a receiver. `insert-address-token` stands for the phone's own number |
 | `parts` | Text and attachments in their order. `file` is the name of a file beside `message.json`: the place in this list, and an ending that goes by `ct`, `bin` when phonehop knows no other. The name that the sender gave is only in `cl`, `fn` or `name` |
-| `group_name` | Optional: the name of a group chat, which only an iPhone knows. A restore leaves it out, an export shows it |
+| `group_name` | Optional: the name of a group chat, which only an iPhone or SMS Backup & Restore knows. A restore leaves it out, an export shows it |
 
 **`sims.json`** is the last file of `calls` and of `messages`. It lists the SIMs that the phone knows, so that `subscription_id` and `sub_id` can be understood:
 

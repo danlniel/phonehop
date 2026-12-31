@@ -42,6 +42,7 @@ Every test keeps its state in a temporary folder of its own, so several checkout
 | `crates/phonehop/tests/backup_checks.rs` | What the program says about old, newer and swapped backups | `cargo test -p phonehop --test backup_checks` |
 | `crates/phonehop/tests/gui.rs` | `phonehop gui`, spoken to as a browser would, and with bad requests | `cargo test -p phonehop --features fake --test gui` |
 | `crates/phonehop/tests/iphone.rs` | Backups of an iPhone on the command line | `cargo test -p phonehop --features fake --test iphone` |
+| `crates/phonehop/tests/sms_backup.rs` | Files of SMS Backup & Restore on the command line | `cargo test -p phonehop --features fake --test sms_backup` |
 | `crates/phonehop-core/tests/compat.rs` | A backup made by 0.1.0 still opens | `cargo test -p phonehop-core --all-features --test compat` |
 | `crates/phonehop-core/tests/layers.rs` | The layer rules | `cargo test -p phonehop-core --test layers` |
 | `tests/by-hand.sh` | An encrypted backup opens with `age`, `zstd` and `tar` alone | see below |
@@ -75,6 +76,12 @@ PHONEHOP_SIMULATOR=/path/to/data cargo test -p phonehop-core --lib a_simulator_h
 ```
 
 Never put a backup of a real person's iPhone into a test, an issue or the repository.
+
+### Files of SMS Backup & Restore
+
+The tests make their own: `sms_backup/made_up.rs` writes files as the app does, with as many messages, pictures and calls as you want. They show that phonehop reads what the maker of the app documents.
+
+Never put a file of a real person into a test, an issue or the repository, not even a part of one: it has their messages, and the names and numbers of others.
 
 ### The layer test
 
