@@ -290,6 +290,51 @@ fn a_backup_and_verify_say_what_is_not_copied() {
     assert!(!text(&out).contains("does not copy"), "{}", text(&out));
 }
 
+/// What an old Android keeps from phonehop is said once, and after it how it can come all the same.
+#[test]
+fn a_backup_says_once_what_an_old_android_keeps() {
+    const LOCK: &str = "Needs Android 12 or newer on this phone";
+    const WAY: &str = "The app SMS Backup & Restore can save";
+    let phone = phone_dir();
+    let run = |sdk: &str, args: &[&str], code: i32| {
+        let dest = tempfile::tempdir().unwrap();
+        let out = fake(&mut bin(), phone.path())
+            .env("PHONEHOP_FAKE_SDK", sdk)
+            .args(["backup", "--no-encrypt", "--to"])
+            .arg(dest.path())
+            .args(args)
+            .output()
+            .unwrap();
+        let t = text(&out);
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {t}");
+        t
+    };
+    let said = |t: &str| (t.matches(LOCK).count(), t.matches(WAY).count());
+    // Asked for by name it fails, and alone there is nothing to back up.
+    for (args, code) in [
+        (&[][..], 0),
+        (&["--only", "calls,photos"], 2),
+        (&["--only", "calls"], 64),
+    ] {
+        let t = run("30", args, code);
+        assert_eq!(said(&t), (1, 1), "{args:?}: {t}");
+        assert!(t.find(LOCK) < t.find(WAY), "{t}");
+        let saved = t.find("Backup saved in");
+        assert_eq!(saved.is_some(), code != 64, "{t}");
+        assert!(
+            t.find("Summary:") < t.find(LOCK) && saved < t.find(WAY),
+            "{t}"
+        );
+    }
+    for (sdk, args) in [("34", &[][..]), ("30", &["--only", "photos"])] {
+        assert_eq!(said(&run(sdk, args, 0)), (0, 0), "{sdk} {args:?}");
+    }
+    // A script needs no advice.
+    for (args, code) in [(&["--json"][..], 0), (&["--json", "--only", "calls"], 64)] {
+        assert_eq!(said(&run("30", args, code)).1, 0, "{args:?}");
+    }
+}
+
 /// Before it copies photos and files, phonehop knows only the space they use on the phone. What
 /// it says when they are done counts their bytes.
 #[test]
