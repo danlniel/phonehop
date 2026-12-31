@@ -1,15 +1,13 @@
 //! The backup of an iPhone as the source of a restore or an export. It has no parts: each series
 //! is made from it when the job needs it, and photos go straight from its files.
 
-use std::cell::{OnceCell, RefCell};
 use std::path::Path;
 
 use crate::category::phone_data::from_iphone;
 use crate::category::shared_storage::iphone::{self as photos, Photos};
 use crate::category::shared_storage::{Entries, IphoneFolder};
-use crate::engine::disk_free;
 use crate::engine::restore::parts::Parts;
-use crate::engine::temp_parts::{TempParts, no_room_for_messages, stand_in};
+use crate::engine::temp_parts::{PassThrough, stand_in};
 use crate::format::header::FORMAT_VERSION;
 use crate::format::part_reader::SeriesReader;
 use crate::format::{BackupOptions, CategoryRecord, Manifest, PartInfo, Password, SeriesKind};
@@ -36,12 +34,8 @@ pub struct IphoneSource {
     password: Option<Password>,
     /// The zone of this computer, for times that have none.
     here: String,
-    journal: Journal,
     stop: StopFlag,
-    /// Made when the first series passes through.
-    temp: OnceCell<TempParts>,
-    warnings: RefCell<Vec<String>>,
-    free_space: fn(&Path) -> Result<u64>,
+    through: PassThrough,
 }
 
 impl IphoneSource {
@@ -56,6 +50,7 @@ impl IphoneSource {
         let here = Zone::of_this_computer().id().to_string();
         let photos = photos::list(&backup, hidden_photos)?;
         let manifest = manifest(&backup, &photos, &here)?;
+        let through = PassThrough::new(journal, &manifest.source);
         Ok(IphoneSource {
             backup,
             folder: folder.into(),
@@ -63,11 +58,8 @@ impl IphoneSource {
             manifest,
             password: password.cloned(),
             here,
-            journal: journal.clone(),
             stop: stop.clone(),
-            temp: OnceCell::new(),
-            warnings: RefCell::default(),
-            free_space: disk_free,
+            through,
         })
     }
 
@@ -89,16 +81,6 @@ impl IphoneSource {
 
     pub fn photos(&self) -> &Photos {
         &self.photos
-    }
-
-    fn temp(&self) -> Result<&TempParts> {
-        if let Some(temp) = self.temp.get() {
-            return Ok(temp);
-        }
-        let (folder, lock) = self.journal.pass_through()?;
-        let of = &self.manifest.source;
-        let temp = TempParts::create(folder, of, Source::Backup, Some(lock))?;
-        Ok(self.temp.get_or_init(|| temp))
     }
 }
 
@@ -185,38 +167,19 @@ fn manifest(b: &IphoneBackup, photos: &Photos, here: &str) -> Result<Manifest> {
 }
 
 impl Parts for IphoneSource {
-    /// Without progress: it takes seconds, and writing to the phone counts the same entries.
     fn get(&self, planned: &[PartInfo], _: &mut dyn FnMut(StepProgress)) -> Result<Vec<PartInfo>> {
-        let Some(first) = planned.first() else {
-            return Ok(Vec::new());
-        };
-        self.warnings.borrow_mut().clear(); // an earlier try's
-        let kind = first.category;
-        let temp = self.temp()?;
-        let bytes = planned.iter().map(|p| p.uncompressed_bytes).sum();
-        if let Some(why) = no_room_for_messages(bytes, temp.folder(), self.free_space)? {
-            return Err(Error::Usage(format!(
-                "{why}. Make room, then run this again"
-            )));
-        }
-        temp.write(&first.series, kind, |w| {
-            w.stops_on(self.stop.clone());
-            let copied = from_iphone::copy(kind, &self.backup, w, &mut |_| {}, &self.here)?;
-            self.warnings.borrow_mut().extend(copied.warnings);
-            Ok(())
+        self.through.get(planned, &self.stop, |kind, w| {
+            from_iphone::copy(kind, &self.backup, w, &mut |_| {}, &self.here)
         })
     }
     fn reader<'a>(&'a self, parts: &'a [PartInfo]) -> SeriesReader<'a> {
-        let temp = self.temp.get().expect("`get` wrote these parts");
-        temp.reader(parts)
+        self.through.reader(parts)
     }
     fn done_with(&self, parts: &[PartInfo]) {
-        if let Some(temp) = self.temp.get() {
-            temp.done_with(parts);
-        }
+        self.through.done_with(parts);
     }
     fn warnings(&self) -> Vec<String> {
-        self.warnings.take()
+        self.through.warnings()
     }
     fn passes(&self) -> u64 {
         1
@@ -251,12 +214,12 @@ mod tests {
             IphoneSource::open(&folder, None, false, &journal, &StopFlag::default()).unwrap();
         let m = source.manifest().clone();
         assert_eq!(m.picture_messages(), Some(1));
-        source.free_space = |_| Ok(1000);
+        source.through.free_space = |_| Ok(1000);
         let e = source.get(&m.parts_of("messages"), &mut |_| {});
         let why = e.unwrap_err().to_string();
         assert!(why.contains("for the messages to pass through"), "{why}");
         assert!(source.get(&m.parts_of("contacts"), &mut |_| {}).is_ok());
-        source.free_space = |_| Ok(u64::MAX);
+        source.through.free_space = |_| Ok(u64::MAX);
         assert!(source.get(&m.parts_of("messages"), &mut |_| {}).is_ok());
     }
 }
