@@ -31,5 +31,9 @@ tempfile.workspace = true
 name = "made_up_iphone"
 required-features = ["fake"]
 
+[[example]]
+name = "made_up_sms_backup"
+required-features = ["fake"]
+
 [lints]
 workspace = true

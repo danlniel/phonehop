@@ -303,14 +303,17 @@ tests/emulator/run.sh emulator-5554 ./target/release/phonehop    # files
 tests/emulator/apps.sh emulator-5554 ./target/release/phonehop   # apps; set ANDROID_HOME first
 tests/emulator/helper.sh emulator-5554                           # the phone helper alone
 tests/emulator/personal.sh emulator-5554 ./target/release/phonehop   # contacts, calls, calendar and messages
-cargo build --release -p phonehop-core --features fake --example made_up_iphone
+cargo build --release -p phonehop-core --features fake --example made_up_iphone --example made_up_sms_backup
 tests/emulator/iphone.sh emulator-5554 ./target/release/phonehop ./target/release/examples/made_up_iphone   # the backup of an iPhone
+tests/emulator/sms_backup.sh emulator-5554 ./target/release/phonehop ./target/release/examples/made_up_sms_backup   # files of SMS Backup & Restore
 tests/emulator/transfer.sh emulator-5556 emulator-5554 ./target/release/phonehop   # a move, old phone first
 ```
 
 `helper.sh` reads and writes the four kinds with the helper alone, and looks at what only Android can answer, such as the permission to write messages. `personal.sh` makes up contacts, calls, events and messages (`personal_data.py`), then checks the counts, backs up, exports the backup and counts what is in the files, wipes, restores, and restores again: the second time adds nothing. It also kills a restore and starts it again at once: every entry must be there once. What both share is in `personal_lib.sh`. All of this deletes the contacts, calls, events and messages of the emulator.
 
 `iphone.sh` restores the backup of a made-up iPhone twice: the second time adds nothing, photos keep their dates, and hidden photos are not in the gallery.
+
+`sms_backup.sh` restores made-up files of the app SMS Backup & Restore, then again with the file of the night before beside them: the second time adds nothing. On Android 9, which gives adb neither messages nor calls, it checks that phonehop says so.
 
 `transfer.sh` moves everything without root, with contacts, calls, events and messages if the old phone gives them, moves again, sends single files, replaces one, is killed in the middle and finishes, keeps a copy, and moves app data with `adb root`. In CI, `second-emulator.sh` starts the old phone beside the new one.
 
@@ -330,7 +333,7 @@ It also sends a file of more than 2 GiB, on Android 9 and 10 too, whose `tar` ca
 | Android 16 | 10 of 10 | 1 of 80 |
 | Android 11, 12, 13, 14 and 17 | 0 of 50 | 0 of 400 |
 
-The older connection of the emulator (`-feature -VirtioVsockPipe`) does not help: Android 15, 16 and 17 never connect with it. We do not know the cause. Android 16 stays in CI because it depends on the machine there: most runs lose nothing. The same goes for Android 12: none of these reads broke, but CI has seen its emulator lose the connection. In CI, `again.sh` starts `helper.sh`, `personal.sh` and `iphone.sh` over when adb itself lost the connection, up to three times in all, and the run shows a warning. If a job still fails with "was disconnected", run it again.
+The older connection of the emulator (`-feature -VirtioVsockPipe`) does not help: Android 15, 16 and 17 never connect with it. We do not know the cause. Android 16 stays in CI because it depends on the machine there: most runs lose nothing. The same goes for Android 12: none of these reads broke, but CI has seen its emulator lose the connection. In CI, `again.sh` starts `helper.sh`, `personal.sh`, `iphone.sh` and `sms_backup.sh` over when adb itself lost the connection, up to three times in all, and the run shows a warning. If a job still fails with "was disconnected", run it again.
 
 The library's own tests with a real Android are ignored elsewhere. One of them sends the same difficult archives to a real `tar` and to the fake phone's, and compares what they leave behind. CI does not run them. They need `adb root`:
 
@@ -348,7 +351,7 @@ PHONEHOP_TEST_SERIAL=emulator-5554 cargo test -p phonehop-core --lib real_device
 |---|---|---|
 | `ci.yml` | Every pull request, and every push to `main` | The three checks and a release build on Linux, Windows and macOS, the tests with Rust 1.89, `tests/by-hand.sh`, and the page in Chrome and Firefox. Builds the phone helper again and compares it with the committed one |
 | `advisories.yml` | Every Monday, and a pull request that changes `Cargo.lock` | Known security problems in the crates phonehop uses. Whether Google still has the pinned downloads of adb |
-| `emulator.yml` | Every pull request | `run.sh`, `apps.sh`, `helper.sh`, `personal.sh` and `iphone.sh` on Android 9 to 17 (all but 12L and 15), with a program built like the Linux download; and `transfer.sh`, a move between two emulators, from Android 9 to 14 and from 14 to 16 |
+| `emulator.yml` | Every pull request | `run.sh`, `apps.sh`, `helper.sh`, `personal.sh`, `iphone.sh` and `sms_backup.sh` on Android 9 to 17 (all but 12L and 15), with a program built like the Linux download; and `transfer.sh`, a move between two emulators, from Android 9 to 14 and from 14 to 16 |
 | `iphone.yml` | Every Monday, and by hand | Every Monday, the databases of the newest iPhone simulator on GitHub's Mac. By hand also the public backup of a real iPhone |
 | `release.yml` | A version tag, or a pull request that changes the build | Runs the tests and builds every download; a tag also adds them to its release |
 
