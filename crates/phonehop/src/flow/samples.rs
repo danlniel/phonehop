@@ -57,7 +57,7 @@ pub fn offer() -> Offer {
         slow_messages: None,
         stays: vec![],
         hidden_photos: 0,
-        from_iphone: false,
+        from_elsewhere: false,
         before_messages: None,
         password: None,
     }

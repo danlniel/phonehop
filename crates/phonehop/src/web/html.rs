@@ -211,6 +211,8 @@ pub fn screen(f: &Flow, listing: Option<&Listing>, places: &[(String, PathBuf)])
             let go = button("answer", "answer", "", "Go on", MAIN);
             (passwords(ask), go + &back())
         }
+        Screen::Busy(_) if f.stopping => ("<p>Stopping…</p>\n".into(), String::new()),
+        Screen::Busy(_) if f.reads_a_backup() => (busy(f), back()),
         Screen::Busy(_) => (busy(f), String::new()),
         Screen::Choose(_) => {
             let go = button("next", "next", "", "Go on", MAIN);

@@ -296,6 +296,7 @@ impl Page {
             (Screen::Running, "ask_stop") => f.ask_stop(),
             (Screen::Running, "go_on") => f.dont_stop(),
             (Screen::Running, "stop") => return Ok(f.stop()),
+            (Screen::Busy(_), "back") if f.reads_a_backup() => return Ok(f.back()),
             (Screen::Phone { .. } | Screen::Text(_) | Screen::Confirm | Screen::Done, "back") => {
                 return Ok(f.back());
             }
@@ -807,6 +808,33 @@ mod tests {
         assert!(matches!(t.page.flow.screen, Screen::Busy(_)));
         let says = "To leave, press Ctrl-C in the terminal.";
         assert!(t.html().contains(says), "{}", t.html());
+    }
+
+    /// Files of many GB take minutes, so there is a button that leads back.
+    #[test]
+    fn the_reading_of_a_backup_has_a_way_back() {
+        for kind in ["restore", "export"] {
+            let mut t = Test::new(&["A"]);
+            t.click("begin", kind);
+            let load = t.click("use", "/home/me/Backups");
+            assert!(matches!(load, Some(Command::Load(_))), "{load:?}");
+            assert!(t.html().contains("data-act=\"back\""), "{}", t.html());
+            assert!(matches!(t.click("back", ""), Some(Command::Stop)));
+            let html = t.html();
+            assert!(
+                html.contains("Stopping") && !html.contains("data-act"),
+                "{html}"
+            );
+            t.got(Message::Loaded(Ok(offer())));
+            assert_eq!(
+                (&t.page.flow.screen, &t.page.flow.error),
+                (&Screen::Home, &None)
+            );
+        }
+        // A phone answers when it does.
+        let mut t = Test::new(&["A"]);
+        t.click("begin", "backup");
+        assert!(!t.html().contains("data-act"), "{}", t.html());
     }
 
     /// Nobody ends phonehop from the page while something runs or is read.

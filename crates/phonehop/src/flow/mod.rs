@@ -56,8 +56,8 @@ pub struct Offer {
     pub stays: Vec<String>,
     /// How many photos an iPhone backup has in the Hidden album.
     pub hidden_photos: u64,
-    /// The backup is one of an iPhone.
-    pub from_iphone: bool,
+    /// The backup was not made by phonehop, so what phonehop leaves on a phone is not missing in it.
+    pub from_elsewhere: bool,
     /// The reading of the typed password that opened the backup (`Spec::open_with`).
     pub password: Option<Password>,
 }
@@ -169,7 +169,7 @@ pub enum Command {
     /// Read what `spec`'s phones and backup have to offer.
     Load(Box<Spec>),
     Start(Box<Spec>),
-    /// Finish the current file, then end the job.
+    /// Finish the current file, then end the job. Or end the reading of a backup.
     Stop,
     /// Leave. While a job runs this is the hard way out: the next run cleans up on the phone.
     Quit,
@@ -289,7 +289,7 @@ pub struct Flow {
     pub progress: Progress,
     /// "Stop after this file?" is on the screen.
     pub asking_stop: bool,
-    /// The job was asked to stop after the current file.
+    /// The job was asked to stop after the current file, or the reading of a backup to end.
     pub stopping: bool,
     /// One per job, as each job finishes: a move that keeps a copy runs two.
     pub reports: Vec<Report>,
@@ -515,6 +515,13 @@ impl Flow {
         }
     }
 
+    /// The worker reads a backup and no phone. For files of many GB that takes minutes, and it
+    /// can end at once.
+    pub fn reads_a_backup(&self) -> bool {
+        let of_a_backup = matches!(self.spec.kind, Kind::Restore | Kind::Export);
+        of_a_backup && matches!(self.screen, Screen::Busy(_))
+    }
+
     /// One screen back. A job that runs has no way back, only `ask_stop`.
     pub fn back(&mut self) -> Option<Command> {
         let to = match self.screen {
@@ -528,6 +535,7 @@ impl Flow {
                 self.go(Screen::Home);
                 return Some(Command::ListPhones);
             }
+            Screen::Busy(_) if self.reads_a_backup() => return self.stop(),
             Screen::Home | Screen::Busy(_) | Screen::Running => return None,
         };
         self.first_password.clear();
@@ -685,7 +693,8 @@ impl Flow {
     }
 
     pub fn stop(&mut self) -> Option<Command> {
-        if self.screen != Screen::Running || self.stopping {
+        let can_stop = self.screen == Screen::Running || self.reads_a_backup();
+        if !can_stop || self.stopping {
             return None;
         }
         self.asking_stop = false;
@@ -697,6 +706,11 @@ impl Flow {
         match m {
             Message::Phones(Ok(p)) => self.phones = p,
             Message::Phones(Err(e)) => self.error = Some(e),
+            // Somebody went back meanwhile: whatever was read, nobody waits for it.
+            Message::Loaded(_) if self.stopping => {
+                self.stopping = false;
+                self.go(Screen::Home);
+            }
             Message::Loaded(Ok(offer)) => {
                 self.offer = offer;
                 self.spec.hidden_photos = false;
@@ -890,7 +904,7 @@ impl Flow {
         }
         match self.spec.kind {
             Kind::Export => v.extend(self.offer.stays.iter().cloned()),
-            _ if self.offer.from_iphone => {}
+            _ if self.offer.from_elsewhere => {}
             _ => v.extend(not_copied_in_two()),
         }
         if !v.is_empty() {

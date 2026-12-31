@@ -298,7 +298,12 @@ impl App {
                 ("Backspace", "delete the last character"),
                 ("Esc", "back"),
             ]),
-            Screen::Busy(_) => v.push(("q", "quit")),
+            Screen::Busy(_) => {
+                if self.reads_a_backup() && !self.stopping {
+                    v.push(("Esc", "back"));
+                }
+                v.push(("q", "quit"));
+            }
             Screen::Choose(tab) => {
                 v.push(("↑ ↓", "move"));
                 v.push((
@@ -453,6 +458,35 @@ pub(crate) mod tests {
         let easy = [CategoryId::Photos, CategoryId::AppMedia, CategoryId::Apps];
         assert_eq!(s.only, easy);
         assert!(s.password.is_some() && s.apps.is_none() && s.skip_folders.is_empty());
+    }
+
+    /// Files of many GB take minutes, so Esc leads back. What was read by then is not shown.
+    #[test]
+    fn the_reading_of_a_backup_has_a_way_back() {
+        let reading = |what: &str| {
+            let mut a = app(&["A"]);
+            keys(&mut a, what);
+            assert!(matches!(keys(&mut a, "x\n"), Some(Command::Load(_))));
+            a
+        };
+        for what in ["v\n", "vvv\n"] {
+            for answer in [Ok(offer()), Err(LoadError::Other("stopped".into()))] {
+                let mut a = reading(what);
+                assert!(a.key_help().contains(&("Esc", "back")));
+                assert!(matches!(keys(&mut a, "<"), Some(Command::Stop)));
+                assert!(keys(&mut a, "<").is_none(), "once is enough");
+                a.message(Message::Loaded(answer));
+                assert_eq!((&a.screen, &a.error), (&Screen::Home, &None));
+            }
+            let mut a = reading(what);
+            assert!(matches!(a.key(Key::Interrupt), Some(Command::Quit)));
+        }
+        // Only what the worker can end at once: a phone answers when it does.
+        let mut a = app(&["A"]);
+        keys(&mut a, "\n");
+        assert!(keys(&mut a, "<").is_none());
+        a.message(Message::Loaded(Ok(offer())));
+        assert_eq!(a.screen, Screen::Choose(Tab::What));
     }
 
     #[test]

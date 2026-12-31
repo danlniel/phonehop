@@ -286,7 +286,7 @@ fn a_press_that_comes_late_shows_the_screen_of_now() {
     let (status, body) = g.post("/api/do", &quit);
     assert_eq!(status, 409);
     g.take(&body);
-    assert_eq!(g.title(), "Folder of the backup to restore");
+    assert_eq!(g.title(), "Folder or file of the backup to restore");
     // The link of the terminal opens a second page on the same screen.
     let (status, body) = g.post("/api/open", &json!({"code": g.code}));
     assert_eq!(status, 200);
