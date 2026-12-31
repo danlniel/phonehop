@@ -1,6 +1,6 @@
 # Architecture
 
-phonehop backs up an Android phone to a computer and restores the backup to a phone, over a cable or Wi-Fi. It also turns a backup into files that other programs open. Both can start from the backup of an iPhone, too, and an export from the files of the Android app SMS Backup & Restore.
+phonehop backs up an Android phone to a computer and restores the backup to a phone, over a cable or Wi-Fi. It also turns a backup into files that other programs open. Both can also start from the backup of an iPhone, or from the files of the Android app SMS Backup & Restore.
 It is one program for the computer. It talks to the phone through `adb` and installs nothing on it; for personal data it runs [a small helper](#the-phone-helper) from a temporary file.
 
 This page is for people who want to change the code. It says where things are, what may use what, and where new code goes.
@@ -319,7 +319,7 @@ A restore cannot tell these parts from those of a phone. So what is there alread
 
 ## How files of SMS Backup & Restore are read
 
-An export runs the steps above. A restore refuses these files so far. Only where the parts come from is different:
+An export and a restore run the steps above. Only where the parts come from is different:
 
 | Step | Module |
 |---|---|
