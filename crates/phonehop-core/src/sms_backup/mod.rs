@@ -22,6 +22,9 @@ pub use records::{Data, Kind};
 
 /// Looked into in one folder. The app adds one or two files each time.
 pub const MOST_FILES: usize = 5000;
+/// What the app writes before the first tag, and where.
+const REMARK: &[u8] = b"File Created By SMS Backup & Restore";
+const REMARK_WITHIN: u64 = 1024;
 /// The list of the files inside a ZIP file of the app is one line long.
 const LONGEST_LIST: u32 = 64 * 1024;
 
@@ -165,6 +168,15 @@ pub fn has_a_name_of_the_app(name: &str) -> bool {
     [".xml", ".xml.zip"].iter().any(|e| ends_with(name, e))
 }
 
+/// A name that the app itself gives: `sms-….xml`, `calls-….xml.zip`.
+fn is_named_by_the_app(name: &str) -> bool {
+    let begins = |with: &str| {
+        name.get(..with.len())
+            .is_some_and(|b| b.eq_ignore_ascii_case(with))
+    };
+    has_a_name_of_the_app(name) && (begins("sms-") || begins("calls-"))
+}
+
 enum Seen {
     Ours(BackupFile),
     Unreadable(Unreadable),
@@ -173,10 +185,24 @@ enum Seen {
 
 fn see(path: &Path) -> Result<Seen> {
     let stop = StopFlag::default();
-    let head = match open(path, |from| records::head(from, &stop)) {
+    let mut begins = Vec::new();
+    let head = open(path, |from| {
+        // An error comes again with the next bytes.
+        let _ = from.take(REMARK_WITHIN).read_to_end(&mut begins);
+        records::head(&mut begins.as_slice().chain(from), &stop)
+    });
+    let head = match head {
         Ok(Ok(Some(head))) => head,
-        // Another XML file can break the rules of this one.
-        Ok(Ok(None)) | Err(Error::Format(_)) => return Ok(Seen::Other),
+        // Another XML file can break the rules of this one. But one of the app has lost its first
+        // tag, and with it all that is in it.
+        Ok(Ok(None)) | Err(Error::Format(_)) => {
+            let ours = is_named_by_the_app(&name_of(path))
+                || begins.windows(REMARK.len()).any(|w| w == REMARK);
+            return Ok(match ours {
+                true => Seen::Unreadable(Unreadable::Damaged),
+                false => Seen::Other,
+            });
+        }
         Ok(Err(why)) => return Ok(Seen::Unreadable(why)),
         Err(e) => return Err(e),
     };
@@ -219,7 +245,8 @@ pub fn look(path: &Path) -> Result<Option<Found>> {
         match seen {
             Seen::Ours(file) => found.files.push(file),
             // The app writes no UTF-16. In a folder, that is a file of another program.
-            Seen::Unreadable(Unreadable::Utf16) if in_a_folder => {}
+            Seen::Unreadable(Unreadable::Utf16)
+                if in_a_folder && !is_named_by_the_app(&name_of(path)) => {}
             Seen::Unreadable(why) => found.unreadable.push((name_of(path), why)),
             Seen::Other => {}
         }
@@ -335,6 +362,44 @@ mod tests {
         let closed_one = ("sms-2.xml".into(), Unreadable::NotOpened);
         assert_eq!(found.unreadable, [closed_one]);
         assert!(look(&closed).is_err());
+    }
+
+    /// Without its first tag a file of the app is damaged, and others would miss it. One of
+    /// another program is nobody's business.
+    #[test]
+    fn a_damaged_file_of_the_app_is_named_in_a_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |name: &str| tmp.path().join(name);
+        made_up::write(tmp.path(), 1, 0).unwrap();
+        let no_first_tag = made_up::messages(2, 0).replace("<smses ", "<sm\"ses ");
+        std::fs::write(at("sms-1.xml"), "").unwrap();
+        std::fs::write(at("Calls-2.xml.ZIP"), "<!DOCTYPE x>").unwrap();
+        std::fs::write(at("copy.xml"), &no_first_tag).unwrap();
+        std::fs::write(at("copy.xml.zip"), made_up::zipped("x.xml", &no_first_tag)).unwrap();
+        std::fs::write(at("sms-3.xml"), b"\xff\xfe<\0a\0").unwrap();
+        // Of others: one with a name that only begins alike, and one that talks about the app.
+        std::fs::write(at("smsbackup.xml"), "<html/>").unwrap();
+        std::fs::write(at("page.xml"), "<html>SMS Backup & Restore</html>").unwrap();
+        std::fs::write(at("empty.xml"), "").unwrap();
+        std::fs::write(at("utf16.xml"), b"\xff\xfe<\0a\0").unwrap();
+
+        let found = look(tmp.path()).unwrap().unwrap();
+        assert_eq!(found.files.len(), 2);
+        let named = |name: &str, why| (name.to_string(), why);
+        assert_eq!(
+            found.unreadable,
+            [
+                named("Calls-2.xml.ZIP", Unreadable::Damaged),
+                named("copy.xml", Unreadable::Damaged),
+                named("copy.xml.zip", Unreadable::Damaged),
+                named("sms-1.xml", Unreadable::Damaged),
+                named("sms-3.xml", Unreadable::Utf16),
+            ]
+        );
+        // The same when somebody names the file.
+        let alone = look(&at("sms-1.xml")).unwrap().unwrap();
+        assert_eq!(alone.unreadable, [named("sms-1.xml", Unreadable::Damaged)]);
+        assert_eq!(look(&at("empty.xml")).unwrap(), None);
     }
 
     #[test]

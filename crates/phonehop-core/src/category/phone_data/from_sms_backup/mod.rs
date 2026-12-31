@@ -631,6 +631,42 @@ mod tests {
         }
     }
 
+    /// The same beside a good file of another night, where a file without its first tag could be
+    /// taken for one of another program. By its name, and by the remark that the app writes.
+    #[test]
+    fn no_damage_hides_a_file_among_others() {
+        const WRONG: &[u8; 13] = b"<\"x>&/!?- \0\xff'";
+        let whole = made_up::messages(1, 0).into_bytes();
+        let first_tag_ends = made_up::messages(0, 0).len() - "</smses>".len();
+        for name in ["sms-2.xml", "calls-2.xml.zip", "copy.xml"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let good = "<smses count='1'><sms address='7' date='1' type='1' body='a'/></smses>";
+            std::fs::write(tmp.path().join("sms-1.xml"), good).unwrap();
+            let mut damaged: Vec<Vec<u8>> = Vec::new();
+            for at in 0..first_tag_ends {
+                let mut xml = whole.clone();
+                xml[at] = WRONG[at % WRONG.len()];
+                damaged.push(xml);
+                // A name of the app is enough. The remark ends at some 130 bytes.
+                if name != "copy.xml" || at > 140 {
+                    damaged.push(whole[..at].to_vec());
+                }
+            }
+            for xml in damaged {
+                std::fs::write(tmp.path().join(name), &xml).unwrap();
+                let found = look(tmp.path()).unwrap().unwrap();
+                let survey = Survey::read(&found, &StopFlag::default());
+                let Ok(survey) = survey else {
+                    continue; // it is named: see above
+                };
+                let comes = survey.counted(Kind::Messages).unwrap().all;
+                let said = survey.unfinished.join("; ") + &survey.messages_left.join("; ");
+                let xml = String::from_utf8_lossy(&xml);
+                assert!(comes == 2 || !said.is_empty(), "{name}: {xml}");
+            }
+        }
+    }
+
     #[test]
     fn a_kind_without_a_file_is_not_there() {
         let calls = made_up::calls(1);
