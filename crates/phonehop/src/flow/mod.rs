@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use phonehop_core::device::parse::ListedDevice;
 use phonehop_core::engine::{Event, ItemReport, Outcome, Report};
 use phonehop_core::format::Password;
-use phonehop_core::model::capability::{Availability, CategoryState, Reason};
+use phonehop_core::model::capability::{Availability, CategoryState, Reason, another_way};
 use phonehop_core::model::category::{CategoryId, not_copied_in_two};
 
 use self::progress::Progress;
@@ -906,6 +906,11 @@ impl Flow {
             Kind::Export => v.extend(self.offer.stays.iter().cloned()),
             _ if self.offer.from_elsewhere => {}
             _ => v.extend(not_copied_in_two()),
+        }
+        // In a restore the phone that is too old is the new one: the app would not help.
+        if matches!(self.spec.kind, Kind::Backup | Kind::Transfer) {
+            let states: Vec<CategoryState> = self.offer.rows.iter().map(|r| r.state).collect();
+            v.extend(another_way(&states).map(String::from));
         }
         if !v.is_empty() {
             v.splice(0..0, [String::new(), head.into()]);

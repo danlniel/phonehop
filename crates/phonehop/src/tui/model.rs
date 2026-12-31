@@ -1354,6 +1354,44 @@ pub(crate) mod tests {
         );
     }
 
+    /// Where the calls of an old Android are said to stay, it is also said how they can come.
+    #[test]
+    fn an_old_phone_that_keeps_its_calls_has_another_way() {
+        let says = |a: &App| {
+            let lines = a.staying_behind();
+            let of_the_app = |l: &&String| l.contains("SMS Backup & Restore");
+            assert!(lines.iter().filter(of_the_app).count() < 2, "{lines:#?}");
+            lines.last().is_some_and(|l| of_the_app(&l))
+        };
+        let with = |a: &mut App, why| {
+            let mut o = offer();
+            o.rows
+                .push(row(CategoryId::Calls, Availability::Locked(why), ""));
+            a.message(Message::Loaded(Ok(o)));
+        };
+        let mut backup = app(&["A"]);
+        keys(&mut backup, "\n");
+        with(&mut backup, Reason::NeedsAndroid12);
+        assert!(says(&backup), "{:#?}", backup.staying_behind());
+        assert!(!says(&choosing()), "nothing is kept");
+
+        for (why, said) in [
+            (Reason::OldPhoneNeedsAndroid12, true),
+            (Reason::NewPhoneNeedsAndroid12, false),
+        ] {
+            let mut a = app(&["A", "B"]);
+            keys(&mut a, "vv\n\n");
+            with(&mut a, why);
+            assert_eq!(says(&a), said, "{why:?}");
+        }
+
+        // The phone that is too old is the new one.
+        let mut restore = app(&["A"]);
+        keys(&mut restore, "v\nx\n");
+        with(&mut restore, Reason::NeedsAndroid12);
+        assert!(!says(&restore), "{:#?}", restore.staying_behind());
+    }
+
     /// Two rooted phones: App data is ticked, and its consent is off until Space turns it on.
     /// Without the consent the move leaves the data out, as the engine says.
     #[test]

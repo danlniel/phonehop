@@ -167,6 +167,20 @@ pub fn backup_states(src: &DeviceInfo, encrypted: bool) -> Vec<CategoryState> {
     backup_states_with(src, encrypted, CategoryId::backup_ready)
 }
 
+/// What somebody can do about the calls and messages that the Android of the phone that is read
+/// keeps from adb. None: it keeps none.
+pub fn another_way(states: &[CategoryState]) -> Option<&'static str> {
+    let kept = |s: &CategoryState| {
+        let why = s.availability.reason();
+        matches!(
+            why,
+            Some(Reason::NeedsAndroid12 | Reason::OldPhoneNeedsAndroid12)
+        )
+    };
+    let any = states.iter().any(kept);
+    any.then_some("The app SMS Backup & Restore can save call history and messages on an old phone, and phonehop reads the app's files.")
+}
+
 /// The states once the phone has refused to show what `category` holds.
 pub fn not_readable(states: &mut [CategoryState], category: CategoryId) {
     for s in states.iter_mut().filter(|s| s.category == category) {
@@ -573,6 +587,21 @@ mod tests {
             Availability::Locked(Reason::NewPhoneNeedsAndroid12)
         );
         assert_eq!(calls(&new, &new), Availability::Available);
+    }
+
+    /// adb gets no calls from Android 9 to 11, and no messages from 9. An app on the phone does.
+    #[test]
+    fn another_way_for_what_an_old_android_keeps() {
+        let of = |sdk, release| phone(RootMode::None, sdk, release);
+        let (old, new) = (of(30, "11"), of(34, "14"));
+        for (sdk, release, kept) in [(28, "9", true), (30, "11", true), (31, "12", false)] {
+            let way = another_way(&backup_states(&of(sdk, release), true));
+            assert_eq!(way.is_some(), kept, "{sdk}");
+            assert!(way.is_none_or(|w| w.contains("SMS Backup & Restore")));
+        }
+        // On the new phone the app would help nobody.
+        assert!(another_way(&transfer_states(&old, &new)).is_some());
+        assert_eq!(another_way(&transfer_states(&new, &old)), None);
     }
 
     #[test]
