@@ -13,8 +13,8 @@ use crate::category::phone_data::converted::{Counted, note};
 use crate::category::phone_data::export::Names;
 use crate::category::phone_data::{Copied, Count, keys};
 use crate::format::part_writer::PartSeriesWriter;
-use crate::sms_backup::records::Record;
-use crate::sms_backup::{Found, Kind, MOST_FILES};
+use crate::sms_backup::records::{Ended, Record};
+use crate::sms_backup::{BackupFile, Found, Kind, MOST_FILES};
 use crate::stop::StopFlag;
 use crate::{Error, Result};
 
@@ -200,9 +200,9 @@ pub struct Survey {
     calls_left: Vec<String>,
     messages_again: Option<String>,
     calls_again: Option<String>,
-    /// What each file has entries of. The app writes one kind into a file; people have put both
-    /// into one by hand.
-    kinds: Vec<BTreeSet<Kind>>,
+    /// What each file has entries of, and how its reading ended. The app writes one kind into a
+    /// file; people have put both into one by hand.
+    files: Vec<(BTreeSet<Kind>, Ended)>,
     known: Known,
     /// Files that may not hold everything, each with what is wrong.
     pub unfinished: Vec<String>,
@@ -224,7 +224,7 @@ impl Survey {
                     Record::Message(message) => texts.add(messages::judge(message, known)),
                 }
             })?;
-            survey.kinds.push(kinds);
+            survey.files.push((kinds, ended));
             if file.xml_files > 1 {
                 let (name, n) = (file.name(), file.xml_files);
                 survey.unfinished.push(format!(
@@ -265,7 +265,7 @@ impl Survey {
             );
             damaged.map(|d| format!("left out: {d}"))
         };
-        let has = |kind| survey.kinds.iter().any(|kinds| kinds.contains(&kind));
+        let has = |kind| survey.files.iter().any(|(kinds, _)| kinds.contains(&kind));
         let (has_messages, has_calls) = (has(Kind::Messages), has(Kind::Calls));
         if has_messages {
             let (chosen, left) = texts.end();
@@ -335,6 +335,8 @@ fn again(n: u64, one_and_many: [&str; 2]) -> Option<String> {
     )
 }
 
+type Each<'a> = dyn FnMut(Record) -> Result<()> + 'a;
+
 /// Puts everything of one kind into its series.
 pub fn copy(
     kind: Kind,
@@ -347,15 +349,25 @@ pub fn copy(
     let Some(chosen) = survey.of(kind) else {
         return Ok(Copied::default());
     };
-    let files = found.files.iter().zip(&survey.kinds);
-    let files = files.filter(|(_, kinds)| kinds.contains(&kind));
-    // Only an entry of this kind has a place among them.
+    let files = found.files.iter().zip(&survey.files);
+    let files = files.filter(|(_, (kinds, _))| kinds.contains(&kind));
+    // Only an entry of this kind has a place among them. One more or less in a file, and the
+    // places of all after it are those of other entries.
     let mut places = Places::of(chosen);
+    let read = |file: &BackupFile, before: &Ended, each: &mut Each| match file.each(
+        kind == Kind::Messages,
+        stop,
+        each,
+    )? == *before
+    {
+        true => Ok(()),
+        false => Err(file.has_changed()),
+    };
     match kind {
         Kind::Calls => {
             let mut to = calls::Writer::new(w, count);
-            for (file, _) in files {
-                file.each(false, stop, &mut |record| match record {
+            for (file, (_, before)) in files {
+                read(file, before, &mut |record| match record {
                     Record::Call(call) if places.next_comes() => to.add(&call),
                     _ => Ok(()),
                 })?;
@@ -364,8 +376,8 @@ pub fn copy(
         }
         Kind::Messages => {
             let mut to = messages::Writer::new(w, count, &survey.known);
-            for (file, _) in files {
-                file.each(true, stop, &mut |record| match record {
+            for (file, (_, before)) in files {
+                read(file, before, &mut |record| match record {
                     Record::Text(text) if places.next_comes() => to.text(&text),
                     Record::Message(message) if places.next_comes() => to.message(message),
                     _ => Ok(()),
@@ -732,6 +744,47 @@ mod tests {
         let text = "<smses count=\"1\"><sms address=\" \" date=\"7\" type=\"1\" body=\"a\" contact_name=\"Ada\"/></smses>";
         let (survey, _, _) = come(Kind::Messages, &[("s.xml", text)]);
         assert!(survey.known.names.is_empty());
+    }
+
+    /// A sync program or the app itself writes over the newest file while it is read again. The
+    /// older one has the same entries, so their places alone would say that nothing is missing.
+    #[test]
+    fn a_file_that_changes_while_it_is_read_ends_the_job() {
+        use std::io::{Seek, SeekFrom, Write};
+        for keeps_its_time in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (path, xml) = (tmp.path().join("sms-2.xml"), made_up::messages(2000, 0));
+            std::fs::write(&path, &xml).unwrap();
+            std::fs::write(tmp.path().join("sms-1.xml"), made_at(&xml, 1000)).unwrap();
+            let (found, stop) = (look(tmp.path()).unwrap().unwrap(), StopFlag::default());
+            let survey = Survey::read(&found, &stop).unwrap();
+            let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+            let write_over = |n: u64| {
+                if n != 1 {
+                    return;
+                }
+                let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                let at = xml.len() / 10 * 9;
+                file.seek(SeekFrom::Start(at as u64)).unwrap();
+                file.write_all(&vec![b' '; xml.len() - at - 10]).unwrap();
+                if keeps_its_time {
+                    file.set_modified(time).unwrap();
+                }
+            };
+            let copied = written_by(CategoryId::Messages, |w| {
+                copy(
+                    Kind::Messages,
+                    &found,
+                    &survey,
+                    w,
+                    &mut { write_over },
+                    &stop,
+                )
+            });
+            let why = copied.map(|(copied, _)| copied.count).unwrap_err();
+            let why = why.to_string();
+            assert!(why.contains("sms-2.xml has changed since"), "{why}");
+        }
     }
 
     #[test]

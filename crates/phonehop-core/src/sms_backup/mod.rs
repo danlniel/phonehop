@@ -90,6 +90,22 @@ impl BackupFile {
         name_of(&self.path)
     }
 
+    /// Not what was counted: another program writes to it.
+    pub fn has_changed(&self) -> Error {
+        Error::Usage(format!(
+            "{} has changed since phonehop looked at it; run this again",
+            self.path.display()
+        ))
+    }
+
+    fn is_the_same(&self) -> Result<()> {
+        let meta = std::fs::metadata(&self.path)?;
+        match meta.len() == self.bytes && meta.modified().ok() == self.changed_at {
+            true => Ok(()),
+            false => Err(self.has_changed()),
+        }
+    }
+
     /// Reads all of it. See `records::each`.
     pub fn each(
         &self,
@@ -97,17 +113,12 @@ impl BackupFile {
         stop: &StopFlag,
         each: &mut dyn FnMut(Record) -> Result<()>,
     ) -> Result<Ended> {
-        let meta = std::fs::metadata(&self.path)?;
-        if meta.len() != self.bytes || meta.modified().ok() != self.changed_at {
-            return Err(Error::Usage(format!(
-                "{} has changed since phonehop looked at it; run this again",
-                self.path.display()
-            )));
-        }
+        self.is_the_same()?;
         // Among hundreds of files, somebody has to know which one.
         let named = |why: &str| Error::Format(format!("{}: {why}", self.name()));
         match open(&self.path, |from, _| records::each(from, files, stop, each)) {
-            Ok(Ok(ended)) => Ok(ended),
+            // It takes a while, and somebody can have written to it.
+            Ok(Ok(ended)) => self.is_the_same().map(|()| ended),
             Ok(Err(why)) => Err(named(why.message())),
             Err(Error::Format(why)) => Err(named(&why)),
             Err(e) => Err(e),
