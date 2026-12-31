@@ -19,6 +19,7 @@ const UNKNOWN: i64 = 3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) enum Why {
     WithoutDate,
+    NoNumber,
 }
 
 /// The number, and whether it is shown. An old Android wrote a word for a hidden caller into the
@@ -34,13 +35,23 @@ fn number(call: &Attributes) -> (&str, i64) {
     }
 }
 
+/// Whether something stands there that is too long for a number.
+fn has_no_number(call: &Attributes) -> bool {
+    let raw = call.text("number").unwrap_or_default();
+    call.is_too_long("number") || (!raw.trim().is_empty() && address(raw).is_none())
+}
+
 pub(super) fn judge(call: &Attributes, known: &mut Known) -> Judged<Why> {
     let field = |name| call.text(name).unwrap_or_default();
     known.name(Some(number(call).0), call.text("contact_name"));
-    let is_one = millis(call.number("date")).is_some() && call.number("type").is_some();
+    let why = if millis(call.number("date")).is_none() || call.number("type").is_none() {
+        Some(Why::WithoutDate)
+    } else {
+        has_no_number(call).then_some(Why::NoNumber)
+    };
     Judged {
         key: key("call", &["date", "type", "number", "duration"].map(field)),
-        why: (!is_one).then_some(Why::WithoutDate),
+        why,
         bytes: 0,
         picture: false,
         files_left: [0; 3],
@@ -48,9 +59,14 @@ pub(super) fn judge(call: &Attributes, known: &mut Known) -> Judged<Why> {
 }
 
 pub(super) fn notes(left: &BTreeMap<Why, u64>) -> Vec<String> {
-    let without = left.get(&Why::WithoutDate).copied().unwrap_or(0);
-    let without = left_out(without, ["call", "calls"], "without a date or a type");
-    without.into_iter().collect()
+    let note = |(why, n): (&Why, &u64)| {
+        let why = match why {
+            Why::WithoutDate => "without a date or a type",
+            Why::NoNumber => "with a number that is too long to be one",
+        };
+        left_out(*n, ["call", "calls"], why)
+    };
+    left.iter().filter_map(note).collect()
 }
 
 fn row(call: &Attributes) -> Value {
@@ -111,6 +127,27 @@ mod tests {
     use super::*;
     use crate::category::phone_data::from_sms_backup::tests::{come, lines};
     use crate::sms_backup::Kind;
+
+    /// It would look like the call of somebody who hides the number.
+    #[test]
+    fn a_number_that_can_be_none_costs_the_call() {
+        let of = |n: usize| {
+            let number = "1".repeat(n);
+            let xml = format!(
+                "<calls><call number='{number}' date='1' type='1' post_dial_digits='{}'/></calls>",
+                "1".repeat(1001)
+            );
+            come(Kind::Calls, &[("calls.xml", &xml)]).1
+        };
+        assert_eq!((of(320).count, of(320).warnings.len()), (1, 0));
+        for n in [321, 1001] {
+            assert_eq!(of(n).count, 0);
+            assert_eq!(
+                of(n).warnings,
+                ["left out: 1 call with a number that is too long to be one"]
+            );
+        }
+    }
 
     #[test]
     fn calls_as_android_keeps_them() {

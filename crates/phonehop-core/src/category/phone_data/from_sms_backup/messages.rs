@@ -111,7 +111,7 @@ pub(super) fn judge_text(text: &Attributes, known: &mut Known) -> Judged<Why> {
         Some(Why::WithoutDate)
     } else if !is_settled(of_box) {
         Some(Why::NeverSent)
-    } else if text.too_long() {
+    } else if text.is_too_long("body") || text.is_too_long("subject") {
         Some(Why::TooLong)
     } else if text.text("address").and_then(address).is_none() {
         Some(Why::OfNobody)
@@ -172,19 +172,30 @@ fn has_content(part: &records::Part) -> bool {
     part.columns.text("text").is_some() || matches!(part.data, Data::Here(_) | Data::Size(_))
 }
 
+/// Android keeps words and layout in the part itself. Everything else is a file, also when there
+/// are words beside it.
+fn is_words(part: &records::Part) -> bool {
+    let kind = kind_of(part).split(';').next().unwrap_or_default().trim();
+    let all = [PLAIN, "text/html", LAYOUT];
+    all.iter().any(|words| kind.eq_ignore_ascii_case(words))
+}
+
 /// A file that did not come: the backup was made without it, or it is damaged or too large.
 fn is_lost(part: &records::Part) -> bool {
-    let words = kind_of(part).starts_with("text/") || kind_of(part) == LAYOUT;
-    !has_content(part) && (!words || part.data != Data::None)
+    match part.data {
+        Data::Here(_) | Data::Size(_) => false,
+        Data::None => !is_words(part),
+        Data::Damaged | Data::TooLarge => !is_words(part) || part.columns.text("text").is_none(),
+    }
 }
 
 fn files_left(m: &Message) -> FilesLeft<u16> {
     let [mut lost, mut damaged, mut too_large] = FilesLeft::default();
-    for part in m.parts.iter().filter(|p| !has_content(p)) {
+    for part in m.parts.iter().filter(|p| is_lost(p)) {
         match part.data {
             Data::Damaged => damaged += 1,
             Data::TooLarge => too_large += 1,
-            _ => lost += u16::from(is_lost(part)),
+            _ => lost += 1,
         }
     }
     [lost, damaged, too_large]
@@ -242,28 +253,34 @@ pub(super) fn judge(m: &Message, known: &mut Known) -> Judged<Why> {
     let of_box = m.columns.number("msg_box");
     let is_layout = |p: &records::Part| kind_of(p) == LAYOUT;
     let mut parts = m.parts.iter().filter(|p| !is_layout(p));
-    let why = if seconds(m.columns.number("date")).is_none() || of_box.is_none() {
-        Some(Why::WithoutDate)
-    } else if m.columns.number("m_type") == Some(NOT_DOWNLOADED) {
-        Some(Why::NotDownloaded)
-    } else if !matches!(
-        m.columns.number("m_type"),
-        None | Some(WAS_SENT | WAS_RECEIVED)
-    ) {
-        Some(Why::Report)
-    } else if !is_settled(of_box) {
-        Some(Why::NeverSent)
-    } else if m.too_long || m.columns.too_long() || listed(m).len() > records::MOST_PIECES {
-        Some(Why::TooLong)
-    } else if listed(m).is_empty() && people(m).all(|(who, _)| who == OWN_NUMBER) {
-        Some(Why::OfNobody)
-    } else if subject(m).is_some() || parts.any(has_content) {
-        None
-    } else if m.parts.iter().any(is_lost) {
-        Some(Why::OnlyFiles)
-    } else {
-        Some(Why::Blank)
-    };
+    let too_long = |name| m.columns.is_too_long(name);
+    let why =
+        if seconds(m.columns.number("date")).is_none() || of_box.is_none() || too_long("m_type") {
+            Some(Why::WithoutDate)
+        } else if m.columns.number("m_type") == Some(NOT_DOWNLOADED) {
+            Some(Why::NotDownloaded)
+        } else if !matches!(
+            m.columns.number("m_type"),
+            None | Some(WAS_SENT | WAS_RECEIVED)
+        ) {
+            Some(Why::Report)
+        } else if !is_settled(of_box) {
+            Some(Why::NeverSent)
+        } else if m.too_long
+            || too_long("sub")
+            || too_long("address")
+            || listed(m).len() > records::MOST_PIECES
+        {
+            Some(Why::TooLong)
+        } else if listed(m).is_empty() && people(m).all(|(who, _)| who == OWN_NUMBER) {
+            Some(Why::OfNobody)
+        } else if subject(m).is_some() || parts.any(has_content) {
+            None
+        } else if m.parts.iter().any(is_lost) {
+            Some(Why::OnlyFiles)
+        } else {
+            Some(Why::Blank)
+        };
     Judged {
         key: key_of(m),
         why,
@@ -458,9 +475,9 @@ impl<'a, 'b> Writer<'a, 'b> {
                     columns.insert(column.into(), text.into());
                 }
             }
-            // Words are in the part itself, and then there is no file.
-            let file = match (&part.data, part.columns.text("text")) {
-                (Data::Here(bytes), None) => {
+            let in_itself = is_words(part) && part.columns.text("text").is_some();
+            let file = match &part.data {
+                Data::Here(bytes) if !in_itself => {
                     let name = format!("{}.{}", parts.len(), ending(kind));
                     data.push((format!("{folder}/{name}"), bytes));
                     Some(name)
@@ -712,6 +729,102 @@ mod tests {
                 "left out: 1 file of a message with damaged data (the rest of the message comes)",
             ]
         );
+    }
+
+    /// Words and layout stand in the part itself. Another part with words beside its file has both.
+    #[test]
+    fn a_picture_with_words_keeps_its_file() {
+        let of = |part: &str| {
+            messages(&format!(
+                "<mms date='1000' msg_box='1' address='5'><parts>{part}</parts></mms>"
+            ))
+        };
+        let (copied, _, written) = of("<part ct='image/png' text='a caption' data='Zm9v'/>");
+        assert!(copied.warnings.is_empty(), "{:?}", copied.warnings);
+        assert_eq!(written[1], ("mms/000001/0.png".into(), b"foo".to_vec()));
+        let (_, _, written) = of("<part ct='text/plain' text='words' data='d29yZHM='/>");
+        assert_eq!(written.len(), 1, "the words are there already");
+        // Without the file, or with a damaged one, the words come, and somebody misses the file.
+        for (data, why) in [("", "not in the backup"), ("data='%'", "with damaged data")] {
+            let (copied, _, _) = of(&format!("<part ct='image/png' text='a caption' {data}/>"));
+            assert_eq!(copied.count, 1);
+            let said = copied.warnings.concat();
+            assert!(
+                said.starts_with(&format!("left out: 1 file of a message {why}")),
+                "{said}"
+            );
+        }
+    }
+
+    /// An id, a name or a file's name that is longer than any is dropped, and its message comes.
+    #[test]
+    fn a_long_value_that_nobody_needs_costs_only_itself() {
+        let long = "x".repeat(1001);
+        let entries = [
+            format!(
+                "<sms address='5' date='1' type='1' body='a' contact_name='{long}' service_center='{long}'/>"
+            ),
+            format!(
+                "<mms date='2000' msg_box='1' address='5' m_id='{long}' tr_id='{long}' ct_l='{long}'>{WORDS}</mms>"
+            ),
+            format!(
+                "<mms date='3000' msg_box='1' address='5'><part ct='image/png' name='{long}' cid='{long}' data='Zm9v'/></mms>"
+            ),
+        ];
+        let (copied, texts, written) = messages(&entries.concat());
+        assert_eq!((copied.count, copied.warnings), (3, Vec::<String>::new()));
+        assert_eq!(texts[0]["body"], "a");
+        let all = format!("{written:?}");
+        assert!(!all.contains("xxxx"));
+
+        // Many names are no words: the text after them comes, and has its own limit.
+        let name = "x".repeat(900);
+        let parts = format!("<part ct='image/png' name='{name}' data='Zm9v'/>").repeat(300);
+        let with = |text: &str| {
+            messages(&format!(
+                "<mms date='1000' msg_box='1' address='5'>{parts}<part ct='text/plain' cl='t.txt' text='{text}'/></mms>"
+            ))
+        };
+        let (copied, _, _) = with("hello");
+        assert_eq!((copied.count, copied.warnings), (1, Vec::<String>::new()));
+        let (copied, _, _) = with(&"x".repeat(256 * 1024 + 1));
+        assert!(
+            copied.warnings[0].contains("over 256 KB of text"),
+            "{:?}",
+            copied.warnings
+        );
+    }
+
+    /// What nobody can do without costs the message, and the reason is the true one.
+    #[test]
+    fn a_long_value_that_a_message_needs_costs_the_message() {
+        let long = "1".repeat(1001);
+        for (entry, why) in [
+            (
+                format!("<sms address='5' date='{long}' type='1' body='a'/>"),
+                "without a date or a type",
+            ),
+            (
+                format!("<sms address='5' date='1' type='{long}' body='a'/>"),
+                "without a date or a type",
+            ),
+            (
+                format!("<sms address='{long}' date='1' type='1' body='a'/>"),
+                "without a number or an address",
+            ),
+            (
+                format!("<mms address='5' date='{long}' msg_box='1'>{WORDS}</mms>"),
+                "without a date or a type",
+            ),
+            (
+                format!("<mms address='5' date='1' msg_box='1' m_type='{long}'>{WORDS}</mms>"),
+                "without a date or a type",
+            ),
+        ] {
+            let (copied, _, _) = messages(&entry);
+            assert_eq!(copied.count, 0, "{why}");
+            assert_eq!(copied.warnings, [format!("left out: 1 message {why}")]);
+        }
     }
 
     /// Each of them is held against each other one, so a made-up list would take hours.

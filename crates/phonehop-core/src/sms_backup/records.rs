@@ -73,8 +73,9 @@ const OF_A_PART: &[(&str, usize)] = &[
     ("cl", SHORT),
     ("ctt_s", SHORT),
     ("ctt_t", SHORT),
-    ("text", MOST_IN_WORDS),
 ];
+/// The words of a part. Those of all parts have one limit together.
+const TEXT: &str = "text";
 const OF_AN_ADDRESS: &[(&str, usize)] = &[("address", SHORT), ("type", SHORT), ("charset", SHORT)];
 const OF_A_CALL: &[(&str, usize)] = &[
     ("number", SHORT),
@@ -129,17 +130,10 @@ impl Attributes {
         self.text(name)?.trim().parse().ok()
     }
 
-    /// Whether a value was over its limit.
-    pub fn too_long(&self) -> bool {
-        self.0.iter().any(|(_, value)| *value == Value::TooLong)
-    }
-
-    fn words(&self) -> usize {
-        let texts = self.0.iter().map(|(_, value)| match value {
-            Value::Text(text) => text.len(),
-            _ => 0,
-        });
-        texts.sum()
+    /// Whether this value was over its limit. It is not there then: most entries do without a name
+    /// or an id, and none without its words.
+    pub fn is_too_long(&self, name: &str) -> bool {
+        self.0.contains(&(name, Value::TooLong))
     }
 }
 
@@ -256,10 +250,8 @@ pub fn each(
             "mms" => known(OF_A_MESSAGE, name),
             "part" if name == DATA && files => Some((DATA, Want::Bytes(bytes))),
             "part" if name == DATA => Some((DATA, Want::Size(bytes))),
-            "part" => known(OF_A_PART, name).map(|(n, want)| match want {
-                Want::Text(most) => (n, Want::Text(most.min(words))),
-                want => (n, want),
-            }),
+            "part" if name == TEXT => Some((TEXT, Want::Text(words))),
+            "part" => known(OF_A_PART, name),
             "addr" => known(OF_AN_ADDRESS, name),
             "call" => known(OF_A_CALL, name),
             "smses" | "calls" => known(OF_THE_FILE, name),
@@ -290,14 +282,14 @@ pub fn each(
                 }
                 ("part", Some(m)) if m.parts.len() < MOST_PIECES => {
                     let part = part(tag);
-                    words = words.saturating_sub(part.columns.words());
+                    words = words.saturating_sub(part.columns.text(TEXT).map_or(0, str::len));
                     if let Data::Here(data) = &part.data {
                         bytes = bytes.saturating_sub(data.len() as u64);
                     }
                     if let Data::Size(size) = part.data {
                         bytes = bytes.saturating_sub(size);
                     }
-                    m.too_long |= part.columns.too_long();
+                    m.too_long |= part.columns.is_too_long(TEXT);
                     m.parts.push(part);
                 }
                 ("addr", Some(m)) if m.people.len() < MOST_PIECES => {
