@@ -702,7 +702,8 @@ impl Flow {
         Some(Command::Stop)
     }
 
-    pub fn message(&mut self, m: Message) {
+    /// What the worker says, and what to ask it next.
+    pub fn message(&mut self, m: Message) -> Option<Command> {
         match m {
             Message::Phones(Ok(p)) => self.phones = p,
             Message::Phones(Err(e)) => self.error = Some(e),
@@ -710,6 +711,7 @@ impl Flow {
             Message::Loaded(_) if self.stopping => {
                 self.stopping = false;
                 self.go(Screen::Home);
+                return Some(Command::ListPhones);
             }
             Message::Loaded(Ok(offer)) => {
                 self.offer = offer;
@@ -768,6 +770,7 @@ impl Flow {
                 self.go(Screen::Done);
             }
         }
+        None
     }
 
     pub fn ready_phones(&self) -> Vec<&ListedDevice> {

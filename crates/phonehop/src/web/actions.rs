@@ -135,7 +135,10 @@ impl Page {
         self.flow.tick(now);
         match m {
             Message::Phones(found) => self.phones(found),
-            m => self.flow.message(m),
+            // The page looks for phones by itself while Home is in sight.
+            m => {
+                self.flow.message(m);
+            }
         }
     }
 

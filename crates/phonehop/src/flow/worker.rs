@@ -603,7 +603,9 @@ mod tests {
             to_worker.send(command).unwrap();
             drop(to_worker);
             w.run(commands, out);
-            answers.into_iter().for_each(|m| app.message(m));
+            for m in answers {
+                app.message(m);
+            }
         }
     }
 

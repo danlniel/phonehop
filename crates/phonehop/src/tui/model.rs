@@ -90,10 +90,11 @@ impl App {
         self.seen = now;
     }
 
-    pub fn message(&mut self, m: Message) {
-        self.flow.message(m);
+    pub fn message(&mut self, m: Message) -> Option<Command> {
+        let next = self.flow.message(m);
         self.follow();
         self.cursor = self.cursor.min(self.rows().saturating_sub(1));
+        next
     }
 
     pub fn key(&mut self, key: Key) -> Option<Command> {
@@ -475,8 +476,10 @@ pub(crate) mod tests {
                 assert!(a.key_help().contains(&("Esc", "back")));
                 assert!(matches!(keys(&mut a, "<"), Some(Command::Stop)));
                 assert!(keys(&mut a, "<").is_none(), "once is enough");
-                a.message(Message::Loaded(answer));
+                let next = a.message(Message::Loaded(answer));
                 assert_eq!((&a.screen, &a.error), (&Screen::Home, &None));
+                // Phones may have come and gone meanwhile.
+                assert!(matches!(next, Some(Command::ListPhones)), "{next:?}");
             }
             let mut a = reading(what);
             assert!(matches!(a.key(Key::Interrupt), Some(Command::Quit)));
