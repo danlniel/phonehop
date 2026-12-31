@@ -202,8 +202,12 @@ pub fn screen(f: &Flow, listing: Option<&Listing>, places: &[(String, PathBuf)])
     let (body, buttons) = match f.screen {
         Screen::Home => (home(f), button("quit", "quit", "", "Quit phonehop", "")),
         Screen::Phone { .. } => (phones(f), back()),
-        Screen::Text(Ask::BackupPath | Ask::SaveTo) => {
-            let go = button("answer", "answer", "", "Use the typed folder", MAIN);
+        Screen::Text(ask @ (Ask::BackupPath | Ask::SaveTo)) => {
+            let typed = match ask {
+                Ask::SaveTo => "Use the typed folder",
+                _ => "Use the typed path",
+            };
+            let go = button("answer", "answer", "", typed, MAIN);
             let list = listing.map(|l| folder(f, l, places));
             (list.unwrap_or_default(), go + &back())
         }
@@ -282,6 +286,9 @@ fn folder(f: &Flow, l: &Listing, places: &[(String, PathBuf)]) -> String {
     if l.error.is_none() && (save || l.is_backup) {
         let label = if save { "Save here" } else { "Use this backup" };
         h += &button("here", "use", &shown(&l.here), label, "");
+    } else if !save && l.has_files_of_the_app() {
+        let all = "Use all files of SMS Backup & Restore here";
+        h += &button("all-files", "use", &shown(&l.here), all, "");
     }
     h += "<div class=\"list\">\n";
     if let Some(up) = &l.up {
@@ -295,14 +302,24 @@ fn folder(f: &Flow, l: &Listing, places: &[(String, PathBuf)]) -> String {
             _ => button(&id, "folder", &shown(&d.path), &d.name, ""),
         };
     }
+    for (i, f) in l.files.iter().filter(|_| !save).enumerate() {
+        h += &button(&format!("file-{i}"), "use", &shown(&f.path), &f.name, "");
+    }
     h += "</div>\n";
     if l.more {
         h += "<p>There are more folders here. Type the path of one that is missing.</p>\n";
     }
+    if l.more_files && !save {
+        h += "<p>There are more files here. Type the path of one that is missing.</p>\n";
+    }
     if let Some(e) = &l.error {
         h += &format!("<p class=\"error\" role=\"alert\">{}</p>\n", text(e));
     }
-    h + &field("path", "text", "Or type the folder", "", "off")
+    let typed = match save {
+        true => "Or type the folder",
+        false => "Or type the path",
+    };
+    h + &field("path", "text", typed, "", "off")
 }
 
 fn passwords(ask: Ask) -> String {

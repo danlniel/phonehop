@@ -1,14 +1,16 @@
 //! Folders of this computer to pick from: a browser never tells a page the path of a folder.
-//! Names of folders only. A folder is looked into when somebody opens it, and not before: macOS
-//! asks before a program may look into Documents or a USB drive.
+//! Names of folders, and of files that may be of SMS Backup & Restore. A folder is looked into
+//! when somebody opens it, and not before: macOS asks before a program may look into Documents or
+//! a USB drive. A file is not opened at all: one on a cloud drive would be downloaded.
 
 use std::fs::DirEntry;
 use std::path::{Component, Path, PathBuf};
 
 use phonehop_core::engine::describe;
 use phonehop_core::iphone::{self, Facts, places as iphones};
+use phonehop_core::sms_backup::has_a_name_of_the_app;
 
-/// More are not shown; a path can be typed.
+/// More are not shown, nor more files; a path can be typed.
 const MAX_FOLDERS: usize = 500;
 
 pub struct Listing {
@@ -17,6 +19,9 @@ pub struct Listing {
     pub folders: Vec<Folder>,
     /// There are more than `MAX_FOLDERS`.
     pub more: bool,
+    /// The last ones by name first: the app puts the date into the names.
+    pub files: Vec<ListedFile>,
+    pub more_files: bool,
     /// `here` is a backup itself.
     pub is_backup: bool,
     pub error: Option<String>,
@@ -29,6 +34,24 @@ pub struct Folder {
     pub backup: Option<String>,
     /// It is a backup that cannot be chosen: the words for it, with the reason.
     pub unreadable: Option<String>,
+}
+
+/// A file that may be one of SMS Backup & Restore. Only its name was looked at.
+pub struct ListedFile {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+impl Listing {
+    /// The app itself names its files so. All in one folder are read together.
+    pub fn has_files_of_the_app(&self) -> bool {
+        let starts = |name: &str, with: &str| {
+            let start = name.get(..with.len());
+            start.is_some_and(|s| s.eq_ignore_ascii_case(with))
+        };
+        let mut names = self.files.iter().map(|f| f.name.as_str());
+        names.any(|n| starts(n, "sms") || starts(n, "calls"))
+    }
 }
 
 fn has_header(dir: &Path) -> bool {
@@ -115,6 +138,8 @@ pub fn list(dir: &Path) -> Listing {
         up: None,
         folders: Vec::new(),
         more: false,
+        files: Vec::new(),
+        more_files: false,
         is_backup: false,
         error: None,
     };
@@ -131,20 +156,36 @@ pub fn list(dir: &Path) -> Listing {
             return listing;
         }
     };
-    let mut names: Vec<String> = entries
-        .flatten()
-        // Through links too: a home folder's Documents can be one.
-        .filter(|e| match e.file_type() {
-            Ok(t) if t.is_symlink() => e.path().is_dir(),
-            Ok(t) => t.is_dir(),
-            Err(_) => false,
-        })
-        .filter(|e| !marked_hidden(e))
+    let (mut names, mut files) = (Vec::new(), Vec::new());
+    for e in entries.flatten().filter(|e| !marked_hidden(e)) {
         // A name that is no text cannot be sent to a page and back.
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| !n.starts_with('.') && !n.starts_with('$'))
-        .collect();
-    names.sort_by_key(|n| (n.to_lowercase(), n.clone()));
+        let Ok(name) = e.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with('.') || name.starts_with('$') {
+            continue;
+        }
+        // Through links too: a home folder's Documents can be one.
+        let kind = match e.file_type() {
+            Ok(t) if t.is_symlink() => std::fs::metadata(e.path()).map(|m| m.file_type()),
+            t => t,
+        };
+        match kind {
+            Ok(t) if t.is_dir() => names.push(name),
+            Ok(t) if t.is_file() && has_a_name_of_the_app(&name) => files.push(name),
+            _ => {}
+        }
+    }
+    let by_name = |n: &String| (n.to_lowercase(), n.clone());
+    files.sort_by_key(|n| std::cmp::Reverse(by_name(n)));
+    listing.more_files = files.len() > MAX_FOLDERS;
+    files.truncate(MAX_FOLDERS);
+    let file = |name: String| ListedFile {
+        path: listing.here.join(&name),
+        name,
+    };
+    listing.files = files.into_iter().map(file).collect();
+    names.sort_by_key(by_name);
     listing.more = names.len() > MAX_FOLDERS;
     names.truncate(MAX_FOLDERS);
     let folder = |name: String| {
@@ -217,8 +258,29 @@ pub fn sample() -> Listing {
             folder("phonehop_20261221-143000Z_Pixel-7", true),
         ],
         more: false,
+        files: Vec::new(),
+        more_files: false,
         is_backup: false,
         error: None,
+    }
+}
+
+/// A folder where somebody put the files of the app.
+#[cfg(test)]
+pub fn sample_with_files() -> Listing {
+    let file = |name: &str| ListedFile {
+        name: name.into(),
+        path: format!("/home/me/Backups/{name}").into(),
+    };
+    Listing {
+        here: "/home/me/Backups".into(),
+        up: Some("/home/me".into()),
+        folders: Vec::new(),
+        files: vec![
+            file("sms-20260101020000.xml"),
+            file("calls-20260101020000.xml"),
+        ],
+        ..sample()
     }
 }
 
@@ -428,6 +490,77 @@ mod tests {
         hide.arg(how).arg(tmp.path().join("secret"));
         assert!(hide.status().unwrap().success());
         assert_eq!(names(&list(tmp.path())), [("shown", false)]);
+    }
+
+    fn files(l: &Listing) -> Vec<&str> {
+        l.files.iter().map(|f| f.name.as_str()).collect()
+    }
+
+    /// By their names alone, the newest first: a look into one on a cloud drive would download it.
+    #[test]
+    fn files_that_may_be_of_the_app_are_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |name: &str| tmp.path().join(name);
+        for name in [
+            "sms-2.xml",
+            "sms-1.xml.zip",
+            "Calls-1.XML",
+            "notes.xml",
+            "photo.jpg",
+            ".sms-3.xml",
+        ] {
+            std::fs::write(at(name), "no file of the app").unwrap();
+        }
+        std::fs::create_dir(at("sms.xml")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            // Nobody may read it, and it is listed: nothing was opened.
+            std::fs::set_permissions(at("sms-2.xml"), PermissionsExt::from_mode(0o000)).unwrap();
+            // Opening a pipe would wait for somebody who writes to it.
+            let pipe = Command::new("mkfifo").arg(at("sms-9.xml")).status();
+            assert!(pipe.unwrap().success());
+            symlink(at("gone"), at("sms-8.xml")).unwrap();
+        }
+        let l = list(tmp.path());
+        assert_eq!(
+            files(&l),
+            ["sms-2.xml", "sms-1.xml.zip", "notes.xml", "Calls-1.XML"]
+        );
+        assert_eq!(l.files[0].path, l.here.join("sms-2.xml"));
+        assert_eq!(names(&l), [("sms.xml", false)]);
+        assert!(l.has_files_of_the_app() && !l.more_files);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_is_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("real.txt"), "x").unwrap();
+        std::os::unix::fs::symlink("real.txt", tmp.path().join("sms.xml")).unwrap();
+        assert_eq!(files(&list(tmp.path())), ["sms.xml"]);
+    }
+
+    /// The app names its files so. Others can still be chosen one by one.
+    #[test]
+    fn only_names_of_the_app_are_offered_together() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, offered) in [("notes.xml", false), ("é.xml", false), ("CALLS.xml", true)] {
+            std::fs::write(tmp.path().join(name), "x").unwrap();
+            assert_eq!(list(tmp.path()).has_files_of_the_app(), offered, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_folder_with_hundreds_of_files_is_cut() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..=MAX_FOLDERS {
+            std::fs::write(tmp.path().join(format!("sms-{i:04}.xml")), "x").unwrap();
+        }
+        let l = list(tmp.path());
+        assert!(l.more_files && !l.more);
+        assert_eq!(l.files.len(), MAX_FOLDERS);
+        assert_eq!(l.files[0].name, "sms-0500.xml", "the newest are there");
     }
 
     #[test]

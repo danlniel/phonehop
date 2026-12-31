@@ -274,6 +274,41 @@ fn a_move_and_an_export() {
     g.quit();
 }
 
+/// The folder is opened, and a button takes all of its files. One that is gone by the time it is
+/// pressed gives an error, and the page goes on.
+#[test]
+fn files_of_sms_backup_and_restore() {
+    let (phone, dir) = (phone_dir(), tempfile::tempdir().unwrap());
+    let files = dir.path().join("SMSBackupRestore");
+    std::fs::create_dir(&files).unwrap();
+    phonehop_core::sms_backup::made_up::write(&files, 3, 2).unwrap();
+    let mut g = Gui::open(fake(&mut gui(dir.path()), phone.path()));
+    let path = files.to_str().unwrap();
+    g.click("begin", "export");
+    assert!(!g.html.contains("all-files"), "{}", g.html);
+    g.click("folder", path);
+    assert!(g.html.contains("id=\"all-files\""), "{}", g.html);
+    g.click("use", path);
+    g.wait_for("Export: ");
+    g.finish(None);
+    let export = dir
+        .path()
+        .join("SMS-Backup-Restore_20260101-020000Z_export");
+    assert!(export.join("Messages/index.html").is_file(), "{}", g.html);
+    assert!(export.join("Calls.html").is_file());
+
+    g.click("back", "");
+    g.click("begin", "export");
+    g.click("folder", path);
+    let one = files.join("sms-20260101020000.xml");
+    std::fs::remove_file(&one).unwrap();
+    g.click("use", one.to_str().unwrap());
+    g.wait_for("phonehop");
+    assert!(g.html.contains("role=\"alert\""), "{}", g.html);
+    assert!(g.html.contains("sms-20260101020000.xml"), "{}", g.html);
+    g.quit();
+}
+
 /// A second tab, or a double click: what was meant for an earlier screen is not done, and the
 /// answer is the screen of now.
 #[test]
