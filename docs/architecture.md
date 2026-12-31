@@ -168,8 +168,8 @@ crates/phonehop-core/src/
     selection.rs      which categories run
     backup/           run_backup, one file per category
     restore/          plan_restore and run_restore, one file per category;
-                      parts.rs: where the steps get their parts: a backup, the old phone, or the
-                      backup of an iPhone
+                      parts.rs: where the steps get their parts: a backup, the old phone, the
+                      backup of an iPhone, or files of SMS Backup & Restore
     transfer.rs       plan_transfer and run_transfer: phone to phone, through the restore steps
     export/           run_export: a backup as files for other programs. It has no phone, so it
                       does not use job_run; plan.rs decides what is exported, readme.rs writes

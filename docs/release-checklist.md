@@ -79,3 +79,7 @@ Run on at least one non-rooted and one rooted phone, on macOS and Windows.
 - [ ] iPhone: messages in Google Messages and in Samsung Messages: a conversation with one person, a group, one with an e-mail address, pictures (HEIC), a video and a voice message; the numbers match less what phonehop names; a second restore adds nothing
 - [ ] iPhone with Messages in iCloud on: note whether the backup has messages, and what phonehop says when it has none
 - [ ] iPhone, exported: the page of a group has the group's name, HEIC files open from their link where the browser cannot show them
+- [ ] SMS Backup & Restore: files of a phone in daily use, with SMS, a picture message, a group and an RCS chat: the numbers of `phonehop inspect` are those that the app shows, less what phonehop names; the pages of an export read well; a restore to a spare phone is complete, and a second one adds nothing
+- [ ] SMS Backup & Restore: a picture message with an umlaut or an emoji in its subject, and a group: after a restore the subject is right, and the group has the right people, without the owner of the old phone
+- [ ] SMS Backup & Restore, the paid version: a `.xml.zip` without a password is read as it is. One with a password is named, with what to do; unpacked, it is read
+- [ ] SMS Backup & Restore on a phone that was never connected to this computer: each of the three ways in the README brings the files onto the computer, and the app's menus are called what the README says
