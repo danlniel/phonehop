@@ -11,7 +11,7 @@ pub const MOST_IN_WORDS: usize = 256 * 1024;
 /// The files of one message are in memory together, here and again before they go to the phone.
 pub const MOST_IN_FILES: u64 = 64 * 1024 * 1024;
 /// Parts of a message, and people in it.
-const MOST_PIECES: usize = 1000;
+pub const MOST_PIECES: usize = 1000;
 /// Numbers, names, types: all that is no message.
 const SHORT: usize = 1000;
 /// The people of a group are one attribute.
@@ -173,6 +173,15 @@ pub enum Record {
     Text(Attributes),
     Message(Message),
     Call(Attributes),
+}
+
+impl Record {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Record::Text(_) | Record::Message(_) => Kind::Messages,
+            Record::Call(_) => Kind::Calls,
+        }
+    }
 }
 
 /// How the reading of a file ended.

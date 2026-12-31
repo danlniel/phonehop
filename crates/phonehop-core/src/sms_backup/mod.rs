@@ -91,8 +91,14 @@ impl BackupFile {
                 self.path.display()
             )));
         }
-        let read = open(&self.path, |from| records::each(from, files, stop, each))?;
-        read.map_err(|why| Error::Format(format!("{}: {}", self.name(), why.message())))
+        // Among hundreds of files, somebody has to know which one.
+        let named = |why: &str| Error::Format(format!("{}: {why}", self.name()));
+        match open(&self.path, |from| records::each(from, files, stop, each)) {
+            Ok(Ok(ended)) => Ok(ended),
+            Ok(Err(why)) => Err(named(why.message())),
+            Err(Error::Format(why)) => Err(named(&why)),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -329,6 +335,17 @@ mod tests {
         let closed_one = ("sms-2.xml".into(), Unreadable::NotOpened);
         assert_eq!(found.unreadable, [closed_one]);
         assert!(look(&closed).is_err());
+    }
+
+    #[test]
+    fn a_file_that_declares_a_document_type_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sms-1.xml");
+        let xml = made_up::messages(2, 0);
+        std::fs::write(&path, xml.replacen("<sms ", "<!DOCTYPE x><sms ", 1)).unwrap();
+        let found = look(&path).unwrap().unwrap();
+        let e = entries(&found.files[0]).unwrap_err().to_string();
+        assert!(e.contains("sms-1.xml: it declares a document type"), "{e}");
     }
 
     #[test]

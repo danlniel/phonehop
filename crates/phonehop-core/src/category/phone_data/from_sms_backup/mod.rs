@@ -1,0 +1,576 @@
+//! Messages and calls from the files of SMS Backup & Restore, as phonehop writes those of a phone:
+//! a restore and an export see no difference.
+//!
+//! Most people have many files, and each holds nearly all of the one before. So every file is read
+//! once to choose the entries that come (`Survey::read`), and a second time to write them.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::Hash;
+
+use sha2::{Digest, Sha256};
+
+use crate::category::phone_data::converted::{Counted, note};
+use crate::category::phone_data::export::Names;
+use crate::category::phone_data::{Copied, Count, keys};
+use crate::format::part_writer::PartSeriesWriter;
+use crate::sms_backup::records::Record;
+use crate::sms_backup::{Found, Kind, MOST_FILES};
+use crate::stop::StopFlag;
+use crate::{Error, Result};
+
+mod calls;
+mod messages;
+
+/// More entries than any phone has. Each takes some memory, and a file can be made to have many.
+const MOST_ENTRIES: usize = 5_000_000;
+/// More people than anybody writes with.
+const MOST_NAMES: usize = 100_000;
+/// Android's largest date, near enough: the year 9999.
+const LAST_DATE: i64 = 253_402_300_799_999;
+/// In milliseconds, this is a day in 1973; in seconds, the year 5138.
+const SECONDS_END: i64 = 100_000_000_000;
+/// Longer than any number or address of a mail.
+const MOST_IN_AN_ADDRESS: usize = 320;
+const MOST_IN_A_NAME: usize = 200;
+/// What the app writes for a number that is not in the contacts.
+const NO_NAME: &str = "(Unknown)";
+
+type Key = [u8; 16];
+
+/// By the content alone, so that the same entry in two files is one.
+fn key(kind: &str, fields: &[&str]) -> Key {
+    let mut hash = Sha256::new();
+    for field in [kind].iter().chain(fields) {
+        hash.update((field.len() as u64).to_le_bytes());
+        hash.update(field);
+    }
+    let mut key = Key::default();
+    key.copy_from_slice(&hash.finalize()[..16]);
+    key
+}
+
+/// An entry as it is judged at the first reading.
+struct Judged<W> {
+    key: Key,
+    /// Why it stays behind. None: it comes.
+    why: Option<W>,
+    /// Of its files. Of two entries with one key, the one with more bytes comes.
+    bytes: u64,
+    /// It becomes an MMS.
+    picture: bool,
+}
+
+/// The entries of one kind, by their places in the files.
+struct Choice<W> {
+    seen: HashMap<Key, (u64, Judged<W>)>,
+    read: u64,
+}
+
+impl<W> Default for Choice<W> {
+    fn default() -> Self {
+        Choice {
+            seen: HashMap::new(),
+            read: 0,
+        }
+    }
+}
+
+/// What was chosen of one kind.
+#[derive(Debug, Default)]
+struct Chosen {
+    /// The places of what comes, in order.
+    places: Vec<u64>,
+    counted: Counted,
+    /// How many entries were there again.
+    again: u64,
+}
+
+impl<W: Copy + Eq + Hash + Ord> Choice<W> {
+    fn add(&mut self, entry: Judged<W>) -> Result<()> {
+        let at = self.read;
+        self.read += 1;
+        if let Some((place, there)) = self.seen.get_mut(&entry.key) {
+            if entry.why.is_none() && (there.why.is_some() || entry.bytes > there.bytes) {
+                (*place, *there) = (at, entry);
+            }
+            return Ok(());
+        }
+        if self.seen.len() == MOST_ENTRIES {
+            return Err(Error::Format(format!(
+                "there are more than {MOST_ENTRIES} messages or calls in these files"
+            )));
+        }
+        self.seen.insert(entry.key, (at, entry));
+        Ok(())
+    }
+
+    fn end(self) -> (Chosen, BTreeMap<W, u64>) {
+        let (mut chosen, mut left) = (Chosen::default(), BTreeMap::new());
+        chosen.again = self.read - self.seen.len() as u64;
+        let mut pictures = 0;
+        for (place, entry) in self.seen.into_values() {
+            if let Some(why) = entry.why {
+                *left.entry(why).or_default() += 1;
+                continue;
+            }
+            chosen.places.push(place);
+            pictures += u64::from(entry.picture);
+            chosen.counted.bytes = chosen.counted.bytes.saturating_add(entry.bytes);
+        }
+        chosen.places.sort_unstable();
+        chosen.counted.all = chosen.places.len() as u64;
+        chosen.counted.pictures = Some(pictures);
+        (chosen, left)
+    }
+}
+
+/// Which of the entries, one after the other, was chosen.
+struct Places<'a> {
+    chosen: std::iter::Peekable<std::slice::Iter<'a, u64>>,
+    at: u64,
+}
+
+impl<'a> Places<'a> {
+    fn of(chosen: &'a Chosen) -> Self {
+        Places {
+            chosen: chosen.places.iter().peekable(),
+            at: 0,
+        }
+    }
+
+    fn next_comes(&mut self) -> bool {
+        let at = self.at;
+        self.at += 1;
+        self.chosen.next_if_eq(&&at).is_some()
+    }
+}
+
+/// Who is who, for the whole of the files.
+#[derive(Debug, Default)]
+struct Known {
+    /// The app writes a name beside each number.
+    names: BTreeMap<String, String>,
+    /// The numbers of the phone itself.
+    own: BTreeSet<String>,
+    /// Who has a conversation alone with the phone. So none of these is its own number.
+    others: BTreeSet<String>,
+}
+
+impl Known {
+    fn talks_alone(&mut self, who: &str) {
+        if self.others.len() < MOST_NAMES && !self.others.contains(who) {
+            self.others.insert(who.into());
+        }
+    }
+
+    fn is_own(&self, who: &str) -> bool {
+        self.own.iter().any(|own| keys::same_number(own, who))
+    }
+
+    fn name(&mut self, number: Option<&str>, name: Option<&str>) {
+        // A name for no number would be the name of every hidden caller.
+        let number = number.and_then(address);
+        let (Some(number), Some(name)) = (number, name.filter(|n| *n != NO_NAME)) else {
+            return;
+        };
+        let fits = name.len() <= MOST_IN_A_NAME;
+        // The newest file comes first, and its name stays.
+        if fits && self.names.len() < MOST_NAMES && !self.names.contains_key(number) {
+            self.names.insert(number.into(), name.into());
+        }
+    }
+}
+
+/// What is in the files, and what of it comes.
+#[derive(Debug, Default)]
+pub struct Survey {
+    /// None: no file has any of this kind.
+    messages: Option<Chosen>,
+    calls: Option<Chosen>,
+    messages_left: Vec<String>,
+    calls_left: Vec<String>,
+    /// What each file has entries of. The app writes one kind into a file; people have put both
+    /// into one by hand.
+    kinds: Vec<BTreeSet<Kind>>,
+    known: Known,
+    /// Files that may not hold everything, each with what is wrong.
+    pub unfinished: Vec<String>,
+}
+
+impl Survey {
+    pub fn read(found: &Found, stop: &StopFlag) -> Result<Survey> {
+        let mut survey = Survey::default();
+        let (mut texts, mut calls) = (Choice::default(), Choice::default());
+        let mut broken = BTreeMap::new();
+        for file in &found.files {
+            let known = &mut survey.known;
+            let mut kinds = BTreeSet::from([file.head.kind]);
+            let ended = file.each(false, stop, &mut |record| {
+                kinds.insert(record.kind());
+                match &record {
+                    Record::Call(call) => calls.add(calls::judge(call, known)),
+                    Record::Text(text) => texts.add(messages::judge_text(text, known)),
+                    Record::Message(message) => texts.add(messages::judge(message, known)),
+                }
+            })?;
+            survey.kinds.push(kinds);
+            *broken.entry(file.head.kind).or_insert(0) += ended.broken;
+            // The app says first how many there are, and then writes them.
+            let said = file.head.count.unwrap_or(0);
+            let has = ended.entries + ended.broken;
+            if !ended.whole {
+                let name = file.name();
+                survey
+                    .unfinished
+                    .push(format!("{name} ends in the middle or is damaged"));
+            } else if has < said {
+                let name = file.name();
+                let lacks = format!("{name} says that it has {said} entries, and has {has}");
+                survey.unfinished.push(lacks);
+            }
+        }
+        let Known { own, others, .. } = &mut survey.known;
+        own.retain(|own| !others.iter().any(|o| keys::same_number(o, own)));
+        if found.more {
+            survey.unfinished.push(format!(
+                "there are more than {MOST_FILES} files, and only the last ones by name were read"
+            ));
+        }
+        for (name, why) in &found.unreadable {
+            survey.unfinished.push(format!("{name}: {}", why.message()));
+        }
+        let of = |kind| {
+            let damaged = broken.get(&kind).copied().unwrap_or(0);
+            let damaged = note(
+                damaged,
+                ["entry", "entries"],
+                "that nobody can read (damaged)",
+            );
+            damaged.map(|d| format!("left out: {d}"))
+        };
+        let has = |kind| survey.kinds.iter().any(|kinds| kinds.contains(&kind));
+        let (has_messages, has_calls) = (has(Kind::Messages), has(Kind::Calls));
+        if has_messages {
+            let (chosen, left) = texts.end();
+            survey.messages_left = messages::notes(&left);
+            survey.messages_left.extend(of(Kind::Messages));
+            survey
+                .messages_left
+                .extend(again(chosen.again, ["message", "messages"]));
+            survey.messages = Some(chosen);
+        }
+        if has_calls {
+            let (mut chosen, left) = calls.end();
+            chosen.counted.pictures = None;
+            survey.calls_left = calls::notes(&left);
+            survey.calls_left.extend(of(Kind::Calls));
+            survey
+                .calls_left
+                .extend(again(chosen.again, ["call", "calls"]));
+            survey.calls = Some(chosen);
+        }
+        Ok(survey)
+    }
+
+    fn of(&self, kind: Kind) -> Option<&Chosen> {
+        match kind {
+            Kind::Messages => self.messages.as_ref(),
+            Kind::Calls => self.calls.as_ref(),
+        }
+    }
+
+    /// How many `copy` will write. None: no file has any of this kind.
+    pub fn counted(&self, kind: Kind) -> Option<Counted> {
+        self.of(kind).map(|chosen| chosen.counted)
+    }
+
+    /// What of one kind stays behind, and why.
+    pub fn left(&self, kind: Kind) -> &[String] {
+        match kind {
+            Kind::Messages => &self.messages_left,
+            Kind::Calls => &self.calls_left,
+        }
+    }
+
+    /// The names beside the numbers, for the pages of an export.
+    pub fn names(&self) -> Names {
+        let mut names = Names::default();
+        for (number, name) in &self.known.names {
+            names.know(number, name);
+        }
+        names
+    }
+}
+
+fn again(n: u64, one_and_many: [&str; 2]) -> Option<String> {
+    note(
+        n,
+        one_and_many,
+        "that the files have more than once came once",
+    )
+}
+
+/// Puts everything of one kind into its series.
+pub fn copy(
+    kind: Kind,
+    found: &Found,
+    survey: &Survey,
+    w: &mut PartSeriesWriter,
+    count: &mut Count,
+    stop: &StopFlag,
+) -> Result<Copied> {
+    let Some(chosen) = survey.of(kind) else {
+        return Ok(Copied::default());
+    };
+    let files = found.files.iter().zip(&survey.kinds);
+    let files = files.filter(|(_, kinds)| kinds.contains(&kind));
+    // Only an entry of this kind has a place among them.
+    let mut places = Places::of(chosen);
+    match kind {
+        Kind::Calls => {
+            let mut to = calls::Writer::new(w, count);
+            for (file, _) in files {
+                file.each(false, stop, &mut |record| match record {
+                    Record::Call(call) if places.next_comes() => to.add(&call),
+                    _ => Ok(()),
+                })?;
+            }
+            to.end(survey.calls_left.clone())
+        }
+        Kind::Messages => {
+            let mut to = messages::Writer::new(w, count, &survey.known);
+            for (file, _) in files {
+                file.each(true, stop, &mut |record| match record {
+                    Record::Text(text) if places.next_comes() => to.text(&text),
+                    Record::Message(message) if places.next_comes() => to.message(message),
+                    _ => Ok(()),
+                })?;
+            }
+            to.end(survey.messages_left.clone())
+        }
+    }
+}
+
+/// Milliseconds since 1970, if it is a date at all.
+fn millis(date: Option<i64>) -> Option<i64> {
+    date.filter(|at| (1..=LAST_DATE).contains(at))
+}
+
+/// Android keeps the time of an MMS in seconds; the app writes milliseconds, and sometimes not.
+fn seconds(date: Option<i64>) -> Option<i64> {
+    let at = millis(date)?;
+    Some(if at < SECONDS_END { at } else { at / 1000 })
+}
+
+/// One address, if it can be one.
+fn address(raw: &str) -> Option<&str> {
+    let raw = raw.trim();
+    (!raw.is_empty() && raw.len() <= MOST_IN_AN_ADDRESS).then_some(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use super::*;
+    use crate::model::category::CategoryId;
+    use crate::sms_backup::{look, made_up};
+    use crate::test_support::{Written, written_by};
+
+    /// What comes from these files: each a name and its text.
+    pub fn come(kind: Kind, files: &[(&str, &str)]) -> (Survey, Copied, Written) {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, xml) in files {
+            std::fs::write(tmp.path().join(name), xml).unwrap();
+        }
+        let (found, stop) = (look(tmp.path()).unwrap().unwrap(), StopFlag::default());
+        let survey = Survey::read(&found, &stop).unwrap();
+        let category = match kind {
+            Kind::Messages => CategoryId::Messages,
+            Kind::Calls => CategoryId::Calls,
+        };
+        let copy = |w: &mut PartSeriesWriter| copy(kind, &found, &survey, w, &mut |_| {}, &stop);
+        let (copied, written) = written_by(category, copy).unwrap();
+        let said = survey.counted(kind).unwrap_or_default();
+        assert_eq!(said.all, copied.count, "what is said before is what comes");
+        assert_eq!(said.pictures, copied.picture_messages);
+        (survey, copied, written)
+    }
+
+    fn made_at(xml: &str, at: i64) -> String {
+        xml.replace(
+            "backup_date=\"1767232800000\"",
+            &format!("backup_date=\"{at}\""),
+        )
+    }
+
+    pub fn lines(files: &[(String, Vec<u8>)]) -> Vec<Value> {
+        let texts = files.iter().filter(|(name, _)| name.ends_with(".jsonl"));
+        let lines = texts.flat_map(|(_, data)| data.split(|b| *b == b'\n'));
+        let lines = lines.filter(|l| !l.is_empty());
+        lines.map(|l| serde_json::from_slice(l).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_made_up_backup_has_what_it_says() {
+        let (texts, calls) = (made_up::messages(40, 10), made_up::calls(30));
+        let files = [("sms.xml", texts.as_str()), ("calls.xml", calls.as_str())];
+        let (survey, copied, written) = come(Kind::Messages, &files);
+        assert_eq!((copied.count, copied.picture_messages), (50, Some(10)));
+        assert!(copied.warnings.is_empty() && survey.unfinished.is_empty());
+        assert_eq!(survey.names().who("+1 555 000 0007"), "Person 0007 Example");
+        assert!(written.contains(&("mms/000003/1.png".into(), made_up::picture(3))));
+        let (_, copied, _) = come(Kind::Calls, &files);
+        assert_eq!((copied.count, copied.picture_messages), (30, None));
+        assert!(copied.warnings.is_empty());
+    }
+
+    /// Each night the app writes all there is into a new file.
+    #[test]
+    fn what_many_files_have_comes_once() {
+        let of = |n: usize, at: i64| made_at(&made_up::messages(n, n), at);
+        let (old, new) = (of(3, 1000), of(5, 2000));
+        // In the newer file the first text was read, and one that is only in the older was deleted.
+        let old = old.replacen("read=\"1\"", "read=\"0\"", 1);
+        let gone = "<sms address=\"5\" date=\"7\" type=\"1\" body=\"gone\"/></smses>";
+        let old = old.replace("</smses>", gone);
+        let (_, copied, written) = come(Kind::Messages, &[("a.xml", &old), ("b.xml", &new)]);
+        assert_eq!((copied.count, copied.picture_messages), (11, Some(5)));
+        assert_eq!(
+            copied.warnings,
+            ["6 messages that the files have more than once came once"]
+        );
+        let texts = lines(&written);
+        assert_eq!(texts.len(), 6);
+        assert!(texts.iter().all(|t| t["read"] == 1), "{texts:?}");
+        assert!(texts.iter().any(|t| t["body"] == "gone"));
+    }
+
+    /// The app can leave the pictures out, and then the newest file has none.
+    #[test]
+    fn the_file_with_the_pictures_wins() {
+        let with = made_up::messages(0, 2);
+        let mut without = String::new();
+        for (i, piece) in with.split(" data=\"").enumerate() {
+            without += if i == 0 {
+                piece
+            } else {
+                piece.split_once('"').unwrap().1
+            };
+        }
+        assert!(with.contains("data=") && !without.contains("data="));
+        let (with, without) = (made_at(&with, 1000), made_at(&without, 2000));
+        let (_, copied, written) = come(Kind::Messages, &[("a.xml", &with), ("b.xml", &without)]);
+        assert_eq!(copied.count, 2);
+        let pictures = written.iter().filter(|(name, _)| name.ends_with(".png"));
+        assert_eq!(pictures.count(), 2);
+        assert_eq!(copied.warnings.len(), 1, "{:?}", copied.warnings);
+
+        let (_, copied, written) = come(Kind::Messages, &[("b.xml", &without)]);
+        assert_eq!(
+            (copied.count, written.len()),
+            (2, 2),
+            "the words come all the same"
+        );
+        assert!(copied.warnings[0].starts_with("left out: 2 files of messages not in the backup"));
+    }
+
+    #[test]
+    fn files_that_may_not_hold_everything_are_named() {
+        let whole = made_up::messages(4, 0);
+        let cut = whole.split_at(whole.len() - 30).0;
+        let fewer = whole.replace("count=\"4\"", "count=\"9\"");
+        let unfinished = |xml: &str| come(Kind::Messages, &[("a.xml", xml)]).0.unfinished;
+        assert!(unfinished(&whole).is_empty());
+        assert_eq!(unfinished(cut), ["a.xml ends in the middle or is damaged"]);
+        assert_eq!(
+            unfinished(&fewer),
+            ["a.xml says that it has 9 entries, and has 4"]
+        );
+        // Damage that makes a tag of another name: no reader can tell it from a new kind of entry.
+        let other = whole.replacen("<sms ", "<smq ", 1);
+        assert_eq!(
+            unfinished(&other),
+            ["a.xml says that it has 4 entries, and has 3"]
+        );
+        let broken = whole.replacen("Person 0001 Example\"", "", 1);
+        let (survey, copied, _) = come(Kind::Messages, &[("a.xml", &broken)]);
+        assert!(survey.unfinished.is_empty());
+        assert_eq!(
+            copied.warnings,
+            ["left out: 1 entry that nobody can read (damaged)"]
+        );
+    }
+
+    /// Nobody but a person makes such a file: the app has one for each kind.
+    #[test]
+    fn a_file_with_both_kinds_mixes_up_nothing() {
+        let entries = |xml: &str| {
+            let (from, to) = (xml.find("  <").unwrap(), xml.rfind("</").unwrap());
+            xml[from..to].to_string()
+        };
+        let calls = made_up::calls(3);
+        let mixed = made_up::messages(4, 0).replacen("  <sms", &(entries(&calls) + "  <sms"), 1);
+        let more = made_up::calls(5);
+        let files = [("a.xml", mixed.as_str()), ("b.xml", more.as_str())];
+        let (_, copied, written) = come(Kind::Messages, &files);
+        assert_eq!(copied.count, 4);
+        let bodies: Vec<Value> = lines(&written).iter().map(|t| t["body"].clone()).collect();
+        assert!(
+            bodies
+                .iter()
+                .all(|b| b.as_str().unwrap().starts_with("Text "))
+        );
+        let (_, copied, written) = come(Kind::Calls, &files);
+        assert_eq!(copied.count, 5);
+        let dates: BTreeSet<i64> = lines(&written)
+            .iter()
+            .map(|c| c["date"].as_i64().unwrap())
+            .collect();
+        assert_eq!(dates.len(), 5, "each call once");
+        // And without a file of calls, its calls come all the same.
+        let (survey, copied, _) = come(Kind::Calls, &files[..1]);
+        assert_eq!((copied.count, survey.unfinished.len()), (3, 0));
+    }
+
+    #[test]
+    fn a_kind_without_a_file_is_not_there() {
+        let calls = made_up::calls(1);
+        let (survey, copied, written) = come(Kind::Messages, &[("c.xml", &calls)]);
+        assert_eq!(survey.counted(Kind::Messages), None);
+        assert_eq!((copied, written.len()), (Copied::default(), 0));
+        let none = "<calls count='0'></calls>";
+        let (survey, copied, _) = come(Kind::Calls, &[("c.xml", none)]);
+        assert_eq!(survey.counted(Kind::Calls), Some(Counted::default()));
+        assert_eq!(copied.count, 0);
+    }
+
+    /// Else every hidden caller would have this name.
+    #[test]
+    fn a_name_without_a_number_is_nobodys() {
+        for number in ["", " ", "-1", "-2", "-3"] {
+            let call = format!(
+                "<calls count=\"1\"><call number=\"{number}\" date=\"7\" type=\"1\" contact_name=\"Ada\"/></calls>"
+            );
+            let (survey, _, _) = come(Kind::Calls, &[("c.xml", &call)]);
+            assert!(survey.known.names.is_empty(), "{number:?}");
+        }
+        let text = "<smses count=\"1\"><sms address=\" \" date=\"7\" type=\"1\" body=\"a\" contact_name=\"Ada\"/></smses>";
+        let (survey, _, _) = come(Kind::Messages, &[("s.xml", text)]);
+        assert!(survey.known.names.is_empty());
+    }
+
+    #[test]
+    fn a_stop_ends_both_readings() {
+        let tmp = tempfile::tempdir().unwrap();
+        made_up::write(tmp.path(), 3, 3).unwrap();
+        let (found, stop) = (look(tmp.path()).unwrap().unwrap(), StopFlag::default());
+        let survey = Survey::read(&found, &stop).unwrap();
+        stop.stop();
+        assert!(matches!(Survey::read(&found, &stop), Err(Error::Stopped)));
+        let copied = written_by(CategoryId::Messages, |w| {
+            copy(Kind::Messages, &found, &survey, w, &mut |_| {}, &stop)
+        });
+        assert!(matches!(copied, Err(Error::Stopped)));
+    }
+}

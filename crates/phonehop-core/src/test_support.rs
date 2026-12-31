@@ -1,19 +1,23 @@
 //! Test data and builders for unit tests.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::Result;
 use crate::category::device_id::SSAID_PATH;
+use crate::category::phone_data::Copied;
 use crate::category::wifi::STORE_NEW;
 use crate::device::cmd::Cmd;
 use crate::device::{Device, STORAGE_ROOT as R};
 use crate::engine::{BackupJob, RestoreJob, run_backup};
 use crate::fake_phone::{FakeApp, FakeDevice, PhoneData};
 use crate::format::Password;
-use crate::format::part_writer::{DEFAULT_SPLIT_BYTES, PartSpec};
+use crate::format::part_reader::SeriesReader;
+use crate::format::part_writer::{DEFAULT_SPLIT_BYTES, PartSeriesWriter, PartSpec};
 use crate::model::category::CategoryId;
 use crate::model::event::Event;
 use crate::model::phone::{DeviceInfo, RootMode};
@@ -64,6 +68,32 @@ pub fn part_spec(root: &Path, series: &str, category: CategoryId) -> PartSpec {
         password: None,
         work_factor: None,
     }
+}
+
+/// The files of a series, each with its name.
+pub type Written = Vec<(String, Vec<u8>)>;
+
+/// What `copy` puts into a series of `kind`, file by file.
+pub fn written_by(
+    kind: CategoryId,
+    copy: impl FnOnce(&mut PartSeriesWriter) -> Result<Copied>,
+) -> Result<(Copied, Written)> {
+    let tmp = tempfile::tempdir()?;
+    let mut w = PartSeriesWriter::new(part_spec(tmp.path(), kind.id(), kind));
+    let copied = copy(&mut w)?;
+    let parts = w.finish()?;
+    let series = SeriesReader::new(tmp.path(), &parts, None);
+    let mut files = Vec::new();
+    for part in &parts {
+        for entry in series.open(part)?.entries()? {
+            let mut entry = entry?;
+            let path = entry.path()?.to_string_lossy().into_owned();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data)?;
+            files.push((path, data));
+        }
+    }
+    Ok((copied, files))
 }
 
 /// A phone with one photo and one download.

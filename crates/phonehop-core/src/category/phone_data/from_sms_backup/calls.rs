@@ -1,0 +1,157 @@
+//! Calls: `<call number="…" date="…" …/>`.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+
+use crate::Result;
+use crate::category::phone_data::converted::left_out;
+use crate::category::phone_data::from_sms_backup::{Judged, Known, address, key, millis};
+use crate::category::phone_data::text_files::TextFiles;
+use crate::category::phone_data::{Copied, Count};
+use crate::format::part_writer::PartSeriesWriter;
+use crate::sms_backup::records::Attributes;
+
+/// Android's words for whether a call has a number to show.
+const SHOWN: i64 = 1;
+const UNKNOWN: i64 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) enum Why {
+    WithoutDate,
+}
+
+/// The number, and whether it is shown. An old Android wrote a word for a hidden caller into the
+/// number itself.
+fn number(call: &Attributes) -> (&str, i64) {
+    let shown = call.number("presentation");
+    match call.text("number").and_then(address) {
+        Some("-1") => ("", UNKNOWN),
+        Some("-2") => ("", 2),
+        Some("-3") => ("", 4),
+        Some(number) => (number, shown.unwrap_or(SHOWN)),
+        None => ("", shown.filter(|s| *s != SHOWN).unwrap_or(UNKNOWN)),
+    }
+}
+
+pub(super) fn judge(call: &Attributes, known: &mut Known) -> Judged<Why> {
+    let field = |name| call.text(name).unwrap_or_default();
+    known.name(Some(number(call).0), call.text("contact_name"));
+    let is_one = millis(call.number("date")).is_some() && call.number("type").is_some();
+    Judged {
+        key: key("call", &["date", "type", "number", "duration"].map(field)),
+        why: (!is_one).then_some(Why::WithoutDate),
+        bytes: 0,
+        picture: false,
+    }
+}
+
+pub(super) fn notes(left: &BTreeMap<Why, u64>) -> Vec<String> {
+    let without = left.get(&Why::WithoutDate).copied().unwrap_or(0);
+    let without = left_out(without, ["call", "calls"], "without a date or a type");
+    without.into_iter().collect()
+}
+
+fn row(call: &Attributes) -> Value {
+    let (number, shown) = number(call);
+    let mut row = json!({
+        "number": number,
+        "date": call.number("date"),
+        "duration": call.number("duration").unwrap_or(0).max(0),
+        "type": call.number("type"),
+        "presentation": shown,
+        "is_read": 1,
+    });
+    for column in [
+        "post_dial_digits",
+        "subscription_id",
+        "subscription_component_name",
+    ] {
+        if let Some(text) = call.text(column) {
+            row[column] = text.into();
+        }
+    }
+    row
+}
+
+pub(super) struct Writer<'a, 'b> {
+    w: &'a mut PartSeriesWriter,
+    count: &'a mut Count<'b>,
+    files: TextFiles,
+    copied: Copied,
+}
+
+impl<'a, 'b> Writer<'a, 'b> {
+    pub(super) fn new(w: &'a mut PartSeriesWriter, count: &'a mut Count<'b>) -> Self {
+        Writer {
+            w,
+            count,
+            files: TextFiles::new("calls", "jsonl"),
+            copied: Copied::default(),
+        }
+    }
+
+    pub(super) fn add(&mut self, call: &Attributes) -> Result<()> {
+        self.files.push(self.w, &format!("{}\n", row(call)))?;
+        self.copied.count += 1;
+        (self.count)(self.copied.count);
+        Ok(())
+    }
+
+    pub(super) fn end(mut self, left: Vec<String>) -> Result<Copied> {
+        self.files.finish(self.w)?;
+        self.copied.warnings = left;
+        Ok(self.copied)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::category::phone_data::from_sms_backup::tests::{come, lines};
+    use crate::sms_backup::Kind;
+
+    #[test]
+    fn calls_as_android_keeps_them() {
+        let xml = r#"<calls count="8">
+            <call number="+491701234567" duration="61" date="1767229200123" type="1" presentation="1" subscription_id="89490" subscription_component_name="com.android.phone/x" post_dial_digits=",12" readable_date="x" contact_name="Ada" />
+            <call number="-2" duration="0" date="1767229200124" type="3" presentation="1" contact_name="(Unknown)" />
+            <call number="" duration="0" date="1767229200125" type="3" presentation="2" />
+            <call number="null" duration="null" date="1767229200126" type="5" />
+            <call number="110" duration="-5" date="1767229200127" type="2" presentation="null" />
+            <call number="110" duration="5" date="null" type="2" />
+            <call number="110" duration="5" date="1767229200128" />
+            <call number="110" duration="-5" date="1767229200127" type="2" presentation="1" />
+        </calls>"#;
+        let (survey, copied, written) = come(Kind::Calls, &[("calls.xml", xml)]);
+        let calls = lines(&written);
+        let short = |c: &Value| {
+            format!(
+                "{} {} {} {}",
+                c["type"], c["duration"], c["presentation"], c["number"]
+            )
+        };
+        let all: Vec<String> = calls.iter().map(short).collect();
+        assert_eq!(
+            all,
+            [
+                "1 61 1 \"+491701234567\"",
+                "3 0 2 \"\"",
+                "3 0 2 \"\"",
+                "5 0 3 \"\"",
+                "2 0 1 \"110\""
+            ]
+        );
+        assert_eq!(calls[0]["date"], 1_767_229_200_123_i64);
+        assert_eq!(calls[0]["post_dial_digits"], ",12");
+        assert_eq!(calls[0]["subscription_id"], "89490");
+        assert_eq!(
+            copied.warnings,
+            [
+                "left out: 2 calls without a date or a type",
+                "1 call that the files have more than once came once"
+            ]
+        );
+        assert_eq!(survey.names().who("0170 1234567"), "Ada");
+    }
+}

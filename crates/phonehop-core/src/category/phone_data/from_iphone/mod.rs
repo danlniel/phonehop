@@ -67,26 +67,20 @@ fn database(b: &IphoneBackup, name: &str, path: &str) -> Result<crate::iphone::d
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
     use std::path::Path;
 
     use super::*;
     use crate::category::shared_storage::iphone as photos;
-    use crate::format::part_reader::SeriesReader;
     use crate::iphone::CAMERA_ROLL;
     use crate::iphone::database::Database;
     use crate::iphone::made_up::iphone;
     use crate::iphone::stored_file::StoredFile;
     use crate::iphone::test_backup::TestBackup;
     use crate::stop::StopFlag;
-    use crate::test_support::part_spec;
+    use crate::test_support::{Written, part_spec, written_by};
 
     /// What `copy` writes, file by file.
-    pub fn written(
-        kind: CategoryId,
-        b: &IphoneBackup,
-        here: &str,
-    ) -> (Copied, Vec<(String, Vec<u8>)>) {
+    pub fn written(kind: CategoryId, b: &IphoneBackup, here: &str) -> (Copied, Written) {
         written_while(kind, b, here, &mut |_| {})
     }
 
@@ -96,24 +90,8 @@ mod tests {
         b: &IphoneBackup,
         here: &str,
         count: &mut Count,
-    ) -> (Copied, Vec<(String, Vec<u8>)>) {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut w = PartSeriesWriter::new(part_spec(tmp.path(), kind.id(), kind));
-        let copied = copy(kind, b, &mut w, count, here).unwrap();
-        let parts = w.finish().unwrap();
-        let series = SeriesReader::new(tmp.path(), &parts, None);
-        let mut files = Vec::new();
-        for part in &parts {
-            let mut archive = series.open(part).unwrap();
-            for entry in archive.entries().unwrap() {
-                let mut entry = entry.unwrap();
-                let path = entry.path().unwrap().to_string_lossy().into_owned();
-                let mut data = Vec::new();
-                entry.read_to_end(&mut data).unwrap();
-                files.push((path, data));
-            }
-        }
-        (copied, files)
+    ) -> (Copied, Written) {
+        written_by(kind, |w| copy(kind, b, w, count, here)).unwrap()
     }
 
     /// Without these columns, something people care about would be missing.
