@@ -1,6 +1,7 @@
 use std::io::{Read, Write};
 
 use age::secrecy::SecretString;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::{Error, Result};
 
@@ -15,6 +16,18 @@ pub struct Password(String);
 impl Password {
     pub fn new(s: impl Into<String>) -> Self {
         Password(s.into())
+    }
+    /// This text, then the other ways that Unicode has to write the same letters: `ü` is one
+    /// character, or a `u` with two dots behind it. Nobody sees which one a keyboard or a file
+    /// gives, but the keys made from them differ.
+    pub fn spellings(text: &str) -> Vec<String> {
+        let mut all = vec![text.to_string()];
+        for other in [text.nfc().collect(), text.nfd().collect()] {
+            if !all.contains(&other) {
+                all.push(other);
+            }
+        }
+        all
     }
     /// For the keys of an iPhone backup, which are made from it.
     pub(crate) fn text(&self) -> &str {

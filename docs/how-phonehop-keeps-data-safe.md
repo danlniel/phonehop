@@ -75,6 +75,16 @@ phonehop compares name, size and date:
 
 It looks at each folder right before it sends it. So a file that an app made while the restore was busy with something else is kept, too.
 
+### Names that your phone refuses
+
+Android 11 and later take no new file with a line break, another control character or one of `" * : < > ? \ |` in its name, or in the name of its folder. Android 9 and 10 do. So on a phone with Android 11 or later:
+
+- **The file gets another name, and the report says which:** `10:30.jpg` is then `10_30-C53EB117.jpg`. A folder gets one, too, and is named once.
+- **Two such files stay two files.** The end of the name is made from the old name, so `10:30.jpg` and `10?30.jpg` do not meet.
+- **The next restore finds it again,** because the new name is always the same.
+- **A phone that was updated from Android 10 or older can still have the old name.** The same file there counts as "already there". A different one stays, even with `--overwrite`: the backup's file then comes under the new name, beside it.
+- **In one case only one of two files comes.** Such an updated phone can then have both `10:30.jpg` and `10_30-C53EB117.jpg`. If you back it up and restore that to a third phone, both would get the same name there. The first one comes, and a warning names the other, which stays in the backup.
+
 ### After a restore that stopped
 
 The phone writes one file after the other, so at most the file it was writing is cut short. phonehop notes on the computer which file it sends. The next restore of the same backup:
@@ -109,7 +119,7 @@ phonehop only adds what the phone does not have yet. **It never changes or delet
 | Call | the same time, number, kind (such as missed) and length |
 | Event | the same ID; or the same calendar, start and title. For a changed date of a repeated event, also the same date of the series |
 
-Two phone numbers are the same when their last 7 digits are, as for Android's own caller ID.
+Two phone numbers are the same when the longer one ends with the shorter one. Spaces, signs and zeros in front do not count, and the shorter one needs at least 7 digits: `+49 170 5551234` is `0170 5551234`, but not `+49 30 5551234`. Two numbers that both start with a country code must be equal. phonehop also knows some other ways to write one number, such as `+49 (0)170 …`, or `8 912 …` for `+7 912 …`. When it cannot be sure, it adds the entry: one that is there twice is better than one that is missing.
 
 - **Contacts and events of an account** are left out: they come back when you sign in to it. On Android 16 or newer a phone can be set to put every new contact into an account. phonehop then adds no contact before you agree, because that uploads it.
 - **Very large contact photos** are made smaller, to the size at which Android itself keeps them: it takes at most 1 MB at once. If Android cannot read a photo, the contact is added without it, and the summary says so.
@@ -146,7 +156,7 @@ Android has to stop, and the screen goes black for about a minute. The new IDs a
 
 - **An export is not encrypted, also when the backup is.** It is made for other programs, so anyone who can open its folder can read your messages. phonehop says so when it starts, at the end, and in the export's `README.txt`. On macOS and Linux, other users of the computer cannot open the folder, unless it is on a drive without permissions, such as most USB sticks. Delete it when you no longer need it.
 - **The backup is only read,** and no phone is needed. phonehop refuses to export into the backup's own folder.
-- **Nothing is written over.** Each export gets a new folder, and two files that would have the same name on your drive get a number: `a.jpg`, `a (2).jpg`. A name that your drive does not take is written with `_` for each character that is not plain ASCII, and cut to 100 bytes if it is longer, and phonehop lists the names it changed.
+- **Nothing is written over.** Each export gets a new folder, and two files that would have the same name on your drive get a number: `a.jpg`, `a (2).jpg`. A name that your drive does not take is written with `_` for each character that is not plain ASCII, and cut to 100 bytes if it is longer. If the drive does not take that either, the file is called `file`, with its ending, and a folder `folder`. phonehop lists the names it changed.
 - **A damaged part of a backup costs only what it held.** phonehop checks each part before it opens it. The rest is exported, and the summary and `README.txt` name what is missing. A file that your drive does not take, because of its size or its long path, costs only itself, too.
 - **The pages are safe to open.** They run no scripts and load nothing from the network, whatever is in a message. A message can still hold a dangerous address or attachment, as on the phone.
 - **Wi-Fi passwords, app data and device IDs stay in the backup.**
@@ -242,6 +252,7 @@ Where each part is, and tests that show it. Paths are below `crates/phonehop-cor
 | An archive that ends early is a lost phone | `category/phone_tar/copy.rs` | `engine/tests/interrupted.rs` |
 | What the phone has, right before a folder is sent | `category/shared_storage/restore.rs` | `engine/tests/changed_meanwhile.rs` |
 | Which names are one file for the phone (`A` and `a`, `é` in both spellings) | `model/storage_name.rs` | `device/storage.rs`, `fake_phone/tree.rs`, `engine/tests/restore_files.rs` |
+| Names that Android 11 and later refuse, and the new ones | `category/shared_storage/names.rs` | in the same file, `engine/tests/restore_files.rs`, `engine/tests/transfer.rs`, and `tests/emulator/run.sh` with a real Android |
 | Which file was cut short | `journal/restore_log.rs`, `category/shared_storage/resume.rs` | `engine/tests/resumed_restore.rs` |
 | Sizes after a restore | `category/phone_tar/check.rs`, `category/shared_storage/sent.rs` | `engine/tests/interrupted.rs` |
 | App data | `category/app_data/restore.rs` | in the same file |

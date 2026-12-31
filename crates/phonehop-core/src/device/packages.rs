@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::device::Device;
 use crate::device::cmd::Cmd;
-use crate::device::parse::{FileStat, parse_stat_listing};
+use crate::device::parse::{FileStat, STAT_FORMAT, parse_stat_listing};
 use crate::model::package_name::valid_package;
 use crate::{Error, Result};
 
@@ -322,9 +322,9 @@ fn apk_files_of(dev: &dyn Device, packages: &[String]) -> Result<BTreeMap<String
     let mut stats: BTreeMap<String, FileStat> = BTreeMap::new();
     for chunk in chunk_args(&all, ARGS_BATCH_BYTES) {
         let cmd = Cmd::new("stat")
-            .args(["-c", "%s %Y %n"])
+            .args(["-c", STAT_FORMAT])
             .args(chunk.iter().cloned());
-        for s in parse_stat_listing(&dev.run(&cmd)?.text()) {
+        for s in parse_stat_listing(&dev.run(&cmd)?.exact_text()) {
             stats.insert(s.path.clone(), s);
         }
     }
@@ -577,7 +577,7 @@ mod tests {
         let whole = apk_files(&d, "com.example.chat").unwrap().unwrap();
         assert_eq!(whole.apks.len(), 2);
         let first = &whole.apks[0];
-        let line = format!("{} {} {}\n", first.size, first.mtime, first.path);
+        let line = format!("{} {} {}//\n", first.size, first.mtime, first.path);
         d.cut_next_answer_to("stat -c", line.len(), 0);
         let half = apk_files(&d, "com.example.chat").unwrap().unwrap();
         assert_eq!(half.unseen, [whole.apks[1].path.clone()]);

@@ -302,7 +302,7 @@ fn a_storage_that_stops_during_a_look_hides_no_file() {
                 target.put_file(&format!("{folder}/a.jpg"), b"other", 1);
                 let (seen, missing) = match whole_folder {
                     true => (String::new(), folder.clone()),
-                    false => (format!("5 1 {folder}/a.jpg\n"), path.clone()),
+                    false => (format!("5 1 {folder}/a.jpg//\n"), path.clone()),
                 };
                 let says = format!("find: '{missing}': No such file or directory\n");
                 let looks_at = format!("find {folder} -type f");
@@ -349,7 +349,7 @@ fn a_storage_that_stops_after_a_look_with_gaps_hides_no_file() {
             target.put_file(&thumb, b"t", 1);
             let (seen, missing) = match whole_folder {
                 true => (String::new(), folder.clone()),
-                false => (format!("5 1 {folder}/a.jpg\n"), path.clone()),
+                false => (format!("5 1 {folder}/a.jpg//\n"), path.clone()),
             };
             let says = format!("find: '{missing}': No such file or directory\n");
             let looks_at = format!("find {folder} -type f");

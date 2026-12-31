@@ -10,6 +10,7 @@ use crate::Result;
 use crate::category::permissions::GRANT_SCRIPT;
 use crate::device::cmd::Cmd;
 use crate::device::packages::APK_PATHS_SCRIPT;
+use crate::device::parse::STAT_FORMAT;
 use crate::device::{CmdOutput, SinkStream};
 
 /// What the fake package manager reads from a fake `base.apk` (it is JSON).
@@ -449,7 +450,7 @@ fn stat_files(dev: &FakeDevice, paths: &[&str]) -> CmdOutput {
     let (mut out, mut err) = (String::new(), String::new());
     for p in paths {
         match dev.file(p) {
-            Some((data, mtime)) => out.push_str(&format!("{} {mtime} {p}\n", data.len())),
+            Some((data, mtime)) => out.push_str(&format!("{} {mtime} {p}//\n", data.len())),
             None => err.push_str(&format!("stat: '{p}': No such file or directory\n")),
         }
     }
@@ -708,7 +709,7 @@ pub(super) fn run(dev: &FakeDevice, _cmd: &Cmd, a: &[&str]) -> Option<CmdOutput>
         ["sh", "-c", script, "sh", pkgs @ ..] if *script == APK_PATHS_SCRIPT => {
             apk_paths(dev, pkgs)
         }
-        ["stat", "-c", "%s %Y %n", paths @ ..] if !paths.is_empty() => stat_files(dev, paths),
+        ["stat", "-c", STAT_FORMAT, paths @ ..] if !paths.is_empty() => stat_files(dev, paths),
         ["dumpsys", "package", pkg] => dumpsys(dev, pkg),
         ["pm", "install-create", flags @ ..] => install_create(dev, flags),
         ["pm", "install-commit", sid] => install_commit(dev, sid),
@@ -1067,11 +1068,11 @@ mod tests {
             )
         );
         let st = d
-            .run(&Cmd::new("stat").args(["-c", "%s %Y %n", &format!("{dir}/base.apk")]))
+            .run(&Cmd::new("stat").args(["-c", STAT_FORMAT, &format!("{dir}/base.apk")]))
             .unwrap();
         assert!(
             st.text()
-                .ends_with(&format!(" 1700000000 {dir}/base.apk\n")),
+                .ends_with(&format!(" 1700000000 {dir}/base.apk//\n")),
             "{}",
             st.text()
         );

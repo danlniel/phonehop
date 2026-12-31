@@ -8,6 +8,7 @@ ADB="${ADB:-adb}"
 . "$(dirname "$0")/personal_lib.sh"
 wait_for_emulator "$S"
 R=/storage/emulated/0
+SDK="$("$ADB" -s "$S" shell getprop ro.build.version.sdk | tr -d '\r')"
 OUT="$(mktemp -d)"
 # A real 8x8 JPEG (369 bytes): Android 9's scanner keeps undecodable "images"
 # out of MediaStore's image list (media_type 0), so a placeholder would fail.
@@ -177,6 +178,87 @@ exclude_round_trip() {
   echo "exclude round trip OK"
 }
 
+# The characters of ASCII that this phone refuses in the name of a new file, each as its number.
+# Not `/`, which no name has.
+refused_characters() {
+  "$ADB" -s "$S" shell sh <<'EOF' | tr -d '\r' | paste -s -d ' ' -
+cd /storage/emulated/0/Download || exit 1
+i=1
+while [ $i -le 127 ]; do
+  name="$(printf "odd\\$(printf %03o $i)name")"
+  if [ $i != 47 ]; then
+    if (: > "$name") 2>/dev/null; then rm -f "$name"; else echo $i; fi
+  fi
+  i=$((i + 1))
+done
+EOF
+}
+
+# Whether a restore found the four files of each of the three folders on the phone.
+found_all_again() { # found_all_again LOG
+  ! grep -E '[1-9][0-9]* files restored' "$1" &&
+    [ "$(sed '1,/^Summary:/d' "$1" | grep -c 'ph e2e.* 0 files restored.* 4 already there')" = 3 ]
+}
+
+# Three folders of four files, with spaces at the ends, line breaks, carriage returns and a `?` in
+# their names. From Android 11 on, shared storage refuses new files with such a path, apart from
+# the spaces. A phone that was updated from an older Android has some, so root makes them there,
+# as the files of the same user as all others.
+make_odd_names() {
+  local in="$R" sh="sh" owner=""
+  if [ "$SDK" -ge 30 ]; then
+    in=/data/media/0 sh="su 0 sh"
+    sh_phone "touch $R/Download/ph-owner"
+    owner="$(sh_phone "su 0 stat -c %u:%g $in/Download/ph-owner" | tr -d '\r')"
+    sh_phone "rm $R/Download/ph-owner"
+  fi
+  # shellcheck disable=SC2086
+  "$ADB" -s "$S" shell $sh <<EOF
+cd $in || exit 1
+for d in 'ph e2e ' \$'ph e2e\nDCIM' \$'ph e2e\r'; do
+  mkdir "\$d" && echo 1 > "\$d"/\$'a\nb.txt' && echo 2 > "\$d/a?b.txt" &&
+    echo 3 > "\$d"/\$'c\r.txt' && echo 4 > "\$d/ d " || exit 1
+done
+[ -z "$owner" ] || { chown -R $owner 'ph e2e'* && chmod -R u+rwX 'ph e2e'* && restorecon -R 'ph e2e'*; }
+EOF
+}
+
+# Each odd folder is one folder, and a second restore finds every file on the phone again. Where
+# the phone refuses such names, the files come under others, and none is lost.
+odd_names_round_trip() {
+  local B before after refused="" path="%n"
+  sh_phone "rm -rf $R/'ph e2e'*"
+  [ "$SDK" -lt 30 ] || { refused="$(seq 1 31 | paste -s -d ' ' -) 34 42 58 60 62 63 92 124 127" path=""; }
+  after="$(refused_characters)"
+  [ "$after" = "$refused" ] || {
+    echo "FAIL: this phone refuses the characters '$after', not '$refused'"; exit 1
+  }
+  # Sizes, dates and what is in them; the names, too, where the phone keeps them.
+  local look="cd $R && find 'ph e2e'* -type f -exec stat -c '%s %Y $path' {} + | sort; cat 'ph e2e'*/* | sort"
+  make_odd_names
+  before="$(sh_phone "$look")"
+  [ "$(sh_phone "cd $R && find 'ph e2e'* -type f -print0" | tr -cd '\0' | wc -c | tr -d ' ')" = 12 ] || {
+    echo "FAIL: could not make files with odd names: $before"; exit 1
+  }
+  "$PH" backup -d "$S" --to "$OUT/odd" --only files --no-encrypt
+  B="$(ls -d "$OUT/odd"/phonehop_*)"
+  restore "$B" 2>&1 | tee "$OUT/odd.log"
+  found_all_again "$OUT/odd.log" || { echo "FAIL: a restore sent files that are there"; exit 1; }
+  sh_phone "rm -rf $R/'ph e2e'*"
+  restore "$B" 2>&1 | tee "$OUT/odd.log"
+  after="$(sh_phone "$look")"
+  diff <(echo "$before") <(echo "$after") || { echo "FAIL: files with odd names differ"; exit 1; }
+  # Two folders, and three files in each of the three.
+  after="$(sed '1,/^Summary:/d' "$OUT/odd.log" | grep -c ' is now .*: Android 11 and later refuse its old name' || true)"
+  [ "$after" = "$([ "$SDK" -lt 30 ] && echo 0 || echo 11)" ] || {
+    echo "FAIL: the report names $after new names"; exit 1
+  }
+  restore "$B" 2>&1 | tee "$OUT/odd.log"
+  found_all_again "$OUT/odd.log" || { echo "FAIL: a second restore sent files again"; exit 1; }
+  sh_phone "rm -rf $R/'ph e2e'*"
+  echo "round trip of odd names OK"
+}
+
 # Waits until adb can talk to the phone, at most a minute.
 wait_for_phone() {
   local i
@@ -266,6 +348,7 @@ export PHONEHOP_PASSWORD="e2e secret"
 round_trip encrypted
 unset PHONEHOP_PASSWORD
 exclude_round_trip
+odd_names_round_trip
 big_file_round_trip
 wipe
 echo "E2E OK"

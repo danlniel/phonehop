@@ -9,19 +9,31 @@ fn is_hidden(c: char) -> bool {
     c.is_control()
         || is_invisible(c)
         || matches!(c, '\u{2028}' | '\u{2029}' | '\u{fff9}'..='\u{fffb}')
+        // A blank of braille, and a note of music without its head.
+        || matches!(c, '\u{2800}' | '\u{1d159}')
 }
 
-/// The blocks that hold the emoji, with the symbols beside them.
+/// The emoji that are a sign of the text unless U+FE0F behind them asks for the picture. From
+/// Unicode's `emoji-variation-sequences.txt` and `emoji-data.txt`, version 18. A new emoji is a
+/// picture from the start, so this list stays as it is.
+const SIGN_FIRST: &str = "\
+    ©®‼⁉™ℹ↔↕↖↗↘↙↩↪⌨⏏⏭⏮⏯⏱⏲⏸⏹⏺Ⓜ▪▫▶◀◻◼☀☁☂☃☄☎☑☘☝☠☢☣☦\
+    ☪☮☯☸☹☺♀♂♟♠♣♥♦♨♻♾⚒⚔⚕⚖⚗⚙⚛⚜⚠⚧⚰⚱⛈⛏⛑⛓⛩⛰⛱⛴⛷⛸⛹✂✈✉✌✍\
+    ✏✒✔✖✝✡✳✴❄❇❣❤➡⤴⤵⬅⬆⬇〰〽㊗㊙🅰🅱🅾🅿🈂🈷🌡🌤🌥🌦🌧🌨🌩🌪🌫🌬🌶🍽🎖🎗🎙🎚\
+    🎛🎞🎟🏋🏌🏍🏎🏔🏕🏖🏗🏘🏙🏚🏛🏜🏝🏞🏟🏳🏵🏷🐿👁📽🕉🕊🕯🕰🕳🕴🕵🕶🕷🕸🕹🖇🖊🖋🖌🖍🖐🖥🖨\
+    🖱🖲🖼🗂🗃🗄🗑🗒🗓🗜🗝🗞🗡🗣🗨🗯🗳🗺🛋🛍🛎🛏🛠🛡🛢🛣🛤🛥🛩🛰🛳";
+
+/// The emoji of that list that are a picture unless U+FE0E asks for the sign. All other pictures
+/// have one form only.
+const PICTURE_FIRST: &str = "\
+    ⌚⌛⏩⏪⏫⏬⏰⏳◽◾☔☕♈♉♊♋♌♍♎♏♐♑♒♓♿⚓⚡⚪⚫⚽⚾⛄⛅⛎⛔⛪⛲⛳⛵⛺⛽✅✊✋\
+    ✨❌❎❓❔❕❗➕➖➗➰➿⬛⬜⭐⭕🀄🈚🈯🌍🌎🌏🌕🌜🍸🎓🎧🎬🎭🎮🏂🏄🏆🏊🏠🏭🐈🐕🐟🐦👂👆👇👈\
+    👉👍👎👓👪👽💣💰💳💻💿📋📚📟📤📥📦📪📫📬📭📷📹📺📻🔈🔍🔒🔓🕐🕑🕒🕓🕔🕕🕖🕗🕘🕙🕚🕛🕜🕝🕞\
+    🕟🕠🕡🕢🕣🕤🕥🕦🕧😐🚇🚍🚑🚔🚘🚭🚲🚹🚺🚼";
+
+/// New emoji come into these blocks. Those before them are in the lists.
 fn is_emoji(c: char) -> bool {
-    matches!(
-        c,
-        '©' | '®' | '‼' | '⁉' | '™' | 'ℹ' | 'Ⓜ' | '⤴' | '⤵' | '〰' | '〽' | '㊗' | '㊙'
-            | '\u{2190}'..='\u{21ff}'
-            | '\u{2300}'..='\u{23ff}'
-            | '\u{25a0}'..='\u{27bf}'
-            | '\u{2b00}'..='\u{2bff}'
-            | '\u{1f000}'..='\u{1faff}'
-    )
+    matches!(c, '\u{1f000}'..='\u{1faff}') || SIGN_FIRST.contains(c) || PICTURE_FIRST.contains(c)
 }
 
 fn is_kanji(c: char) -> bool {
@@ -54,14 +66,30 @@ fn is_virama(c: char) -> bool {
     )
 }
 
-/// A letter of the scripts whose letters join: Arabic and its neighbours, and the Indic ones.
+/// A letter of the scripts whose letters join: Arabic, Syriac, N'Ko and Mandaic, those of India,
+/// Burmese and Khmer. Some letters of Arabic never join the next one, but people split a word
+/// behind them in the same way.
 fn joins(c: char) -> bool {
-    c.is_alphabetic() && matches!(c, '\u{600}'..='\u{109f}' | '\u{1780}'..='\u{17ff}')
+    let script = matches!(
+        c,
+        '\u{600}'..='\u{77f}'
+            | '\u{7c0}'..='\u{7ff}'
+            | '\u{840}'..='\u{dff}'
+            | '\u{1000}'..='\u{109f}'
+            | '\u{1780}'..='\u{17ff}'
+    );
+    c.is_alphabetic() && script
+}
+
+fn is_braille(c: char) -> bool {
+    matches!(c, '\u{2801}'..='\u{28ff}')
 }
 
 /// Whether the hidden character `c` does its work between `before` and `after`: it chooses the
-/// form of an emoji or a kanji, makes one picture of several, or joins or splits the letters of
-/// a word.
+/// form of an emoji or a kanji, makes one picture of several, joins or splits the letters of a
+/// word, or stands between two words of braille. Which emoji make one picture together, and
+/// which kanji have a second form, depends on the fonts and on lists that grow every year: there
+/// it stays, even if two names then look the same.
 fn belongs(before: &str, c: char, after: Option<char>) -> bool {
     let mut back = before.chars().rev();
     let Some(last) = back.next() else {
@@ -71,7 +99,9 @@ fn belongs(before: &str, c: char, after: Option<char>) -> bool {
     match c {
         '\u{fe0e}' | '\u{fe0f}' => {
             let key = last.is_ascii_digit() || last == '#' || last == '*';
-            is_emoji(last) || (key && after == '\u{20e3}')
+            SIGN_FIRST.contains(last)
+                || (c == '\u{fe0e}' && PICTURE_FIRST.contains(last))
+                || (key && after == '\u{20e3}')
         }
         '\u{e0100}'..='\u{e01ef}' => is_kanji(last),
         '\u{200d}' if is_emoji(after) => match last {
@@ -80,6 +110,7 @@ fn belongs(before: &str, c: char, after: Option<char>) -> bool {
         },
         '\u{200d}' => (is_virama(last) && joins(after)) || (joins(last) && is_virama(after)),
         '\u{200c}' => (joins(last) || is_virama(last)) && joins(after),
+        '\u{2800}' => is_braille(last) && is_braille(after),
         _ => false,
     }
 }
@@ -104,6 +135,11 @@ pub fn clean(line: &str) -> String {
         }
     }
     s
+}
+
+/// A name without what nobody sees in it: two names that look the same have the same.
+pub fn seen(name: &str) -> String {
+    name.chars().filter(|c| !is_hidden(*c)).collect()
 }
 
 #[cfg(test)]
@@ -208,6 +244,46 @@ mod tests {
         ] {
             assert_eq!(clean(name), shown);
         }
+    }
+
+    /// A hidden character that changes nothing where it is: two names would look the same.
+    #[test]
+    fn a_hidden_character_without_work_is_shown() {
+        for (name, shown) in [
+            // A picture already, a picture with one form only, and symbols that are no emoji.
+            ("✨\u{fe0f}", "✨<U+FE0F>"),
+            ("🎉\u{fe0f}", "🎉<U+FE0F>"),
+            ("🎉\u{fe0e}", "🎉<U+FE0E>"),
+            ("★\u{fe0f}", "★<U+FE0F>"),
+            ("★\u{200d}★", "★<U+200D>★"),
+            ("→\u{200d}→", "→<U+200D>→"),
+            // Thai, Lao and Tibetan letters stand side by side.
+            ("ก\u{200c}ข", "ก<U+200C>ข"),
+            ("ກ\u{200c}ຂ", "ກ<U+200C>ຂ"),
+            ("ཀ\u{200c}ཁ", "ཀ<U+200C>ཁ"),
+        ] {
+            assert_eq!(clean(name), shown);
+        }
+        for name in [
+            "✨\u{fe0e}",
+            "✈\u{fe0f} 2026",
+            // Persian is typed like this, also after a letter that joins nothing.
+            "کار\u{200c}ها",
+            // Unicode adds pictures of several emoji every year.
+            "🎉\u{200d}🎉",
+        ] {
+            assert_eq!(clean(name), name);
+        }
+    }
+
+    /// Signs that are only a blank. In braille it stands between the words.
+    #[test]
+    fn a_blank_that_is_no_space_is_shown() {
+        assert_eq!(clean("\u{2800}"), "<U+2800>");
+        assert_eq!(clean("Ada\u{2800}"), "Ada<U+2800>");
+        assert_eq!(clean("a\u{1d159}b"), "a<U+1D159>b");
+        let braille = "⠓⠑⠇⠇⠕\u{2800}⠽⠕⠥";
+        assert_eq!(clean(braille), braille);
     }
 
     /// Also when a name spells such a mark out.

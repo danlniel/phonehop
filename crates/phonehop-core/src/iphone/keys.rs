@@ -72,6 +72,38 @@ fn unwrap(with: &Key, wrapped: &[u8]) -> Option<Key> {
     (len == key.len()).then_some(key)
 }
 
+/// The key that unwraps those of the classes.
+fn key_of(password: &str, first: (u32, &[u8]), second: (u32, &[u8])) -> Result<Key> {
+    let secret = password.as_bytes();
+    let [most_first, most_second] = MOST_ROUNDS;
+    let ((rounds, salt), (rounds_after, salt_after)) = (first, second);
+    let first = derive(pbkdf2::PBKDF2_HMAC_SHA256, most_first, rounds, salt, secret)?;
+    let kind = pbkdf2::PBKDF2_HMAC_SHA1;
+    derive(kind, most_second, rounds_after, salt_after, &first)
+}
+
+/// None: this key does not open them.
+fn class_keys(classes: &[(&[u8], &[u8])], key: &Key) -> Result<Option<BTreeMap<u32, Key>>> {
+    let mut keys = BTreeMap::new();
+    for class in classes.chunk_by(|_, next| next.0 != b"UUID") {
+        let of = |name: &[u8]| class.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
+        let (Some(id), Some(wrap), Some(wrapped)) = (of(b"CLAS"), of(b"WRAP"), of(b"WPKY")) else {
+            continue;
+        };
+        if number(wrap)? & BY_PASSWORD == 0 {
+            continue;
+        }
+        let Some(class_key) = unwrap(key, wrapped) else {
+            return Ok(None);
+        };
+        keys.insert(number(id)?, class_key);
+    }
+    match keys.is_empty() {
+        true => Err(damaged()),
+        false => Ok(Some(keys)),
+    }
+}
+
 impl ClassKeys {
     /// `list`: `BackupKeyBag` of `Manifest.plist`. A wrong password is known here, before any
     /// file is read.
@@ -87,30 +119,11 @@ impl ClassKeys {
             let found = about.iter().find(|(n, _)| *n == name);
             found.map(|(_, value)| *value).ok_or_else(damaged)
         };
-        let secret = password.text().as_bytes();
-        let [most_first, most_second] = MOST_ROUNDS;
-        let (rounds, salt) = (number(of(b"DPIC")?)?, of(b"DPSL")?);
-        let first = derive(pbkdf2::PBKDF2_HMAC_SHA256, most_first, rounds, salt, secret)?;
-        let (rounds, salt) = (number(of(b"ITER")?)?, of(b"SALT")?);
-        let key = derive(pbkdf2::PBKDF2_HMAC_SHA1, most_second, rounds, salt, &first)?;
-
-        let mut keys = BTreeMap::new();
-        for class in classes.chunk_by(|_, next| next.0 != b"UUID") {
-            let of = |name: &[u8]| class.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
-            let (Some(id), Some(wrap), Some(wrapped)) = (of(b"CLAS"), of(b"WRAP"), of(b"WPKY"))
-            else {
-                continue;
-            };
-            if number(wrap)? & BY_PASSWORD == 0 {
-                continue;
-            }
-            let class_key = unwrap(&key, wrapped).ok_or(Error::WrongPassword)?;
-            keys.insert(number(id)?, class_key);
-        }
-        match keys.is_empty() {
-            true => Err(damaged()),
-            false => Ok(ClassKeys(keys)),
-        }
+        let first = (number(of(b"DPIC")?)?, of(b"DPSL")?);
+        let second = (number(of(b"ITER")?)?, of(b"SALT")?);
+        let key = key_of(password.text(), first, second)?;
+        let keys = class_keys(classes, &key)?.ok_or(Error::WrongPassword)?;
+        Ok(ClassKeys(keys))
     }
 
     /// The key of a file: the number of its class, its lowest digit first, and the wrapped key.

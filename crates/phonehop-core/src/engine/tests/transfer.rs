@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::Error;
 use crate::category::device_id::SSAID_PATH;
-use crate::category::shared_storage::Conflict;
+use crate::category::shared_storage::{Conflict, new_path};
 use crate::device::{Device, STORAGE_ROOT as R};
 use crate::engine::{
     RestoreJob, TransferJob, plan_transfer, run_transfer, run_transfer_with_copy, wait_for_phones,
@@ -1019,7 +1019,8 @@ fn a_name_that_is_no_text_is_named_in_both_ways_of_reading() {
     }
 }
 
-/// A name with a line break moves whole when only some files are named, too.
+/// A name with a line break moves whole when only some files are named, too. This new phone
+/// refuses it: the old phone is asked for the old name, and the new one gets another.
 #[test]
 fn a_name_with_a_line_break_moves_in_both_ways_of_reading() {
     for one_stream in [true, false] {
@@ -1033,13 +1034,186 @@ fn a_name_with_a_line_break_moves_in_both_ways_of_reading() {
         let (report, _) = photos(&old, &new, tmp.path());
         let dcim = item(&report, "photos:DCIM");
         assert!(matches!(dcim.outcome, Outcome::Done { .. }), "{report:#?}");
-        assert_eq!(dcim.warnings, Vec::<String>::new(), "{one_stream}");
-        let got = new.file(&format!("{R}/{odd}"));
+        let there = "DCIM/Camera/two_lines-4DD8B5E9.jpg";
+        assert_eq!(dcim.warnings, [is_now(odd, there)], "{one_stream}");
+        let got = new.file(&format!("{R}/{there}"));
         assert_eq!(got, Some((b"odd".to_vec(), 1_600_000_003)), "{one_stream}");
         let reads = old.log().into_iter().filter(|c| c.starts_with("tar -c"));
         let reads: Vec<String> = reads.collect();
         assert_eq!(reads.len(), 1, "{one_stream}: {reads:#?}");
     }
+}
+
+/// The report about a name that the new phone refuses.
+fn is_now(old: &str, new: &str) -> String {
+    format!("{old} is now {new}: Android 11 and later refuse its old name")
+}
+
+/// Names that the new phone refuses: the next move finds the files under their new ones, and
+/// reads nothing again.
+#[test]
+fn a_second_move_finds_the_files_with_new_names() {
+    for one_stream in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = photo_phone(29);
+        let names = ["10:30.jpg", "10?30.jpg", "10_30.jpg", "Trip: Rome/a.jpg"];
+        for name in names {
+            let data = name.as_bytes();
+            old.put_file(&format!("{R}/DCIM/{name}"), data, 1_600_000_003);
+        }
+        let new = new_phone(one_stream);
+        let (first, _) = photos(&old, &new, tmp.path());
+        let first = item(&first, "photos:DCIM");
+        assert_eq!(first.warnings.len(), 3, "{first:#?}");
+        let has = new.paths_under(&format!("{R}/DCIM"));
+        let files = has.iter().filter_map(|path| new.file(path));
+        let data: Vec<Vec<u8>> = files.map(|(data, _)| data).collect();
+        for name in names {
+            let found = data.iter().filter(|data| *data == name.as_bytes());
+            assert_eq!(found.count(), 1, "{one_stream}: {name}: {has:#?}");
+        }
+        let read = old.bytes_read();
+        let (again, _) = photos(&old, &new, tmp.path());
+        let again = item(&again, "photos:DCIM");
+        let Outcome::Done { detail } = &again.outcome else {
+            panic!("{again:#?}");
+        };
+        assert!(
+            detail.starts_with("0 files moved (0.0 MB), 7 already"),
+            "{detail}"
+        );
+        let sorted = |item: &crate::model::report::ItemReport| {
+            let mut warnings = item.warnings.clone();
+            warnings.sort();
+            warnings
+        };
+        assert_eq!(sorted(again), sorted(first), "{one_stream}");
+        assert_eq!(new.paths_under(&format!("{R}/DCIM")), has, "{one_stream}");
+        assert_eq!(old.bytes_read(), read, "{one_stream}");
+    }
+}
+
+/// The new phone has a part of a folder at the top of the storage under its new name: only files
+/// are asked for, not the whole folder.
+#[test]
+fn a_top_folder_that_is_there_under_its_new_name_is_not_read_whole() {
+    let folder = "Trip: Rome";
+    let there = new_path(folder, 35).unwrap();
+    for (has_some, asks) in [(false, "'./Trip: Rome'"), (true, "'./Trip: Rome/a.txt'")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = FakeDevice::android(30).with_serial("OLD01");
+        old.put_file(&format!("{R}/{folder}/a.txt"), b"a", 1_600_000_000);
+        let new = FakeDevice::android(35).with_serial("NEW01");
+        if has_some {
+            new.put_file(&format!("{R}/{there}/mine.txt"), b"mine", 1);
+        }
+        let mut j = transfer(&old, &new, tmp.path());
+        j.target.only = Some(vec![CategoryId::Files]);
+        let (report, _) = run(j);
+        let got = new.file(&format!("{R}/{there}/a.txt"));
+        assert_eq!(got, Some((b"a".to_vec(), 1_600_000_000)), "{report:#?}");
+        let reads = old.log().into_iter().filter(|c| c.starts_with("tar -c"));
+        let reads: Vec<String> = reads.collect();
+        assert!(matches!(&reads[..], [r] if r.ends_with(asks)), "{reads:#?}");
+    }
+}
+
+/// Two files of the old phone that get one name on the new one: the first stays there, also
+/// when a later move replaces what differs.
+#[test]
+fn of_two_files_that_get_one_name_the_first_stays_in_every_move() {
+    let first = "DCIM/Camera/a:b.jpg";
+    let second = new_path(first, 35).unwrap();
+    for one_stream in [true, false] {
+        for over in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let old = photo_phone(30);
+            old.put_file(&format!("{R}/{first}"), b"first", 1_600_000_003);
+            old.put_file(&format!("{R}/{second}"), b"the second", 1_500_000_000);
+            let new = new_phone(one_stream);
+            for run_no in 1..=3 {
+                let report = match over {
+                    true => photos_over(&old, &new, tmp.path()),
+                    false => photos(&old, &new, tmp.path()).0,
+                };
+                let has = new.file(&format!("{R}/{second}")).unwrap();
+                let case = format!("one stream {one_stream}, over {over}, run {run_no}");
+                assert_eq!(has, (b"first".to_vec(), 1_600_000_003), "{case}");
+                let why = format!(
+                    "skipped {second}: on the new phone it would have the same name as {first}, \
+                     which the old phone has, too"
+                );
+                let warnings = &item(&report, "photos:DCIM").warnings;
+                assert_eq!(*warnings, [why, is_now(first, &second)], "{case}");
+            }
+        }
+    }
+}
+
+/// Android 10 cannot open a file whose name the new phone refuses: what came in its place is
+/// taken away under the new name, and the report names the old one.
+#[test]
+fn an_unopened_file_with_a_new_name_leaves_nothing_in_its_place() {
+    for name in ["DCIM/Camera/b:2.jpg", "DCIM/Camera/b\n2.jpg"] {
+        for one_stream in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let old = photo_phone(29);
+            old.put_file(&format!("{R}/{name}"), &[2u8; 100], 1_600_000_009);
+            old.tar_cannot_open(&format!("{R}/{name}"));
+            let new = new_phone(one_stream);
+            for _ in 0..2 {
+                let (report, _) = photos(&old, &new, tmp.path());
+                let dcim = item(&report, "photos:DCIM");
+                let says = format!("the old phone could not open {name}, so it was not moved");
+                assert_eq!(dcim.warnings, [says], "{one_stream}: {report:#?}");
+                let has = new.paths_under(&format!("{R}/DCIM/Camera"));
+                let want = ["", "/a.jpg", "/b.jpg", "/c.jpg"];
+                let want = want.map(|name| format!("{R}/DCIM/Camera{name}"));
+                assert_eq!(has, want, "{one_stream}");
+            }
+        }
+    }
+}
+
+/// The new phone has another version under the old name, from before its update. That one is
+/// not touched when the old phone's cannot be opened, also with `Overwrite`.
+#[test]
+fn an_unopened_file_with_a_new_name_leaves_the_old_one_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = photo_phone(29);
+    let name = "DCIM/Camera/b:2.jpg";
+    old.put_file(&format!("{R}/{name}"), &[2u8; 100], 1_600_000_009);
+    old.tar_cannot_open(&format!("{R}/{name}"));
+    let new = new_phone(false);
+    new.put_file(&format!("{R}/{name}"), b"its own", 7);
+    let report = photos_over(&old, &new, tmp.path());
+    let says = format!(
+        "the old phone could not open {name}, so it was not moved, and the new phone keeps its own version"
+    );
+    assert_eq!(item(&report, "photos:DCIM").warnings, [says]);
+    let got = new.file(&format!("{R}/{name}"));
+    assert_eq!(got, Some((b"its own".to_vec(), 7)));
+    let has = new.paths_under(&format!("{R}/DCIM/Camera"));
+    assert_eq!(has.len(), 5, "{has:#?}");
+}
+
+/// The same with the new phone's own version under the new name: the report says that it stays.
+#[test]
+fn an_unopened_file_leaves_the_one_under_its_new_name_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = photo_phone(29);
+    let name = "DCIM/Camera/b:2.jpg";
+    old.put_file(&format!("{R}/{name}"), &[2u8; 100], 1_600_000_009);
+    old.tar_cannot_open(&format!("{R}/{name}"));
+    let new = new_phone(false);
+    let there = format!("{R}/{}", new_path(name, 35).unwrap());
+    new.put_file(&there, b"its own", 7);
+    let report = photos_over(&old, &new, tmp.path());
+    let says = format!(
+        "the old phone could not open {name}, so it was not moved, and the new phone keeps its own version"
+    );
+    assert_eq!(item(&report, "photos:DCIM").warnings, [says]);
+    assert_eq!(new.file(&there), Some((b"its own".to_vec(), 7)));
 }
 
 /// A batch of names fits the command line as it is sent, quoted: Windows takes 32,767

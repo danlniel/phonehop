@@ -1,7 +1,10 @@
 //! Restores of photos and files.
 
+use std::collections::BTreeMap;
+use std::path::Path;
+
 use crate::Error;
-use crate::category::shared_storage::Conflict;
+use crate::category::shared_storage::{Conflict, new_path};
 use crate::device::STORAGE_ROOT as R;
 use crate::engine::run_restore;
 use crate::fake_phone::FakeDevice;
@@ -444,4 +447,384 @@ fn a_folder_can_be_left_out() {
     let e = crate::engine::run_restore(j, &mut |_: &crate::model::event::Event| {}).unwrap_err();
     assert!(matches!(e, crate::Error::Usage(_)), "{e:?}");
     assert!(e.to_string().contains("Music"), "{e}");
+}
+
+/// A name can hold everything but `/` and a NUL byte: a second restore finds the file again.
+#[test]
+fn a_file_with_a_line_break_in_its_name_is_sent_once() {
+    for name in [
+        "a\nb.jpg",
+        "a\rb.jpg",
+        "a.jpg\r",
+        "a.jpg\r\n",
+        " a.jpg ",
+        // Its second line looks like the line of another file.
+        "a\n1 2 /storage/emulated/0/DCIM/b.jpg",
+        "a\n@end 0\nb.jpg",
+        "sub\r\nfolder /a.jpg",
+    ] {
+        let phone = FakeDevice::android(29);
+        phone.put_file(&format!("{R}/DCIM/{name}"), b"jpeg", 1_600_000_000);
+        phone.put_file(&format!("{R}/DCIM/z.jpg"), b"z", 1_600_000_000);
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = backup_of(&phone, tmp.path(), None);
+        for sdk in [29, 30, 34] {
+            let target = FakeDevice::android(sdk).with_serial("NEW01");
+            for says in ["2 files restored", "0 files restored (0.0 MB), 2 already"] {
+                let (detail, warnings) = restored(&target, &backup, Conflict::KeepPhone);
+                assert!(detail.starts_with(says), "{name:?} on {sdk}: {detail}");
+                let changed = sdk >= 30 && name != " a.jpg ";
+                assert_eq!(
+                    warnings.len(),
+                    usize::from(changed),
+                    "{name:?}: {warnings:?}"
+                );
+            }
+            let kept = target.file(&format!("{R}/DCIM/{name}")).is_some();
+            assert_eq!(kept, sdk < 30 || name == " a.jpg ", "{name:?} on {sdk}");
+        }
+    }
+}
+
+/// What a restore says about the first folder of the backup: how it ended, and its warnings.
+fn restored(target: &FakeDevice, backup: &Path, conflict: Conflict) -> (String, Vec<String>) {
+    let mut job = restore_job(target, backup, None);
+    job.conflict = conflict;
+    let report = run_restore(job, &mut |_: &Event| {}).unwrap();
+    let mut items = report.items.iter();
+    let item = items.find(|i| i.item.starts_with("photos:") || i.item.starts_with("files:"));
+    match item.map(|i| (&i.outcome, &i.warnings)) {
+        Some((Outcome::Done { detail }, warnings)) => (detail.clone(), warnings.clone()),
+        _ => panic!("{report:#?}"),
+    }
+}
+
+/// Every file in a folder of the phone, by its path below it.
+fn files_in(phone: &FakeDevice, folder: &str) -> BTreeMap<String, Vec<u8>> {
+    let inside = format!("{R}/{folder}/");
+    let all = phone.paths_under(&format!("{R}/{folder}")).into_iter();
+    all.filter_map(|path| {
+        Some((
+            path.strip_prefix(&inside)?.to_string(),
+            phone.file(&path)?.0,
+        ))
+    })
+    .collect()
+}
+
+/// The names in `DCIM` of an old phone that Android 11 and later refuse, and what they are
+/// there. The letters at the end come from the old name.
+const CHANGED: [(&str, &str); 4] = [
+    ("10:30.jpg", "10_30-########.jpg"),
+    ("10?30.jpg", "10_30-########.jpg"),
+    ("Trip: Rome/a.jpg", "Trip_ Rome-########/a.jpg"),
+    ("Trip: Rome/b*.jpg", "Trip_ Rome-########/b_-########.jpg"),
+];
+
+/// An Android 10 phone with those names, a name that they could be taken for, and others.
+fn odd_phone() -> FakeDevice {
+    let old = FakeDevice::android(29);
+    for (i, (name, _)) in CHANGED.iter().enumerate() {
+        old.put_file(
+            &format!("{R}/DCIM/{name}"),
+            name.as_bytes(),
+            1_600_000_000 + i as u64,
+        );
+    }
+    for (i, name) in ["10_30.jpg", "Trip_ Rome/a.jpg", "z.jpg "]
+        .iter()
+        .enumerate()
+    {
+        old.put_file(
+            &format!("{R}/DCIM/{name}"),
+            name.as_bytes(),
+            1_600_000_100 + i as u64,
+        );
+    }
+    old
+}
+
+/// `10_30-########.jpg` is `10_30-3F2A91C0.jpg`.
+fn is_like(name: &str, like: &str) -> bool {
+    name.len() == like.len()
+        && name.chars().zip(like.chars()).all(|(c, l)| match l {
+            '#' => c.is_ascii_digit() || ('A'..='F').contains(&c),
+            l => c == l,
+        })
+}
+
+/// Android 11 and later refuse some names. The files arrive under others, each file under one
+/// of its own, and the report says which. The next restore finds them.
+#[test]
+fn a_name_that_the_phone_refuses_is_changed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = odd_phone();
+    let backup = backup_of(&old, tmp.path(), None);
+    let had = files_in(&old, "DCIM");
+    for sdk in [30, 34, 37] {
+        let target = FakeDevice::android(sdk).with_serial("NEW01");
+        let (detail, warnings) = restored(&target, &backup, Conflict::KeepPhone);
+        assert!(detail.starts_with("7 files restored"), "{sdk}: {detail}");
+        let has = files_in(&target, "DCIM");
+        assert_eq!(has.len(), had.len(), "{sdk}: {has:#?}");
+        for (name, data) in &had {
+            let like = CHANGED.iter().find(|(old, _)| old == name);
+            let like = like.map_or(name.as_str(), |(_, new)| new);
+            let found = has
+                .iter()
+                .find(|(name, d)| is_like(name, like) && *d == data);
+            assert!(found.is_some(), "{sdk}: {name} is not there: {has:#?}");
+        }
+        // The folder once, and each file with such a name of its own.
+        assert_eq!(warnings.len(), 4, "{sdk}: {warnings:#?}");
+        for (from, to) in [
+            ("DCIM/10:30.jpg", "DCIM/10_30-########.jpg"),
+            ("DCIM/10?30.jpg", "DCIM/10_30-########.jpg"),
+            ("DCIM/Trip: Rome", "DCIM/Trip_ Rome-########"),
+            (
+                "DCIM/Trip: Rome/b*.jpg",
+                "DCIM/Trip_ Rome-########/b_-########.jpg",
+            ),
+        ] {
+            let like = format!("{from} is now {to}: Android 11 and later refuse its old name");
+            let said = warnings.iter().filter(|w| is_like(w, &like));
+            assert_eq!(said.count(), 1, "{sdk}: {like}: {warnings:#?}");
+        }
+
+        let (detail, again) = restored(&target, &backup, Conflict::KeepPhone);
+        assert!(
+            detail.starts_with("0 files restored (0.0 MB), 7 already"),
+            "{sdk}: {detail}"
+        );
+        assert_eq!(again, warnings, "{sdk}");
+        assert_eq!(files_in(&target, "DCIM"), has, "{sdk}");
+    }
+}
+
+/// Android 9 and 10 take every name.
+#[test]
+fn a_phone_that_takes_the_name_keeps_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = odd_phone();
+    let backup = backup_of(&old, tmp.path(), None);
+    for sdk in [28, 29] {
+        let target = FakeDevice::android(sdk).with_serial("NEW01");
+        let (_, warnings) = restored(&target, &backup, Conflict::KeepPhone);
+        assert_eq!(warnings, Vec::<String>::new(), "{sdk}");
+        assert_eq!(files_in(&target, "DCIM"), files_in(&old, "DCIM"), "{sdk}");
+    }
+}
+
+/// A phone that got Android 11 as an update still has its files with such names. They are the
+/// same files, not others.
+#[test]
+fn an_updated_phone_has_the_old_names_already() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = odd_phone();
+    let backup = backup_of(&old, tmp.path(), None);
+    for conflict in [Conflict::KeepPhone, Conflict::Overwrite] {
+        let updated = FakeDevice::android(30).with_serial("NEW01");
+        for path in old.paths_under(R) {
+            if let Some((data, mtime)) = old.file(&path) {
+                updated.put_file(&path, &data, mtime);
+            }
+        }
+        let before = updated.paths_under(R);
+        let (detail, warnings) = restored(&updated, &backup, conflict);
+        assert!(
+            detail.starts_with("0 files restored (0.0 MB), 7 already"),
+            "{detail}"
+        );
+        assert_eq!(warnings, Vec::<String>::new());
+        assert_eq!(updated.paths_under(R), before, "no empty folder either");
+    }
+}
+
+/// An updated phone still has a folder under its old name, with some of the files. The others
+/// come into a folder with the new name, and the report says why there are two.
+#[test]
+fn a_folder_that_stays_under_its_old_name_is_told() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = FakeDevice::android(29);
+    for name in ["a", "b"] {
+        let path = format!("{R}/DCIM/Trip: Rome/{name}.jpg");
+        old.put_file(&path, name.as_bytes(), 1_600_000_000);
+    }
+    let backup = backup_of(&old, tmp.path(), None);
+    let updated = FakeDevice::android(30).with_serial("NEW01");
+    updated.put_file(&format!("{R}/DCIM/Trip: Rome/a.jpg"), b"a", 1_600_000_000);
+    for says in ["1 files restored", "0 files restored (0.0 MB), 2 already"] {
+        let (detail, warnings) = restored(&updated, &backup, Conflict::KeepPhone);
+        assert!(detail.starts_with(says), "{detail}");
+        let like = "DCIM/Trip: Rome is now DCIM/Trip_ Rome-########: Android 11 and later refuse its \
+                    old name. The phone's own DCIM/Trip: Rome stays, too";
+        assert!(
+            matches!(&warnings[..], [w] if is_like(w, like)),
+            "{warnings:#?}"
+        );
+        let has = files_in(&updated, "DCIM");
+        assert_eq!(has.len(), 2, "{has:#?}");
+        assert!(has.contains_key("Trip: Rome/a.jpg"), "{has:#?}");
+    }
+}
+
+/// Another version under the old name stays, like any other file of the phone. To replace it,
+/// tar would delete it first, and then not be allowed to write the new one: so the backup's
+/// comes under the other name, and the report says why there are two.
+#[test]
+fn another_version_under_the_old_name_is_never_lost() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = FakeDevice::android(29);
+    old.put_file(
+        &format!("{R}/DCIM/10:30.jpg"),
+        b"from the backup",
+        1_600_000_000,
+    );
+    let backup = backup_of(&old, tmp.path(), None);
+    let own = format!("{R}/DCIM/10:30.jpg");
+    for conflict in [Conflict::KeepPhone, Conflict::Overwrite] {
+        let updated = FakeDevice::android(30).with_serial("NEW01");
+        updated.put_file(&own, b"its own", 1_700_000_000);
+        for run in 0..2 {
+            let (detail, warnings) = restored(&updated, &backup, conflict);
+            assert_eq!(updated.file(&own).unwrap().0, b"its own");
+            let has = files_in(&updated, "DCIM");
+            let [warning] = &warnings[..] else {
+                panic!("{warnings:#?}");
+            };
+            if conflict == Conflict::KeepPhone {
+                assert_eq!(has.len(), 1, "{has:#?}");
+                let says =
+                    "kept the phone's own DCIM/10:30.jpg (7 bytes; the backup's is 15 bytes)";
+                assert_eq!(warning, says);
+                continue;
+            }
+            assert_eq!(has.len(), 2, "{has:#?}");
+            assert!(
+                has.values().any(|data| data == b"from the backup"),
+                "{has:#?}"
+            );
+            let says = ["1 files restored", "0 files restored (0.0 MB), 1 already"][run];
+            assert!(detail.starts_with(says), "{detail}");
+            let like = "DCIM/10:30.jpg is now DCIM/10_30-########.jpg: Android 11 and later refuse \
+                        its old name. The phone's own DCIM/10:30.jpg stays, too";
+            assert!(is_like(warning, like), "{warning}");
+        }
+        // Both are there now, whatever a later restore is told to do.
+        if conflict == Conflict::Overwrite {
+            let (detail, _) = restored(&updated, &backup, Conflict::KeepPhone);
+            assert!(detail.contains("1 already there, 0 kept"), "{detail}");
+        }
+    }
+}
+
+/// An updated phone can have a file under its old name and, after a restore with `--overwrite`,
+/// another one under the new name. A third phone has room for one of them only: the first
+/// stays in every run, and the report names both.
+#[test]
+fn of_two_files_that_get_one_name_the_first_comes_and_the_report_says_so() {
+    for (first, second) in [
+        ("DCIM/a:b.jpg", new_path("DCIM/a:b.jpg", 34).unwrap()),
+        // The one with the new name can come first, too.
+        (
+            &new_path("DCIM/a|b.jpg", 34).unwrap(),
+            "DCIM/a|b.jpg".into(),
+        ),
+        ("DCIM/T: x/a.jpg", new_path("DCIM/T: x/a.jpg", 34).unwrap()),
+    ] {
+        let there = new_path(first, 34).unwrap_or(first.to_string());
+        let updated = FakeDevice::android(30);
+        updated.put_file(&format!("{R}/{first}"), b"first", 1_600_000_000);
+        updated.put_file(&format!("{R}/{second}"), b"the second", 1_500_000_000);
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = backup_of(&updated, tmp.path(), None);
+        for conflict in [Conflict::KeepPhone, Conflict::Overwrite] {
+            let target = FakeDevice::android(34).with_serial("NEW01");
+            for says in ["1 files restored", "0 files restored (0.0 MB), 1 already"] {
+                let (detail, warnings) = restored(&target, &backup, conflict);
+                assert!(detail.starts_with(says), "{second}: {detail}");
+                let why = format!(
+                    "skipped {second}: on the phone it would have the same name as {first}, \
+                     which the backup has, too"
+                );
+                assert_eq!(
+                    warnings.iter().filter(|w| **w == why).count(),
+                    1,
+                    "{warnings:#?}"
+                );
+                let has = target.file(&format!("{R}/{there}")).unwrap();
+                assert_eq!(has, (b"first".to_vec(), 1_600_000_000), "{second}");
+            }
+        }
+    }
+}
+
+/// The same for two folders at the top of the storage: each is an item of its own.
+#[test]
+fn of_two_top_folders_that_get_one_name_the_report_says_so() {
+    let second = format!("{}/a.txt", new_path("Trip: Rome", 34).unwrap());
+    let updated = FakeDevice::android(30);
+    updated.put_file(&format!("{R}/Trip: Rome/a.txt"), b"first", 1_600_000_000);
+    updated.put_file(&format!("{R}/{second}"), b"the second", 1_500_000_000);
+    let tmp = tempfile::tempdir().unwrap();
+    let backup = backup_of(&updated, tmp.path(), None);
+    let target = FakeDevice::android(34).with_serial("NEW01");
+    let report = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {}).unwrap();
+    let why = format!(
+        "skipped {second}: on the phone it would have the same name as Trip: Rome/a.txt, \
+         which the backup has, too"
+    );
+    let all = report.items.iter().flat_map(|item| &item.warnings);
+    assert_eq!(all.filter(|w| **w == why).count(), 1, "{report:#?}");
+    let has = target.file(&format!("{R}/{second}")).unwrap();
+    assert_eq!(has, (b"first".to_vec(), 1_600_000_000));
+}
+
+/// Another version under the new name is the phone's own, as for any file.
+#[test]
+fn a_changed_name_follows_the_rules_for_files_that_differ() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = FakeDevice::android(29);
+    old.put_file(
+        &format!("{R}/DCIM/10:30.jpg"),
+        b"from the backup",
+        1_600_000_000,
+    );
+    let backup = backup_of(&old, tmp.path(), None);
+    for (conflict, want) in [
+        (Conflict::KeepPhone, &b"edited"[..]),
+        (Conflict::Overwrite, b"from the backup"),
+    ] {
+        let target = FakeDevice::android(34).with_serial("NEW01");
+        restored(&target, &backup, conflict);
+        let name = files_in(&target, "DCIM").into_keys().next().unwrap();
+        target.put_file(&format!("{R}/DCIM/{name}"), b"edited", 1_700_000_000);
+        restored(&target, &backup, conflict);
+        let has: Vec<_> = files_in(&target, "DCIM").into_iter().collect();
+        assert_eq!(has, [(name, want.to_vec())]);
+    }
+}
+
+/// The folder of a restore can have such a name itself, at the top of the storage.
+#[test]
+fn a_top_folder_that_the_phone_refuses_is_changed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = FakeDevice::android(29);
+    old.put_file(&format!("{R}/Trip: Rome/sub/a.txt"), b"a", 1_600_000_000);
+    old.put_file(&format!("{R}/Trip: Rome/b.txt"), b"b", 1_600_000_001);
+    let backup = backup_of(&old, tmp.path(), None);
+    let target = FakeDevice::android(34).with_serial("NEW01");
+    for says in ["2 files restored", "0 files restored (0.0 MB), 2 already"] {
+        let (detail, warnings) = restored(&target, &backup, Conflict::KeepPhone);
+        assert!(detail.starts_with(says), "{detail}");
+        let like =
+            "Trip: Rome is now Trip_ Rome-########: Android 11 and later refuse its old name";
+        assert!(
+            matches!(&warnings[..], [w] if is_like(w, like)),
+            "{warnings:#?}"
+        );
+        let has = target.paths_under(R);
+        let files = has.iter().filter(|path| target.file(path).is_some());
+        assert_eq!(files.count(), 2, "{has:#?}");
+    }
 }

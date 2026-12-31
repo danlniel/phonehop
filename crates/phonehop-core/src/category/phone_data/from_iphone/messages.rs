@@ -455,7 +455,9 @@ fn message<'a>(r: &db::Row, a: &'a Around, pass: &mut Pass) -> Option<Message<'a
         (None, Some(one)) => (std::slice::from_ref(one), one.len() as u64, is_company(one)),
         (None, None) => return out(&mut left.of_nobody),
     };
-    let nobody_knows_who = !sent && from.is_none() && others.len() > 1;
+    // Those who left a group are not among the others any more.
+    let is_group = chat.is_some_and(|c| c.is_group);
+    let nobody_knows_who = !sent && from.is_none() && (is_group || others.len() > 1);
     if without_number || nobody_knows_who {
         return out(&mut left.of_nobody);
     }
@@ -480,7 +482,6 @@ fn message<'a>(r: &db::Row, a: &'a Around, pass: &mut Pass) -> Option<Message<'a
     // but one have left.
     let has_files = files.iter().any(|f| f.is_none_or(|f| !f.hidden));
     let one_number = others.len() == 1 && !others[0].contains('@');
-    let is_group = chat.is_some_and(|c| c.is_group);
     Some(Message {
         guid,
         sent,
@@ -1045,6 +1046,28 @@ mod tests {
         assert_eq!(
             said,
             ["left out: 2 messages without a number or an address (mostly of companies)"]
+        );
+    }
+
+    /// Only one other person is left in the group. Who wrote before can be one of those who left.
+    #[test]
+    fn a_message_from_nobody_knows_whom_in_a_group_that_others_left_is_left_out() {
+        let (_tmp, b) = with(&format!(
+            "INSERT INTO handle VALUES (2, '112', 'SMS'); INSERT INTO chat (ROWID, style) VALUES (2, 43);
+            INSERT INTO chat_handle_join VALUES (2, 1);
+            {A_MESSAGE} VALUES ('nobody', 'a', 0, 1), ('who left', 'b', 2, 2), ('who stayed', 'c', 1, 3);
+            INSERT INTO message (guid, text, handle_id, date, is_from_me, is_sent) VALUES ('mine', 'd', 0, 4, 1, 1);
+            INSERT INTO chat_message_join VALUES (2, 1), (2, 2), (2, 3), (2, 4);"
+        ));
+        let (all, said) = came(&b);
+        let from: Vec<&str> = all
+            .iter()
+            .map(|m| m["addrs"][0]["address"].as_str().unwrap())
+            .collect();
+        assert_eq!(from, ["112", "110", OWN_NUMBER]);
+        assert_eq!(
+            said,
+            ["left out: 1 message without a number or an address (mostly of companies)"]
         );
     }
 

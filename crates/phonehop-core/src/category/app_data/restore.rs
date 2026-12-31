@@ -8,7 +8,7 @@ use crate::counting_reader::CountingReader;
 use crate::device::Device;
 use crate::device::cmd::Cmd;
 use crate::device::framework::{MEDIA_TIMEOUT, takes_files};
-use crate::device::parse::{parse_du_k, parse_stat_listing};
+use crate::device::parse::{LIST_FILES, du_sum_below, parse_stat_listing};
 use crate::device::root_shell::{root_cmd, run_ok};
 use crate::device::storage::{RESTORE_RESERVE_BYTES, free_space_if_told};
 use crate::error::one_line;
@@ -109,9 +109,9 @@ fn check_files(
     if dev.info().sdk >= 30 || files.is_empty() {
         return Ok(());
     }
-    let list = ["-type", "f", "-exec", "stat", "-c", "%s %Y %n", "{}", "+"];
-    let listing = run_ok(dev, &Cmd::new("find").arg(folder).args(list).root())?;
-    let on_phone: HashMap<String, u64> = parse_stat_listing(&listing)
+    let find = Cmd::new("find").arg(folder).args(LIST_FILES).root();
+    let listing = dev.run(&find)?.check(&find)?;
+    let on_phone: HashMap<String, u64> = parse_stat_listing(&listing.exact_text())
         .into_iter()
         .map(|f| (f.path, f.size))
         .collect();
@@ -317,12 +317,12 @@ fn check_space(dev: &dyn Device, pkg: &str, needed: u64, locations: &[DataFolder
     }
     let mut freed = 0u64;
     for &loc in locations {
-        let du = find_replaceable(loc, &loc.find(dev, pkg)?)
+        let folder = loc.find(dev, pkg)?;
+        let du = find_replaceable(loc, &folder)
             .args(["-exec", "du", "-s", "-k", "{}", "+"])
             .root();
-        for (_, kb) in parse_du_k(&dev.run(&du)?.text()) {
-            freed = freed.saturating_add(kb.saturating_mul(1024));
-        }
+        let kb = du_sum_below(&dev.run(&du)?.text(), &folder);
+        freed = freed.saturating_add(kb.saturating_mul(1024));
     }
     let available = free.saturating_add(freed);
     if needed <= freed || needed.saturating_add(RESTORE_RESERVE_BYTES) <= available {

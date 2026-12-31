@@ -5,7 +5,11 @@ use std::collections::{HashMap, HashSet};
 
 use crate::category::phone_tar::is_going_away;
 use crate::device::cmd::Cmd;
-use crate::device::parse::{parse_du_k, parse_ls, parse_stat_listing};
+use crate::device::listing::{list_names, whole_answer};
+use crate::device::parse::{
+    LIST_FILES, LIST_FOLDERS, du_sizes, parse_names, parse_paths, parse_stat_listing,
+    says_only_gone,
+};
 use crate::device::storage::storage_key;
 use crate::device::{Device, STORAGE_ROOT};
 use crate::model::category::{CategoryId, classify};
@@ -17,6 +21,7 @@ mod exclude;
 mod export;
 pub mod gallery;
 pub mod iphone;
+mod names;
 mod restore;
 mod resume;
 mod sent;
@@ -27,6 +32,7 @@ pub use exclude::{
     PhoneSkips, exact_rule, excludes_all_below, plan_excludes, rule_covers_all_below,
 };
 pub use export::export;
+pub use names::new_path;
 pub use restore::{
     Conflict, Entries, IphoneFolder, PhoneFolder, RestoreRules, RestoreStats, SendLog, Taken,
     restore,
@@ -50,9 +56,9 @@ fn no_storage_yet() -> Error {
 }
 
 pub fn list_top_folders(dev: &dyn Device) -> Result<Vec<TopFolder>> {
-    let ls = Cmd::new("ls").args(["-1a", STORAGE_ROOT]);
-    let names = parse_ls(&dev.run(&ls)?.check(&ls)?.text())
-        .ok_or_else(|| Error::DeviceGone(dev.info().serial.clone()))?;
+    let (list, out) = whole_answer(dev, list_names(STORAGE_ROOT))?;
+    out.check(&list_names(STORAGE_ROOT))?;
+    let names = parse_names(&list, STORAGE_ROOT);
     // Android makes some folders itself, on every phone.
     if names.is_empty() {
         return Err(no_storage_yet());
@@ -75,13 +81,13 @@ fn measure(dev: &dyn Device, folders: &mut [TopFolder]) -> Result<()> {
         return Ok(());
     }
     let path = |f: &TopFolder| format!("{STORAGE_ROOT}/{}", f.name);
-    let du = Cmd::new("du")
-        .args(["-s", "-k"])
-        .args(folders.iter().map(path));
+    let paths: Vec<String> = folders.iter().map(path).collect();
+    let du = Cmd::new("du").args(["-s", "-k"]).args(paths.clone());
     // du exits non-zero when a subfolder is unreadable but still prints totals.
-    let sizes: HashMap<String, u64> = parse_du_k(&dev.run(&du)?.text()).into_iter().collect();
-    for f in folders {
-        f.bytes = sizes.get(&path(f)).map_or(0, |kb| kb * 1024);
+    let out = dev.run(&du)?;
+    let sizes = du_sizes(&String::from_utf8_lossy(&out.stdout), &paths);
+    for (f, path) in folders.iter_mut().zip(&paths) {
+        f.bytes = sizes.get(path).map_or(0, |kb| kb * 1024);
     }
     Ok(())
 }
@@ -154,21 +160,16 @@ fn find_once(dev: &dyn Device, top: &str, what: &[&str]) -> Result<Found> {
     if code != 0 && is_going_away(dev, &o)? {
         return Err(Error::DeviceGone(dev.info().serial.clone()));
     }
-    let gone = |line: &str| line.ends_with("No such file or directory");
     match code {
         0 => Ok(Found::Whole(list)),
         // No such folder; any other complaint is an error, also with an empty list.
-        _ if list.is_empty() && !o.stderr.trim().is_empty() && o.stderr.lines().all(gone) => {
-            Ok(Found::Missing)
-        }
+        _ if list.is_empty() && says_only_gone(&o.stderr) => Ok(Found::Missing),
         // An app deleted a file while `find` listed the folder: `find` went on to its end.
-        1 if !o.stderr.trim().is_empty() && o.stderr.lines().all(gone) => Ok(Found::Gaps(list)),
+        1 if says_only_gone(&o.stderr) => Ok(Found::Gaps(list)),
         // Anything else (permission, a broken file system).
         code => Err(failed(code)),
     }
 }
-
-const LIST_FILES: [&str; 8] = ["-type", "f", "-exec", "stat", "-c", "%s %Y %n", "{}", "+"];
 
 /// Path as the phone compares it → size and time, of each file in this folder;
 /// None when the phone has no such folder.
@@ -204,6 +205,14 @@ pub fn list_paths(dev: &dyn Device, top: &str) -> Result<Vec<(String, u64, u64)>
     Ok(files.collect())
 }
 
+/// What the phone has where a restore of this folder puts its files: in the folder itself and,
+/// when the phone refuses its name, in the one with the new name, too.
+pub fn list_target(dev: &dyn Device, folder: &str) -> Result<PhoneFiles> {
+    let new = new_path(folder, dev.info().sdk);
+    let folders: Vec<String> = new.into_iter().chain([folder.to_string()]).collect();
+    list_files(dev, &folders)
+}
+
 /// The files and folders in these folders of the phone.
 pub fn list_files(dev: &dyn Device, folders: &[String]) -> Result<PhoneFiles> {
     let sdk = dev.info().sdk;
@@ -214,10 +223,9 @@ pub fn list_files(dev: &dyn Device, folders: &[String]) -> Result<PhoneFiles> {
             continue;
         };
         found.files.extend(files);
-        let folders = find(dev, top, &["-type", "d"])?.unwrap_or_default();
+        let folders = find(dev, top, &LIST_FOLDERS)?.unwrap_or_default();
         found.folders.extend(
-            folders
-                .lines()
+            parse_paths(&folders)
                 .filter_map(|path| path.strip_prefix(&prefix))
                 .map(|rel| storage_key(rel, sdk)),
         );
@@ -258,7 +266,7 @@ mod tests {
     fn a_lost_list_of_folders_is_not_an_empty_phone() {
         let d = FakeDevice::android(34);
         d.put_file(&format!("{R}/DCIM/a.jpg"), b"a", 1);
-        d.cut_next_answer_to("ls -1a", 0, 0);
+        d.cut_next_answer_to(&format!("find {R} -mindepth"), 0, 0);
         assert!(list_top_folders(&d).is_err());
         assert_eq!(list_top_folders(&d).unwrap().len(), 1);
     }
@@ -288,6 +296,45 @@ mod tests {
                 ("notes.txt", CategoryId::Files, 1024),
             ]
         );
+    }
+
+    /// A name can hold everything but `/` and a NUL byte.
+    #[test]
+    fn a_folder_with_an_odd_name_is_one_folder_with_its_size() {
+        for sdk in [28, 34] {
+            let d = FakeDevice::android(sdk);
+            let names = [
+                " ",
+                " a ",
+                "DCIM",
+                "DCIM\nMovies",
+                "a\n7\tb",
+                "b\r",
+                "b\r\n",
+            ];
+            for name in names {
+                d.put_file(&format!("{R}/{name}/x.jpg"), &[1; 1500], 1);
+            }
+            let mut found: Vec<(String, u64)> = list_top_folders(&d)
+                .unwrap()
+                .into_iter()
+                .map(|t| (t.name, t.bytes))
+                .collect();
+            found.sort();
+            assert_eq!(found, names.map(|n| (n.to_string(), 2048)), "{sdk}");
+        }
+    }
+
+    #[test]
+    fn a_folder_with_a_line_break_in_its_name_is_found_below() {
+        let d = with_files(&["DCIM/a\nb/c\r/1.jpg"]);
+        let mut found: Vec<String> = list_files(&d, &["DCIM".into()])
+            .unwrap()
+            .folders
+            .into_iter()
+            .collect();
+        found.sort();
+        assert_eq!(found, ["dcim", "dcim/a\nb", "dcim/a\nb/c\r"]);
     }
 
     /// Backs up one top folder the way a job does; returns its stats, the paths of the files
@@ -377,7 +424,7 @@ mod tests {
             let d = FakeDevice::android(34);
             d.put_file(&format!("{R}/DCIM/a.jpg"), b"a", 1);
             d.put_file(&format!("{R}/DCIM/b.jpg"), b"b", 1);
-            let first_line = format!("1 1 {R}/DCIM/a.jpg\n").len();
+            let first_line = format!("1 1 {R}/DCIM/a.jpg//\n").len();
             d.cut_next_answer_to("find", first_line, code);
             let listed = list_files(&d, &["DCIM".into()]);
             assert!(listed.is_err(), "{code}: {listed:?}");
@@ -400,13 +447,18 @@ mod tests {
         let mut keys: Vec<&String> = found.files.keys().collect();
         keys.sort();
         assert_eq!(keys, ["dcim/a.jpg"]);
+        // What the phone says about a name with a line break is one message.
+        let d = with_files(&["DCIM/a.jpg", "DCIM/b\nc.jpg"]);
+        d.vanishes_while_listed(&format!("{R}/DCIM/b\nc.jpg"));
+        let found = list_files(&d, &["DCIM".into()]).unwrap();
+        assert_eq!(found.files.len(), 1);
         // The same, but the answer is cut after its first file: that is no whole list.
         let d = FakeDevice::android(34);
         for name in ["a", "b", "c"] {
             d.put_file(&format!("{R}/DCIM/{name}.jpg"), b"x", 1);
         }
         d.vanishes_while_listed(&format!("{R}/DCIM/c.jpg"));
-        let first_line = format!("1 1 {R}/DCIM/a.jpg\n").len();
+        let first_line = format!("1 1 {R}/DCIM/a.jpg//\n").len();
         d.cut_next_answer_to("find", first_line, 1);
         let listed = list_files(&d, &["DCIM".into()]);
         assert!(listed.is_err(), "{listed:?}");

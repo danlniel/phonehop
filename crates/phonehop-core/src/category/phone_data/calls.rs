@@ -1,7 +1,5 @@
 //! The call history. Android 12 or newer.
 
-use std::collections::HashSet;
-
 use serde_json::{Value, json};
 
 use crate::Result;
@@ -39,13 +37,13 @@ const OF_THE_SIM: [&str; 2] = ["subscription_id", "subscription_component_name"]
 /// Android keeps so many calls of a SIM.
 const KEPT_BY_ANDROID: u64 = 500;
 
-fn key(row: &Row) -> [String; 4] {
-    [
-        text(row, "date"),
-        keys::number(&text(row, "number")),
-        text(row, "type"),
-        text(row, "duration"),
-    ]
+/// What a call is known by, beside its number.
+fn key(row: &Row) -> String {
+    ["date", "type", "duration"].map(|c| text(row, c)).join("|")
+}
+
+fn who(row: &Row) -> Vec<String> {
+    vec![text(row, "number")]
 }
 
 pub fn backup(helper: &Helper, w: &mut PartSeriesWriter, count: &mut Count) -> Result<Copied> {
@@ -73,11 +71,11 @@ pub fn backup(helper: &Helper, w: &mut PartSeriesWriter, count: &mut Count) -> R
 }
 
 pub fn restore(helper: &Helper, series: &SeriesReader, count: &mut Count) -> Result<Restored> {
-    let mut there = HashSet::new();
+    let mut there = keys::Entries::default();
     helper.export(CategoryId::Calls, false, |lines| {
         while let Some(line) = lines.line()? {
             if let Some(row) = line["row"].as_object() {
-                there.insert(key(row));
+                there.add(&key(row), who(row), ());
             }
         }
         Ok(())
@@ -93,7 +91,7 @@ pub fn restore(helper: &Helper, series: &SeriesReader, count: &mut Count) -> Res
                 let mut row = keep(&serde_json::from_str(line)?, COLUMNS);
                 seen += 1;
                 count(seen);
-                if there.contains(&key(&row)) {
+                if there.has(&key(&row), who(&row)) {
                     r.already += 1;
                     continue;
                 }
@@ -141,6 +139,26 @@ mod tests {
             "new": 1, "is_read": 0, "name": "cached", "subscription_id": "89490200001",
             "geocoded_location": "Köln",
         })
+    }
+
+    #[test]
+    fn a_call_with_another_area_code_is_another_call() {
+        for (there, same) in [("+49 30 5551234", false), ("089 5551234", true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let phone = |number: &str| {
+                let dev = FakeDevice::android(34);
+                dev.set_phone_data(PhoneData {
+                    calls: vec![call(number, 1, 1)],
+                    ..PhoneData::default()
+                });
+                dev
+            };
+            let (_, parts) = back_up(&phone("+49 89 5551234"), tmp.path());
+            let new = phone(there);
+            let r = put_back(&new, tmp.path(), &parts);
+            assert_eq!(r.already == 1, same, "{there}");
+            assert_eq!(put_back(&new, tmp.path(), &parts).already, 1, "{there}");
+        }
     }
 
     #[test]

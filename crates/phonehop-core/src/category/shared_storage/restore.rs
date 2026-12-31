@@ -6,11 +6,13 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::category::phone_tar::{
-    self, AfterBreak, BrokenFile, Copied, EntryError, Sender, Target, same_name_as,
+    self, AfterBreak, BrokenFile, Copied, EntryError, Sender, Target,
 };
 use crate::category::shared_storage::exclude::{PhoneSkips, is_excluded};
 use crate::category::shared_storage::iphone::Photo;
-use crate::category::shared_storage::{PhoneFiles, SentFiles, list_files, list_paths};
+use crate::category::shared_storage::names::{changes, new_path};
+use crate::category::shared_storage::sent::Wrong;
+use crate::category::shared_storage::{PhoneFiles, SentFiles, list_paths, list_target};
 use crate::counting_reader::CountingReader;
 use crate::device::clock::PhoneClock;
 use crate::device::cmd::Cmd;
@@ -55,8 +57,8 @@ pub struct RestoreRules<'a> {
 }
 
 /// Names that the other series of a job put into one folder of the phone: an older
-/// phone told `Ä` and `ä` apart, a newer one does not. Path and whether it is a folder, by
-/// `storage_key`.
+/// phone told `Ä` and `ä` apart, a newer one does not. The path in the backup and whether it is
+/// a folder, by `storage_key` of its place on the phone.
 #[derive(Debug, Default)]
 pub struct Taken(HashMap<String, (String, bool)>);
 
@@ -74,15 +76,16 @@ impl Taken {
         }
     }
 
-    /// Why this entry cannot go where another series put a name already.
-    fn refuses(&self, key: &str, path: &str, is_folder: bool, source: Source) -> Option<String> {
+    /// Why this entry cannot go where another series put a name already. `from`: its path in the
+    /// backup.
+    fn refuses(&self, sender: &Sender, key: &str, from: &str, is_folder: bool) -> Option<String> {
         let above = key.match_indices('/').map(|(i, _)| &key[..i]);
         if let Some((other, _)) = above.filter_map(|k| self.0.get(k)).find(|(_, f)| !f) {
-            return Some(format!("{} has {other} as a file", source.the()));
+            return Some(format!("{} has {other} as a file", sender.source().the()));
         }
         match self.0.get(key) {
             Some((_, true)) if is_folder => None,
-            Some((other, _)) => Some(same_name_as(path, other)),
+            Some((other, _)) => Some(sender.same_name(from, other)),
             None => None,
         }
     }
@@ -148,6 +151,8 @@ pub struct RestoreStats {
     pub conflicts: u64,
     pub restored: Vec<String>,
     pub warnings: Vec<String>,
+    /// Files and folders that have another name on the phone, because it refuses theirs.
+    pub renamed: Vec<Renamed>,
     /// Space the sent files take, counted against `space_left`.
     pub space_used: u64,
     /// `space_left` ran out: `not_restored` files were not sent.
@@ -155,7 +160,8 @@ pub struct RestoreStats {
     pub not_restored: u64,
     /// Files that are not whole on the phone after the end.
     pub broken: Vec<BrokenFile>,
-    /// Every entry this try took: key, path, and whether it is a folder (see `Taken`).
+    /// Every entry this try took: the key of its place on the phone, its path in the backup, and
+    /// whether it is a folder (see `Taken`).
     pub accepted: Vec<(String, String, bool)>,
     /// In a transfer: files of the old phone that the exclude rules left out.
     pub excluded: u64,
@@ -163,6 +169,27 @@ pub struct RestoreStats {
     pub unread: Vec<String>,
     /// The user stopped it: no file started after that.
     pub stopped: bool,
+}
+
+/// A file or folder that has another name on the phone (see `new_path`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renamed {
+    pub from: String,
+    pub to: String,
+    /// The phone has another version, or a folder, under the old name: it got that before it was
+    /// updated.
+    keeps_old: bool,
+}
+
+impl Renamed {
+    fn warning(&self) -> String {
+        let Renamed { from, to, .. } = self;
+        let stays = match self.keeps_old {
+            true => format!(". The phone's own {from} stays, too"),
+            false => String::new(),
+        };
+        format!("{from} is now {to}: Android 11 and later refuse its old name{stays}")
+    }
 }
 
 /// The folder a series restores into: one plain name, never one that is `Android` on some
@@ -384,6 +411,20 @@ struct Stream<'a, 'd> {
     time_noted: Option<Instant>,
     /// The folders this stream took, by `storage_key`.
     folders: HashSet<String>,
+    /// The phone's Android version.
+    sdk: u32,
+    /// The new paths in `stats.renamed`.
+    renamed: HashSet<String>,
+}
+
+/// Where the phone gets a file or folder.
+enum Place {
+    /// At its own path.
+    Own,
+    /// Nowhere: the phone has this folder, and would not take its name again.
+    There,
+    /// The phone refuses its name: at this one.
+    New(String),
 }
 
 impl Stream<'_, '_> {
@@ -425,18 +466,25 @@ impl Stream<'_, '_> {
         kind: EntryKind,
         data: &mut dyn Read,
     ) -> Result<()> {
-        let (rules, stats) = (self.rules, &mut *self.stats);
         let is_file = kind != EntryKind::Dir;
+        let from = rel;
+        let rel = match self.new_place(&from, kind.file_size().map(|size| (size, mtime))) {
+            Place::Own => from.clone(),
+            Place::There => return Ok(()),
+            // Its folder may not be there yet: tar makes it.
+            Place::New(rel) => rel,
+        };
+        let (rules, stats) = (self.rules, &mut *self.stats);
         let key = self.sender.key(&rel);
         // First: what another series of this job put there is not the phone's own.
         let source = self.sender.source();
-        let refused = rules.taken.refuses(&key, &rel, !is_file, source);
+        let refused = rules.taken.refuses(self.sender, &key, &from, !is_file);
         if refused.is_none() && self.blocked.block(rules.on_phone, &key, &rel, is_file) {
             stats.conflicts += u64::from(is_file);
             return Ok(());
         }
-        if let Some(why) = refused.or_else(|| self.sender.accept(&rel, &kind)) {
-            stats.warnings.push(format!("skipped {rel}: {why}"));
+        if let Some(why) = refused.or_else(|| self.sender.accept_as(&rel, &from, &kind)) {
+            stats.warnings.push(format!("skipped {from}: {why}"));
             return Ok(());
         }
         if is_file && (stats.stopped || rules.stop.is_set()) {
@@ -446,7 +494,7 @@ impl Stream<'_, '_> {
         if !is_file {
             self.folders.insert(key.clone());
         }
-        stats.accepted.push((key.clone(), rel.clone(), !is_file));
+        stats.accepted.push((key.clone(), from.clone(), !is_file));
         if let EntryKind::File { size } = kind {
             if rules.on_phone.folders.contains(&key) {
                 stats.conflicts += 1;
@@ -468,6 +516,7 @@ impl Stream<'_, '_> {
                 // `SendLog::not_theirs`).
                 if have_size == size && have_mtime == mtime && !rules.cut_short.contains(&key) {
                     stats.identical += 1;
+                    self.note_new_name(&from, &rel);
                     return Ok(());
                 }
                 // An earlier restore left at most what the backup has.
@@ -479,6 +528,7 @@ impl Stream<'_, '_> {
                         "kept the phone's own {rel} ({have_size} bytes; {} is {size} bytes)",
                         source.its()
                     ));
+                    self.note_new_name(&from, &rel);
                     return Ok(());
                 }
             }
@@ -493,6 +543,7 @@ impl Stream<'_, '_> {
             stats.files += 1;
             stats.bytes += size;
             stats.restored.push(rel.clone());
+            self.note_new_name(&from, &rel);
             if whole {
                 (self.progress)(size);
                 return Ok(());
@@ -505,11 +556,12 @@ impl Stream<'_, '_> {
                 .unwrap_or_else(|| rules.on_phone.files.get(&key).copied());
             self.log.file(&rel, size, mtime, was)?;
             note_time(self.log, self.clock, &mut self.time_noted);
-            self.sent.write(key, &rel, size, mtime, was);
+            self.sent.write(key, &rel, &from, size, mtime, was);
         }
-        if stats.full {
+        if self.stats.full {
             return Ok(()); // no folders either once the phone is full
         }
+        self.note_new_name(&from, &rel);
         let meta = EntryMeta {
             path: rel,
             mtime,
@@ -527,6 +579,58 @@ impl Stream<'_, '_> {
             },
         };
         self.sender.send(&meta, &mut counted)
+    }
+
+    /// Where the phone gets this file or folder: `file` is a file's size and time.
+    fn new_place(&self, rel: &str, file: Option<(u64, u64)>) -> Place {
+        let Some(new) = new_path(rel, self.sdk) else {
+            return Place::Own;
+        };
+        let key = self.sender.key(rel);
+        let on_phone = self.rules.on_phone;
+        let Some(file) = file else {
+            return match on_phone.folders.contains(&key) {
+                true => Place::There,
+                false => Place::New(new),
+            };
+        };
+        if on_phone.files.get(&self.sender.key(&new)) == Some(&file) {
+            return Place::New(new);
+        }
+        // A phone that was updated to Android 11 or later still has it under its old name. To
+        // replace it there, tar would delete it, and then not be allowed to make the new one.
+        let stays = on_phone.files.get(&key).is_some_and(|have| {
+            let keeps = self.rules.conflict == Conflict::KeepPhone;
+            (keeps || *have == file) && !self.rules.cut_short.contains(&key)
+        });
+        match stays {
+            true => Place::Own,
+            false => Place::New(new),
+        }
+    }
+
+    /// The key of the place where the phone gets this file (see `new_place`).
+    fn key_of_place(&self, rel: &str, file: Option<(u64, u64)>) -> String {
+        match self.new_place(rel, file) {
+            Place::New(new) => self.sender.key(&new),
+            Place::Own | Place::There => self.sender.key(rel),
+        }
+    }
+
+    /// Notes each name in the path `from` that is another one in `to`, on the phone. A folder
+    /// counts once, whatever is in it.
+    fn note_new_name(&mut self, from: &str, to: &str) {
+        for (from, to) in changes(from, to) {
+            if self.renamed.insert(to.to_string()) {
+                let old = self.sender.key(from);
+                let on_phone = self.rules.on_phone;
+                self.stats.renamed.push(Renamed {
+                    from: from.to_string(),
+                    to: to.to_string(),
+                    keeps_old: on_phone.files.contains_key(&old) || on_phone.folders.contains(&old),
+                });
+            }
+        }
     }
 
     /// The parts of a backup's series, entry by entry.
@@ -593,25 +697,23 @@ impl Stream<'_, '_> {
                 leaves_out = true;
                 continue;
             }
-            let key = self.sender.key(&rel);
+            let key = self.key_of_place(&rel, Some((size, mtime)));
             let changed = self.sent.changed_on_phone(&key);
             let before = (!changed).then(|| self.rules.on_phone.files.get(&key).copied());
             let have = before.flatten().or_else(|| self.sent.new_on_phone(&key));
             // What an earlier run left not whole may have the size and date, too.
-            if have == Some((size, mtime)) && !self.rules.cut_short.contains(&key) {
-                self.stats.identical += 1;
-                leaves_out = true;
-                continue;
-            }
+            let is_there = have == Some((size, mtime)) && !self.rules.cut_short.contains(&key);
             // What an earlier run left there is not the phone's own (see `send`).
             let is_own = |(have_size, _)| {
                 changed || !self.rules.cut_short.contains(&key) || have_size > size
             };
-            // The new phone keeps its own version: `send` says so, as when the file comes in
-            // the stream, and it is not read. A name that is no text is shown with a `�`, so it
-            // may only look like the new phone's: it is left out below, as before.
+            // The new phone has it, or keeps its own version: `send` says so, as when the file
+            // comes in the stream, and no other file gets its place. It is not read. A name that
+            // is no text is shown with a `�`, so it may only look like the new phone's: it is
+            // left out below, as before.
             let is_text = !rel.contains(char::REPLACEMENT_CHARACTER);
-            if self.rules.conflict == Conflict::KeepPhone && is_text && have.is_some_and(is_own) {
+            let keeps = self.rules.conflict == Conflict::KeepPhone && is_text;
+            if is_there || keeps && have.is_some_and(is_own) {
                 leaves_out = true;
                 let (kind, sent_before) = (EntryKind::File { size }, self.stats.files);
                 self.send(rel, mtime, 0o660, kind, &mut io::empty())?;
@@ -629,13 +731,12 @@ impl Stream<'_, '_> {
         if wanted.is_empty() && not_text.is_empty() {
             return Ok(());
         }
-        let inside = format!("{}/", self.sender.key(top));
-        let new_has_some = self
-            .rules
-            .on_phone
-            .files
-            .keys()
-            .any(|k| k.starts_with(&inside));
+        let new = new_path(top, self.sdk);
+        let tops = new.as_deref().into_iter().chain([top]);
+        let inside: Vec<String> = tops.map(|t| format!("{}/", self.sender.key(t))).collect();
+        let files = self.rules.on_phone.files.keys();
+        let mut there = files.filter(|k| inside.iter().any(|top| k.starts_with(top)));
+        let new_has_some = there.next().is_some();
         if !leaves_out && !new_has_some && self.sent.is_empty() {
             let patterns = from.skips.patterns.iter();
             let cmd = tar_c()
@@ -820,9 +921,9 @@ impl Stream<'_, '_> {
             broke_after.as_deref() == Some(path)
                 || named(path) && (!goes_away || seen.contains(path))
         });
-        let replaced: HashSet<String> = wrong.iter().map(|(path, _)| path.clone()).collect();
+        let mut replaced: HashSet<String> = HashSet::new();
         let now = self.clock.now();
-        for (path, size) in wrong {
+        for Wrong { path, from, size } in wrong {
             self.log.not_theirs(&path, now)?;
             let stats = &mut *self.stats;
             // A file of an earlier try that this one did not get to is not in its numbers.
@@ -833,8 +934,13 @@ impl Stream<'_, '_> {
             stats.restored.retain(|rel| *rel != path);
             stats
                 .accepted
-                .retain(|(_, rel, folder)| *folder || *rel != path);
-            unopened.insert(path);
+                .retain(|(_, rel, folder)| *folder || *rel != from);
+            stats.renamed.retain(|r| r.to != path);
+            self.renamed.remove(&path);
+            if self.has_file(&path) {
+                replaced.insert(from.clone());
+            }
+            unopened.insert(from);
         }
         unopened.extend(broke_after);
         let mut told: Vec<&String> = unopened.iter().collect();
@@ -858,7 +964,13 @@ impl Stream<'_, '_> {
     /// Did the new phone have a version of this file before the job that is no leftover of an
     /// earlier run?
     fn has_its_own(&self, rel: &str) -> bool {
-        let key = self.sender.key(rel);
+        let new = new_path(rel, self.sdk);
+        self.has_file(rel) || new.is_some_and(|new| self.has_file(&new))
+    }
+
+    /// The same for its path on the phone.
+    fn has_file(&self, path: &str) -> bool {
+        let key = self.sender.key(path);
         self.rules.on_phone.files.contains_key(&key) && !self.rules.cut_short.contains(&key)
     }
 
@@ -901,7 +1013,7 @@ impl Stream<'_, '_> {
         let now = self.clock.now().unwrap_or(0);
         for (i, _) in rel.match_indices('/') {
             let folder = &rel[..i];
-            let key = self.sender.key(folder);
+            let key = self.key_of_place(folder, None);
             if !self.folders.contains(&key) && !self.rules.on_phone.folders.contains(&key) {
                 self.send(
                     folder.to_string(),
@@ -945,7 +1057,7 @@ pub fn restore(
     // their time, or the phone was lost and used: an app may have made files of its own, and
     // those are the user's. So every try looks once more, until a file was sent.
     if let Some(folder) = folder.as_ref().filter(|_| sent.is_empty()) {
-        sent.before = Rc::new(list_files(dev, std::slice::from_ref(folder))?);
+        sent.before = Rc::new(list_target(dev, folder)?);
     }
     let before = Rc::clone(&sent.before);
     // A file that changed since is no longer the one that an earlier restore left cut short.
@@ -965,8 +1077,9 @@ pub fn restore(
     let clock = &PhoneClock::read(dev)?;
     let from = clock.now();
     sent.started(from);
+    let sdk = dev.info().sdk;
     if let Some(folder) = &folder {
-        log.stream(folder, from)?;
+        log.stream(new_path(folder, sdk).as_ref().unwrap_or(folder), from)?;
     }
     let mut sender = Sender::new(dev, STORAGE_ROOT, Target::SharedStorage, entries.source());
     // When data last went out: adb may notice a lost phone only much later, and a change
@@ -985,6 +1098,8 @@ pub fn restore(
             blocked: BlockedFolders::default(),
             time_noted: None,
             folders: HashSet::new(),
+            sdk,
+            renamed: HashSet::new(),
         };
         let sending = match (&entries, &folder) {
             (Entries::Backup(series), _) => stream.backup(*series),
@@ -995,6 +1110,8 @@ pub fn restore(
         (sending, stream.blocked)
     };
     stats.warnings.extend(blocked.warnings(sender.source()));
+    let renamed = stats.renamed.iter().map(Renamed::warning);
+    stats.warnings.extend(renamed);
     let ended = sending.map(|()| sender.finish());
     let until = clock.at(moved);
     sent.ended(until);
@@ -1040,6 +1157,7 @@ fn sending_failed_or(ended: Result<Result<()>>, sent: &mut SentFiles) -> Result<
 mod tests {
     use super::*;
     use crate::category::shared_storage::iphone::Photo;
+    use crate::category::shared_storage::list_files;
     use crate::category::shared_storage::tests::{R, backup_of, phone};
     use crate::device::storage::storage_key;
     use crate::fake_phone::FakeDevice;
@@ -1180,6 +1298,21 @@ mod tests {
             assert_eq!((again.0.files, again.0.identical), (0, 1));
             assert_eq!((again.1.files, again.1.identical), (0, 2));
         }
+    }
+
+    /// Files that are named one by one: a folder with a new name is sent once, before them.
+    #[test]
+    fn a_folder_with_a_new_name_is_sent_once() {
+        let old = FakeDevice::android(29);
+        for name in ["a", "b", "c"] {
+            old.put_file(&format!("{R}/DCIM/Trip: Rome/{name}.jpg"), b"x", 1);
+        }
+        let new = FakeDevice::android(34);
+        new.put_file(&format!("{R}/DCIM/mine.jpg"), b"mine", 1);
+        let stats = move_folder(&old, &new, "DCIM", &[]).unwrap();
+        let folders = stats.accepted.iter().filter(|(_, _, is_folder)| *is_folder);
+        assert_eq!(folders.count(), 1, "{:#?}", stats.accepted);
+        assert_eq!(stats.files, 3);
     }
 
     /// Moves one folder from `old` to `new` the way a transfer does.
@@ -1648,14 +1781,14 @@ mod tests {
     /// Another folder of the backup put a file where this one has a folder.
     #[test]
     fn a_name_below_a_file_of_another_folder_is_refused() {
+        let dev = FakeDevice::android(34);
+        let sender = &Sender::new(&dev, R, Target::SharedStorage, Source::Backup);
         let mut taken = Taken::default();
         taken.add(&[("ä/x".into(), "Ä/x".into(), false)]);
-        let why = taken
-            .refuses("ä/x/y", "ä/x/y", false, Source::Backup)
-            .unwrap();
+        let why = taken.refuses(sender, "ä/x/y", "ä/x/y", false).unwrap();
         assert_eq!(why, "the backup has Ä/x as a file");
-        assert_eq!(taken.refuses("ä", "ä", true, Source::Backup), None);
-        assert!(taken.refuses("ä/x", "ä/x", true, Source::Backup).is_some());
+        assert_eq!(taken.refuses(sender, "ä", "ä", true), None);
+        assert!(taken.refuses(sender, "ä/x", "ä/x", true).is_some());
     }
 
     /// adb took every file, but only the first one arrived.

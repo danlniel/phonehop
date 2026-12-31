@@ -89,6 +89,7 @@ crates/phonehop-core/src/
     adb_program.rs    find adb, or download it
     clock.rs          the phone's own time
     parse.rs          read the output of small commands
+    listing.rs        ask for the names in a folder, whole and with any character in them
     packages.rs       the installed apps
     storage.rs        free space
     settings.rs       read and write a system setting

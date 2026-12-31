@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::Error;
-use crate::category::shared_storage::Conflict;
+use crate::category::shared_storage::{Conflict, new_path};
 use crate::device::framework::{SSAID_NEW, SSAID_PATH, swap_cmd};
 use crate::device::{Device, STORAGE_ROOT as R};
 use crate::engine::{run_backup, run_restore};
@@ -687,7 +687,7 @@ fn a_restore_never_says_done_when_adb_lost_the_phone_without_a_word() {
 #[test]
 fn a_file_is_read_before_it_is_called_broken() {
     let tmp = tempfile::tempdir().unwrap();
-    // A listing cannot show a line break in a name, and may show an old size.
+    // A listing may show an old size.
     let src = camera_phone(&[("a\nb.mp4", 20_000), ("it's $HOME.mp4", 20_000)]);
     let backup = backup_of(&src, tmp.path(), None);
     let target = FakeDevice::android(34);
@@ -856,6 +856,73 @@ fn a_restore_cut_short_is_finished_by_the_next_run() {
             .ends_with(".log")
     });
     assert_eq!(logs.count(), 0, "finished logs are deleted");
+}
+
+/// The same for a file that has another name on the phone: phonehop's notes have that one, and
+/// are gone in the end. The new name can be that of its folder, too.
+#[test]
+fn a_file_with_a_new_name_that_was_cut_short_is_finished() {
+    let video = vec![5u8; 20_000];
+    for (folder, name, new) in [
+        ("DCIM", "v: 1.mp4", "DCIM/v_ 1-"),
+        ("Trip: Rome", "v.mp4", "Trip_ Rome-"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = FakeDevice::android(29);
+        old.put_file(&format!("{R}/{folder}/{name}"), &video, 1_600_000_000);
+        let backup = backup_of(&old, tmp.path(), None);
+        for comes_back in [true, false] {
+            let target = FakeDevice::android(34).with_serial(&format!("NEW{comes_back}"));
+            target.cut_next_restore_after(2 * 512 + 8_000);
+            if !comes_back {
+                target.stay_gone();
+                let first = run_restore(restore_job(&target, &backup, None), &mut |_: &Event| {});
+                assert_eq!(first.unwrap().exit_code(), 1);
+                target.come_back();
+            }
+            let job = restore_job(&target, &backup, None);
+            let journal = job.journal.clone();
+            let report = run_restore(job, &mut |_: &Event| {}).unwrap();
+            assert_eq!(report.exit_code(), 0, "{report:#?}");
+            let has = target.paths_under(R);
+            let files: Vec<_> = has.iter().filter_map(|path| target.file(path)).collect();
+            assert_eq!(files, [(video.clone(), 1_600_000_000)], "{has:#?}");
+            assert!(
+                has.iter()
+                    .any(|path| path.starts_with(&format!("{R}/{new}")))
+            );
+            let all = report.items.iter().flat_map(|item| &item.warnings);
+            let told: Vec<&String> = all.filter(|w| w.contains(" is now ")).collect();
+            assert!(matches!(told[..], [w] if w.contains(new)), "{report:#?}");
+            assert!(journal.pending(&target.info().serial).unwrap().is_empty());
+        }
+    }
+}
+
+/// A restore to Android 10 was cut off, and then the phone was updated. Its half file has the old
+/// name, which the phone now refuses: the file is sent again, whole, under the new one.
+#[test]
+fn a_file_cut_short_before_the_phone_was_updated_is_sent_again() {
+    let video = vec![5u8; 20_000];
+    let tmp = tempfile::tempdir().unwrap();
+    let old = FakeDevice::android(29);
+    old.put_file(&format!("{R}/DCIM/v: 1.mp4"), &video, 1_600_000_000);
+    let backup = backup_of(&old, tmp.path(), None);
+    let before = FakeDevice::android(29).with_serial("NEW01");
+    before.cut_next_restore_after(2 * 512 + 8_000);
+    before.stay_gone();
+    let first = run_restore(restore_job(&before, &backup, None), &mut |_: &Event| {});
+    assert_eq!(first.unwrap().exit_code(), 1);
+    let half = before.file(&format!("{R}/DCIM/v: 1.mp4")).unwrap();
+    assert!((1..20_000).contains(&half.0.len()), "{}", half.0.len());
+
+    let updated = FakeDevice::android(30).with_serial("NEW01");
+    updated.put_file(&format!("{R}/DCIM/v: 1.mp4"), &half.0, half.1);
+    let new = new_path("DCIM/v: 1.mp4", 30).unwrap();
+    let report = run_restore(restore_job(&updated, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:#?}");
+    let has = updated.file(&format!("{R}/{new}"));
+    assert!(has == Some((video, 1_600_000_000)), "{report:#?}");
 }
 
 #[test]
@@ -1228,7 +1295,7 @@ fn an_android_that_returns_late_has_its_device_ids() {
 fn a_lost_list_of_folders_is_asked_for_again() {
     let tmp = tempfile::tempdir().unwrap();
     let dev = source_phone();
-    dev.cut_next_answer_to("ls -1a", 0, 0);
+    dev.cut_next_answer_to(&format!("find {R} -mindepth"), 0, 0);
     let mut j = job(&dev, tmp.path());
     j.only = Some(vec![CategoryId::Photos]);
     let (_, report) = run_backup(j, &mut |_: &Event| {}).unwrap();

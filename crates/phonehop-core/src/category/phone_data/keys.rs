@@ -1,13 +1,15 @@
 //! What phonehop compares to see that the phone has an entry already.
 
+use std::collections::HashMap;
+
 use unicode_normalization::UnicodeNormalization;
 
 /// Android's own caller ID compares this many digits.
 const DIGITS: usize = 7;
 
-/// A phone number without its spelling, or the lower-case text of a sender with a name. A
-/// country is never needed: a phone without a SIM would guess it, and a second restore would
-/// not find what the first one wrote.
+/// The end of a phone number, or the lower-case text of a sender with a name: two spellings of
+/// one number have the same. Two numbers can have it, too, so it only says where to look:
+/// `same_number` decides.
 pub fn number(raw: &str) -> String {
     if raw.contains('@') || raw.chars().any(char::is_alphabetic) {
         return words(raw);
@@ -28,7 +30,8 @@ const SAME: usize = 1000;
 /// their digits agree, and best when they are the same number. The shorter spelling is the end of
 /// the longer one; by their last digits alone, two people could end up in one conversation. Two
 /// that both have a country code are whole, so they must be the same. Only spellings that are
-/// certain count. For the names and conversations of an export; a restore compares `number`.
+/// certain count. The country of the phone is never needed: one without a SIM would guess it,
+/// and a second restore would not find what the first one wrote.
 pub fn fit(a: &str, b: &str) -> Option<usize> {
     if number(a) != number(b) {
         return None;
@@ -45,6 +48,51 @@ pub fn fit(a: &str, b: &str) -> Option<usize> {
     });
     fits.max()
         .or_else(|| trunk_eight(a, b).then_some(SAME + 10))
+}
+
+/// The one rule for what is the same number, in a restore and in an export: see `fit`.
+pub fn same_number(a: &str, b: &str) -> bool {
+    fit(a, b).is_some()
+}
+
+/// What the phone has, to ask whether something is there already: entries with their numbers,
+/// which can have another spelling, and a text for all that must be equal.
+pub struct Entries<T>(HashMap<String, Vec<(Vec<String>, T)>>);
+
+impl<T> Default for Entries<T> {
+    fn default() -> Self {
+        Entries(HashMap::new())
+    }
+}
+
+/// Where to look: the text, and the ends of the numbers in any order.
+fn place(rest: &str, numbers: &[String]) -> String {
+    let mut ends: Vec<String> = numbers.iter().map(|n| number(n)).collect();
+    ends.sort();
+    format!("{}|{rest}", ends.join(","))
+}
+
+/// Whether each number of one side is there on the other side.
+fn same_numbers(a: &[String], b: &[String]) -> bool {
+    let all_in = |a: &[String], b: &[String]| a.iter().all(|n| b.iter().any(|m| same_number(n, m)));
+    all_in(a, b) && all_in(b, a)
+}
+
+impl<T> Entries<T> {
+    pub fn add(&mut self, rest: &str, numbers: Vec<String>, entry: T) {
+        let there = self.0.entry(place(rest, &numbers)).or_default();
+        there.push((numbers, entry));
+    }
+
+    /// The entries with this text and these numbers, all of them.
+    pub fn with(&self, rest: &str, numbers: Vec<String>) -> impl Iterator<Item = &T> {
+        let all = self.0.get(&place(rest, &numbers)).into_iter().flatten();
+        all.filter_map(move |(others, entry)| same_numbers(others, &numbers).then_some(entry))
+    }
+
+    pub fn has(&self, rest: &str, numbers: Vec<String>) -> bool {
+        self.with(rest, numbers).next().is_some()
+    }
 }
 
 /// How many digits a number has as it is dialled today: the more, the more it says.
@@ -111,12 +159,8 @@ pub fn words(raw: &str) -> String {
 mod tests {
     use super::*;
 
-    fn same_number(a: &str, b: &str) -> bool {
-        fit(a, b).is_some()
-    }
-
     #[test]
-    fn numbers_are_the_same_when_their_last_seven_digits_are() {
+    fn two_spellings_of_a_number_have_the_same_end() {
         assert_eq!(number("+49 170 555-1234"), number("0170/5551234"));
         assert_ne!(number("+49 170 5551234"), number("+49 170 5551235"));
         assert_eq!(
@@ -205,9 +249,43 @@ mod tests {
         }
     }
 
-    /// What a restore compares, `number`, already takes those spellings for one number.
+    /// The numbers of one entry come in any order, and each needs its own on the other side.
     #[test]
-    fn a_restore_sees_those_spellings_as_one_number() {
+    fn an_entry_is_found_by_all_its_numbers() {
+        let of = |numbers: &[&str]| numbers.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let mut there = Entries::default();
+        there.add("hi", of(&["+49 30 5551234", "+49 170 9998877"]), 1);
+        there.add("hi", of(&["+49 89 5551234", "+49 170 9998877"]), 2);
+        there.add("hi", of(&["+49 89 5551234", "+49 30 5551234"]), 3);
+        let found = |rest: &str, numbers: &[&str]| -> Vec<i32> {
+            there.with(rest, of(numbers)).copied().collect()
+        };
+        assert_eq!(found("hi", &["0170 9998877", "030 5551234"]), [1]);
+        assert_eq!(found("hi", &["089 5551234", "0170 9998877"]), [2]);
+        assert_eq!(found("hi", &["0170 9998877", "040 5551234"]), [0; 0]);
+        assert_eq!(found("hi", &["+49 89 5551234", "030 5551234"]), [3]);
+        assert_eq!(found("hi", &["089 5551234", "+49 30 5551234"]), [3]);
+        assert_eq!(found("hi", &["089 5551234", "089 5551234"]), [0; 0]);
+        assert_eq!(found("hi", &["0170 9998877"]), [0; 0]);
+        assert_eq!(found("ho", &["0170 9998877", "030 5551234"]), [0; 0]);
+    }
+
+    /// Two numbers with the same end, and one of them twice: each side needs all of the other's.
+    #[test]
+    fn a_number_that_comes_twice_does_not_stand_for_two() {
+        let of = |numbers: [&str; 2]| numbers.map(String::from).to_vec();
+        let (two, twice) = (["+49 89 5551234", "+49 30 5551234"], ["+49 89 5551234"; 2]);
+        for (there, asked) in [(two, twice), (twice, two)] {
+            let mut entries = Entries::default();
+            entries.add("hi", of(there), ());
+            assert!(entries.has("hi", of(there)), "{there:?}");
+            assert!(!entries.has("hi", of(asked)), "{there:?} {asked:?}");
+        }
+    }
+
+    /// `Entries` and the names of an export look only among numbers with the same end.
+    #[test]
+    fn certain_spellings_have_the_same_end() {
         for (a, b) in [
             ("+49 (0)170 5551234", "+491705551234"),
             ("8 912 345-67-89", "+7 912 345 67 89"),

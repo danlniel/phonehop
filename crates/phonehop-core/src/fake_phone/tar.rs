@@ -186,6 +186,8 @@ struct Extract<'a> {
     int_limit: u64,
     /// See `FakeDevice::long_names_arrive_in_pieces`.
     names_in_pieces: bool,
+    /// See `checks_names`.
+    checks_names: bool,
     /// The folder of `-C`.
     root: String,
     input: &'a [u8],
@@ -474,6 +476,10 @@ impl Extract<'_> {
             }
             Some(_) => self.fs.remove(&place.path),
         }
+        if kind == Kind::File && self.checks_names && has_an_odd_name(&full) {
+            self.error(name, NOT_PERMITTED);
+            return Ok(Data::Read);
+        }
         let node = match kind {
             Kind::File => {
                 let left = &self.input[self.at..];
@@ -511,8 +517,23 @@ impl Extract<'_> {
     }
 }
 
+const NOT_PERMITTED: &str = "Operation not permitted";
+
+/// From Android 11 on, Android's media storage makes the new files of the shared storage. What
+/// is written below `/data/media` goes past it.
+fn checks_names(dev: &FakeDevice, path: &str) -> bool {
+    dev.info.sdk >= 30 && path.starts_with(STORAGE_ROOT)
+}
+
+/// Does this path have a character that Android's `FileUtils.sanitizePath` changes?
+fn has_an_odd_name(path: &str) -> bool {
+    let odd = |c: char| matches!(c, '\0'..='\x1f' | '\x7f') || "\"*:<>?\\|".contains(c);
+    path.contains(odd)
+}
+
 /// `tar -x`. None: it would never end.
 fn extract(dev: &FakeDevice, root: &str, input: &[u8]) -> Option<CmdOutput> {
+    let checks_names = checks_names(dev, root);
     let mut st = dev.state.lock().unwrap();
     let int_limit = st.faults.tar_int_limit.unwrap_or(INT_LIMIT);
     let names_in_pieces = st.faults.names_in_pieces;
@@ -531,6 +552,7 @@ fn extract(dev: &FakeDevice, root: &str, input: &[u8]) -> Option<CmdOutput> {
         sdk: dev.info.sdk,
         int_limit,
         names_in_pieces,
+        checks_names,
         root,
         input,
         at: 0,
@@ -738,7 +760,9 @@ fn write_one(dev: &FakeDevice, path: &str, folder: &str, data: &[u8], mtime: u64
     let fs = &mut dev.state.lock().unwrap().fs;
     let made = make_folder(fs, folder);
     let there = fs.look(path).ok().map(|(real, node)| (real, node.clone()));
+    let refused = there.is_none() && checks_names(dev, path) && has_an_odd_name(path);
     let written = made.and_then(|()| match there {
+        _ if refused => Err(NOT_PERMITTED),
         Some((_, Node::Dir { .. })) => Err("Is a directory"),
         // An existing file keeps its name; only its content changes.
         there => {
@@ -1092,6 +1116,42 @@ mod tests {
             assert_eq!(send(&d, APP, &tar).code, 1);
             assert_eq!(text(&d, &format!("{APP}/plan/a.txt")).unwrap(), "mine");
             assert_eq!(d.exists(&format!("{APP}/evil")), sdk >= 30, "{sdk}");
+        }
+    }
+
+    /// `MediaProvider.insertFileIfNecessaryForFuse` compares the whole path of a new file with a
+    /// cleaned one; a new folder is not looked at. Below `/data/media` nothing is.
+    #[test]
+    fn a_new_file_in_shared_storage_has_no_odd_name_from_android_11_on() {
+        let odd = [
+            "a:b", "a?b", "a\"b", "a*b", "a<b", "a>b", "a|b", "a\\b", "a\nb", "a\u{7f}b",
+        ];
+        for name in odd {
+            let tar = archive(&[
+                dir(&format!("DCIM/{name}/")),
+                file(&format!("DCIM/{name}/in.jpg"), b"1"),
+                file(&format!("DCIM/{name}.jpg"), b"22"),
+                file("DCIM/last \u{85}.jpg ", b"333"),
+            ]);
+            for sdk in OLD.into_iter().chain(NEW) {
+                let d = phone(sdk);
+                d.put_file(&format!("{STORAGE_ROOT}/DCIM/{name}.jpg"), b"mine", 1);
+                let out = send(&d, STORAGE_ROOT, &tar);
+                let at = |rel: &str| text(&d, &format!("{STORAGE_ROOT}/DCIM/{rel}"));
+                assert_eq!(out.code, i32::from(sdk >= 30), "{name:?} {sdk}: {out:?}");
+                assert!(
+                    d.exists(&format!("{STORAGE_ROOT}/DCIM/{name}")),
+                    "{name:?} {sdk}"
+                );
+                assert_eq!(at("last \u{85}.jpg ").unwrap(), "333", "{name:?} {sdk}");
+                // Tar deletes what is there, and is refused then.
+                let there = [at(&format!("{name}/in.jpg")), at(&format!("{name}.jpg"))];
+                let want = [Some("1".to_string()), Some("22".to_string())];
+                let want = if sdk < 30 { want } else { [None, None] };
+                assert_eq!(there, want, "{name:?} {sdk}");
+
+                assert_eq!(send(&d, APP, &tar).code, 0, "{name:?} {sdk}");
+            }
         }
     }
 
