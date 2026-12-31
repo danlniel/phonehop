@@ -41,7 +41,7 @@ const WHERE: [(&str, &str); 7] = [
 #[allow(clippy::too_many_arguments)]
 pub(super) fn text(
     backup: &str,
-    of_an_iphone: bool,
+    made_from: &str,
     manifest: &Manifest,
     zone: &Zone,
     out: &ExportDir,
@@ -52,12 +52,7 @@ pub(super) fn text(
     // Names come from the phone and the backup: none ends its line and adds one of its own.
     let point = |text: &str| format!("- {}\n", clean(text));
     let mut t = format!(
-        "This folder was made with phonehop from a backup of {}.\n\nBackup:  {}\nPhone:   {}\nMade:    {}\n\nIt is NOT encrypted: anyone who can open this folder can read it.\nTimes and months are those of {}.\n\nWhat is where:\n\n",
-        if of_an_iphone {
-            "an iPhone"
-        } else {
-            "an Android phone"
-        },
+        "This folder was made with phonehop from {made_from}.\n\nBackup:  {}\nPhone:   {}\nMade:    {}\n\nIt is NOT encrypted: anyone who can open this folder can read it.\nTimes and months are those of {}.\n\nWhat is where:\n\n",
         clean(backup),
         clean(&manifest.source.display_name()),
         clean(&manifest.created_at),

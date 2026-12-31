@@ -23,6 +23,7 @@ mod restore_apps;
 mod restore_files;
 mod restore_plan;
 mod resumed_restore;
+mod sms_backup;
 mod stopped_apps;
 mod stopping;
 mod transfer;

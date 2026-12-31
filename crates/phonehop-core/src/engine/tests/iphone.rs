@@ -121,7 +121,7 @@ fn what_an_iphone_does_not_have_is_said() {
     let of = |c: CategoryId| {
         let journal = Journal::new(tmp.path().join(".state"));
         let b = AnyBackup::open(&few, None, false, &journal, &StopFlag::default()).unwrap();
-        let lacks = b.manifest().unwrap().iphone_lacks();
+        let lacks = b.manifest().unwrap().source_lacks();
         lacks.iter().find(|(l, _)| *l == c).unwrap().1.message()
     };
     assert_eq!(

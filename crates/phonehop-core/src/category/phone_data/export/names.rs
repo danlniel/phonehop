@@ -46,6 +46,12 @@ impl Names {
         }
     }
 
+    /// A name that stands beside its number, without a contact.
+    pub fn know(&mut self, number: &str, name: &str) {
+        let same = self.0.entry(keys::number(number)).or_default();
+        same.push((number.into(), name.into()));
+    }
+
     /// The name of the number that fits best, the first of those that fit as well; without one
     /// the number itself.
     pub fn who(&self, number: &str) -> String {
@@ -134,6 +140,15 @@ mod tests {
         assert_eq!(names.who("+525512345678"), "Juan");
         assert_eq!(names.who("+5491112345678"), "Sofía");
         assert_eq!(names.who("+79123456789"), "Ivan");
+    }
+
+    /// The files of other programs have a name beside each number, and no contacts.
+    #[test]
+    fn a_name_beside_a_number_is_known_by_every_spelling_of_it() {
+        let mut names = Names::default();
+        names.know("+49 170 5551234", "Ada");
+        assert_eq!(names.who("0170/5551234"), "Ada");
+        assert_eq!(names.who("+49 160 5551234"), "+49 160 5551234");
     }
 
     /// A contact can be saved with an empty number.

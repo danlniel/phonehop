@@ -78,8 +78,9 @@ pub enum Command {
     },
     /// Show what is inside a backup
     Inspect {
-        /// The backup: the folder that `phonehop backup` made, or the backup of an iPhone (see
-        /// `phonehop iphone`)
+        /// The backup: the folder that `phonehop backup` made, the backup of an iPhone (see
+        /// `phonehop iphone`), or a file or a folder of files of the Android app SMS Backup &
+        /// Restore
         backup: PathBuf,
         /// Read the password from the first line of this file (UTF-8)
         #[arg(long)]
@@ -162,8 +163,9 @@ pub struct RestoreArgs {
 
 #[derive(Args, Debug)]
 pub struct ExportArgs {
-    /// The backup: the folder that `phonehop backup` made, or the backup of an iPhone (see
-    /// `phonehop iphone`)
+    /// The backup: the folder that `phonehop backup` made, the backup of an iPhone (see
+    /// `phonehop iphone`), or a file or a folder of files of the Android app SMS Backup &
+    /// Restore
     pub backup: PathBuf,
     /// Folder to create the export in. It is not encrypted, also when the backup is
     #[arg(long)]

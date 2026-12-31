@@ -20,6 +20,7 @@ pub mod model;
 pub mod plist;
 pub mod private;
 pub mod secret;
+pub mod sms_backup;
 pub mod state_dir;
 pub mod stop;
 pub mod survey;

@@ -879,8 +879,8 @@ impl Flow {
             let why = match self.availability(r).reason() {
                 // The sentence below names them.
                 Some(Reason::NotYetSupported) => continue,
-                // Nobody misses on an iPhone what only Android phones have.
-                Some(Reason::NotOnAnIphone) => continue,
+                // On an iPhone, say, what only Android phones have.
+                Some(why) if why.is_never_missed() => continue,
                 Some(why) => why.message(),
                 None if r.on => continue,
                 None if r.only_hidden() => Reason::OnlyInTheHiddenAlbum.message(),

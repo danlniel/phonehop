@@ -72,7 +72,7 @@ const PART: &[&str] = &[
 pub(super) const RECEIVED: i64 = 1;
 pub(super) const SENT: i64 = 2;
 /// An MMS that was announced and never downloaded: its address works for the old SIM only.
-const NOT_DOWNLOADED: i64 = 130;
+pub(super) const NOT_DOWNLOADED: i64 = 130;
 /// Stands for the phone's own number in an MMS.
 pub(super) const OWN_NUMBER: &str = "insert-address-token";
 /// Android keeps a part of these types as text and makes no file for it. One that has a file

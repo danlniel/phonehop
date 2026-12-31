@@ -1,16 +1,18 @@
-//! What a restore or an export reads: a backup that phonehop made, or one that Finder, iTunes or
-//! the Apple Devices app made of an iPhone.
+//! What a restore or an export reads: a backup that phonehop made, one that Finder, iTunes or the
+//! Apple Devices app made of an iPhone, or files of the Android app SMS Backup & Restore.
 
 use std::path::{Path, PathBuf};
 
 use crate::engine::iphone_source::{IMESSAGE, IphoneSource};
 use crate::engine::restore::incomplete::Incomplete;
 use crate::engine::restore::parts::Parts;
+use crate::engine::sms_backup_source::{self, SmsBackupSource};
 use crate::format::{BackupDir, Manifest, Password};
-use crate::iphone::Facts;
 use crate::iphone::places::{self, Found, MORE_FOLDERS, Search};
+use crate::iphone::{self, Facts};
 use crate::journal::Journal;
 use crate::model::category::CategoryId;
+use crate::sms_backup::{self, Found as Files};
 use crate::stop::StopFlag;
 use crate::time::{utc_iso, utc_stamp};
 use crate::{Error, Result};
@@ -21,8 +23,9 @@ pub struct Look {
     /// The backup itself: Finder's folder may be given, when it holds one iPhone backup.
     pub folder: PathBuf,
     pub encrypted: bool,
-    /// None: phonehop made it.
     pub iphone: Option<Facts>,
+    /// Neither: phonehop made it.
+    pub sms_backup: Option<Files>,
 }
 
 /// One line about an iPhone backup, for a list.
@@ -32,6 +35,26 @@ pub fn describe(facts: &Facts) -> String {
     match facts.ios.is_empty() {
         true => format!("{} · {made_at}", facts.model),
         false => format!("{} · iOS {} · {made_at}", facts.model, facts.ios),
+    }
+}
+
+/// Files of SMS Backup & Restore, and none that phonehop can read.
+fn cannot_read(files: &Files) -> Error {
+    let each = files.unreadable.iter().take(3);
+    let each = each.map(|(name, why)| format!("phonehop cannot read {name}: {}", why.message()));
+    Error::Usage(each.collect::<Vec<_>>().join("\n"))
+}
+
+/// One line about files of SMS Backup & Restore.
+pub fn describe_files(files: &Files) -> String {
+    let made_at = sms_backup_source::made_at(files).map(utc_iso);
+    let made_at = made_at.unwrap_or_else(|| "at an unknown time".into());
+    match &files.files[..] {
+        [one] => format!("{} of SMS Backup & Restore, made {made_at}", one.name()),
+        all => format!(
+            "{} files of SMS Backup & Restore, the newest made {made_at}",
+            all.len()
+        ),
     }
 }
 
@@ -73,12 +96,40 @@ pub fn look(path: &Path) -> Result<Look> {
                 folder: path.into(),
                 encrypted: dir.header().encrypted,
                 iphone: None,
+                sms_backup: None,
             });
         }
         Err(e) => e,
     };
-    // One of phonehop's with a damaged header is not searched for iPhones.
-    if !path.is_dir() || path.join("header.json").exists() {
+    // One of phonehop's with a damaged header is not searched for anything else.
+    if path.join("header.json").exists() {
+        return Err(not_ours);
+    }
+    let files = if path.is_file() {
+        sms_backup::look(path)?
+    } else if path.is_dir() && !iphone::is_backup(path) {
+        // Why a folder is closed, the search for iPhones says better.
+        sms_backup::look(path).ok().flatten()
+    } else {
+        None
+    };
+    let not_ours = match files {
+        Some(files) if !files.files.is_empty() => {
+            return Ok(Look {
+                folder: path.into(),
+                encrypted: false,
+                iphone: None,
+                sms_backup: Some(files),
+            });
+        }
+        Some(files) => cannot_read(&files),
+        None if path.is_file() => Error::Usage(format!(
+            "{} is no backup of phonehop and no file of SMS Backup & Restore",
+            path.display()
+        )),
+        None => not_ours,
+    };
+    if !path.is_dir() {
         return Err(not_ours);
     }
     let mut all = places::backups_in(path)?;
@@ -98,12 +149,14 @@ pub fn look(path: &Path) -> Result<Look> {
         folder,
         encrypted: facts.encrypted,
         iphone: Some(facts),
+        sms_backup: None,
     })
 }
 
 pub enum AnyBackup {
     Phonehop(BackupDir),
     Iphone(Box<IphoneSource>),
+    SmsBackup(Box<SmsBackupSource>),
 }
 
 impl AnyBackup {
@@ -123,8 +176,17 @@ impl AnyBackup {
         }
         if hidden_photos {
             return Err(Error::Usage(
-                "only the backup of an iPhone can have hidden photos; this one was made by phonehop".into(),
+                "only the backup of an iPhone can have hidden photos".into(),
             ));
+        }
+        if let Some(files) = found.sms_backup {
+            if password.is_some() {
+                return Err(Error::Usage(
+                    "the files of SMS Backup & Restore that phonehop can read have no password, but one was given".into(),
+                ));
+            }
+            let source = SmsBackupSource::open(path, files, journal, stop)?;
+            return Ok(AnyBackup::SmsBackup(Box::new(source)));
         }
         BackupDir::open(path, password.cloned()).map(AnyBackup::Phonehop)
     }
@@ -133,6 +195,7 @@ impl AnyBackup {
         match self {
             AnyBackup::Phonehop(dir) => dir.header().encrypted,
             AnyBackup::Iphone(i) => i.facts().encrypted,
+            AnyBackup::SmsBackup(_) => false,
         }
     }
 
@@ -140,6 +203,7 @@ impl AnyBackup {
         match self {
             AnyBackup::Phonehop(dir) => dir.password(),
             AnyBackup::Iphone(i) => i.password(),
+            AnyBackup::SmsBackup(_) => None,
         }
     }
 
@@ -147,6 +211,7 @@ impl AnyBackup {
         match self {
             AnyBackup::Phonehop(dir) => dir.manifest(),
             AnyBackup::Iphone(i) => Ok(i.manifest().clone()),
+            AnyBackup::SmsBackup(s) => Ok(s.manifest().clone()),
         }
     }
 
@@ -157,14 +222,38 @@ impl AnyBackup {
                 iphone_unfinished: !i.facts().finished,
                 ..Incomplete::default()
             }),
+            AnyBackup::SmsBackup(s) => Ok(Incomplete {
+                files: s.unfinished().to_vec(),
+                ..Incomplete::default()
+            }),
         }
     }
 
-    /// None: phonehop made it.
     pub fn iphone(&self) -> Option<&Facts> {
         match self {
-            AnyBackup::Phonehop(_) => None,
             AnyBackup::Iphone(i) => Some(i.facts()),
+            _ => None,
+        }
+    }
+
+    pub fn sms_backup(&self) -> Option<&SmsBackupSource> {
+        match self {
+            AnyBackup::SmsBackup(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn made_by_phonehop(&self) -> bool {
+        matches!(self, AnyBackup::Phonehop(_))
+    }
+
+    /// Files of SMS Backup & Restore can only be exported so far.
+    pub fn can_be_restored(&self) -> Result<()> {
+        match self {
+            AnyBackup::SmsBackup(_) => Err(Error::Usage(
+                "this phonehop can export files of SMS Backup & Restore, and not yet put them on a phone".into(),
+            )),
+            _ => Ok(()),
         }
     }
 
@@ -172,25 +261,26 @@ impl AnyBackup {
         match self {
             AnyBackup::Phonehop(dir) => dir.root(),
             AnyBackup::Iphone(i) => i.folder(),
+            AnyBackup::SmsBackup(s) => s.path(),
         }
     }
 
     /// How many photos of the Hidden album were left out.
     pub fn hidden_photos(&self) -> u64 {
         match self {
-            AnyBackup::Phonehop(_) => 0,
             AnyBackup::Iphone(i) => i.photos().hidden,
+            _ => 0,
         }
     }
 
     /// What to know about the photos: which ones are not in the backup, say.
     pub fn photo_notes(&self) -> Vec<String> {
         match self {
-            AnyBackup::Phonehop(_) => Vec::new(),
             AnyBackup::Iphone(i) => {
                 let notes = i.photos().notes.iter();
                 notes.map(|n| format!("Photos: {n}.")).collect()
             }
+            _ => Vec::new(),
         }
     }
 
@@ -218,6 +308,7 @@ impl AnyBackup {
         match self {
             AnyBackup::Phonehop(dir) => dir,
             AnyBackup::Iphone(i) => i.as_ref(),
+            AnyBackup::SmsBackup(s) => s.as_ref(),
         }
     }
 
@@ -228,6 +319,7 @@ impl AnyBackup {
                 format!("{}|{}", manifest.created_at, manifest.source.serial)
             }
             AnyBackup::Iphone(i) => format!("iphone|{}", i.facts().id),
+            AnyBackup::SmsBackup(s) => s.id(),
         }
     }
 
@@ -243,6 +335,7 @@ impl AnyBackup {
                 Some(at) => format!("iPhone_{}Z", utc_stamp(at)),
                 None => "iPhone".into(),
             }),
+            AnyBackup::SmsBackup(s) => Ok(s.name()),
         }
     }
 }

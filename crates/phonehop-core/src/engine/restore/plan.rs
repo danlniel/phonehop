@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::engine::selection::{root_helps, select};
 use crate::format::{AppRecord, Manifest, PartInfo, SeriesKind};
-use crate::model::capability::{CategoryState, Reason, restore_states};
+use crate::model::capability::{CategoryState, restore_states};
 use crate::model::category::CategoryId;
 use crate::model::package_name::valid_package;
 use crate::model::phone::DeviceInfo;
@@ -177,8 +177,8 @@ pub fn plan_restore(
     let (selected, mut skipped) = select(&states, only);
     if only.is_none() {
         // As in an export: what somebody can miss, but not apps, which no iPhone has.
-        let lacks = facts.iphone_lacks.iter();
-        let named = lacks.filter(|(_, why)| *why != Reason::NotOnAnIphone);
+        let lacks = facts.source_lacks.iter();
+        let named = lacks.filter(|(_, why)| !why.is_never_missed());
         skipped.extend(named.map(|(category, why)| ItemReport {
             item: category.id().into(),
             category: *category,

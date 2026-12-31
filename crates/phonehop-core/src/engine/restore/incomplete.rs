@@ -18,6 +18,8 @@ pub struct Incomplete {
     pub report_damaged: bool,
     /// The backup of an iPhone that stopped early. It does not say what it lacks.
     pub iphone_unfinished: bool,
+    /// Files of another program that may not hold everything, each with what is wrong.
+    pub files: Vec<String>,
 }
 
 /// How many missing items a sentence names before it counts the rest.
@@ -56,6 +58,14 @@ impl Incomplete {
             return Some(
                 "The iPhone had not finished this backup: it may not hold everything.".into(),
             );
+        }
+        if !self.files.is_empty() {
+            let more = self.files.len().saturating_sub(NAMED);
+            let mut list = self.files[..self.files.len() - more].join("; ");
+            if more > 0 {
+                list.push_str(&format!("; and {more} more"));
+            }
+            return Some(format!("These files may not hold everything: {list}."));
         }
         if self.report_damaged {
             return Some(

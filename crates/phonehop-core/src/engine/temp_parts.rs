@@ -1,18 +1,22 @@
 //! Parts that pass through this computer: a series is written when the new phone needs it, and
 //! deleted right after.
 
+use std::cell::{OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 
+use crate::category::phone_data::Copied;
+use crate::engine::disk_free;
 use crate::engine::job_run::megabytes;
 use crate::format::part_reader::SeriesReader;
 use crate::format::part_writer::{DEFAULT_SPLIT_BYTES, PartSeriesWriter};
 use crate::format::{BackupDir, PartInfo, Password};
-use crate::journal::Lock;
+use crate::journal::{Journal, Lock};
 use crate::model::category::CategoryId;
 use crate::model::phone::DeviceInfo;
 use crate::model::source::Source;
+use crate::stop::StopFlag;
 use crate::time::now_secs;
-use crate::{Result, private};
+use crate::{Error, Result, private};
 
 /// A part that stands for a series that is read when it is needed.
 pub(super) fn stand_in(series: &str, category: CategoryId, bytes: u64) -> Vec<PartInfo> {
@@ -123,5 +127,79 @@ impl Drop for TempParts {
     fn drop(&mut self) {
         // Nothing of it may stay: it only ever held what passed through.
         let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// Series made from a source that has no parts of its own, each when the job needs it.
+pub(super) struct PassThrough {
+    journal: Journal,
+    of: DeviceInfo,
+    /// Made when the first series passes through.
+    temp: OnceCell<TempParts>,
+    warnings: RefCell<Vec<String>>,
+    pub free_space: fn(&Path) -> Result<u64>,
+}
+
+impl PassThrough {
+    /// `journal`: what passes through has its folder beside it.
+    pub fn new(journal: &Journal, of: &DeviceInfo) -> PassThrough {
+        PassThrough {
+            journal: journal.clone(),
+            of: of.clone(),
+            temp: OnceCell::new(),
+            warnings: RefCell::default(),
+            free_space: disk_free,
+        }
+    }
+
+    fn temp(&self) -> Result<&TempParts> {
+        if let Some(temp) = self.temp.get() {
+            return Ok(temp);
+        }
+        let (folder, lock) = self.journal.pass_through()?;
+        let temp = TempParts::create(folder, &self.of, Source::Backup, Some(lock))?;
+        Ok(self.temp.get_or_init(|| temp))
+    }
+
+    /// Without progress: it takes seconds, and writing to the phone counts the same entries.
+    pub fn get(
+        &self,
+        planned: &[PartInfo],
+        stop: &StopFlag,
+        copy: impl FnOnce(CategoryId, &mut PartSeriesWriter) -> Result<Copied>,
+    ) -> Result<Vec<PartInfo>> {
+        let Some(first) = planned.first() else {
+            return Ok(Vec::new());
+        };
+        self.warnings.borrow_mut().clear(); // an earlier try's
+        let kind = first.category;
+        let temp = self.temp()?;
+        let bytes = planned.iter().map(|p| p.uncompressed_bytes).sum();
+        if let Some(why) = no_room_for_messages(bytes, temp.folder(), self.free_space)? {
+            return Err(Error::Usage(format!(
+                "{why}. Make room, then run this again"
+            )));
+        }
+        temp.write(&first.series, kind, |w| {
+            w.stops_on(stop.clone());
+            let copied = copy(kind, w)?;
+            self.warnings.borrow_mut().extend(copied.warnings);
+            Ok(())
+        })
+    }
+
+    pub fn reader<'a>(&'a self, parts: &'a [PartInfo]) -> SeriesReader<'a> {
+        let temp = self.temp.get().expect("`get` wrote these parts");
+        temp.reader(parts)
+    }
+
+    pub fn done_with(&self, parts: &[PartInfo]) {
+        if let Some(temp) = self.temp.get() {
+            temp.done_with(parts);
+        }
+    }
+
+    pub fn warnings(&self) -> Vec<String> {
+        self.warnings.take()
     }
 }

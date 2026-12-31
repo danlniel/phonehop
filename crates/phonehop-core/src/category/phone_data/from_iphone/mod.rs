@@ -1,6 +1,7 @@
 //! Contacts, calls, calendars and messages of an iPhone, as phonehop writes those of a phone: a
 //! restore and an export see no difference.
 
+use crate::category::phone_data::converted::Counted;
 use crate::category::phone_data::{Copied, Count};
 use crate::format::part_writer::PartSeriesWriter;
 use crate::iphone::{HOME, IphoneBackup};
@@ -14,17 +15,8 @@ pub mod contacts;
 pub mod messages;
 mod repeats;
 
-/// How many of one kind `copy` will write.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Counted {
-    pub all: u64,
-    /// Of messages: how many become an MMS, and the size of their files.
-    pub pictures: Option<u64>,
-    pub bytes: u64,
-}
-
-/// None: the backup has none of this kind, not even an empty list. `here`: the zone of this
-/// computer.
+/// How many `copy` will write. None: the backup has none of this kind, not even an empty list.
+/// `here`: the zone of this computer.
 pub fn count(kind: CategoryId, b: &IphoneBackup, here: &str) -> Result<Option<Counted>> {
     let store = match kind {
         CategoryId::Contacts => contacts::BOOK,
@@ -73,39 +65,22 @@ fn database(b: &IphoneBackup, name: &str, path: &str) -> Result<crate::iphone::d
     b.database(name, HOME, path)?.ok_or_else(missing)
 }
 
-/// What does not go to the phone, for people to read.
-fn left_out(n: u64, one_and_many: [&str; 2], why: &str) -> Option<String> {
-    note(n, one_and_many, why).map(|n| format!("left out: {n}"))
-}
-
-/// "3 contacts were …": only when there are any.
-fn note(n: u64, one_and_many: [&str; 2], what: &str) -> Option<String> {
-    let [one, many] = one_and_many;
-    (n > 0).then(|| format!("{n} {} {what}", if n == 1 { one } else { many }))
-}
-
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
     use std::path::Path;
 
     use super::*;
     use crate::category::shared_storage::iphone as photos;
-    use crate::format::part_reader::SeriesReader;
     use crate::iphone::CAMERA_ROLL;
     use crate::iphone::database::Database;
     use crate::iphone::made_up::iphone;
     use crate::iphone::stored_file::StoredFile;
     use crate::iphone::test_backup::TestBackup;
     use crate::stop::StopFlag;
-    use crate::test_support::part_spec;
+    use crate::test_support::{Written, part_spec, written_by};
 
     /// What `copy` writes, file by file.
-    pub fn written(
-        kind: CategoryId,
-        b: &IphoneBackup,
-        here: &str,
-    ) -> (Copied, Vec<(String, Vec<u8>)>) {
+    pub fn written(kind: CategoryId, b: &IphoneBackup, here: &str) -> (Copied, Written) {
         written_while(kind, b, here, &mut |_| {})
     }
 
@@ -115,24 +90,8 @@ mod tests {
         b: &IphoneBackup,
         here: &str,
         count: &mut Count,
-    ) -> (Copied, Vec<(String, Vec<u8>)>) {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut w = PartSeriesWriter::new(part_spec(tmp.path(), kind.id(), kind));
-        let copied = copy(kind, b, &mut w, count, here).unwrap();
-        let parts = w.finish().unwrap();
-        let series = SeriesReader::new(tmp.path(), &parts, None);
-        let mut files = Vec::new();
-        for part in &parts {
-            let mut archive = series.open(part).unwrap();
-            for entry in archive.entries().unwrap() {
-                let mut entry = entry.unwrap();
-                let path = entry.path().unwrap().to_string_lossy().into_owned();
-                let mut data = Vec::new();
-                entry.read_to_end(&mut data).unwrap();
-                files.push((path, data));
-            }
-        }
-        (copied, files)
+    ) -> (Copied, Written) {
+        written_by(kind, |w| copy(kind, b, w, count, here)).unwrap()
     }
 
     /// Without these columns, something people care about would be missing.
