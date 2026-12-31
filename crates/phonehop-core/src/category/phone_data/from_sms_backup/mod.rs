@@ -25,6 +25,7 @@ mod messages;
 const MOST_ENTRIES: usize = 5_000_000;
 /// More people than anybody writes with.
 const MOST_NAMES: usize = 100_000;
+const MOST_OWN_NUMBERS: usize = 100;
 /// Android's largest date, near enough: the year 9999.
 const LAST_DATE: i64 = 253_402_300_799_999;
 /// In milliseconds, this is a day in 1973; in seconds, the year 5138.
@@ -154,40 +155,89 @@ impl<'a> Places<'a> {
     }
 }
 
+/// Many numbers, to ask whether one of them is the same as another. Each stands behind its end,
+/// because only those with the same end can be: so one is not held against all.
+#[derive(Debug, Default)]
+struct Numbers(BTreeSet<(String, String)>);
+
+impl Numbers {
+    fn add(&mut self, who: &str, most: usize) {
+        if self.0.len() < most {
+            self.0.insert((keys::number(who), who.into()));
+        }
+    }
+
+    fn has(&self, who: &str) -> bool {
+        let first = (keys::number(who), String::new());
+        let with_this_end = self
+            .0
+            .range(&first..)
+            .take_while(|(end, _)| *end == first.0);
+        with_this_end
+            .into_iter()
+            .any(|(_, there)| keys::same_number(there, who))
+    }
+}
+
 /// Who is who, for the whole of the files.
 #[derive(Debug, Default)]
 struct Known {
     /// The app writes a name beside each number.
     names: BTreeMap<String, String>,
     /// The numbers of the phone itself.
-    own: BTreeSet<String>,
-    /// Who has a conversation alone with the phone. So none of these is its own number.
-    others: BTreeSet<String>,
+    own: Numbers,
+    /// The same, as far as a received message lets one guess.
+    perhaps_own: Numbers,
+    /// Who has a conversation alone with the phone. So none of these is a guess that is right.
+    others: Numbers,
 }
 
 impl Known {
     fn talks_alone(&mut self, who: &str) {
-        if self.others.len() < MOST_NAMES && !self.others.contains(who) {
-            self.others.insert(who.into());
+        self.others.add(who, MOST_NAMES);
+    }
+
+    /// Whoever sent a message with this phone is its owner, also after a note to oneself.
+    fn sent_from(&mut self, who: &str) {
+        self.own.add(who, MOST_OWN_NUMBERS);
+    }
+
+    fn may_be_sent_to(&mut self, who: &str) {
+        self.perhaps_own.add(who, MOST_OWN_NUMBERS);
+    }
+
+    /// After the last entry: which guesses are right.
+    fn settle(&mut self, stop: &StopFlag) -> Result<()> {
+        for (_, guess) in std::mem::take(&mut self.perhaps_own).0 {
+            stop.look()?;
+            if !self.others.has(&guess) {
+                self.own.add(&guess, 2 * MOST_OWN_NUMBERS);
+            }
         }
+        Ok(())
     }
 
     fn is_own(&self, who: &str) -> bool {
-        self.own.iter().any(|own| keys::same_number(own, who))
+        self.own.has(who)
     }
 
     fn name(&mut self, number: Option<&str>, name: Option<&str>) {
         // A name for no number would be the name of every hidden caller.
         let number = number.and_then(address);
-        let (Some(number), Some(name)) = (number, name.filter(|n| *n != NO_NAME)) else {
+        let (Some(number), Some(name)) = (number, name.and_then(visible_name)) else {
             return;
         };
-        let fits = name.len() <= MOST_IN_A_NAME;
         // The newest file comes first, and its name stays.
-        if fits && self.names.len() < MOST_NAMES && !self.names.contains_key(number) {
+        if self.names.len() < MOST_NAMES && !self.names.contains_key(number) {
             self.names.insert(number.into(), name.into());
         }
     }
+}
+
+/// A name that people can read.
+fn visible_name(raw: &str) -> Option<&str> {
+    let name = raw.trim();
+    (!name.is_empty() && name != NO_NAME && name.len() <= MOST_IN_A_NAME).then_some(name)
 }
 
 /// What is in the files, and what of it comes.
@@ -246,8 +296,7 @@ impl Survey {
                 survey.unfinished.push(lacks);
             }
         }
-        let Known { own, others, .. } = &mut survey.known;
-        own.retain(|own| !others.iter().any(|o| keys::same_number(o, own)));
+        survey.known.settle(stop)?;
         if found.more {
             survey.unfinished.push(format!(
                 "there are more than {MOST_FILES} files, and only the last ones by name were read"
@@ -785,6 +834,21 @@ mod tests {
             let why = why.to_string();
             assert!(why.contains("sms-2.xml has changed since"), "{why}");
         }
+    }
+
+    /// Contacts without a visible name are no contacts either.
+    #[test]
+    fn a_name_of_blanks_is_none() {
+        let named = |name: &str| {
+            let text = format!(
+                "<smses><sms address='5' date='7' type='1' body='a' contact_name='{name}'/></smses>"
+            );
+            come(Kind::Messages, &[("s.xml", &text)]).0.known.names
+        };
+        for blank in ["  ", "&#10;&#9;", "\u{a0}"] {
+            assert!(named(blank).is_empty(), "{blank:?}");
+        }
+        assert_eq!(named(" Ada ")["5"], "Ada");
     }
 
     #[test]

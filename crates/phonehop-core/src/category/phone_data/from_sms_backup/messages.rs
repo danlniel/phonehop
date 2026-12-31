@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::Result;
 use crate::category::phone_data::converted::{left_out, plain_name};
 use crate::category::phone_data::from_sms_backup::{
-    FilesLeft, Judged, Known, address, key, millis, seconds,
+    FilesLeft, Judged, Known, Numbers, address, key, millis, seconds, visible_name,
 };
 use crate::category::phone_data::messages::{
     Mms, NOT_DOWNLOADED, OWN_NUMBER, Part, RECEIVED, SENT, ending,
@@ -32,7 +32,6 @@ const PLAIN: &str = "text/plain";
 const RCS_GROUP: &str = "@rcs.google.com";
 /// Google's own notes, not words for people.
 const PROTO: &str = "proto:";
-const MOST_OWN_NUMBERS: usize = 100;
 
 const NUMBERS: [&str; 11] = [
     "m_size", "v", "pri", "rr", "d_rpt", "st", "resp_st", "retr_st", "exp", "locked", "sub_id",
@@ -247,10 +246,12 @@ pub(super) fn judge(m: &Message, known: &mut Known) -> Judged<Why> {
         known.talks_alone(one);
         known.name(Some(one), m.columns.text("contact_name"));
     }
-    if let Some(own) = own_number(m).filter(|_| known.own.len() < MOST_OWN_NUMBERS) {
-        known.own.insert(own.into());
-    }
     let of_box = m.columns.number("msg_box");
+    match own_number(m) {
+        Some(own) if of_box == Some(SENT) => known.sent_from(own),
+        Some(own) => known.may_be_sent_to(own),
+        None => {}
+    }
     let is_layout = |p: &records::Part| kind_of(p) == LAYOUT;
     let mut parts = m.parts.iter().filter(|p| !is_layout(p));
     let too_long = |name| m.columns.is_too_long(name);
@@ -373,9 +374,10 @@ fn conversation(m: &Message, known: &Known) -> (Vec<String>, Vec<Row>) {
         all = people(m).map(|(who, _)| who).collect();
     }
     all.retain(|who| *who != OWN_NUMBER);
-    let mut others: Vec<String> = Vec::new();
+    let (mut others, mut there) = (Vec::new(), Numbers::default());
     for who in &all {
-        if !known.is_own(who) && !others.iter().any(|o| keys::same_number(o, who)) {
+        if !known.is_own(who) && !there.has(who) {
+            there.add(who, records::MOST_PIECES);
             others.push(who.to_string());
         }
     }
@@ -412,7 +414,7 @@ fn group_name(m: &Message) -> Option<String> {
     let of = &m.columns;
     let is_group = of.text("address").is_some_and(|a| a.ends_with(RCS_GROUP));
     let name = of.text("contact_name").filter(|_| is_group)?;
-    (name != super::NO_NAME && name.len() <= super::MOST_IN_A_NAME).then(|| name.into())
+    visible_name(name).map(Into::into)
 }
 
 pub(super) struct Writer<'a, 'b> {
@@ -681,6 +683,46 @@ mod tests {
         let of = |text: &str| mms(&format!("{odd}{group}{text}")).remove(1).thread;
         assert_eq!(of(""), ["+4930111"]);
         assert_eq!(of(text), ["+4930111", "+4930222"]);
+    }
+
+    /// Whoever sent a message with this phone is its owner, also after a note to oneself.
+    #[test]
+    fn the_owner_is_no_member_of_a_group() {
+        let own = "+49305550999";
+        let group = |address: &str| {
+            format!(
+                "<mms date='2000000' msg_box='2' address='{address}' contact_name=' '>{WORDS}<addrs><addr address='{own}' type='137'/><addr address='+49305550111' type='151'/><addr address='+49305550222' type='151'/></addrs></mms>"
+            )
+        };
+        let note = "<sms address='030 5550999' date='5' type='2' body='milk'/>";
+        for address in [
+            "+49305550111~+49305550222~+49305550999",
+            "abc@rcs.google.com",
+        ] {
+            let m = mms(&format!("{note}{}", group(address))).remove(0);
+            assert_eq!(m.thread, ["+49305550111", "+49305550222"], "{address}");
+            assert_eq!(m.group_name, None, "blanks are no name");
+        }
+        // The note itself has a conversation: the one with oneself.
+        let picture = format!(
+            "<mms date='1000' msg_box='2' address='{own}'>{WORDS}<addrs><addr address='{own}' type='137'/><addr address='{own}' type='151'/></addrs></mms>"
+        );
+        assert_eq!(mms(&picture)[0].thread, [own]);
+    }
+
+    /// As many people as a message can have, many times. Each held against each other one took
+    /// seconds for every message.
+    #[test]
+    fn large_groups_take_no_longer_than_small_ones() {
+        let all: Vec<String> = (0..1000).map(|p| format!("+1555{p:07}")).collect();
+        let all = all.join("~");
+        let one =
+            |n: usize| format!("<mms date='{n}000' msg_box='1' address='{all}'>{WORDS}</mms>");
+        let entries: String = (1..=10).map(one).collect();
+        let start = std::time::Instant::now();
+        assert_eq!(mms(&entries)[9].thread.len(), 1000);
+        let took = start.elapsed();
+        assert!(took.as_secs() < 5, "{took:?}");
     }
 
     #[test]

@@ -314,6 +314,7 @@ pub fn each(
             },
         }
         if let Some(record) = done {
+            stop.look()?;
             ended.entries += 1;
             each(record)?;
         }
@@ -492,6 +493,19 @@ mod tests {
         }
         let (found, ended) = all(&format!("{xml}<!x>"), false);
         assert_eq!((found.len(), ended.whole), (5, true));
+    }
+
+    /// What is done with an entry can take a while, and a piece of a file has hundreds.
+    #[test]
+    fn a_stop_counts_between_two_entries() {
+        let (xml, stop, mut n) = (made_up::messages(5, 0), StopFlag::default(), 0);
+        let ended = each(&mut xml.as_bytes(), false, &stop, &mut |_| {
+            n += 1;
+            stop.stop();
+            Ok(())
+        });
+        assert!(matches!(ended, Err(crate::Error::Stopped)));
+        assert_eq!(n, 1);
     }
 
     /// Whatever stands in a file, reading it ends, and says no more entries than it has.
