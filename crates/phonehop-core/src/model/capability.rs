@@ -37,6 +37,8 @@ pub enum Reason {
     OldPhoneNeedsAndroid12,
     /// A transfer: the same about the new phone. Never written.
     NewPhoneNeedsAndroid12,
+    /// A transfer: the same about both. Never written.
+    BothPhonesNeedAndroid12,
     /// The backup of an iPhone: Android has no use for what it has here. Never written.
     NotOnAnIphone,
     /// The backup of an iPhone without a password lacks this. Never written.
@@ -84,6 +86,7 @@ impl Reason {
             Reason::NeedsAndroid12 => "Needs Android 12 or newer on this phone",
             Reason::OldPhoneNeedsAndroid12 => "The old phone needs Android 12 or newer for this",
             Reason::NewPhoneNeedsAndroid12 => "The new phone needs Android 12 or newer for this",
+            Reason::BothPhonesNeedAndroid12 => "Both phones need Android 12 or newer for this",
             Reason::NotOnAnIphone => "An iPhone backup has nothing that Android can use here",
             Reason::NeedsEncryptedIphoneBackup => {
                 "Only an encrypted iPhone backup has it: switch on \"Encrypt local backup\" and back up again"
@@ -168,7 +171,7 @@ pub fn backup_states(src: &DeviceInfo, encrypted: bool) -> Vec<CategoryState> {
 }
 
 /// What somebody can do about the calls and messages that the Android of the phone that is read
-/// keeps from adb. None: it keeps none.
+/// keeps from adb. None: it keeps none, or the new phone of a move could not take them.
 pub fn another_way(states: &[CategoryState]) -> Option<&'static str> {
     let kept = |s: &CategoryState| {
         let why = s.availability.reason();
@@ -241,7 +244,10 @@ pub fn transfer_states_with(
             } else if !new {
                 Availability::Locked(Reason::NewPhoneNotRooted)
             } else if source.sdk < c.backup_min_sdk() {
-                Availability::Locked(Reason::OldPhoneNeedsAndroid12)
+                Availability::Locked(match target.sdk < c.restore_min_sdk() {
+                    true => Reason::BothPhonesNeedAndroid12,
+                    false => Reason::OldPhoneNeedsAndroid12,
+                })
             } else if target.sdk < c.restore_min_sdk() {
                 Availability::Locked(match c.of_old_android() {
                     true => Reason::NewPhoneNeedsAndroid12,
@@ -586,6 +592,10 @@ mod tests {
             calls(&new, &old),
             Availability::Locked(Reason::NewPhoneNeedsAndroid12)
         );
+        assert_eq!(
+            calls(&old, &old),
+            Availability::Locked(Reason::BothPhonesNeedAndroid12)
+        );
         assert_eq!(calls(&new, &new), Availability::Available);
     }
 
@@ -599,9 +609,27 @@ mod tests {
             assert_eq!(way.is_some(), kept, "{sdk}");
             assert!(way.is_none_or(|w| w.contains("SMS Backup & Restore")));
         }
-        // On the new phone the app would help nobody.
-        assert!(another_way(&transfer_states(&old, &new)).is_some());
-        assert_eq!(another_way(&transfer_states(&new, &old)), None);
+        // In a move it helps only where the new phone can take what the app saves: messages from
+        // Android 10 on, calls from 12.
+        let (nine, ten) = (of(28, "9"), of(29, "10"));
+        for (from, to, helps) in [
+            (&old, &new, true),
+            (&nine, &new, true),
+            (&nine, &ten, true),
+            (&new, &old, false),
+            (&old, &old, false),
+            (&ten, &old, false),
+            (&nine, &nine, false),
+        ] {
+            let way = another_way(&transfer_states(from, to));
+            assert_eq!(
+                way.is_some(),
+                helps,
+                "{} to {}",
+                from.android_release,
+                to.android_release
+            );
+        }
     }
 
     #[test]

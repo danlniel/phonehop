@@ -1378,6 +1378,7 @@ pub(crate) mod tests {
         for (why, said) in [
             (Reason::OldPhoneNeedsAndroid12, true),
             (Reason::NewPhoneNeedsAndroid12, false),
+            (Reason::BothPhonesNeedAndroid12, false),
         ] {
             let mut a = app(&["A", "B"]);
             keys(&mut a, "vv\n\n");

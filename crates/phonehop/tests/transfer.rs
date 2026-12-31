@@ -458,5 +458,6 @@ fn an_old_phone_that_keeps_its_calls_has_another_way() {
     // The app helps nobody whose new phone is too old.
     for args in [&check, &transfer] {
         assert_eq!(said("34", "30", args), 0, "{args:?}");
+        assert_eq!(said("30", "30", args), 0, "{args:?}");
     }
 }
