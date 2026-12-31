@@ -204,7 +204,18 @@ fn which_kind_of_backup_a_path_is() {
     let other = tmp.path().join("notes.txt");
     std::fs::write(&other, "x").unwrap();
     assert!(error(&other).contains("no file of SMS Backup & Restore"));
-    assert!(error(&tmp.path().join("gone")).contains("not a phonehop backup"));
+    let empty = tmp.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    assert!(error(&empty).contains("not a phonehop backup"));
+    for gone in ["gone", "sms-20260101020000.xml", "gone/sms.xml"] {
+        let gone = tmp.path().join(gone);
+        let said = error(&gone);
+        assert!(
+            said.starts_with(&format!("{}: nothing is there", gone.display())),
+            "{said}"
+        );
+        assert!(!said.contains("header.json"), "{said}");
+    }
     // A password in the app: the only file, so nothing can be read.
     let mut zip = made_up::zipped("sms.xml", &made_up::messages(1, 0));
     zip[6] |= 1;

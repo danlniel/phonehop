@@ -305,7 +305,8 @@ fn files_of_sms_backup_and_restore() {
     g.click("use", one.to_str().unwrap());
     g.wait_for("phonehop");
     assert!(g.html.contains("role=\"alert\""), "{}", g.html);
-    assert!(g.html.contains("sms-20260101020000.xml"), "{}", g.html);
+    let said = "sms-20260101020000.xml: nothing is there";
+    assert!(g.html.contains(said), "{}", g.html);
     g.quit();
 }
 

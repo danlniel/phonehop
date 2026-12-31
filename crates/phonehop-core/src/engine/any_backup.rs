@@ -90,6 +90,13 @@ fn which_one(folder: &Path, all: &Search) -> String {
 }
 
 pub fn look(path: &Path) -> Result<Look> {
+    // A list can be older than what it names: "not a backup" would send people the wrong way.
+    if matches!(path.try_exists(), Ok(false)) {
+        return Err(Error::Usage(format!(
+            "{}: nothing is there. It may have been moved or deleted, or its drive is not connected.",
+            path.display()
+        )));
+    }
     let not_ours = match BackupDir::open(path, None) {
         Ok(dir) => {
             return Ok(Look {
