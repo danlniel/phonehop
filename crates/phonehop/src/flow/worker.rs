@@ -167,7 +167,6 @@ impl<'a> Worker<'a> {
 
     fn offer_restore(&self, s: &Spec) -> std::result::Result<Offer, LoadError> {
         let (backup, manifest, password) = open_backup(s, &self.journal)?;
-        backup.can_be_restored().map_err(other)?;
         let encrypted = backup.encrypted();
         let lacks = backup.incomplete().map_err(other)?.sentence();
         let phone = self.phones.open(&s.phone).map_err(other)?;
@@ -666,19 +665,21 @@ mod tests {
         made.unwrap().unwrap().path()
     }
 
-    /// Before anybody chooses or confirms anything.
     #[test]
-    fn files_that_can_only_be_exported_are_not_offered_for_a_restore() {
+    fn files_of_sms_backup_and_restore_are_offered() {
         let tmp = tempfile::tempdir().unwrap();
         phonehop_core::sms_backup::made_up::write(tmp.path(), 2, 1).unwrap();
         let (phones, stop) = (old_and_new(), Mutex::default());
         let w = worker(&phones, tmp.path(), &stop);
         let mut spec = Spec::new(Kind::Restore, tmp.path().join("out"));
         (spec.phone, spec.backup) = ("NEW".into(), tmp.path().into());
-        let Err(LoadError::Other(why)) = w.offer_restore(&spec) else {
-            panic!("offered");
-        };
-        assert!(why.contains("not yet put them on a phone"), "{why}");
+        let offer = w.offer_restore(&spec).ok().unwrap();
+        let can = offer
+            .rows
+            .iter()
+            .filter(|r| r.state.availability.reason().is_none());
+        let can = can.map(|r| r.note.as_str());
+        assert_eq!(can.collect::<Vec<_>>(), ["3 messages", "2 calls"]);
         spec.kind = Kind::Export;
         let offer = w.offer_export(&spec).ok().unwrap();
         let rows = offer.rows.iter().map(|r| r.note.as_str());

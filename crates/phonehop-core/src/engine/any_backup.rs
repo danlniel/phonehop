@@ -247,16 +247,6 @@ impl AnyBackup {
         matches!(self, AnyBackup::Phonehop(_))
     }
 
-    /// Files of SMS Backup & Restore can only be exported so far.
-    pub fn can_be_restored(&self) -> Result<()> {
-        match self {
-            AnyBackup::SmsBackup(_) => Err(Error::Usage(
-                "this phonehop can export files of SMS Backup & Restore, and not yet put them on a phone".into(),
-            )),
-            _ => Ok(()),
-        }
-    }
-
     pub fn folder(&self) -> &Path {
         match self {
             AnyBackup::Phonehop(dir) => dir.root(),

@@ -1,4 +1,6 @@
-use phonehop_core::engine::{AnyBackup, Conflict, RestoreJob, describe, plan_restore, run_restore};
+use phonehop_core::engine::{
+    AnyBackup, Conflict, RestoreJob, describe, describe_files, plan_restore, run_restore,
+};
 use phonehop_core::{Error, Result};
 
 use crate::awake::KeepAwake;
@@ -22,10 +24,10 @@ pub fn run(cli: &Cli, a: &RestoreArgs) -> Result<i32> {
     let only = a.only.as_deref().map(parse_categories).transpose()?;
     let apps = a.apps.as_deref().map(parse_packages).transpose()?;
     let read = |b: &AnyBackup| {
-        b.can_be_restored()?;
-        let name = match b.iphone() {
-            Some(facts) => describe(facts),
-            None => a.backup.display().to_string(),
+        let name = match (b.iphone(), b.sms_backup()) {
+            (Some(facts), _) => describe(facts),
+            (_, Some(s)) => describe_files(s.files()),
+            _ => a.backup.display().to_string(),
         };
         let about = (b.password().cloned(), b.manifest()?, b.incomplete()?);
         Ok((about, name, b.hidden_photos()))

@@ -187,7 +187,6 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
         &job.journal,
         &job.stop,
     )?;
-    backup.can_be_restored()?;
     let manifest = backup.manifest()?;
     let mut plan = plan_restore(
         &info,
@@ -211,6 +210,13 @@ pub fn run_restore(job: RestoreJob<'_>, sink: &mut dyn EventSink) -> Result<Repo
     }
     for note in backup.photo_notes_for(job.only.as_deref()) {
         run.notice(note);
+    }
+    if let Some(files) = backup.sms_backup() {
+        let again = CategoryId::PHONE_DATA.into_iter();
+        let again = again.filter(|c| plan.phone_data.contains_key(c));
+        for note in again.filter_map(|c| files.again(c)) {
+            run.notice(note);
+        }
     }
     if plan.phone_data.contains_key(&CategoryId::Messages) {
         if let Some(words) = backup.before_messages() {
