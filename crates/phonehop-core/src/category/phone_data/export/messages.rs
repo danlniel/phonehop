@@ -516,6 +516,14 @@ mod tests {
         assert_eq!(book.all[0].title(&pages), "Ada");
     }
 
+    /// Who wrote each message, as the page of the conversation shows it.
+    fn senders(c: &Conversation, pages: &Pages) -> Vec<String> {
+        let page = conversation_page(c, &c.messages, "", pages);
+        let messages = page.split("<p class=\"when\">").skip(1);
+        let who = messages.map(|m| m.split(['>', '<']).nth(2).unwrap().to_string());
+        who.collect()
+    }
+
     /// All but Ada have left the group. What Bo wrote before stays Bo's.
     #[test]
     fn who_left_a_group_keeps_their_words() {
@@ -534,13 +542,29 @@ mod tests {
         }
         assert_eq!(book.all.len(), 1);
         let c = &book.all[0];
-        let page = conversation_page(c, &c.messages, "", &pages);
-        let senders: Vec<&str> = page
-            .split("<p class=\"when\">")
-            .skip(1)
-            .map(|m| m.split(['>', '<']).nth(2).unwrap())
-            .collect();
-        assert_eq!(senders, ["+491609876543", "Ada", "Ada"], "{page}");
+        assert_eq!(senders(c, &pages), ["+491609876543", "Ada", "Ada"]);
+    }
+
+    /// The one who stayed writes with the number spelled another way, and is in no contact: the
+    /// page shows one person, not two.
+    #[test]
+    fn the_one_who_stayed_in_a_group_has_one_number() {
+        let (zone, names) = (Zone::from_rule("UTC0"), Names::default());
+        let pages = Pages {
+            zone: &zone,
+            names: &names,
+        };
+        let mut book = Conversations::default();
+        for (date, from) in [(1, ADA), (2, "0170 5551234"), (3, "0160 5551234")] {
+            let mms = json!({
+                "mms": {"date": date, "msg_box": 1}, "thread": [ADA],
+                "addrs": [{"address": from, "type": 137}],
+            });
+            book.mms(&serde_json::from_value(mms).unwrap());
+        }
+        assert_eq!(book.all.len(), 1);
+        let who = senders(&book.all[0], &pages);
+        assert_eq!(who, [ADA, ADA, "0160 5551234"], "same end, another number");
     }
 
     #[test]

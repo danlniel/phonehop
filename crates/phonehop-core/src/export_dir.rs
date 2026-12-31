@@ -585,6 +585,33 @@ mod tests {
         );
     }
 
+    /// An ending that is not plain can be what the drive refuses: a made-up name goes without.
+    #[test]
+    fn a_made_up_name_has_a_plain_ending_or_none() {
+        let (_tmp, mut out) = new();
+        let _disk = SmallDisk::with_refused_name(out.root(), "x");
+        assert_eq!(put(&mut out, "Files/x.jpg", "1"), "Files/file.jpg");
+        assert_eq!(put(&mut out, "Files/x.j?g", "2"), "Files/file");
+    }
+
+    /// Another name helps only when the drive refuses this one. A full drive is asked once.
+    #[test]
+    fn another_name_is_tried_only_for_a_refused_one() {
+        let (_tmp, mut out) = new();
+        for (kind, tries) in [
+            (io::ErrorKind::StorageFull, 1),
+            (io::ErrorKind::InvalidFilename, 3),
+        ] {
+            let tried = std::cell::RefCell::new(Vec::new());
+            let make = |path: &Path| -> Result<()> {
+                tried.borrow_mut().push(path.to_path_buf());
+                Err(io::Error::from(kind).into())
+            };
+            assert!(out.make("", "ä.txt", false, make).is_err());
+            assert_eq!(tried.borrow().len(), tries, "{kind:?}: {tried:?}");
+        }
+    }
+
     /// One that takes no name with this ending takes no name for the file, and that costs only
     /// this file.
     #[test]

@@ -270,6 +270,19 @@ mod tests {
         assert_eq!(found("ho", &["0170 9998877", "030 5551234"]), [0; 0]);
     }
 
+    /// Two numbers with the same end, and one of them twice: each side needs all of the other's.
+    #[test]
+    fn a_number_that_comes_twice_does_not_stand_for_two() {
+        let of = |numbers: [&str; 2]| numbers.map(String::from).to_vec();
+        let (two, twice) = (["+49 89 5551234", "+49 30 5551234"], ["+49 89 5551234"; 2]);
+        for (there, asked) in [(two, twice), (twice, two)] {
+            let mut entries = Entries::default();
+            entries.add("hi", of(there), ());
+            assert!(entries.has("hi", of(there)), "{there:?}");
+            assert!(!entries.has("hi", of(asked)), "{there:?} {asked:?}");
+        }
+    }
+
     /// `Entries` and the names of an export look only among numbers with the same end.
     #[test]
     fn certain_spellings_have_the_same_end() {

@@ -1093,6 +1093,31 @@ fn a_second_move_finds_the_files_with_new_names() {
     }
 }
 
+/// The new phone has a part of a folder at the top of the storage under its new name: only files
+/// are asked for, not the whole folder.
+#[test]
+fn a_top_folder_that_is_there_under_its_new_name_is_not_read_whole() {
+    let folder = "Trip: Rome";
+    let there = new_path(folder, 35).unwrap();
+    for (has_some, asks) in [(false, "'./Trip: Rome'"), (true, "'./Trip: Rome/a.txt'")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = FakeDevice::android(30).with_serial("OLD01");
+        old.put_file(&format!("{R}/{folder}/a.txt"), b"a", 1_600_000_000);
+        let new = FakeDevice::android(35).with_serial("NEW01");
+        if has_some {
+            new.put_file(&format!("{R}/{there}/mine.txt"), b"mine", 1);
+        }
+        let mut j = transfer(&old, &new, tmp.path());
+        j.target.only = Some(vec![CategoryId::Files]);
+        let (report, _) = run(j);
+        let got = new.file(&format!("{R}/{there}/a.txt"));
+        assert_eq!(got, Some((b"a".to_vec(), 1_600_000_000)), "{report:#?}");
+        let reads = old.log().into_iter().filter(|c| c.starts_with("tar -c"));
+        let reads: Vec<String> = reads.collect();
+        assert!(matches!(&reads[..], [r] if r.ends_with(asks)), "{reads:#?}");
+    }
+}
+
 /// Two files of the old phone that get one name on the new one: the first stays there, also
 /// when a later move replaces what differs.
 #[test]
@@ -1170,6 +1195,25 @@ fn an_unopened_file_with_a_new_name_leaves_the_old_one_alone() {
     assert_eq!(got, Some((b"its own".to_vec(), 7)));
     let has = new.paths_under(&format!("{R}/DCIM/Camera"));
     assert_eq!(has.len(), 5, "{has:#?}");
+}
+
+/// The same with the new phone's own version under the new name: the report says that it stays.
+#[test]
+fn an_unopened_file_leaves_the_one_under_its_new_name_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = photo_phone(29);
+    let name = "DCIM/Camera/b:2.jpg";
+    old.put_file(&format!("{R}/{name}"), &[2u8; 100], 1_600_000_009);
+    old.tar_cannot_open(&format!("{R}/{name}"));
+    let new = new_phone(false);
+    let there = format!("{R}/{}", new_path(name, 35).unwrap());
+    new.put_file(&there, b"its own", 7);
+    let report = photos_over(&old, &new, tmp.path());
+    let says = format!(
+        "the old phone could not open {name}, so it was not moved, and the new phone keeps its own version"
+    );
+    assert_eq!(item(&report, "photos:DCIM").warnings, [says]);
+    assert_eq!(new.file(&there), Some((b"its own".to_vec(), 7)));
 }
 
 /// A batch of names fits the command line as it is sent, quoted: Windows takes 32,767

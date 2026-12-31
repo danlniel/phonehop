@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::Error;
-use crate::category::shared_storage::Conflict;
+use crate::category::shared_storage::{Conflict, new_path};
 use crate::device::framework::{SSAID_NEW, SSAID_PATH, swap_cmd};
 use crate::device::{Device, STORAGE_ROOT as R};
 use crate::engine::{run_backup, run_restore};
@@ -897,6 +897,32 @@ fn a_file_with_a_new_name_that_was_cut_short_is_finished() {
             assert!(journal.pending(&target.info().serial).unwrap().is_empty());
         }
     }
+}
+
+/// A restore to Android 10 was cut off, and then the phone was updated. Its half file has the old
+/// name, which the phone now refuses: the file is sent again, whole, under the new one.
+#[test]
+fn a_file_cut_short_before_the_phone_was_updated_is_sent_again() {
+    let video = vec![5u8; 20_000];
+    let tmp = tempfile::tempdir().unwrap();
+    let old = FakeDevice::android(29);
+    old.put_file(&format!("{R}/DCIM/v: 1.mp4"), &video, 1_600_000_000);
+    let backup = backup_of(&old, tmp.path(), None);
+    let before = FakeDevice::android(29).with_serial("NEW01");
+    before.cut_next_restore_after(2 * 512 + 8_000);
+    before.stay_gone();
+    let first = run_restore(restore_job(&before, &backup, None), &mut |_: &Event| {});
+    assert_eq!(first.unwrap().exit_code(), 1);
+    let half = before.file(&format!("{R}/DCIM/v: 1.mp4")).unwrap();
+    assert!((1..20_000).contains(&half.0.len()), "{}", half.0.len());
+
+    let updated = FakeDevice::android(30).with_serial("NEW01");
+    updated.put_file(&format!("{R}/DCIM/v: 1.mp4"), &half.0, half.1);
+    let new = new_path("DCIM/v: 1.mp4", 30).unwrap();
+    let report = run_restore(restore_job(&updated, &backup, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(report.exit_code(), 0, "{report:#?}");
+    let has = updated.file(&format!("{R}/{new}"));
+    assert!(has == Some((video, 1_600_000_000)), "{report:#?}");
 }
 
 #[test]
