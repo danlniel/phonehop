@@ -13,7 +13,7 @@ use crate::category::phone_data::converted::{Counted, note};
 use crate::category::phone_data::export::Names;
 use crate::category::phone_data::{Copied, Count, keys};
 use crate::format::part_writer::PartSeriesWriter;
-use crate::sms_backup::records::{Ended, Record};
+use crate::sms_backup::records::{Ended, MOST_PIECES, Record};
 use crate::sms_backup::{BackupFile, Found, Kind, MOST_FILES};
 use crate::stop::StopFlag;
 use crate::{Error, Result};
@@ -35,6 +35,8 @@ const SECONDS_END: i64 = 100_000_000_000;
 /// Longer than any number or address of a mail.
 const MOST_IN_AN_ADDRESS: usize = 320;
 const MOST_IN_A_NAME: usize = 200;
+/// In an address of several people.
+const BETWEEN_PEOPLE: char = '~';
 /// What the app writes for a number that is not in the contacts.
 const NO_NAME: &str = "(Unknown)";
 
@@ -68,11 +70,13 @@ struct Judged<W> {
     files_left: FilesLeft<u16>,
 }
 
-/// Numbers as they are written, each once: an entry keeps only the place of its own.
+/// Numbers as they are written, each once: an entry keeps only the place of its own. Those of
+/// several people are one text, as the app writes them: `+49170…~+49171…`.
 #[derive(Default)]
 struct Spellings {
     places: HashMap<String, u32>,
     all: Vec<String>,
+    bytes: usize,
 }
 
 impl Spellings {
@@ -81,15 +85,18 @@ impl Spellings {
         if let Some(place) = self.places.get(who) {
             return Some(*place);
         }
-        let place = u32::try_from(self.all.len()).ok();
-        let place = place.filter(|_| self.all.len() < MOST_NAMES)?;
+        let bytes = self.bytes + who.len();
+        let has_room = self.all.len() < MOST_NAMES && bytes <= MOST_NAMES * MOST_IN_AN_ADDRESS;
+        let place = u32::try_from(self.all.len()).ok().filter(|_| has_room)?;
+        self.bytes = bytes;
         self.places.insert(who.into(), place);
         self.all.push(who.into());
         Some(place)
     }
 
     fn are_one(&self, a: u32, b: u32) -> bool {
-        a == b || keys::same_number(&self.all[a as usize], &self.all[b as usize])
+        let of = |place: u32| self.all[place as usize].as_str();
+        a == b || are_the_same_people(of(a), of(b))
     }
 }
 
@@ -98,8 +105,9 @@ struct Choice<W> {
     seen: HashMap<Key, (u64, Option<u32>, Judged<W>)>,
     read: u64,
     spellings: Spellings,
-    /// Of messages that are only files: what each would be in a backup without them.
-    only_files: HashSet<Key>,
+    /// Of messages that are only files: what each would be in a backup without them, and its
+    /// people.
+    only_files: HashSet<(Key, Option<u32>)>,
 }
 
 impl<W> Default for Choice<W> {
@@ -127,8 +135,7 @@ struct Chosen {
 impl<W: Copy + Eq + Hash + Ord> Choice<W> {
     /// A key has only the end of a number, because one number has several spellings. Of several
     /// people with that end, each has a key of its own. This one gives that of `who`.
-    fn key_of(&mut self, of_all: Key, who: &str) -> (Key, Option<u32>) {
-        let spelling = self.spellings.place(who);
+    fn key_of(&self, of_all: Key, who: &str, spelling: Option<u32>) -> Key {
         if let Some(spelling) = spelling {
             let mut next = of_all;
             for _ in 0..MOST_ALIKE {
@@ -136,20 +143,29 @@ impl<W: Copy + Eq + Hash + Ord> Choice<W> {
                     Some((_, Some(there), _)) if !self.spellings.are_one(spelling, *there) => {
                         next = key("next", &[&next]);
                     }
-                    _ => return (next, Some(spelling)),
+                    _ => return next,
                 }
             }
         }
         // Too many to hold against each other: only the same spelling is the same number.
-        (key("exactly", &[&of_all, who.as_bytes()]), spelling)
+        key("exactly", &[&of_all, who.as_bytes()])
     }
 
-    /// `who`: the number, as it is written.
+    /// `key`: the one that a message of `who` with nothing but files has in a backup without them.
+    fn has_only_files(&mut self, key: Key, who: &str) {
+        let entry = match self.spellings.place(who) {
+            Some(spelling) => (key, Some(spelling)),
+            None => (self.key_of(key, who, None), None),
+        };
+        self.only_files.insert(entry);
+    }
+
+    /// `who`: the number, or those of several people, as they are written.
     fn add(&mut self, mut entry: Judged<W>, who: &str) -> Result<()> {
         let at = self.read;
         self.read += 1;
-        let (key, spelling) = self.key_of(entry.key, who);
-        entry.key = key;
+        let spelling = self.spellings.place(who);
+        entry.key = self.key_of(entry.key, who, spelling);
         if let Some((place, _, there)) = self.seen.get_mut(&entry.key) {
             if entry.why.is_none() && (there.why.is_some() || entry.bytes > there.bytes) {
                 (*place, *there) = (at, entry);
@@ -166,12 +182,23 @@ impl<W: Copy + Eq + Hash + Ord> Choice<W> {
     }
 
     fn end(self) -> (Chosen, BTreeMap<W, u64>) {
+        let without_files = self
+            .only_files
+            .iter()
+            .map(|(key, spelling)| match spelling {
+                Some(place) => {
+                    let who = &self.spellings.all[*place as usize];
+                    self.key_of(*key, who, Some(*place))
+                }
+                None => *key,
+            });
+        let without_files: HashSet<Key> = without_files.collect();
         let (mut chosen, mut left) = (Chosen::default(), BTreeMap::new());
         chosen.again = self.read - self.seen.len() as u64;
         let mut pictures = 0;
         for (place, _, entry) in self.seen.into_values() {
             // Another file has it, with its files.
-            if entry.why.is_some() && self.only_files.contains(&entry.key) {
+            if entry.why.is_some() && without_files.contains(&entry.key) {
                 chosen.again += 1;
                 continue;
             }
@@ -238,6 +265,22 @@ impl Numbers {
             .take_while(|(end, _)| *end == first.0);
         with_this_end.any(|(_, there)| keys::same_number(there, who))
     }
+}
+
+/// Whether each number of one side is there on the other side.
+fn are_the_same_people(a: &str, b: &str) -> bool {
+    if !a.contains(BETWEEN_PEOPLE) && !b.contains(BETWEEN_PEOPLE) {
+        return keys::same_number(a, b);
+    }
+    let of = |all: &str| {
+        let mut numbers = Numbers::default();
+        for who in all.split(BETWEEN_PEOPLE) {
+            numbers.add(who, MOST_PIECES);
+        }
+        numbers
+    };
+    let (of_a, of_b) = (of(a), of(b));
+    of_a.all().all(|who| of_b.has(who)) && of_b.all().all(|who| of_a.has(who))
 }
 
 /// Who is who, for the whole of the files.
@@ -385,12 +428,13 @@ impl Survey {
                     }
                     Record::Message(message) => {
                         let judged = messages::judge(message, known, backup);
+                        let who = messages::who_is_in(message);
                         if judged.why.is_none() {
-                            texts
-                                .only_files
-                                .extend(messages::key_without_files(message));
+                            if let Some(key) = messages::key_without_files(message) {
+                                texts.has_only_files(key, &who);
+                            }
                         }
-                        texts.add(judged, "")
+                        texts.add(judged, &who)
                     }
                 }
             })?;

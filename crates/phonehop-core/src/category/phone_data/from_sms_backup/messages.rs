@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use crate::Result;
 use crate::category::phone_data::converted::{left_out, plain_name};
 use crate::category::phone_data::from_sms_backup::{
-    FilesLeft, Judged, Known, MOST_OWN_NUMBERS, Numbers, address, key, millis, seconds,
-    visible_name,
+    BETWEEN_PEOPLE, FilesLeft, Judged, Known, MOST_OWN_NUMBERS, Numbers, address, key, millis,
+    seconds, visible_name,
 };
 use crate::category::phone_data::messages::{
     Mms, NOT_DOWNLOADED, OWN_NUMBER, Part, RECEIVED, SENT, ending,
@@ -138,7 +138,8 @@ pub(super) fn judge_text(text: &Attributes, known: &mut Known) -> Judged<Why> {
 /// The people of the conversation, as the app names them: `+49170…~+49171…`. An RCS group has
 /// only its own name there.
 fn listed(m: &Message) -> Vec<&str> {
-    let all = m.columns.text("address").unwrap_or_default().split('~');
+    let all = m.columns.text("address").unwrap_or_default();
+    let all = all.split(BETWEEN_PEOPLE);
     let all = all.filter_map(address);
     all.filter(|a| *a != OWN_NUMBER && !a.ends_with(RCS_GROUP))
         .collect()
@@ -230,6 +231,21 @@ pub(super) fn key_without_files(m: &Message) -> Option<super::Key> {
     by_its_files.then(|| key_with(m, |_| 0))
 }
 
+/// Everybody that a message without an id names, as they are written. One with an id needs nobody
+/// to be told from another.
+pub(super) fn who_is_in(m: &Message) -> String {
+    if id_of(m).is_some() {
+        return String::new();
+    }
+    let mut who: Vec<&str> = people(m).map(|(who, _)| who).collect();
+    if who.is_empty() {
+        let all = m.columns.text("address").unwrap_or_default();
+        who.extend(all.split(BETWEEN_PEOPLE).filter_map(address));
+    }
+    who.sort_unstable();
+    who.join("~")
+}
+
 fn key_with(m: &Message, size: impl Fn(&Data) -> u64) -> super::Key {
     let of_box = m.columns.text("msg_box").unwrap_or_default();
     let date = seconds(m.columns.number("date")).unwrap_or(0).to_string();
@@ -240,18 +256,17 @@ fn key_with(m: &Message, size: impl Fn(&Data) -> u64) -> super::Key {
     if let Some(id) = id_of(m) {
         return all(&[of_box, &date, id]);
     }
-    let mut who: Vec<&str> = people(m).map(|(who, _)| who).collect();
-    if who.is_empty() {
-        who.extend(m.columns.text("address"));
-    }
-    who.sort_unstable();
-    let who = who.join("~");
+    // As for a text: only the ends of the numbers, because one number has several spellings.
+    let who = who_is_in(m);
+    let mut ends: Vec<String> = who.split(BETWEEN_PEOPLE).map(keys::number).collect();
+    ends.sort_unstable();
+    let ends = ends.join("~");
     let words = m.parts.iter().filter_map(|p| p.columns.text("text"));
     let words = words.collect::<Vec<_>>().join("\n");
     // Two pictures in one second without a word are two messages.
     let sizes = m.parts.iter().filter(|_| is_only_files(m));
     let sizes: Vec<String> = sizes.map(|p| size(&p.data).to_string()).collect();
-    all(&[of_box, &date, &who, &words, &sizes.join(",")])
+    all(&[of_box, &date, &ends, &words, &sizes.join(",")])
 }
 
 fn bytes_of(data: &Data) -> u64 {
@@ -808,6 +823,51 @@ mod tests {
             ("3.xml", &*sent("030 5550111")),
         ];
         assert_eq!(threads(&files, "group"), [[bob, cy]]);
+    }
+
+    /// As with texts: two spellings of a number are one, and two people with the same last digits
+    /// are two.
+    #[test]
+    fn a_message_without_an_id_goes_by_the_numbers_of_its_people() {
+        let file = |at: i64, people: &[&str], in_addresses: bool, part: &str| {
+            let addrs: String = people.iter().map(|who| addr(who, 151)).collect();
+            let (address, addrs) = match in_addresses {
+                true => (String::new(), format!("<addrs>{addrs}</addrs>")),
+                false => (format!("address='{}'", people.join("~")), String::new()),
+            };
+            format!(
+                "<smses backup_date='{at}'><mms date='7' msg_box='2' {address}><parts>{part}</parts>{addrs}</mms></smses>"
+            )
+        };
+        let hi = "<part ct='text/plain' text='hi'/>";
+        let picture = "<part ct='image/png' data='Zm9v'/>";
+        let (mobile, home, other) = ("+49 170 5551234", "0170/5551234", "+49 160 5551234");
+        let (cy, cy_home) = ("+49305550333", "030 5550333");
+        for in_addresses in [false, true] {
+            for part in [hi, picture] {
+                let come = |older: &[&str], newer: &[&str]| {
+                    let older = file(1000, older, in_addresses, part);
+                    let newer = file(2000, newer, in_addresses, part);
+                    let (_, copied, _) =
+                        come(Kind::Messages, &[("a.xml", &older), ("b.xml", &newer)]);
+                    copied.count
+                };
+                assert_eq!(come(&[home], &[mobile]), 1);
+                assert_eq!(come(&[mobile], &[other]), 2);
+                assert_eq!(come(&[mobile, cy], &[cy_home, home]), 1, "in any order");
+                assert_eq!(come(&[mobile, cy], &[other, cy]), 2);
+                assert_eq!(come(&[mobile, cy], &[mobile]), 2);
+            }
+        }
+        // The newer backup was made without files. Its message is not missed, but one of somebody
+        // else is.
+        let lost = "<part ct='image/png'/>";
+        for (who, left) in [(home, 0), (other, 1)] {
+            let with = file(1000, &[mobile], false, picture);
+            let without = file(2000, &[who], false, lost);
+            let (_, copied, _) = come(Kind::Messages, &[("a.xml", &with), ("b.xml", &without)]);
+            assert_eq!((copied.count, copied.warnings.len()), (1, left), "{who}");
+        }
     }
 
     /// As many people as a message can have, many times. Each held against each other one took
