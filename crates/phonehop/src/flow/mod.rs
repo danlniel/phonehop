@@ -515,8 +515,8 @@ impl Flow {
         }
     }
 
-    /// The worker reads a backup and no phone. For files of many GB that takes minutes, and it
-    /// can end at once.
+    /// The worker opens a backup. For files of many GB that takes minutes, and it can end at once;
+    /// what a restore then asks the phone is short.
     pub fn reads_a_backup(&self) -> bool {
         let of_a_backup = matches!(self.spec.kind, Kind::Restore | Kind::Export);
         of_a_backup && matches!(self.screen, Screen::Busy(_))
