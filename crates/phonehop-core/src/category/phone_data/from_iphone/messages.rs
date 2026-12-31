@@ -9,11 +9,11 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 
 use crate::Result;
-use crate::category::phone_data::from_iphone::{Counted, database, left_out};
+use crate::category::phone_data::converted::{Counted, left_out, plain_name};
+use crate::category::phone_data::from_iphone::database;
 use crate::category::phone_data::messages::{Mms, OWN_NUMBER, Part, RECEIVED, SENT, ending};
 use crate::category::phone_data::text_files::{TextFiles, append};
 use crate::category::phone_data::{Copied, Count, Row};
-use crate::export_dir::shortened;
 use crate::format::part_writer::{PartSeriesWriter, append_json_entry};
 use crate::iphone::database::{self as db, Database};
 use crate::iphone::{IphoneBackup, MEDIA, styled_text};
@@ -34,8 +34,6 @@ const NONE: &str = "this iPhone backup has no messages for the phone; when Messa
 const MOST_IN_AN_ADDRESS: usize = 320;
 /// What an iPhone calls a file has some 40 letters. Each message that has the file compares it.
 const MOST_IN_A_FILES_ID: usize = 200;
-/// Android puts some 20 letters of its own before the name of a file, and takes 255 bytes.
-const MOST_IN_A_NAME: usize = 200;
 /// Stands in a text for a file, and for a message of an app.
 const FILE: char = '\u{fffc}';
 const APP: char = '\u{fffd}';
@@ -138,13 +136,6 @@ fn mime(of_file: &str, name: &str) -> String {
         _ => "application/octet-stream",
     };
     known.into()
-}
-
-/// A name without folders: Android, and an app on the phone, may save the file under it.
-fn plain_name(raw: &str) -> String {
-    let last = raw.rsplit(['/', '\\']).next().unwrap_or_default();
-    let kept: String = last.chars().filter(|c| !c.is_control()).collect();
-    shortened(&kept, MOST_IN_A_NAME).trim_matches('.').into()
 }
 
 impl Around {

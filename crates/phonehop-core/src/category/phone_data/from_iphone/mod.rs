@@ -1,6 +1,7 @@
 //! Contacts, calls, calendars and messages of an iPhone, as phonehop writes those of a phone: a
 //! restore and an export see no difference.
 
+use crate::category::phone_data::converted::Counted;
 use crate::category::phone_data::{Copied, Count};
 use crate::format::part_writer::PartSeriesWriter;
 use crate::iphone::{HOME, IphoneBackup};
@@ -14,17 +15,8 @@ pub mod contacts;
 pub mod messages;
 mod repeats;
 
-/// How many of one kind `copy` will write.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Counted {
-    pub all: u64,
-    /// Of messages: how many become an MMS, and the size of their files.
-    pub pictures: Option<u64>,
-    pub bytes: u64,
-}
-
-/// None: the backup has none of this kind, not even an empty list. `here`: the zone of this
-/// computer.
+/// How many `copy` will write. None: the backup has none of this kind, not even an empty list.
+/// `here`: the zone of this computer.
 pub fn count(kind: CategoryId, b: &IphoneBackup, here: &str) -> Result<Option<Counted>> {
     let store = match kind {
         CategoryId::Contacts => contacts::BOOK,
@@ -71,17 +63,6 @@ pub fn copy(
 fn database(b: &IphoneBackup, name: &str, path: &str) -> Result<crate::iphone::database::Database> {
     let missing = || Error::Format(format!("{name} are not in this iPhone backup"));
     b.database(name, HOME, path)?.ok_or_else(missing)
-}
-
-/// What does not go to the phone, for people to read.
-fn left_out(n: u64, one_and_many: [&str; 2], why: &str) -> Option<String> {
-    note(n, one_and_many, why).map(|n| format!("left out: {n}"))
-}
-
-/// "3 contacts were …": only when there are any.
-fn note(n: u64, one_and_many: [&str; 2], what: &str) -> Option<String> {
-    let [one, many] = one_and_many;
-    (n > 0).then(|| format!("{n} {} {what}", if n == 1 { one } else { many }))
 }
 
 #[cfg(test)]

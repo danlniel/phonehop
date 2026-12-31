@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, HashMap};
 use serde_json::Value;
 
 use crate::Result;
+use crate::category::phone_data::converted::{left_out, note};
 use crate::category::phone_data::from_iphone::accounts::{Accounts, Told, Whose};
-use crate::category::phone_data::from_iphone::{database, left_out, note};
+use crate::category::phone_data::from_iphone::database;
 use crate::category::phone_data::text_files::TextFiles;
 use crate::category::phone_data::vcard::{self, Contact, ITEM};
 use crate::category::phone_data::{Copied, Count, Row};
