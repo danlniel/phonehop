@@ -223,6 +223,12 @@ impl Survey {
                 }
             })?;
             survey.kinds.push(kinds);
+            if file.xml_files > 1 {
+                let (name, n) = (file.name(), file.xml_files);
+                survey.unfinished.push(format!(
+                    "{name} has {n} XML files, and only the first one was read: unpack it into a folder"
+                ));
+            }
             *broken.entry(file.head.kind).or_insert(0) += ended.broken;
             // The app says first how many there are, and then writes them.
             let said = ended.said;
@@ -576,6 +582,32 @@ mod tests {
         assert_eq!(unfinished(&joined[..joined.len() - 1]), [cut]);
         let first_is_cut = joined.replacen("</smses>", "", 1);
         assert_eq!(unfinished(&first_is_cut), [cut]);
+    }
+
+    #[test]
+    fn a_zip_file_with_several_xml_files_is_named() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, xml) in [
+            ("sms-1.xml", made_up::messages(2, 0)),
+            ("calls-1.xml", made_up::calls(2)),
+        ] {
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file(name, options).unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+        }
+        let zip = zip.finish().unwrap().into_inner();
+        std::fs::write(tmp.path().join("both.xml.zip"), zip).unwrap();
+        let found = look(tmp.path()).unwrap().unwrap();
+        let survey = Survey::read(&found, &StopFlag::default()).unwrap();
+        assert_eq!(survey.counted(Kind::Messages).unwrap().all, 2);
+        assert_eq!(
+            survey.unfinished,
+            [
+                "both.xml.zip has 2 XML files, and only the first one was read: unpack it into a folder"
+            ]
+        );
     }
 
     /// Android's own writer closes an empty tag like that.

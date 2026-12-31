@@ -1,9 +1,11 @@
 //! The files of the Android app SMS Backup & Restore: messages in one, calls in another. Its maker
 //! documents them, and other apps write the same form.
 
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::SystemTime;
 
 use zip::ZipArchive;
@@ -25,13 +27,16 @@ pub const MOST_FILES: usize = 5000;
 /// What the app writes before the first tag, and where.
 const REMARK: &[u8] = b"File Created By SMS Backup & Restore";
 const REMARK_WITHIN: u64 = 1024;
-/// The list of the files inside a ZIP file of the app is one line long.
-const LONGEST_LIST: u32 = 64 * 1024;
+/// Read of a ZIP file to find out what is in it. The list of one from the app is one line long;
+/// after it a remark of 64 KiB can follow.
+const MOST_FOR_THE_LIST: u64 = 192 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unreadable {
     NeedsPassword,
     Utf16,
+    /// A ZIP file with Deflate64, say, as Windows makes large ones.
+    PackedOtherwise,
     Damaged,
     /// The system of this computer says no, or the drive is gone.
     NotOpened,
@@ -44,6 +49,9 @@ impl Unreadable {
                 "it has a password, which phonehop cannot use: unpack it with a program that opens such ZIP files (7-Zip, for example), or make a backup without a password in the app"
             }
             Unreadable::Utf16 => "it is not UTF-8: save it as UTF-8 in a text editor",
+            Unreadable::PackedOtherwise => {
+                "it is packed in a way that phonehop cannot read: unpack it with a program that opens such ZIP files (7-Zip, for example)"
+            }
             Unreadable::Damaged => "it is damaged",
             Unreadable::NotOpened => "this computer could not open it",
         }
@@ -56,6 +64,8 @@ pub struct BackupFile {
     pub path: PathBuf,
     pub head: Head,
     pub bytes: u64,
+    /// In a ZIP file there can be several, and only the first is read.
+    pub xml_files: usize,
     changed_at: Option<SystemTime>,
 }
 
@@ -96,7 +106,7 @@ impl BackupFile {
         }
         // Among hundreds of files, somebody has to know which one.
         let named = |why: &str| Error::Format(format!("{}: {why}", self.name()));
-        match open(&self.path, |from| records::each(from, files, stop, each)) {
+        match open(&self.path, |from, _| records::each(from, files, stop, each)) {
             Ok(Ok(ended)) => Ok(ended),
             Ok(Err(why)) => Err(named(why.message())),
             Err(Error::Format(why)) => Err(named(&why)),
@@ -105,24 +115,40 @@ impl BackupFile {
     }
 }
 
-/// Whether a ZIP file lists only a few files. Its reader takes the whole list into memory.
-fn has_a_short_list(file: &mut File) -> std::io::Result<bool> {
-    /// The end of the list, and the longest remark after it.
-    const END: u64 = 22 + 65_535;
-    let size = file.seek(SeekFrom::End(0))?;
-    file.seek(SeekFrom::Start(size.saturating_sub(END)))?;
-    let mut end = Vec::new();
-    file.take(END).read_to_end(&mut end)?;
-    let at = end.windows(4).rposition(|w| w == b"PK\x05\x06");
-    let of_list = at.and_then(|at| end.get(at + 12..at + 16));
-    let bytes = of_list.map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-    Ok(bytes.is_some_and(|b| b <= LONGEST_LIST))
+/// A ZIP file. Its reader takes the whole list of files into memory, and looks for the end of the
+/// list from the end of the file on, further and further: what the file says of itself can be made
+/// up. So only so many bytes are there until the list is read.
+struct Listed {
+    file: File,
+    left: Rc<Cell<u64>>,
 }
 
-/// Gives `read` the XML of a file, also from inside a ZIP file.
+impl Read for Listed {
+    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.left.get();
+        let n = (&mut self.file).take(left).read(to)?;
+        self.left.set(left - n as u64);
+        Ok(n)
+    }
+}
+
+impl Seek for Listed {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+
+/// macOS packs a file of its own beside each one: `__MACOSX/._sms-1.xml`.
+fn is_xml(name: &str) -> bool {
+    let last = name.rsplit('/').next().unwrap_or_default();
+    ends_with(last, ".xml") && !last.starts_with("._")
+}
+
+/// Gives `read` the XML of a file, also from inside a ZIP file, and how many XML files there are:
+/// it is the first of them.
 fn open<T>(
     path: &Path,
-    read: impl FnOnce(&mut dyn Read) -> Result<T>,
+    read: impl FnOnce(&mut dyn Read, usize) -> Result<T>,
 ) -> Result<std::result::Result<T, Unreadable>> {
     let mut file = File::open(path)?;
     let mut first = Vec::new();
@@ -132,26 +158,32 @@ fn open<T>(
     }
     file.seek(SeekFrom::Start(0))?;
     if first != b"PK\x03\x04" {
-        return read(&mut file).map(Ok);
-    }
-    if !has_a_short_list(&mut file)? {
-        return Ok(Err(Unreadable::Damaged));
+        return read(&mut file, 1).map(Ok);
     }
     let of_zip = |e| match e {
         ZipError::Io(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => Err(Error::Io(e)),
         ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED) => Ok(Unreadable::NeedsPassword),
+        ZipError::UnsupportedArchive(_) => Ok(Unreadable::PackedOtherwise),
         _ => Ok(Unreadable::Damaged),
     };
-    let mut zip = match ZipArchive::new(file) {
+    let left = Rc::new(Cell::new(MOST_FOR_THE_LIST));
+    let listed = Listed {
+        file,
+        left: left.clone(),
+    };
+    let mut zip = match ZipArchive::new(listed) {
         Ok(zip) => zip,
         Err(e) => return of_zip(e).map(Err),
     };
-    let is_xml = |i: &usize| zip.name_for_index(*i).is_some_and(|n| ends_with(n, ".xml"));
-    let Some(at) = (0..zip.len()).find(is_xml) else {
-        return read(&mut std::io::empty()).map(Ok);
+    left.set(u64::MAX);
+    let all = 0..zip.len();
+    let mut all = all.filter(|i| zip.name_for_index(*i).is_some_and(is_xml));
+    let Some(at) = all.next() else {
+        return read(&mut std::io::empty(), 0).map(Ok);
     };
+    let xml_files = 1 + all.count();
     match zip.by_index(at) {
-        Ok(mut xml) => read(&mut xml).map(Ok),
+        Ok(mut xml) => read(&mut xml, xml_files).map(Ok),
         Err(e) => of_zip(e).map(Err),
     }
 }
@@ -185,8 +217,9 @@ enum Seen {
 
 fn see(path: &Path) -> Result<Seen> {
     let stop = StopFlag::default();
-    let mut begins = Vec::new();
-    let head = open(path, |from| {
+    let (mut begins, mut xml_files) = (Vec::new(), 0);
+    let head = open(path, |from, how_many| {
+        xml_files = how_many;
         // An error comes again with the next bytes.
         let _ = from.take(REMARK_WITHIN).read_to_end(&mut begins);
         records::head(&mut begins.as_slice().chain(from), &stop)
@@ -211,6 +244,7 @@ fn see(path: &Path) -> Result<Seen> {
         path: path.into(),
         head,
         bytes: meta.len(),
+        xml_files,
         changed_at: meta.modified().ok(),
     }))
 }
@@ -325,10 +359,6 @@ mod tests {
             Unreadable::NeedsPassword
         );
         assert_eq!(why(&zip[..zip.len() / 2]), Unreadable::Damaged);
-        let mut long = zip.clone();
-        let end = long.len() - 10;
-        long[end..end + 4].copy_from_slice(&(LONGEST_LIST + 1).to_le_bytes());
-        assert_eq!(why(&long), Unreadable::Damaged);
 
         // Damage in the middle: what is before it counts, and the file says that it is not whole.
         let mut wrong = zip.clone();
@@ -343,6 +373,108 @@ mod tests {
         let ended = entries(&of(&sum).files[0]).unwrap();
         assert_eq!((ended.whole, ended.entries), (false, 50));
         assert_eq!(entries(&of(&zip).files[0]).unwrap().entries, 50);
+    }
+
+    fn zip_of(files: &[(&str, &str)]) -> Vec<u8> {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, text) in files {
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    /// Somebody packed the files of a night into one. The first is read.
+    #[test]
+    fn a_zip_file_says_how_many_it_has() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("both.xml.zip");
+        let (texts, calls) = (made_up::messages(2, 0), made_up::calls(1));
+        let of = |files: &[(&str, &str)]| {
+            std::fs::write(&path, zip_of(files)).unwrap();
+            look(&path).unwrap().unwrap().files.remove(0)
+        };
+        let both = of(&[
+            ("read.me", "x"),
+            ("a/sms-1.xml", &texts),
+            ("a/calls-1.XML", &calls),
+        ]);
+        assert_eq!((both.head.kind, both.xml_files), (Kind::Messages, 2));
+        // What macOS packs beside each file is none.
+        let of_a_mac = of(&[
+            ("__MACOSX/a/._sms-1.xml", "x"),
+            ("a/._sms-1.xml", "x"),
+            ("a/sms-1.xml", &texts),
+        ]);
+        assert_eq!((of_a_mac.head.count, of_a_mac.xml_files), (Some(2), 1));
+    }
+
+    /// The ZIP reader takes the whole list into memory, whatever the end of the file says of it.
+    #[test]
+    fn a_zip_file_with_a_long_list_is_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sms-1.xml.zip");
+        let texts = made_up::messages(1, 0);
+        let names: Vec<String> = (0..4000).map(|n| format!("{n:040}.txt")).collect();
+        let of = |zip: &[u8]| {
+            std::fs::write(&path, zip).unwrap();
+            look(&path).unwrap().unwrap()
+        };
+        let with = |others: usize| {
+            let mut all = vec![("sms-1.xml", texts.as_str())];
+            all.extend(names[..others].iter().map(|n| (n.as_str(), "")));
+            zip_of(&all)
+        };
+        assert_eq!(of(&with(500)).files.len(), 1);
+        let long = with(4000);
+        let refused = [("sms-1.xml.zip".to_string(), Unreadable::Damaged)];
+        assert_eq!(of(&long).unreadable, refused);
+        // The end says that the list is short, and the one for large files says how long it is.
+        let end = long.len() - 22;
+        let list_at = u32::from_le_bytes(long[end + 16..end + 20].try_into().unwrap());
+        let mut lies = long[..end].to_vec();
+        lies.extend(b"PK\x06\x06");
+        lies.extend(44_u64.to_le_bytes());
+        lies.extend([45, 0, 45, 0]);
+        lies.extend([0; 8]);
+        lies.extend(4001_u64.to_le_bytes());
+        lies.extend(4001_u64.to_le_bytes());
+        lies.extend(100_u64.to_le_bytes());
+        lies.extend(u64::from(list_at).to_le_bytes());
+        lies.extend(b"PK\x06\x07\0\0\0\0");
+        lies.extend((end as u64).to_le_bytes());
+        lies.extend(1_u32.to_le_bytes());
+        lies.extend(b"PK\x05\x06\0\0\0\0\x01\0\x01\0");
+        lies.extend(100_u32.to_le_bytes());
+        lies.extend(u32::MAX.to_le_bytes());
+        lies.extend([0; 2]);
+        assert_eq!(of(&lies).unreadable, refused);
+        // The same with a false end in the remark of the true one.
+        let mut lies = long.clone();
+        lies[end + 20] = 22;
+        lies.extend(b"PK\x05\x06\0\0\0\0\x01\0\x01\0");
+        lies.extend(100_u32.to_le_bytes());
+        lies.extend((u32::MAX - 1).to_le_bytes());
+        lies.extend([0; 2]);
+        assert_eq!(of(&lies).unreadable, refused);
+    }
+
+    /// Windows packs files over 2 GB with Deflate64. That is no damage.
+    #[test]
+    fn a_zip_file_packed_in_another_way_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sms-1.xml.zip");
+        let zip = made_up::zipped("sms-1.xml", &made_up::messages(1, 0));
+        let list = zip.windows(4).rposition(|w| w == b"PK\x01\x02").unwrap();
+        for method in [9, 14] {
+            let mut other = zip.clone();
+            (other[8], other[list + 10]) = (method, method);
+            std::fs::write(&path, other).unwrap();
+            let (_, why) = look(&path).unwrap().unwrap().unreadable.remove(0);
+            assert!(why.message().contains("unpack it"), "{method}: {why:?}");
+        }
     }
 
     #[cfg(unix)]
