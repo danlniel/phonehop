@@ -145,6 +145,46 @@ fn a_report_has_what_stays_behind_and_nothing_of_a_message() {
     }
 }
 
+/// Each night the app writes all there is into a new file. Nothing is missing then, so nobody is
+/// warned, and the README.txt does not say so either.
+#[test]
+fn what_several_files_repeat_is_a_note() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = made(tmp.path(), 3, 1);
+    std::fs::write(folder.join("sms-1.xml"), made_up::messages(2, 0)).unwrap();
+    std::fs::write(folder.join("calls-1.xml"), made_up::calls(1)).unwrap();
+    let notes = [
+        "Messages: 2 messages that the files have more than once came once.",
+        "Call history: 1 call that the files have more than once came once.",
+    ];
+    let AnyBackup::SmsBackup(files) = open(&folder, tmp.path()).unwrap() else {
+        panic!("not taken for files of the app");
+    };
+    assert_eq!(files.notes(), notes);
+    let export = |only: Option<Vec<CategoryId>>| {
+        let mut job = export_job(&folder, &tmp.path().join("out"), tmp.path());
+        job.only = only;
+        let mut said = Vec::new();
+        let (dir, r) = run_export(job, &mut |e: &Event| {
+            if let Event::Notice { message } = e {
+                said.push(message.clone());
+            }
+        })
+        .unwrap();
+        assert!(r.items.iter().all(|i| i.warnings.is_empty()), "{r:?}");
+        (
+            std::fs::read_to_string(dir.join("README.txt")).unwrap(),
+            said,
+        )
+    };
+    let (readme, said) = export(None);
+    assert_eq!(said, [notes[1], notes[0]], "in the order of the job");
+    assert!(!readme.contains("What is not here"), "{readme}");
+    let to_know = readme.split_once("What to know:").unwrap().1;
+    assert!(notes.iter().all(|n| to_know.contains(n)), "{readme}");
+    assert_eq!(export(Some(vec![CategoryId::Calls])).1, notes[1..]);
+}
+
 /// Until they can be put on a phone, one line says so.
 #[test]
 fn only_these_files_cannot_be_restored() {

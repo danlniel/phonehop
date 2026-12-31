@@ -40,6 +40,9 @@ fn inspect_says_what_is_in_the_files() {
     ] {
         assert!(said.contains(part), "{part}: {said}");
     }
+    let only = said.matches("SMS Backup & Restore keeps only messages and calls");
+    assert_eq!(only.count(), 1, "once, not for each other kind: {said}");
+    assert!(!said.contains("Contacts"), "{said}");
     // Neither what somebody wrote nor to whom.
     assert!(
         !said.contains("secret words") && !said.contains("+1555"),
@@ -55,6 +58,18 @@ fn inspect_says_what_is_in_the_files() {
     assert_eq!(files[0]["made_at"], "2026-01-01T02:00:00Z");
     assert!(v["sms_backup"]["unreadable"].as_array().unwrap().is_empty());
     assert!(v["manifest"].is_object() && v["header"].is_null());
+}
+
+/// Of the two kinds that the app keeps, the one that these files lack has its own line.
+#[test]
+fn inspect_says_which_kind_the_files_lack() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = made(tmp.path());
+    let said = text(&run(&["inspect"], &folder.join("sms-20260101020000.xml")));
+    let line = said.lines().find(|l| l.contains("None of these files"));
+    assert!(line.is_some_and(|l| l.contains("Call")), "{said}");
+    let only = said.matches("SMS Backup & Restore keeps only messages and calls");
+    assert_eq!(only.count(), 1, "{said}");
 }
 
 #[test]

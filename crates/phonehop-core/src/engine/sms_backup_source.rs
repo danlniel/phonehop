@@ -78,16 +78,23 @@ impl SmsBackupSource {
         &self.manifest
     }
 
-    /// What stays behind, and why, before anything is copied.
+    /// What stays behind, and why, and what comes once, before anything is copied.
     pub fn notes(&self) -> Vec<String> {
         let of = |category: CategoryId| {
             let left = kind_of(category).map(|k| self.survey.left(k));
             let left = left.unwrap_or_default().iter();
-            left.map(move |note| format!("{}: {note}.", category.label()))
+            let left = left.map(move |note| format!("{}: {note}.", category.label()));
+            left.chain(self.again(category))
         };
         of(CategoryId::Messages)
             .chain(of(CategoryId::Calls))
             .collect()
+    }
+
+    /// How many of one kind the files repeat.
+    pub(super) fn again(&self, category: CategoryId) -> Option<String> {
+        let again = self.survey.again(kind_of(category)?)?;
+        Some(format!("{}: {again}.", category.label()))
     }
 
     pub(super) fn unfinished(&self) -> &[String] {

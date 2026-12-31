@@ -226,7 +226,11 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
     let unknown = unknown
         .iter()
         .map(|c| (*c, Some(Reason::UnknownToItsMaker)));
-    let missing: Vec<_> = left_out.chain(unknown).collect();
+    // Of the app's files, one line says it for all other kinds.
+    let is_of_the_app = |why: Option<Reason>| why == Some(Reason::OnlyMessagesAndCalls);
+    let (of_the_app, missing): (Vec<_>, Vec<_>) = left_out
+        .chain(unknown)
+        .partition(|(_, why)| is_of_the_app(*why));
     if !missing.is_empty() {
         out.line("");
         out.line("Not included:");
@@ -237,6 +241,10 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
                 why.map(|r| r.message()).unwrap_or("not selected")
             ));
         }
+    }
+    if !of_the_app.is_empty() {
+        out.line("");
+        out.line(format!("{}.", Reason::OnlyMessagesAndCalls.message()));
     }
     if !notes.is_empty() {
         out.line("");

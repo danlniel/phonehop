@@ -148,10 +148,11 @@ mod tests {
         assert_eq!(calls[0]["subscription_id"], "89490");
         assert_eq!(
             copied.warnings,
-            [
-                "left out: 2 calls without a date or a type",
-                "1 call that the files have more than once came once"
-            ]
+            ["left out: 2 calls without a date or a type"]
+        );
+        assert_eq!(
+            survey.again(Kind::Calls),
+            Some("1 call that the files have more than once came once")
         );
         assert_eq!(survey.names().who("0170 1234567"), "Ada");
     }

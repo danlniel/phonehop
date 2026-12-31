@@ -198,6 +198,8 @@ pub struct Survey {
     calls: Option<Chosen>,
     messages_left: Vec<String>,
     calls_left: Vec<String>,
+    messages_again: Option<String>,
+    calls_again: Option<String>,
     /// What each file has entries of. The app writes one kind into a file; people have put both
     /// into one by hand.
     kinds: Vec<BTreeSet<Kind>>,
@@ -269,9 +271,7 @@ impl Survey {
             let (chosen, left) = texts.end();
             survey.messages_left = messages::notes(&left);
             survey.messages_left.extend(of(Kind::Messages));
-            survey
-                .messages_left
-                .extend(again(chosen.again, ["message", "messages"]));
+            survey.messages_again = again(chosen.again, ["message", "messages"]);
             survey
                 .messages_left
                 .extend(messages::notes_on_files(chosen.files_left));
@@ -282,9 +282,7 @@ impl Survey {
             chosen.counted.pictures = None;
             survey.calls_left = calls::notes(&left);
             survey.calls_left.extend(of(Kind::Calls));
-            survey
-                .calls_left
-                .extend(again(chosen.again, ["call", "calls"]));
+            survey.calls_again = again(chosen.again, ["call", "calls"]);
             survey.calls = Some(chosen);
         }
         Ok(survey)
@@ -307,6 +305,15 @@ impl Survey {
         match kind {
             Kind::Messages => &self.messages_left,
             Kind::Calls => &self.calls_left,
+        }
+    }
+
+    /// How many of one kind the files repeat. Nothing is missing then: most people have many files,
+    /// and each repeats the one before.
+    pub fn again(&self, kind: Kind) -> Option<&str> {
+        match kind {
+            Kind::Messages => self.messages_again.as_deref(),
+            Kind::Calls => self.calls_again.as_deref(),
         }
     }
 
@@ -457,11 +464,12 @@ mod tests {
         let old = old.replacen("read=\"1\"", "read=\"0\"", 1);
         let gone = "<sms address=\"5\" date=\"7\" type=\"1\" body=\"gone\"/></smses>";
         let old = old.replace("</smses>", gone);
-        let (_, copied, written) = come(Kind::Messages, &[("a.xml", &old), ("b.xml", &new)]);
+        let (survey, copied, written) = come(Kind::Messages, &[("a.xml", &old), ("b.xml", &new)]);
         assert_eq!((copied.count, copied.picture_messages), (11, Some(5)));
+        assert!(copied.warnings.is_empty(), "{:?}", copied.warnings);
         assert_eq!(
-            copied.warnings,
-            ["6 messages that the files have more than once came once"]
+            survey.again(Kind::Messages),
+            Some("6 messages that the files have more than once came once")
         );
         let texts = lines(&written);
         assert_eq!(texts.len(), 6);
@@ -487,7 +495,7 @@ mod tests {
         assert_eq!(copied.count, 2);
         let pictures = written.iter().filter(|(name, _)| name.ends_with(".png"));
         assert_eq!(pictures.count(), 2);
-        assert_eq!(copied.warnings.len(), 1, "{:?}", copied.warnings);
+        assert!(copied.warnings.is_empty(), "{:?}", copied.warnings);
 
         let (_, copied, written) = come(Kind::Messages, &[("b.xml", &without)]);
         assert_eq!(

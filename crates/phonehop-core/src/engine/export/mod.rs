@@ -377,6 +377,10 @@ pub fn run_export(job: ExportJob, sink: &mut dyn EventSink) -> Result<(PathBuf, 
     for note in photo_notes {
         run.notice(note);
     }
+    if let Some(files) = backup.sms_backup() {
+        let again = plan.items.iter().filter_map(|i| files.again(i.category));
+        again.for_each(|note| run.note(note));
+    }
     for report in plan.left_out {
         run.finish(report);
     }
