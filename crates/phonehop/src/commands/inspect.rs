@@ -1,10 +1,13 @@
 use std::path::Path;
 
 use phonehop_core::Result;
-use phonehop_core::engine::{AnyBackup, describe};
-use phonehop_core::format::{PartInfo, SeriesKind};
+use phonehop_core::engine::{AnyBackup, describe, describe_files};
+use phonehop_core::format::{Header, Manifest, PartInfo, SeriesKind};
+use phonehop_core::iphone::Facts;
 use phonehop_core::model::capability::Reason;
 use phonehop_core::model::category::CategoryId;
+use phonehop_core::sms_backup::{BackupFile, Found as Files, Kind};
+use phonehop_core::time::utc_iso;
 
 use crate::cli::Cli;
 use crate::commands::iphone::facts_json;
@@ -12,29 +15,108 @@ use crate::output::{Text, print_json};
 use crate::password::{Missing, open_backup};
 use crate::render::{AppRow, app_table, human_bytes};
 
-pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32> {
-    let read = |b: &AnyBackup| {
-        let header = match b {
-            AnyBackup::Phonehop(dir) => Some(dir.header().clone()),
-            _ => None,
-        };
-        let photos = (b.photo_notes(), b.incomplete()?.sentence());
-        Ok((
-            header,
-            b.iphone().cloned(),
-            b.encrypted(),
-            b.manifest()?,
-            photos,
-        ))
+/// Some people have a file for each night of years.
+const MOST_LINES: usize = 20;
+
+struct Inside {
+    /// None: another program made it.
+    header: Option<Header>,
+    iphone: Option<Facts>,
+    files: Option<Files>,
+    encrypted: bool,
+    manifest: Manifest,
+    notes: Vec<String>,
+    unfinished: Option<String>,
+}
+
+fn look_inside(b: &AnyBackup) -> Result<Inside> {
+    let header = match b {
+        AnyBackup::Phonehop(dir) => Some(dir.header().clone()),
+        _ => None,
     };
-    let (header, iphone, encrypted, m, (photo_notes, unfinished)) =
-        open_backup(cli, backup, password_file, Missing::Stop, false, read)?;
+    Ok(Inside {
+        header,
+        iphone: b.iphone().cloned(),
+        files: b.sms_backup().map(|s| s.files().clone()),
+        encrypted: b.encrypted(),
+        manifest: b.manifest()?,
+        notes: b
+            .sms_backup()
+            .map_or_else(|| b.photo_notes(), |s| s.notes()),
+        unfinished: b.incomplete()?.sentence(),
+    })
+}
+
+fn holds(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Messages => "messages",
+        Kind::Calls => "calls",
+    }
+}
+
+fn made_at(file: &BackupFile) -> Option<String> {
+    let at = u64::try_from(file.head.made_at? / 1000).ok()?;
+    Some(utc_iso(at))
+}
+
+fn files_json(files: &Files) -> serde_json::Value {
+    let each = files.files.iter().map(|f| {
+        serde_json::json!({
+            "name": f.name(), "holds": holds(f.head.kind), "made_at": made_at(f),
+            "count": f.head.count, "bytes": f.bytes,
+        })
+    });
+    let unreadable = files.unreadable.iter();
+    let unreadable =
+        unreadable.map(|(name, why)| serde_json::json!({ "name": name, "why": why.message() }));
+    serde_json::json!({
+        "files": each.collect::<Vec<_>>(), "unreadable": unreadable.collect::<Vec<_>>(),
+    })
+}
+
+/// One line for each of the files of SMS Backup & Restore.
+fn add_files(out: &mut Text, files: &Files) {
+    for f in files.files.iter().take(MOST_LINES) {
+        let made_at = made_at(f).unwrap_or_else(|| "at an unknown time".into());
+        let (name, bytes) = (f.name(), human_bytes(f.bytes));
+        out.line(format!(
+            "  {name:<34} {:<9} {bytes:>10}  {made_at}",
+            holds(f.head.kind)
+        ));
+    }
+    if files.files.len() > MOST_LINES {
+        out.line(format!("  and {} more", files.files.len() - MOST_LINES));
+    }
+}
+
+pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32> {
+    let inside = open_backup(
+        cli,
+        backup,
+        password_file,
+        Missing::Stop,
+        false,
+        look_inside,
+    )?;
+    let Inside {
+        header,
+        iphone,
+        files,
+        encrypted,
+        manifest: m,
+        notes,
+        unfinished,
+    } = inside;
     if cli.json {
-        let v = match &iphone {
-            Some(facts) => serde_json::json!({
-                "iphone": facts_json(facts), "manifest": m, "notes": photo_notes,
+        let v = match (&iphone, &files) {
+            (Some(facts), _) => serde_json::json!({
+                "iphone": facts_json(facts), "manifest": m, "notes": notes,
             }),
-            None => serde_json::json!({ "header": header, "manifest": m, "notes": m.notes() }),
+            (_, Some(files)) => serde_json::json!({
+                "sms_backup": files_json(files), "manifest": m, "notes": notes,
+                "unfinished": unfinished,
+            }),
+            _ => serde_json::json!({ "header": header, "manifest": m, "notes": m.notes() }),
         };
         print_json(&v.to_string())?;
         return Ok(0);
@@ -45,14 +127,22 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
         true => "encrypted",
         false => "not encrypted",
     };
-    match &iphone {
-        Some(facts) => {
+    match (&iphone, &files) {
+        (Some(facts), _) => {
             out.line(format!("Backup of {} · {encrypted}", describe(facts)));
             if let Some(unfinished) = unfinished {
                 out.line(unfinished);
             }
         }
-        None => {
+        (_, Some(files)) => {
+            out.line(format!("{} · {encrypted}", describe_files(files)));
+            if let Some(unfinished) = unfinished {
+                out.line(unfinished);
+            }
+            out.line("");
+            add_files(&mut out, files);
+        }
+        _ => {
             out.line(format!(
                 "Backup of {} · Android {} · {}",
                 s.display_name(),
@@ -148,9 +238,9 @@ pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32
             ));
         }
     }
-    if !photo_notes.is_empty() {
+    if !notes.is_empty() {
         out.line("");
-        for note in &photo_notes {
+        for note in &notes {
             out.line(note);
         }
     }

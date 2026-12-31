@@ -17,15 +17,27 @@ fn of_an_iphone(backup: &Path) -> Error {
     ))
 }
 
+/// Nor have the files of SMS Backup & Restore.
+fn of_the_app(backup: &Path) -> Error {
+    Error::Usage(format!(
+        "{}: files of SMS Backup & Restore have no checksums to verify. `phonehop inspect` shows whether they can be read.",
+        backup.display()
+    ))
+}
+
 pub fn run(cli: &Cli, backup: &Path, password_file: Option<&Path>) -> Result<i32> {
     // Before anybody is asked for a password.
-    if look(backup)?.iphone.is_some() {
+    let found = look(backup)?;
+    if found.iphone.is_some() {
         return Err(of_an_iphone(backup));
+    }
+    if found.sms_backup.is_some() {
+        return Err(of_the_app(backup));
     }
     let read = |b: &AnyBackup| match b {
         AnyBackup::Phonehop(dir) => Ok((dir.header().encrypted, verify(dir)?)),
         AnyBackup::Iphone(_) => Err(of_an_iphone(backup)),
-        AnyBackup::SmsBackup(_) => Err(Error::Usage("there are no checksums to verify".into())),
+        AnyBackup::SmsBackup(_) => Err(of_the_app(backup)),
     };
     let (encrypted, r) = open_backup(cli, backup, password_file, Missing::Go, false, read)?;
     if cli.json {

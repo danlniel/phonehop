@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use phonehop_core::engine::{AnyBackup, Look, look};
+use phonehop_core::engine::{AnyBackup, Look, describe_files, look};
 use phonehop_core::format::Password;
 use phonehop_core::journal::Journal;
 use phonehop_core::stop::StopFlag;
@@ -164,6 +164,15 @@ pub fn open_backup<T>(
         AnyBackup::open(&found.folder, password, hidden_photos, &journal, &stop)
     };
     if !found.encrypted {
+        if let Some(files) = &found.sms_backup {
+            if file.is_some() {
+                return Err(Error::Usage("the files of SMS Backup & Restore that phonehop can read have no password: leave out --password-file".into()));
+            }
+            // Half a second for each 100 MB, and people have files of many GB.
+            if files.files.iter().map(|f| f.bytes).sum::<u64>() > 500_000_000 {
+                output::say(format!("Reading {}…", describe_files(files)));
+            }
+        }
         if file.is_some() && found.iphone.is_some() {
             return Err(Error::Usage(format!(
                 "{} is an iPhone backup that is not encrypted, but a password was given. If you had switched on \"Encrypt local backup\", this is not that backup: do not use it. If not, leave out --password-file.",
@@ -176,7 +185,8 @@ pub fn open_backup<T>(
                 backup.display()
             )));
         }
-        if from_env().is_some() {
+        // The files of the app never had one that somebody could have taken away.
+        if from_env().is_some() && found.sms_backup.is_none() {
             output::say(
                 "warning: this backup is not encrypted, so PHONEHOP_PASSWORD was not used. If you made the backup with a password, somebody has replaced it: do not use it.",
             );
