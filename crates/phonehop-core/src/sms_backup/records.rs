@@ -16,6 +16,9 @@ pub const MOST_PIECES: usize = 1000;
 const SHORT: usize = 1000;
 /// The people of a group are one attribute.
 const PEOPLE: usize = 64 * 1024;
+/// The first tag stands on the third line. Whoever only looks at a file reads no further than this:
+/// a comment before it can go on for many GB.
+const FIRST_TAG_WITHIN: u64 = 1024 * 1024;
 
 const OF_A_TEXT: &[(&str, usize)] = &[
     ("address", SHORT),
@@ -214,7 +217,8 @@ fn count(of: &Attributes) -> Option<u64> {
 
 /// None: another kind of file.
 pub fn head(from: &mut dyn Read, stop: &StopFlag) -> Result<Option<Head>> {
-    let mut tags = Tags::new(from, stop);
+    let mut near = from.take(FIRST_TAG_WITHIN);
+    let mut tags = Tags::new(&mut near, stop);
     let of_file = |_: &str, name: &str| known(OF_THE_FILE, name);
     let Some(Event::Open(tag)) = tags.next(&of_file)? else {
         return Ok(None);
@@ -378,6 +382,29 @@ mod tests {
         for other in ["", "words", "<html><body/></html>", "<smses", "\u{0}\u{1}"] {
             assert_eq!(of(other), None, "{other}");
         }
+    }
+
+    /// A comment without an end: whoever only looks at a file reads its beginning, not all of it.
+    #[test]
+    fn the_first_tag_is_near_the_beginning() {
+        struct Endless(u64);
+        impl Read for Endless {
+            fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+                assert!(self.0 < 100 << 20, "it reads on and on");
+                to.fill(b'x');
+                self.0 += to.len() as u64;
+                Ok(to.len())
+            }
+        }
+        let (stop, mut endless) = (StopFlag::default(), Endless(0));
+        let mut from = "<!--".as_bytes().chain(&mut endless);
+        assert_eq!(head(&mut from, &stop).unwrap(), None);
+        assert!(endless.0 <= 1 << 20, "{} bytes", endless.0);
+        let after = |n: usize| {
+            let xml = format!("<!--{}--><smses count=\"1\">", "x".repeat(n));
+            head(&mut xml.as_bytes(), &stop).unwrap()
+        };
+        assert!(after(1_000_000).is_some() && after(1 << 20).is_none());
     }
 
     #[test]
