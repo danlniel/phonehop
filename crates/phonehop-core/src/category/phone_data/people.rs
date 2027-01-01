@@ -1,7 +1,7 @@
 //! Who is in a conversation. Android keeps its people beside each message, and Google Messages
 //! may put the name of an RCS group there in their place.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 
 use serde_json::Value;
@@ -121,8 +121,15 @@ impl People {
 #[derive(Debug, Default)]
 pub(super) struct Reading {
     owner: Owner,
-    /// Of each RCS group: everybody in the addresses of its messages, each once.
-    groups: HashMap<String, Vec<String>>,
+    /// Of each RCS group: everybody in the addresses of its messages.
+    groups: HashMap<String, Everybody>,
+}
+
+/// Each once, in the order in which they came.
+#[derive(Debug, Default)]
+struct Everybody {
+    all: Vec<String>,
+    seen: HashSet<String>,
 }
 
 impl Reading {
@@ -163,11 +170,10 @@ impl Reading {
         let Some(group) = group_of(m).filter(|_| listed.is_empty()) else {
             return;
         };
-        let all = self.groups.entry(group).or_default();
+        let group = self.groups.entry(group).or_default();
         for (who, _) in people {
-            let is_new = is_person(who) && !all.iter().any(|there| there == who);
-            if is_new && all.len() < MOST_PIECES {
-                all.push(who.into());
+            if is_person(who) && group.all.len() < MOST_PIECES && group.seen.insert(who.into()) {
+                group.all.push(who.into());
             }
         }
     }
@@ -175,9 +181,9 @@ impl Reading {
     pub(super) fn end(self, stop: &StopFlag) -> Result<People> {
         let own = self.owner.numbers(stop)?;
         let mut groups = HashMap::new();
-        for (group, all) in self.groups {
+        for (group, everybody) in self.groups {
             stop.look()?;
-            let all: Vec<&str> = all.iter().map(String::as_str).collect();
+            let all: Vec<&str> = everybody.all.iter().map(String::as_str).collect();
             groups.insert(group, the_others(&all, &own));
         }
         Ok(People { own, groups })
