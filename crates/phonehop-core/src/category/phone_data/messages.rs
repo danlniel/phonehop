@@ -1047,6 +1047,36 @@ mod tests {
         assert_eq!(threads(vec![])[1], json!([ADA]), "as the files of the app");
     }
 
+    /// Android leaves the only one in the To of a message out of its conversation, as if that were
+    /// the owner, also when it is Cy and the owner is in the Cc. Cy wrote in the group, so Cy is
+    /// not the owner.
+    #[test]
+    fn who_wrote_to_the_phone_is_never_taken_for_its_owner() {
+        let cy = "+4930555003";
+        let to_cy = [(ADA, 137), (cy, 151), (BO, 130), (OWN, 130)];
+        let of_cy = [(cy, 137), (OWN, 151), (ADA, 151), (BO, 151)];
+        let old = rcs_group_phone(OwnerFrom::Sim);
+        let mut data = old.phone_data();
+        data.mms.push(picture("c", 1, &[GROUP], &of_cy));
+        data.mms.push(picture("cc", 1, &[ADA, BO], &to_cy));
+        old.set_phone_data(data);
+        let (group, others) = (json!([ADA, BO, cy]), json!([ADA, BO]));
+        let all = [group.clone(), group.clone(), group, others];
+        assert_eq!(restored_conversations(&old), all);
+    }
+
+    /// The same for the number of a former SIM: Bo has it now, and writes only in the group.
+    #[test]
+    fn who_wrote_in_a_group_stays_there_with_the_number_of_a_former_sim() {
+        let old = phone_with_a_former_sim(Some(-1));
+        let mut data = old.phone_data();
+        data.sms.clear();
+        let of_bo = [(BO, 137), (OWN, 151), (ADA, 151)];
+        data.mms.push(picture("b", 1, &[GROUP], &of_bo));
+        old.set_phone_data(data);
+        assert_eq!(restored_conversations(&old), vec![json!([ADA, BO]); 3]);
+    }
+
     /// Android needs somebody for the conversation. That is no reason to blame the whole phone.
     #[test]
     fn a_message_that_android_refuses_is_one_failure() {

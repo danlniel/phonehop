@@ -304,8 +304,8 @@ impl Writers {
         }
     }
 
-    /// The backups in which one of these numbers is such a person.
-    fn backups_with(&self, numbers: &Numbers, stop: &StopFlag) -> Result<HashSet<usize>> {
+    /// Each backup in which one of these numbers is such a person, and who of them is.
+    fn among(&self, numbers: &Numbers, stop: &StopFlag) -> Result<HashMap<usize, Numbers>> {
         let mut places = HashSet::new();
         for (place, who) in (0_u32..).zip(&self.people.all) {
             stop.look()?;
@@ -313,8 +313,12 @@ impl Writers {
                 places.insert(place);
             }
         }
-        let with = self.of.iter().filter(|(_, who)| places.contains(who));
-        Ok(with.map(|(backup, _)| *backup).collect())
+        let mut found: HashMap<usize, Numbers> = HashMap::new();
+        for (backup, place) in self.of.iter().filter(|(_, who)| places.contains(who)) {
+            let who = &self.people.all[*place as usize];
+            found.entry(*backup).or_default().add(who, MOST_NAMES);
+        }
+        Ok(found)
     }
 }
 
@@ -339,10 +343,20 @@ impl Known {
 
     /// After the last entry: which guesses are right, and whether all backups are of one phone.
     fn settle(&mut self, stop: &StopFlag) -> Result<()> {
-        for phone in &mut self.phones {
+        let mut guesses = Numbers::default();
+        for guess in self.phones.iter().flat_map(|p| p.perhaps_own.all()) {
+            guesses.add(guess, usize::MAX);
+        }
+        // Who wrote to a phone is not its owner. When not all who wrote are known, no guess is
+        // safe: one member too many is better than one missing.
+        let wrote = self.writers.among(&guesses, stop)?;
+        for (backup, phone) in self.phones.iter_mut().enumerate() {
+            let wrote = wrote.get(&backup);
             for (_, guess) in std::mem::take(&mut phone.perhaps_own).0 {
                 stop.look()?;
-                if !self.others.has(&guess) {
+                let may_have_written =
+                    self.writers.too_many || wrote.is_some_and(|all| all.has(&guess));
+                if !may_have_written && !self.others.has(&guess) {
                     phone.own.add(&guess, 2 * MOST_OWN_NUMBERS);
                 }
             }
@@ -370,9 +384,9 @@ impl Known {
         // the owner of the others writes to that phone, everybody stays in its groups: one
         // member too many is better than one missing. One case is left, and nothing in the files
         // tells it: the owner of the others is only a silent member of a group there.
-        let of_somebody_else = self.writers.backups_with(&all, stop)?;
+        let of_somebody_else = self.writers.among(&all, stop)?;
         for (backup, phone) in self.phones.iter_mut().enumerate() {
-            let may_be = !self.writers.too_many && !of_somebody_else.contains(&backup);
+            let may_be = !self.writers.too_many && !of_somebody_else.contains_key(&backup);
             phone.is_the_one = may_be || !phone.own.0.is_empty();
         }
         self.one_phone = Some(all);
@@ -786,6 +800,19 @@ mod tests {
             known.settle(&StopFlag::default()).unwrap();
             assert!(known.own(0).has("030 5550111"));
             assert_eq!(known.own(1).has("030 5550111"), takes, "{people}");
+        }
+    }
+
+    /// Without all who wrote, nobody knows whether a guess at the owner is one of them.
+    #[test]
+    fn with_too_many_people_nobody_is_guessed_to_be_the_owner() {
+        for (people, takes) in [(10, true), (MOST_NAMES + 1, false)] {
+            let mut known = Known::default();
+            let guesses = &mut known.phone(0).perhaps_own;
+            guesses.add("+49305550111", MOST_OWN_NUMBERS);
+            (0..people).for_each(|n| known.wrote(0, &format!("+1555{n:07}")));
+            known.settle(&StopFlag::default()).unwrap();
+            assert_eq!(known.own(0).has("030 5550111"), takes, "{people}");
         }
     }
 

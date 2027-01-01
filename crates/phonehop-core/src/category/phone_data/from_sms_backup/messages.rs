@@ -779,6 +779,27 @@ mod tests {
         assert_eq!(all[1].thread, [ada, own, bo]);
     }
 
+    /// Android leaves the only one in the To of a message out of its conversation, as if that were
+    /// the owner, also when it is Cy and the owner is in the Cc. Cy wrote in the RCS group, so Cy
+    /// is not the owner.
+    #[test]
+    fn who_wrote_to_the_phone_is_not_taken_for_its_owner() {
+        let (own, ada) = ("+49305550999", "+49305550111");
+        let (bo, cy) = ("+49305550222", "+49305550333");
+        let to_cy = [addr(ada, 137), addr(cy, 151), addr(bo, 130), addr(own, 130)].concat();
+        let group = format!(
+            "<mms date='1000000' msg_box='1' address='{ada}~{bo}' m_id='g'>{WORDS}<addrs>{to_cy}</addrs></mms>"
+        );
+        for cy in [cy, "030 5550333"] {
+            let of_cy = [addr(own, 151), addr(ada, 151), addr(bo, 151), addr(cy, 137)].concat();
+            let rcs = format!(
+                "<mms date='2000000' msg_box='1' address='abc@rcs.google.com' m_id='r'>{WORDS}<addrs>{of_cy}</addrs></mms>"
+            );
+            let all = mms(&format!("{group}{rcs}"));
+            assert_eq!(all[1].thread, [own, ada, bo, cy]);
+        }
+    }
+
     fn addr(who: &str, kind: i64) -> String {
         format!("<addr address='{who}' type='{kind}'/>")
     }
