@@ -136,7 +136,8 @@ const SIM: &[&str] = &[
     "mnc",
 ];
 
-/// The phone's SIMs, recorded beside its calls and messages. A restore does not use them yet.
+/// The phone's SIMs, recorded beside its calls and messages. A restore gives none of these a SIM
+/// yet. It and an export take the owner's numbers from them (`people::Reading`).
 #[derive(Default)]
 struct Sims {
     known: Vec<Row>,
