@@ -77,7 +77,8 @@ pub(super) const NOT_DOWNLOADED: i64 = 130;
 pub(super) const OWN_NUMBER: &str = "insert-address-token";
 /// Android keeps a part of these types as text and makes no file for it. One that has a file
 /// goes to the phone under another type, or the whole message would be refused.
-const TEXT_IN_THE_ROW: [&str; 2] = ["text/plain", "application/smil"];
+const TEXT_IN_THE_ROW: [&str; 2] = [PLAIN, "application/smil"];
+pub(super) const PLAIN: &str = "text/plain";
 /// What Android says about an attachment when the app op is missing.
 const NOT_ALLOWED: &str = "App op not allowed";
 /// The first Android that hides some messages from other apps.
@@ -109,6 +110,25 @@ pub(super) struct Part {
     /// The name of the file beside `message.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) file: Option<String>,
+}
+
+/// The kind of a part without what stands behind it: `Text/Plain; charset=utf-8` is `text/plain`.
+pub(super) fn bare_kind(kind: &str) -> String {
+    let bare = kind.split(';').next().unwrap_or_default();
+    bare.trim().to_ascii_lowercase()
+}
+
+/// How the parts of a message are arranged. Nobody wrote it, and nobody is to read it.
+pub(super) fn is_layout(bare_kind: &str) -> bool {
+    matches!(bare_kind, "application/smil" | "application/smil+xml")
+}
+
+/// Android's messages app shows words only when their kind is exactly this one. The words are
+/// Unicode, so a character set that the old kind named says nothing about them.
+fn as_plain_words(part: &mut Row) {
+    if bare_kind(&text(part, "ct")) == PLAIN {
+        part.insert("ct".into(), PLAIN.into());
+    }
 }
 
 /// Endings for the files of a backup that somebody unpacks. Never from the sender's name.
@@ -363,6 +383,8 @@ impl Mms {
                         Error::Format(format!("{name} of a message is not in the backup"))
                     })?,
                 ));
+            } else if part.columns.contains_key("text") {
+                as_plain_words(&mut part.columns);
             }
         }
         let mut line = serde_json::to_value(&self)?;
@@ -783,6 +805,59 @@ mod tests {
             );
             assert_eq!(files[&i], b"some notes");
         }
+    }
+
+    /// Android's messages app looks for exactly `text/plain`: under any other spelling the words
+    /// would be on the phone, and nobody would see them.
+    #[test]
+    fn words_come_under_the_kind_that_is_shown() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The words are Unicode, whatever the kind says. Android's app turns them into bytes and
+        // back with `chset`: one that lacks a letter would make a `?` of it.
+        let kinds = [
+            ("text/plain", None),
+            ("TEXT/PLAIN", None),
+            ("text/plain; charset=us-ascii", None),
+            ("Text/Plain;format=flowed; Charset=\"ISO-8859-1\"", None),
+            ("text/plain;charset=us-ascii", Some(106)),
+        ];
+        let hi = "Grüße 😀";
+        let words = kinds.map(|(kind, charset)| json!({"ct": kind, "chset": charset, "text": hi}));
+        let mut m = mms("id-1", 20, 1, "", b"some notes");
+        m.0["mms"].as_object_mut().unwrap().remove("m_id");
+        let others = [
+            json!({"ct": "text/html; charset=utf-8", "text": "<b>hi</b>"}),
+            json!({"ct": "TEXT/PLAIN", "name": "a.txt", "_data": "/x"}),
+        ];
+        m.0["parts"] = words.iter().chain(&others).cloned().collect();
+        let file = m.1.remove(&1).unwrap();
+        m.1.insert(kinds.len() + 1, file);
+        let old = FakeDevice::android(34);
+        old.set_phone_data(PhoneData {
+            mms: vec![m],
+            ..PhoneData::default()
+        });
+        let (_, parts) = back_up(&old, tmp.path());
+        let new = FakeDevice::android(34);
+        for added in [1, 0] {
+            let r = put_back(&new, tmp.path(), &parts).unwrap();
+            assert_eq!((r.added, r.already), (added, 1 - added), "{:?}", r.why);
+        }
+        let there = &new.phone_data().mms[0].0["parts"];
+        for (part, (kind, charset)) in there.as_array().unwrap().iter().zip(kinds) {
+            assert_eq!(
+                (&part["ct"], &part["text"]),
+                (&json!("text/plain"), &json!(hi)),
+                "{kind}"
+            );
+            assert_eq!(part["chset"].as_i64(), charset, "{kind}");
+        }
+        assert_eq!(there[kinds.len()]["ct"], "text/html; charset=utf-8");
+        assert_eq!(
+            there[kinds.len() + 1]["ct"],
+            "TEXT/PLAIN",
+            "a file stays one"
+        );
     }
 
     /// The names in the backup come from phonehop, not from whoever sent the picture.

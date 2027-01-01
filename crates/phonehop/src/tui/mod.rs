@@ -173,7 +173,10 @@ pub fn run(cli: &Cli) -> Result<i32> {
                     Ok(m) => {
                         work.got(&m);
                         changed |= app.screen != Screen::Running;
-                        app.message(m);
+                        if let Some(next) = app.message(m) {
+                            work.sent(&next);
+                            pass_on(next, &commands, &stop);
+                        }
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {

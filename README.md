@@ -17,7 +17,7 @@
 
 </div>
 
-phonehop is one small program for macOS, Linux and Windows, with a page in your browser, a full-screen terminal interface and commands. It copies your photos, files, contacts, messages, apps and more from an Android phone to a folder on your computer, and puts them back on the same phone or another one. With both phones plugged in, it can also copy straight from the old one to the new one. From an [iPhone](#coming-from-an-iphone) it takes contacts, messages, photos and more, out of a backup that Finder or the Apple Devices app made. It is for anyone who is changing phones, resetting one, or wants a copy of their data that they control.
+phonehop is one small program for macOS, Linux and Windows, with a page in your browser, a full-screen terminal interface and commands. It copies your photos, files, contacts, messages, apps and more from an Android phone to a folder on your computer, and puts them back on the same phone or another one. With both phones plugged in, it can also copy straight from the old one to the new one. From an [iPhone](#coming-from-an-iphone) it takes contacts, messages, photos and more, out of a backup that Finder or the Apple Devices app made. It also reads the [files of the Android app SMS Backup & Restore](#files-of-sms-backup--restore). It is for anyone who is changing phones, resetting one, or wants a copy of their data that they control.
 
 - **No root needed.** Before it starts, phonehop shows what it can copy from your phone, and the reason for anything it cannot.
 - **Nothing to install on the phone.** It works over USB with Android's own debugging connection. For contacts, messages, calls and the calendar it puts one small file on the phone, and deletes it right after.
@@ -30,7 +30,7 @@ phonehop is one small program for macOS, Linux and Windows, with a page in your 
 > [!WARNING]
 > **phonehop is in pre-release. Do not use it as your only backup yet.**
 >
-> - **It needs more tests on real phones.** Version 0.2.1 was tested on one, shortly before its last fixes: Android 16, not rooted, from macOS. It backed up real WhatsApp media, and brought a deleted photo and voice note back to the same phone. Reading the backup of an iPhone (0.6), the page in the browser (0.5), everything new in 0.4 (contacts, messages, call history, calendar, and exporting a backup) and in 0.3 (moving from phone to phone, the full-screen interface), the last fixes of 0.2.1, restoring to another phone, locked phones, all root features, Linux and Windows have had only automated tests, with simulated phones and emulators of Android 9 to 14, 16 and 17. The backup of an iPhone was tested with made-up ones and with one real, encrypted backup of iOS 15 that is published for tests, not yet with a newer iOS. The page has run only in Chrome and Firefox on macOS and Linux, not yet in Safari or Edge, on Windows, or with a screen reader. So compare the numbers of contacts and messages on both phones before you wipe one. Please [report](https://github.com/danlniel/phonehop/issues/new/choose) how it works on your phone.
+> - **It needs more tests on real phones.** Version 0.2.1 was tested on one, shortly before its last fixes: Android 16, not rooted, from macOS. It backed up real WhatsApp media, and brought a deleted photo and voice note back to the same phone. Reading the files of SMS Backup & Restore (0.7) and the backup of an iPhone (0.6), the page in the browser (0.5), everything new in 0.4 (contacts, messages, call history, calendar, and exporting a backup) and in 0.3 (moving from phone to phone, the full-screen interface), the last fixes of 0.2.1, restoring to another phone, locked phones, all root features, Linux and Windows have had only automated tests, with simulated phones and emulators of Android 9 to 14, 16 and 17. The backup of an iPhone was tested with made-up ones and with one real, encrypted backup of iOS 15 that is published for tests, not yet with a newer iOS. The files of SMS Backup & Restore were all made-up ones. The page has run only in Chrome and Firefox on macOS and Linux, not yet in Safari or Edge, on Windows, or with a screen reader. So compare the numbers of contacts and messages on both phones before you wipe one. Please [report](https://github.com/danlniel/phonehop/issues/new/choose) how it works on your phone.
 > - **In rare cases a restore replaces a file it should keep,** for example one that an app saves while its folder is being sent. So leave the phone alone while a restore runs. [All known gaps](docs/how-phonehop-keeps-data-safe.md#known-gaps)
 
 ## Quick start
@@ -158,11 +158,13 @@ Backup saved in: backups/phonehop_20261222-105936Z_sdk-gphone64-x86-64
 
 App data, Wi-Fi passwords and device IDs hold logins and secrets, so phonehop puts them only in backups that have a password.
 
+**An old phone with Android 9, 10 or 11** does not let phonehop read its call history, and with Android 9 not its messages either. The app SMS Backup & Restore can save them on that phone, and phonehop [reads the app's files](#files-of-sms-backup--restore).
+
 `phonehop check` shows the exact list for your phone. A size "used on the phone" is the space that the files take there; the summary of a backup counts the bytes in the files, which is usually a little less.
 
 This version of phonehop does not copy RCS chats (the messaging app keeps them for itself), message drafts and messages that were not sent, voicemail, blocked numbers, an SD card, a work profile, Samsung's Secure Folder, or apps that came with the phone (only their app media). `backup`, `transfer` and `verify` say so at the end.
 
-RCS chats are the messages that Google Messages sends over the internet. Only that app can read them, so it has to move them itself.
+RCS chats are the messages that Google Messages sends over the internet. That app keeps them for itself, so it has to move them itself. Android's shared message database can have a part of them, mostly some that you received. phonehop copies what Android shows of these, so a chat can arrive with gaps or with one side only, and a group can stand under a long address in place of its people. Do not count on it.
 
 ## Commands
 
@@ -178,7 +180,9 @@ RCS chats are the messages that Google Messages sends over the internet. Only th
 | `phonehop check --from OLD --to NEW` | Shows what a move would copy, with sizes and reasons, and moves nothing |
 | `phonehop iphone [FOLDER]` | Lists the iPhone backups on this computer, or in a folder. `restore`, `export` and `inspect` take the folder of one as BACKUP |
 | `phonehop verify BACKUP` | Checks that a backup is undamaged and that it finished |
-| `phonehop inspect BACKUP` | Shows what is inside a backup |
+| `phonehop inspect BACKUP` | Shows what is inside a backup, or inside files of SMS Backup & Restore |
+
+`restore`, `export` and `inspect` also take [files of SMS Backup & Restore](#files-of-sms-backup--restore) as BACKUP: one file, or the folder with all of them. `verify` does not, because these files have no checksums.
 
 **Before you wipe a phone,** run `phonehop verify` on the backup. If the backup has a password, phonehop asks for it; without it, only part of the check is possible. If you set a password and `verify` says "not encrypted", somebody has replaced the backup. It says "Backup is OK" only when the backup is undamaged and finished; otherwise it names what is missing. Also read any warnings it lists, and check that the summary of `phonehop backup` shows nothing you need as `skipped`. Some things are not copied, even when the backup is OK: [what to check before you wipe a phone](docs/how-phonehop-keeps-data-safe.md#before-you-wipe-a-phone).
 
@@ -233,7 +237,7 @@ Plug both phones into the computer and run `phonehop gui` or `phonehop`, or `pho
 
 - **Only what the new phone lacks is sent.** If a move stops, run it again: it sends the rest and finishes the file it was writing.
 - **A file the old phone cannot read is not moved, and the report names it.** Copy it another way before you wipe the old phone.
-- **What can move:** photos, files, app media, contacts, the calendar, apps and their permissions always. Messages need Android 10 or newer on both phones, and call history Android 12 or newer. App data and device IDs need root on both phones, and device IDs move only when you choose them; Wi-Fi networks need root on the old one and Android 11 or newer on the new one. `phonehop check --from OLD --to NEW` shows it before anything moves.
+- **What can move:** photos, files, app media, contacts, the calendar, apps and their permissions always. Messages need Android 10 or newer on both phones, and call history Android 12 or newer. If only the old phone is too old for that, the app SMS Backup & Restore can save them there, and phonehop [reads its files](#files-of-sms-backup--restore). App data and device IDs need root on both phones, and device IDs move only when you choose them; Wi-Fi networks need root on the old one and Android 11 or newer on the new one. `phonehop check --from OLD --to NEW` shows it before anything moves.
 - **Don't open the moved apps until phonehop is done.** Chat apps look for their backup in their media when they first start.
 - **Afterwards:** sign in to your apps; move two-step login codes with the app's own export; open your chat apps and check the chats. If an app asks you to get it from Google Play, install it from there. With app data moved, don't use the same app on both phones. **Keep the old phone until all of this works.**
 - If a phone is lost during a move, plug it back in and **unlock it**: with Android's USB protection, a locked phone does not connect again.
@@ -264,6 +268,32 @@ phonehop reads a backup that Finder, iTunes, the Apple Devices app or `ideviceba
 - **Turn off iMessage before you move the SIM,** and FaceTime too. Otherwise texts from other iPhones may still go to the iPhone.
 - **WhatsApp and other apps move their chats themselves.** Look in the app before you wipe the iPhone.
 - **Nothing comes twice,** also from a newer backup of the same iPhone. [What is left out, and why](docs/how-phonehop-keeps-data-safe.md#from-an-iphone)
+
+## Files of SMS Backup & Restore
+
+[SMS Backup & Restore](https://www.synctech.com.au/sms-backup-restore/) is an Android app that saves messages and calls as files. phonehop shows what is in these files, puts it on an Android phone, or [exports](#your-data-stays-readable-without-phonehop) it as pages for your browser. phonehop and SyncTech, the maker of the app, are not connected.
+
+1. Get the files onto this computer, into one folder. By default the app keeps them where a computer cannot see them. There are three ways:
+   - **With the USB cable:** in the app, open Menu > Settings > Backup location > Local backup folder and choose a folder. Make a new backup, connect the phone and copy that folder. Finder on a Mac does not show Android phones, so one of the other ways is easier there.
+   - **Send them:** open Menu > View backups, choose the tab **Local**, tap the three dots and then **Send File**. Messages and calls are separate files, so send both.
+   - **From the cloud:** if the app saves to Google Drive, Dropbox, OneDrive or WebDAV, download the files from there.
+2. Run `phonehop inspect FOLDER`. It says how many files it reads and lists the newest 20; with `--json` all of them: look whether the number is right. It also says what comes, and what stays behind and why.
+3. Connect the Android phone and run `phonehop restore FOLDER`, or pick the folder in `phonehop gui`. For pages instead, run `phonehop export FOLDER --to DIR`, which needs no phone.
+
+In place of the folder you can name one file, `.xml` or `.xml.zip`.
+
+| In the files | On the Android phone |
+|---|---|
+| Messages: SMS, and MMS with pictures and groups | Android 10 or newer |
+| Call history | Android 12 or newer |
+
+- **Nothing comes twice.** All files of a folder are read together, but not those in folders inside it. Most people have many files that repeat each other: each message and each call comes once, and a second restore adds nothing.
+- **Pictures come only when the app saved them.** It can also make backups without them.
+- **RCS chats come as far as the app saved them,** and that can be only a part. Sent ones are missing from about May or June 2026 on, because [the app can no longer read them](https://www.synctech.com.au/faqs/why-are-my-outgoing-rcs-messages-not-being-backed-up/). End-to-end encrypted ones can be missing, too, unless the app was the phone's messaging app while it made the backup: [what its maker says](https://www.synctech.com.au/faqs/why-are-some-messages-missing-from-the-backup/).
+- **A damaged file is named,** and what can still be read of it comes. If several files were joined into one, all of them are read.
+- **Unpack a file with a password first,** for example with 7-Zip. Do the same with a ZIP file that has several XML files, into a folder: phonehop reads only the first one, and says so.
+- **The files are not encrypted.** Anyone who gets them can read your messages. Delete them when you no longer need them.
+- **No real file has been tried yet, only made-up ones.** So compare the numbers with those that the app shows, and keep the files until you have looked at the new phone. [What is left out, and why](docs/how-phonehop-keeps-data-safe.md#from-files-of-sms-backup--restore)
 
 ## Apps
 

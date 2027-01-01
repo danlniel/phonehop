@@ -429,3 +429,35 @@ fn the_question_waits_for_a_locked_phone() {
         "{t}"
     );
 }
+
+/// Said where an old phone keeps its calls: when it is checked, and before it is asked whether to
+/// move.
+#[test]
+fn an_old_phone_that_keeps_its_calls_has_another_way() {
+    let (old, new) = (phone_dir(), tempfile::tempdir().unwrap());
+    let way = "The app SMS Backup & Restore can save";
+    let said = |of_old: &str, of_new: &str, args: &[&str]| {
+        let mut c = bin();
+        let out = two(&mut c, old.path(), new.path())
+            .env("PHONEHOP_FAKE_SDK", of_old)
+            .env("PHONEHOP_FAKE_SDK_2", of_new)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", text(&out));
+        text(&out).matches(way).count()
+    };
+    let both = ["--from", "FAKE01", "--to", "FAKE02"];
+    let check = [&["check"][..], &both].concat();
+    let transfer = [&["transfer", "--yes"][..], &both].concat();
+    let one = ["check", "-d", "FAKE01"];
+    for args in [&one[..], &check, &transfer] {
+        assert_eq!(said("30", "34", args), 1, "{args:?}");
+        assert_eq!(said("34", "34", args), 0, "{args:?}");
+    }
+    // The app helps nobody whose new phone is too old.
+    for args in [&check, &transfer] {
+        assert_eq!(said("34", "30", args), 0, "{args:?}");
+        assert_eq!(said("30", "30", args), 0, "{args:?}");
+    }
+}

@@ -121,8 +121,9 @@ pub struct BackupArgs {
 
 #[derive(Args, Debug)]
 pub struct RestoreArgs {
-    /// The backup: the folder that `phonehop backup` made, or the backup of an iPhone (see
-    /// `phonehop iphone`)
+    /// The backup: the folder that `phonehop backup` made, the backup of an iPhone (see
+    /// `phonehop iphone`), or a file or a folder of files of the Android app SMS Backup &
+    /// Restore
     pub backup: PathBuf,
     /// Phone serial (see `phonehop devices`); needed when several phones are connected
     #[arg(short = 'd', long)]

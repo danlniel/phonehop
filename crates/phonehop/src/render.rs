@@ -205,6 +205,9 @@ fn percent(done: u64, total: u64) -> u64 {
 pub struct TextProgress {
     /// Said once, when the job starts: a job that never starts needs no awake computer.
     at_start: Option<&'static str>,
+    /// Nothing but the start was there yet. What a job leaves out from the beginning comes now,
+    /// and the summary says it.
+    begins: bool,
     tty: bool,
     last: Instant,
 }
@@ -213,6 +216,7 @@ impl TextProgress {
     pub fn new(at_start: &'static str) -> Self {
         TextProgress {
             at_start: Some(at_start),
+            begins: false,
             tty: std::io::stderr().is_terminal(),
             last: Instant::now() - Duration::from_secs(1),
         }
@@ -221,6 +225,10 @@ impl TextProgress {
 
 impl EventSink for TextProgress {
     fn emit(&mut self, e: &Event) {
+        if self.begins && matches!(e, Event::ItemFinished { .. }) {
+            return;
+        }
+        self.begins = matches!(e, Event::Started { .. });
         let mut s = Text::default();
         match e {
             Event::Started {

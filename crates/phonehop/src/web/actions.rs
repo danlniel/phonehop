@@ -91,7 +91,7 @@ impl Press {
 pub struct Page {
     pub flow: Flow,
     work: Work,
-    /// On the two screens that ask for a folder.
+    /// On the two screens that ask for a folder or a file.
     listing: Option<Listing>,
     /// Home, the terminal's folder and connected drives.
     find_places: fn() -> Vec<(String, PathBuf)>,
@@ -135,7 +135,10 @@ impl Page {
         self.flow.tick(now);
         match m {
             Message::Phones(found) => self.phones(found),
-            m => self.flow.message(m),
+            // The page looks for phones by itself while Home is in sight.
+            m => {
+                self.flow.message(m);
+            }
         }
     }
 
@@ -250,7 +253,11 @@ impl Page {
                 }
                 "use" if !id.is_empty() => self.flow.answer_path(id.into()),
                 "answer" if p.fields.path.trim().is_empty() => {
-                    self.flow.error = Some("Pick a folder, or type one.".into());
+                    let what = match self.flow.screen {
+                        Screen::Text(Ask::SaveTo) => "Pick a folder, or type one.",
+                        _ => "Pick a folder or a file, or type its path.",
+                    };
+                    self.flow.error = Some(what.into());
                     return Ok(None);
                 }
                 "answer" => self.flow.answer(p.fields.path.clone()),
@@ -296,6 +303,7 @@ impl Page {
             (Screen::Running, "ask_stop") => f.ask_stop(),
             (Screen::Running, "go_on") => f.dont_stop(),
             (Screen::Running, "stop") => return Ok(f.stop()),
+            (Screen::Busy(_), "back") if f.reads_a_backup() => return Ok(f.back()),
             (Screen::Phone { .. } | Screen::Text(_) | Screen::Confirm | Screen::Done, "back") => {
                 return Ok(f.back());
             }
@@ -674,6 +682,104 @@ mod tests {
         assert!(!t.html().contains("inside"));
     }
 
+    /// The files that somebody can choose, one by one or all of a folder, for the two jobs that
+    /// read a backup.
+    #[test]
+    fn files_are_shown_where_a_backup_is_asked_for() {
+        use crate::web::folders::sample_with_files;
+        let one = "/home/me/Backups/sms-20260101020000.xml";
+        let all = "Use all files of SMS Backup &amp; Restore here";
+        for kind in ["restore", "export"] {
+            for path in [one, "/home/me/Backups"] {
+                let mut t = Test::new(&["A"]);
+                t.click("begin", kind);
+                t.page.listing = Some(sample_with_files());
+                let html = t.html();
+                assert!(
+                    html.contains(all) && html.contains("Or type the path"),
+                    "{html}"
+                );
+                assert!(
+                    html.contains(&format!("data-act=\"use\" data-id=\"{path}\"")),
+                    "{html}"
+                );
+                let load = t.click("use", path);
+                assert!(
+                    matches!(&load, Some(Command::Load(s)) if s.backup == Path::new(path)),
+                    "{load:?}"
+                );
+            }
+        }
+        // To save in, only folders count.
+        let mut t = choosing();
+        t.press("more", "", true, json!({}));
+        t.click("edit", "save_to");
+        t.page.listing = Some(sample_with_files());
+        let html = t.html();
+        assert!(!html.contains(".xml") && !html.contains(all), "{html}");
+        assert!(html.contains("Or type the folder"), "{html}");
+    }
+
+    /// A backup in the folder itself wins, so the button would not do what it says.
+    #[test]
+    fn a_folder_that_is_a_backup_is_not_offered_for_its_files() {
+        let mut listing = crate::web::folders::sample_with_files();
+        listing.is_backup = true;
+        listing.more_files = true;
+        let mut t = Test::new(&["A"]);
+        t.click("begin", "restore");
+        t.page.listing = Some(listing);
+        let html = t.html();
+        assert!(
+            html.contains("Use this backup") && !html.contains("all-files"),
+            "{html}"
+        );
+        assert!(html.contains("more files here"), "{html}");
+    }
+
+    /// Whatever its name is, the page shows it as text, and a press names this very file.
+    #[test]
+    fn a_file_with_an_odd_name_is_the_one_that_is_pressed() {
+        use crate::web::folders::{ListedFile, sample_with_files};
+        for name in [
+            "sms \"1\" <b>&amp;.xml",
+            "sms-\u{202e}lmx.exe.xml",
+            "sms%0a\n1.xml",
+            "sms' data-act='quit.xml",
+        ] {
+            let mut listing = sample_with_files();
+            let path = listing.here.join(name);
+            listing.files = vec![ListedFile {
+                name: name.into(),
+                path: path.clone(),
+            }];
+            let mut t = Test::new(&["A"]);
+            t.click("begin", "export");
+            t.page.listing = Some(listing);
+            let html = t.html();
+            assert!(
+                !html.contains("<b>") && !shown(&html).contains('\u{202e}'),
+                "{html}"
+            );
+            assert_eq!(html.matches("id=\"file-").count(), 1, "{html}");
+            // As a browser reads an attribute.
+            let mut id = id_of(&html, "file-0");
+            for (written, c) in [
+                ("&quot;", "\""),
+                ("&#39;", "'"),
+                ("&lt;", "<"),
+                ("&gt;", ">"),
+            ] {
+                id = id.replace(written, c);
+            }
+            let id = id.replace("&amp;", "&");
+            assert!(
+                matches!(t.click("use", &id), Some(Command::Load(s)) if s.backup == path),
+                "{name:?}"
+            );
+        }
+    }
+
     /// It says which one it is and why, and nothing can be pressed. To save in, it is a folder
     /// like any other.
     #[test]
@@ -809,6 +915,33 @@ mod tests {
         assert!(t.html().contains(says), "{}", t.html());
     }
 
+    /// Files of many GB take minutes, so there is a button that leads back.
+    #[test]
+    fn the_reading_of_a_backup_has_a_way_back() {
+        for kind in ["restore", "export"] {
+            let mut t = Test::new(&["A"]);
+            t.click("begin", kind);
+            let load = t.click("use", "/home/me/Backups");
+            assert!(matches!(load, Some(Command::Load(_))), "{load:?}");
+            assert!(t.html().contains("data-act=\"back\""), "{}", t.html());
+            assert!(matches!(t.click("back", ""), Some(Command::Stop)));
+            let html = t.html();
+            assert!(
+                html.contains("Stopping") && !html.contains("data-act"),
+                "{html}"
+            );
+            t.got(Message::Loaded(Ok(offer())));
+            assert_eq!(
+                (&t.page.flow.screen, &t.page.flow.error),
+                (&Screen::Home, &None)
+            );
+        }
+        // A phone answers when it does.
+        let mut t = Test::new(&["A"]);
+        t.click("begin", "backup");
+        assert!(!t.html().contains("data-act"), "{}", t.html());
+    }
+
     /// Nobody ends phonehop from the page while something runs or is read.
     #[test]
     fn quit_is_on_home_and_done_only() {
@@ -922,6 +1055,9 @@ mod tests {
         let mut folder = Test::new(&["A"]);
         folder.click("begin", "restore");
         folder.page.listing = Some(crate::web::folders::sample());
+        let mut files = Test::new(&["A"]);
+        files.click("begin", "restore");
+        files.page.listing = Some(crate::web::folders::sample_with_files());
         let mut password = choosing();
         password.click("next", "");
         let mut more = choosing();
@@ -932,6 +1068,7 @@ mod tests {
             ("home", home),
             ("phones", phones),
             ("folder", folder),
+            ("folder_files", files),
             ("new_password", password),
             ("choose", choosing()),
             ("choose_more", more),

@@ -319,7 +319,8 @@ pub fn each(
             each(record)?;
         }
     }
-    ended.whole = first_tags > 0 && first_tags == their_ends && !tags.damaged();
+    let all_began = first_tags > 0 && first_tags >= tags.declared();
+    ended.whole = all_began && first_tags == their_ends && !tags.damaged();
     ended.broken += u64::from(open.is_some());
     Ok(ended)
 }
@@ -555,5 +556,41 @@ mod tests {
         }
         let (_, ended) = all(&xml, false);
         assert!(ended.whole);
+    }
+
+    /// Somebody joined two files into one, and the second ends before its first tag does. All of
+    /// its entries are missing then, and nothing else shows it.
+    #[test]
+    fn a_second_file_that_was_cut_off_says_so() {
+        let (one, two) = (made_up::messages(2, 1), made_up::calls(2));
+        let first_tag = two.find("<call ").unwrap();
+        for end in 1..first_tag {
+            let (found, ended) = all(&format!("{one}\n{}", &two[..end]), false);
+            assert_eq!((found.len(), ended.whole), (3, false), "{:?}", &two[..end]);
+        }
+        // Without its end, a remark goes on to the end of the file.
+        let endless = two.replacen("-->", "--", 1);
+        let (found, ended) = all(&format!("{one}\n{endless}"), false);
+        assert_eq!((found.len(), ended.whole), (3, false));
+        let (found, ended) = all(&format!("{one}\n{two}\n"), false);
+        assert_eq!((found.len(), ended.whole), (5, true));
+    }
+
+    /// The first tag of a second file, where the end of a message is missing.
+    #[test]
+    fn a_message_without_an_end_is_counted_at_the_end_of_its_file() {
+        let cut = "<smses count='1'><mms date='1'><parts>";
+        for (xml, broken) in [
+            (format!("{cut}</smses>"), 1),
+            (format!("{cut}</parts></mms></smses>"), 0),
+            (
+                format!("{cut}</smses><smses count='1'><mms date='2'/></smses>"),
+                1,
+            ),
+        ] {
+            let (found, ended) = all(&xml, false);
+            assert_eq!((ended.broken, ended.whole), (broken, true), "{xml}");
+            assert_eq!(found.len() as u64, ended.entries, "{xml}");
+        }
     }
 }

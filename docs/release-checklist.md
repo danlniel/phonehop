@@ -48,6 +48,7 @@ Run on at least one non-rooted and one rooted phone, on macOS and Windows.
 - [ ] A phone whose maker set the mode for the whole user (`Uid mode: WRITE_SMS: ignore` in the answer to the same command): a restore of messages says that the phone doesn't let phonehop write messages, and adds nothing. Note the maker and the Android version
 - [ ] Xiaomi, Redmi or POCO without "USB debugging (Security settings)": `phonehop restore --only messages` says to turn it on and adds nothing. With it, the same command adds the messages
 - [ ] Old messages in Google Messages and in Samsung Messages: they show after a restore, group messages and pictures too; note how long that takes and whether the app had to be closed and opened
+- [ ] A phone with an RCS group: backed up by phonehop and restored, note under which name the group stands
 - [ ] Android 16 or newer with a Google account, new contacts set to Google: phonehop asks; with "no" none is added, and the summary says why; with "yes" they are in Google Contacts; with "Device" chosen in the Contacts app, no question comes and the contacts are on the phone only
 - [ ] The same on a Samsung with Android 16 or newer: note what its Contacts app calls the setting, and whether the question comes
 - [ ] A phone with two SIMs: `sims.json` in the backup names both, and calls and messages of both are restored. Note what a restore of the SIM itself would need
@@ -79,3 +80,7 @@ Run on at least one non-rooted and one rooted phone, on macOS and Windows.
 - [ ] iPhone: messages in Google Messages and in Samsung Messages: a conversation with one person, a group, one with an e-mail address, pictures (HEIC), a video and a voice message; the numbers match less what phonehop names; a second restore adds nothing
 - [ ] iPhone with Messages in iCloud on: note whether the backup has messages, and what phonehop says when it has none
 - [ ] iPhone, exported: the page of a group has the group's name, HEIC files open from their link where the browser cannot show them
+- [ ] SMS Backup & Restore: files of a phone in daily use, with SMS, a picture message, a group and an RCS chat: the numbers of `phonehop inspect` are those that the app shows, less what phonehop names; the pages of an export read well; a restore to a spare phone is complete, and a second one adds nothing
+- [ ] SMS Backup & Restore: a picture message with an umlaut or an emoji in its subject, and a group: after a restore the subject is right, and the group has the right people, without the owner of the old phone
+- [ ] SMS Backup & Restore, the paid version: a `.xml.zip` without a password is read as it is. One with a password is named, with what to do; unpacked, it is read
+- [ ] SMS Backup & Restore on a phone that was never connected to this computer: each of the three ways in the README brings the files onto the computer, and the app's menus are called what the README says

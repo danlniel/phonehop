@@ -13,7 +13,7 @@ use crate::category::phone_data::converted::{Counted, note};
 use crate::category::phone_data::export::Names;
 use crate::category::phone_data::{Copied, Count, keys};
 use crate::format::part_writer::PartSeriesWriter;
-use crate::sms_backup::records::{Ended, Record};
+use crate::sms_backup::records::{Ended, MOST_PIECES, Record};
 use crate::sms_backup::{BackupFile, Found, Kind, MOST_FILES};
 use crate::stop::StopFlag;
 use crate::{Error, Result};
@@ -26,6 +26,8 @@ const MOST_ENTRIES: usize = 5_000_000;
 /// More people than anybody writes with.
 const MOST_NAMES: usize = 100_000;
 const MOST_OWN_NUMBERS: usize = 100;
+/// Backups times the people in each: a file for every night of some years.
+const MOST_WRITERS: usize = 2_000_000;
 /// People with the same last digits, who got the same words in the same moment.
 const MOST_ALIKE: usize = 10;
 /// Android's largest date, near enough: the year 9999.
@@ -35,6 +37,8 @@ const SECONDS_END: i64 = 100_000_000_000;
 /// Longer than any number or address of a mail.
 const MOST_IN_AN_ADDRESS: usize = 320;
 const MOST_IN_A_NAME: usize = 200;
+/// In an address of several people.
+const BETWEEN_PEOPLE: char = '~';
 /// What the app writes for a number that is not in the contacts.
 const NO_NAME: &str = "(Unknown)";
 
@@ -68,11 +72,13 @@ struct Judged<W> {
     files_left: FilesLeft<u16>,
 }
 
-/// Numbers as they are written, each once: an entry keeps only the place of its own.
-#[derive(Default)]
+/// Numbers as they are written, each once: an entry keeps only the place of its own. Those of
+/// several people are one text, as the app writes them: `+49170…~+49171…`.
+#[derive(Debug, Default)]
 struct Spellings {
     places: HashMap<String, u32>,
     all: Vec<String>,
+    bytes: usize,
 }
 
 impl Spellings {
@@ -81,15 +87,18 @@ impl Spellings {
         if let Some(place) = self.places.get(who) {
             return Some(*place);
         }
-        let place = u32::try_from(self.all.len()).ok();
-        let place = place.filter(|_| self.all.len() < MOST_NAMES)?;
+        let bytes = self.bytes + who.len();
+        let has_room = self.all.len() < MOST_NAMES && bytes <= MOST_NAMES * MOST_IN_AN_ADDRESS;
+        let place = u32::try_from(self.all.len()).ok().filter(|_| has_room)?;
+        self.bytes = bytes;
         self.places.insert(who.into(), place);
         self.all.push(who.into());
         Some(place)
     }
 
     fn are_one(&self, a: u32, b: u32) -> bool {
-        a == b || keys::same_number(&self.all[a as usize], &self.all[b as usize])
+        let of = |place: u32| self.all[place as usize].as_str();
+        a == b || are_the_same_people(of(a), of(b))
     }
 }
 
@@ -98,8 +107,9 @@ struct Choice<W> {
     seen: HashMap<Key, (u64, Option<u32>, Judged<W>)>,
     read: u64,
     spellings: Spellings,
-    /// Of messages that are only files: what each would be in a backup without them.
-    only_files: HashSet<Key>,
+    /// Of messages that are only files: what each would be in a backup without them, and its
+    /// people.
+    only_files: HashSet<(Key, Option<u32>)>,
 }
 
 impl<W> Default for Choice<W> {
@@ -127,8 +137,7 @@ struct Chosen {
 impl<W: Copy + Eq + Hash + Ord> Choice<W> {
     /// A key has only the end of a number, because one number has several spellings. Of several
     /// people with that end, each has a key of its own. This one gives that of `who`.
-    fn key_of(&mut self, of_all: Key, who: &str) -> (Key, Option<u32>) {
-        let spelling = self.spellings.place(who);
+    fn key_of(&self, of_all: Key, who: &str, spelling: Option<u32>) -> Key {
         if let Some(spelling) = spelling {
             let mut next = of_all;
             for _ in 0..MOST_ALIKE {
@@ -136,20 +145,29 @@ impl<W: Copy + Eq + Hash + Ord> Choice<W> {
                     Some((_, Some(there), _)) if !self.spellings.are_one(spelling, *there) => {
                         next = key("next", &[&next]);
                     }
-                    _ => return (next, Some(spelling)),
+                    _ => return next,
                 }
             }
         }
         // Too many to hold against each other: only the same spelling is the same number.
-        (key("exactly", &[&of_all, who.as_bytes()]), spelling)
+        key("exactly", &[&of_all, who.as_bytes()])
     }
 
-    /// `who`: the number, as it is written.
+    /// `key`: the one that a message of `who` with nothing but files has in a backup without them.
+    fn has_only_files(&mut self, key: Key, who: &str) {
+        let entry = match self.spellings.place(who) {
+            Some(spelling) => (key, Some(spelling)),
+            None => (self.key_of(key, who, None), None),
+        };
+        self.only_files.insert(entry);
+    }
+
+    /// `who`: the number, or those of several people, as they are written.
     fn add(&mut self, mut entry: Judged<W>, who: &str) -> Result<()> {
         let at = self.read;
         self.read += 1;
-        let (key, spelling) = self.key_of(entry.key, who);
-        entry.key = key;
+        let spelling = self.spellings.place(who);
+        entry.key = self.key_of(entry.key, who, spelling);
         if let Some((place, _, there)) = self.seen.get_mut(&entry.key) {
             if entry.why.is_none() && (there.why.is_some() || entry.bytes > there.bytes) {
                 (*place, *there) = (at, entry);
@@ -166,12 +184,23 @@ impl<W: Copy + Eq + Hash + Ord> Choice<W> {
     }
 
     fn end(self) -> (Chosen, BTreeMap<W, u64>) {
+        let without_files = self
+            .only_files
+            .iter()
+            .map(|(key, spelling)| match spelling {
+                Some(place) => {
+                    let who = &self.spellings.all[*place as usize];
+                    self.key_of(*key, who, Some(*place))
+                }
+                None => *key,
+            });
+        let without_files: HashSet<Key> = without_files.collect();
         let (mut chosen, mut left) = (Chosen::default(), BTreeMap::new());
         chosen.again = self.read - self.seen.len() as u64;
         let mut pictures = 0;
         for (place, _, entry) in self.seen.into_values() {
             // Another file has it, with its files.
-            if entry.why.is_some() && self.only_files.contains(&entry.key) {
+            if entry.why.is_some() && without_files.contains(&entry.key) {
                 chosen.again += 1;
                 continue;
             }
@@ -220,6 +249,10 @@ impl<'a> Places<'a> {
 struct Numbers(BTreeSet<(String, String)>);
 
 impl Numbers {
+    fn all(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|(_, who)| who.as_str())
+    }
+
     fn add(&mut self, who: &str, most: usize) {
         if self.0.len() < most {
             self.0.insert((keys::number(who), who.into()));
@@ -236,46 +269,146 @@ impl Numbers {
     }
 }
 
+/// Whether each number of one side is there on the other side.
+fn are_the_same_people(a: &str, b: &str) -> bool {
+    if !a.contains(BETWEEN_PEOPLE) && !b.contains(BETWEEN_PEOPLE) {
+        return keys::same_number(a, b);
+    }
+    let of = |all: &str| {
+        let mut numbers = Numbers::default();
+        for who in all.split(BETWEEN_PEOPLE) {
+            numbers.add(who, MOST_PIECES);
+        }
+        numbers
+    };
+    let (of_a, of_b) = (of(a), of(b));
+    of_a.all().all(|who| of_b.has(who)) && of_b.all().all(|who| of_a.has(who))
+}
+
 /// Who is who, for the whole of the files.
 #[derive(Debug, Default)]
 struct Known {
     /// The app writes a name beside each number.
     names: BTreeMap<String, String>,
-    /// The numbers of the phone itself.
+    /// One for each backup.
+    phones: Vec<Phone>,
+    /// The numbers of all that are one phone.
+    one_phone: Option<Numbers>,
+    /// Who has a conversation alone with the phone. So none of these is a guess that is right.
+    others: Numbers,
+    writers: Writers,
+}
+
+/// The phone that a backup was made of.
+#[derive(Debug, Default)]
+struct Phone {
     own: Numbers,
     /// The same, as far as a received message lets one guess.
     perhaps_own: Numbers,
-    /// Who has a conversation alone with the phone. So none of these is a guess that is right.
-    others: Numbers,
+    /// Of `Known::one_phone`.
+    is_the_one: bool,
+}
+
+/// Who has a conversation alone with the phone of a backup, or wrote a message in it.
+#[derive(Debug, Default)]
+struct Writers {
+    people: Spellings,
+    /// A backup, and the place of somebody.
+    of: HashSet<(usize, u32)>,
+    /// Not all of them are here.
+    too_many: bool,
+}
+
+impl Writers {
+    fn add(&mut self, backup: usize, who: &str) {
+        match self.people.place(who) {
+            Some(place) if self.of.len() < MOST_WRITERS => {
+                self.of.insert((backup, place));
+            }
+            _ => self.too_many = true,
+        }
+    }
+
+    /// The backups in which one of these numbers is such a person.
+    fn backups_with(&self, numbers: &Numbers, stop: &StopFlag) -> Result<HashSet<usize>> {
+        let mut places = HashSet::new();
+        for (place, who) in (0_u32..).zip(&self.people.all) {
+            stop.look()?;
+            if numbers.has(who) {
+                places.insert(place);
+            }
+        }
+        let with = self.of.iter().filter(|(_, who)| places.contains(who));
+        Ok(with.map(|(backup, _)| *backup).collect())
+    }
 }
 
 impl Known {
-    fn talks_alone(&mut self, who: &str) {
+    fn talks_alone(&mut self, backup: usize, who: &str) {
         self.others.add(who, MOST_NAMES);
+        self.wrote(backup, who);
     }
 
-    /// Whoever sent a message with this phone is its owner, also after a note to oneself.
-    fn sent_from(&mut self, who: &str) {
-        self.own.add(who, MOST_OWN_NUMBERS);
+    /// A message in this backup.
+    fn wrote(&mut self, backup: usize, who: &str) {
+        self.writers.add(backup, who);
     }
 
-    fn may_be_sent_to(&mut self, who: &str) {
-        self.perhaps_own.add(who, MOST_OWN_NUMBERS);
+    /// The phone of this backup.
+    fn phone(&mut self, backup: usize) -> &mut Phone {
+        if self.phones.len() <= backup {
+            self.phones.resize_with(backup + 1, Phone::default);
+        }
+        &mut self.phones[backup]
     }
 
-    /// After the last entry: which guesses are right.
+    /// After the last entry: which guesses are right, and whether all backups are of one phone.
     fn settle(&mut self, stop: &StopFlag) -> Result<()> {
-        for (_, guess) in std::mem::take(&mut self.perhaps_own).0 {
-            stop.look()?;
-            if !self.others.has(&guess) {
-                self.own.add(&guess, 2 * MOST_OWN_NUMBERS);
+        for phone in &mut self.phones {
+            for (_, guess) in std::mem::take(&mut phone.perhaps_own).0 {
+                stop.look()?;
+                if !self.others.has(&guess) {
+                    phone.own.add(&guess, 2 * MOST_OWN_NUMBERS);
+                }
             }
         }
+        // Two people can keep their files in one folder, and one of them is no owner in the files
+        // of the other. Those of one person have a number in common. Then they help each other:
+        // the file of one night can have too little to say whose it is.
+        let mut with_numbers = self.phones.iter().filter(|p| !p.own.0.is_empty());
+        let Some(first) = with_numbers.next() else {
+            return Ok(());
+        };
+        let mut in_all: Vec<&str> = first.own.all().collect();
+        for phone in with_numbers {
+            stop.look()?;
+            in_all.retain(|who| phone.own.has(who));
+        }
+        if in_all.is_empty() {
+            return Ok(());
+        }
+        let mut all = Numbers::default();
+        for who in self.phones.iter().flat_map(|p| p.own.all()) {
+            all.add(who, 2 * MOST_OWN_NUMBERS);
+        }
+        // A backup without a number can be of somebody else, whose phone never says its own. If
+        // the owner of the others writes to that phone, everybody stays in its groups: one
+        // member too many is better than one missing. One case is left, and nothing in the files
+        // tells it: the owner of the others is only a silent member of a group there.
+        let of_somebody_else = self.writers.backups_with(&all, stop)?;
+        for (backup, phone) in self.phones.iter_mut().enumerate() {
+            let may_be = !self.writers.too_many && !of_somebody_else.contains(&backup);
+            phone.is_the_one = may_be || !phone.own.0.is_empty();
+        }
+        self.one_phone = Some(all);
         Ok(())
     }
 
-    fn is_own(&self, who: &str) -> bool {
-        self.own.has(who)
+    /// The numbers of the phone that this backup is of.
+    fn own(&self, backup: usize) -> &Numbers {
+        let phone = &self.phones[backup];
+        let all = self.one_phone.as_ref().filter(|_| phone.is_the_one);
+        all.unwrap_or(&phone.own)
     }
 
     fn name(&mut self, number: Option<&str>, name: Option<&str>) {
@@ -297,6 +430,17 @@ fn visible_name(raw: &str) -> Option<&str> {
     (!name.is_empty() && name != NO_NAME && name.len() <= MOST_IN_A_NAME).then_some(name)
 }
 
+/// What the first reading found in a file.
+#[derive(Debug)]
+struct Seen {
+    /// The app writes one kind into a file; people have put both into one by hand.
+    kinds: BTreeSet<Kind>,
+    ended: Ended,
+    /// Which backup it is of: the app gives all files of one backup the same name for it, and a
+    /// file without that name is one of its own.
+    backup: usize,
+}
+
 /// What is in the files, and what of it comes.
 #[derive(Debug, Default)]
 pub struct Survey {
@@ -307,9 +451,7 @@ pub struct Survey {
     calls_left: Vec<String>,
     messages_again: Option<String>,
     calls_again: Option<String>,
-    /// What each file has entries of, and how its reading ended. The app writes one kind into a
-    /// file; people have put both into one by hand.
-    files: Vec<(BTreeSet<Kind>, Ended)>,
+    files: Vec<Seen>,
     known: Known,
     /// Files that may not hold everything, each with what is wrong.
     pub unfinished: Vec<String>,
@@ -320,28 +462,45 @@ impl Survey {
         let mut survey = Survey::default();
         let (mut texts, mut calls) = (Choice::default(), Choice::default());
         let mut broken = BTreeMap::new();
+        let (mut backups, mut sets) = (0, HashMap::new());
         for file in &found.files {
+            let set = Some(file.head.set.as_str()).filter(|set| !set.is_empty());
+            let backup = match set.and_then(|set| sets.get(set)) {
+                Some(there) => *there,
+                None => {
+                    sets.extend(set.map(|set| (set, backups)));
+                    backups += 1;
+                    backups - 1
+                }
+            };
             let known = &mut survey.known;
+            known.phone(backup);
             let mut kinds = BTreeSet::from([file.head.kind]);
             let ended = file.each(false, stop, &mut |record| {
                 kinds.insert(record.kind());
                 match &record {
                     Record::Call(call) => calls.add(calls::judge(call, known), calls::who(call)),
                     Record::Text(text) => {
-                        texts.add(messages::judge_text(text, known), messages::who(text))
+                        let judged = messages::judge_text(text, known, backup);
+                        texts.add(judged, messages::who(text))
                     }
                     Record::Message(message) => {
-                        let judged = messages::judge(message, known);
+                        let judged = messages::judge(message, known, backup);
+                        let who = messages::who_is_in(message);
                         if judged.why.is_none() {
-                            texts
-                                .only_files
-                                .extend(messages::key_without_files(message));
+                            if let Some(key) = messages::key_without_files(message) {
+                                texts.has_only_files(key, &who);
+                            }
                         }
-                        texts.add(judged, "")
+                        texts.add(judged, &who)
                     }
                 }
             })?;
-            survey.files.push((kinds, ended));
+            survey.files.push(Seen {
+                kinds,
+                ended,
+                backup,
+            });
             if file.xml_files > 1 {
                 let (name, n) = (file.name(), file.xml_files);
                 survey.unfinished.push(format!(
@@ -381,7 +540,7 @@ impl Survey {
             );
             damaged.map(|d| format!("left out: {d}"))
         };
-        let has = |kind| survey.files.iter().any(|(kinds, _)| kinds.contains(&kind));
+        let has = |kind| survey.files.iter().any(|f| f.kinds.contains(&kind));
         let (has_messages, has_calls) = (has(Kind::Messages), has(Kind::Calls));
         if has_messages {
             let (chosen, left) = texts.end();
@@ -466,7 +625,7 @@ pub fn copy(
         return Ok(Copied::default());
     };
     let files = found.files.iter().zip(&survey.files);
-    let files = files.filter(|(_, (kinds, _))| kinds.contains(&kind));
+    let files = files.filter(|(_, seen)| seen.kinds.contains(&kind));
     // Only an entry of this kind has a place among them. One more or less in a file, and the
     // places of all after it are those of other entries.
     let mut places = Places::of(chosen);
@@ -482,8 +641,8 @@ pub fn copy(
     match kind {
         Kind::Calls => {
             let mut to = calls::Writer::new(w, count);
-            for (file, (_, before)) in files {
-                read(file, before, &mut |record| match record {
+            for (file, seen) in files {
+                read(file, &seen.ended, &mut |record| match record {
                     Record::Call(call) if places.next_comes() => to.add(&call),
                     _ => Ok(()),
                 })?;
@@ -491,11 +650,12 @@ pub fn copy(
             to.end(survey.calls_left.clone())
         }
         Kind::Messages => {
-            let mut to = messages::Writer::new(w, count, &survey.known);
-            for (file, (_, before)) in files {
-                read(file, before, &mut |record| match record {
+            let mut to = messages::Writer::new(w, count);
+            for (file, seen) in files {
+                let own = survey.known.own(seen.backup);
+                read(file, &seen.ended, &mut |record| match record {
                     Record::Text(text) if places.next_comes() => to.text(&text),
-                    Record::Message(message) if places.next_comes() => to.message(message),
+                    Record::Message(message) if places.next_comes() => to.message(message, own),
                     _ => Ok(()),
                 })?;
             }
@@ -603,6 +763,20 @@ mod tests {
         assert_eq!(texts.len(), 6);
         assert!(texts.iter().all(|t| t["read"] == 1), "{texts:?}");
         assert!(texts.iter().any(|t| t["body"] == "gone"));
+    }
+
+    /// Without all of them, nobody knows whether the owner is one of them.
+    #[test]
+    fn with_too_many_people_everybody_stays() {
+        for (people, takes) in [(10, true), (MOST_NAMES + 1, false)] {
+            let mut known = Known::default();
+            known.phone(0).own.add("+49305550111", MOST_OWN_NUMBERS);
+            known.phone(1);
+            (0..people).for_each(|n| known.wrote(1, &format!("+1555{n:07}")));
+            known.settle(&StopFlag::default()).unwrap();
+            assert!(known.own(0).has("030 5550111"));
+            assert_eq!(known.own(1).has("030 5550111"), takes, "{people}");
+        }
     }
 
     /// The app can leave the pictures out, and then the newest file has none.
@@ -985,6 +1159,22 @@ mod tests {
             assert!(named(blank).is_empty(), "{blank:?}");
         }
         assert_eq!(named(" Ada ")["5"], "Ada");
+    }
+
+    /// Each guess is held against all people, and there can be many of both.
+    #[test]
+    fn a_stop_ends_what_comes_after_the_first_reading() {
+        let stop = StopFlag::default();
+        stop.stop();
+        let mut guesses = Known::default();
+        guesses.phone(0).perhaps_own.add("+15550000001", 1);
+        assert!(matches!(guesses.settle(&stop), Err(Error::Stopped)));
+        let mut backups = Known::default();
+        for n in 0..2 {
+            backups.phone(n).own.add("+15550000001", 1);
+        }
+        assert!(matches!(backups.settle(&stop), Err(Error::Stopped)));
+        assert!(backups.settle(&StopFlag::default()).is_ok());
     }
 
     #[test]

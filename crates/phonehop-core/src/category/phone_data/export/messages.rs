@@ -7,7 +7,9 @@ use std::io::Write;
 use crate::Result;
 use crate::category::phone_data::export::Pages;
 use crate::category::phone_data::export::page::{link, page};
-use crate::category::phone_data::messages::{ENDINGS, Mms, OWN_NUMBER, RECEIVED};
+use crate::category::phone_data::messages::{
+    ENDINGS, Mms, OWN_NUMBER, RECEIVED, bare_kind, is_layout,
+};
 use crate::category::phone_data::text_files::{each_sound_file, is_ours, read_all, read_text};
 use crate::category::phone_data::{Count, Row, keys, number, text};
 use crate::export_dir::{ExportDir, Exported, OpenFile, safe_name};
@@ -151,20 +153,23 @@ impl Conversations {
         }
         let sender = m.addrs.iter().find(|a| number(a, "type") == SENDER);
         let sender = sender.map(|a| text(a, "address")).filter(others);
-        let of_kind = |kind: fn(&str) -> bool| -> Vec<String> {
-            let parts = m.parts.iter().filter(|p| kind(&text(&p.columns, "ct")));
-            parts.map(|p| text(&p.columns, "text")).collect()
+        let parts = || {
+            m.parts.iter().map(|p| {
+                let kind = bare_kind(&text(&p.columns, "ct"));
+                (kind, text(&p.columns, "text"))
+            })
         };
-        let mut words = of_kind(|ct| ct == "text/plain");
         // Some gateways send the text of a mail as HTML. When it comes as plain text too, that
         // is the same text, unless the plain one is blank.
-        let html = of_kind(|ct| {
-            let kind = ct.split(';').next().unwrap_or_default();
-            kind.trim().eq_ignore_ascii_case("text/html")
+        let is_html = parts().any(|(kind, _)| kind == "text/html");
+        let is_plain = parts().any(|(kind, t)| kind == "text/plain" && !t.trim().is_empty());
+        let words = parts().filter_map(|(kind, words)| match kind.as_str() {
+            kind if is_layout(kind) => None,
+            "text/html" => (!is_plain).then(|| text_of_html(&words)),
+            _ if is_html && words.trim().is_empty() => None,
+            // Also words beside a picture.
+            _ => Some(words),
         });
-        if words.iter().all(|w| w.trim().is_empty()) {
-            words = html.iter().map(|h| text_of_html(h)).collect();
-        }
         let text = joined([subject(&m.mms)].into_iter().chain(words));
         let files: Vec<Attachment> = m
             .parts
@@ -176,7 +181,7 @@ impl Conversations {
             date: number(&m.mms, "date"),
             sent: number(&m.mms, "msg_box") != RECEIVED,
             from: sender.unwrap_or_default(),
-            formatting_only: !html.is_empty() && text.is_empty() && files.is_empty(),
+            formatting_only: is_html && text.is_empty() && files.is_empty(),
             text,
             files,
         };
@@ -495,6 +500,48 @@ mod tests {
         let page = conversation_page(c, &c.messages, "", &pages);
         assert!(page.contains("<h1><bdi>Hiking &lt;3</bdi></h1>"), "{page}");
         assert!(page.contains("bo@example.com"), "{page}");
+    }
+
+    /// Other apps write the kind of a part in their own way, and some put words beside a picture.
+    #[test]
+    fn all_words_of_a_message_are_on_its_page() {
+        let words = |parts: Value| {
+            let m = json!({"mms": {"date": 1, "msg_box": 1}, "thread": [ADA], "parts": parts});
+            let mut book = Conversations::default();
+            book.mms(&serde_json::from_value(m).unwrap());
+            let m = book.all.pop().unwrap().messages.pop().unwrap();
+            (m.text, m.files.len())
+        };
+        let part = |ct: &str, text: &str| json!({"ct": ct, "text": text});
+        for ct in [
+            "text/plain",
+            "TEXT/PLAIN",
+            "text/plain; charset=utf-8",
+            "Text/Plain;x",
+        ] {
+            assert_eq!(words(json!([part(ct, "Hi")])), ("Hi".into(), 0), "{ct}");
+        }
+        let mut picture = part("image/png", "At the sea");
+        picture["file"] = "p.png".into();
+        for kind in [
+            "Application/SMIL",
+            "application/smil+xml",
+            "Application/SMIL+XML; charset=utf-8",
+        ] {
+            let layout = part(kind, "<smil/>");
+            let all = json!([layout, picture, part("text/plain", "Look")]);
+            assert_eq!(words(all), ("At the sea\nLook".into(), 1), "{kind}");
+        }
+        // The same text as plain text and as HTML comes once, and not in place of the other.
+        let html = part("text/html", "<p>Look</p>");
+        assert_eq!(
+            words(json!([part("TEXT/PLAIN", "Look"), html])),
+            ("Look".into(), 0)
+        );
+        assert_eq!(
+            words(json!([picture, html])),
+            ("At the sea\nLook".into(), 1)
+        );
     }
 
     /// All but one have left the group: its messages stand beside those of that one person.

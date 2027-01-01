@@ -90,10 +90,11 @@ impl App {
         self.seen = now;
     }
 
-    pub fn message(&mut self, m: Message) {
-        self.flow.message(m);
+    pub fn message(&mut self, m: Message) -> Option<Command> {
+        let next = self.flow.message(m);
         self.follow();
         self.cursor = self.cursor.min(self.rows().saturating_sub(1));
+        next
     }
 
     pub fn key(&mut self, key: Key) -> Option<Command> {
@@ -298,7 +299,12 @@ impl App {
                 ("Backspace", "delete the last character"),
                 ("Esc", "back"),
             ]),
-            Screen::Busy(_) => v.push(("q", "quit")),
+            Screen::Busy(_) => {
+                if self.reads_a_backup() && !self.stopping {
+                    v.push(("Esc", "back"));
+                }
+                v.push(("q", "quit"));
+            }
             Screen::Choose(tab) => {
                 v.push(("↑ ↓", "move"));
                 v.push((
@@ -453,6 +459,37 @@ pub(crate) mod tests {
         let easy = [CategoryId::Photos, CategoryId::AppMedia, CategoryId::Apps];
         assert_eq!(s.only, easy);
         assert!(s.password.is_some() && s.apps.is_none() && s.skip_folders.is_empty());
+    }
+
+    /// Files of many GB take minutes, so Esc leads back. What was read by then is not shown.
+    #[test]
+    fn the_reading_of_a_backup_has_a_way_back() {
+        let reading = |what: &str| {
+            let mut a = app(&["A"]);
+            keys(&mut a, what);
+            assert!(matches!(keys(&mut a, "x\n"), Some(Command::Load(_))));
+            a
+        };
+        for what in ["v\n", "vvv\n"] {
+            for answer in [Ok(offer()), Err(LoadError::Other("stopped".into()))] {
+                let mut a = reading(what);
+                assert!(a.key_help().contains(&("Esc", "back")));
+                assert!(matches!(keys(&mut a, "<"), Some(Command::Stop)));
+                assert!(keys(&mut a, "<").is_none(), "once is enough");
+                let next = a.message(Message::Loaded(answer));
+                assert_eq!((&a.screen, &a.error), (&Screen::Home, &None));
+                // Phones may have come and gone meanwhile.
+                assert!(matches!(next, Some(Command::ListPhones)), "{next:?}");
+            }
+            let mut a = reading(what);
+            assert!(matches!(a.key(Key::Interrupt), Some(Command::Quit)));
+        }
+        // Only what the worker can end at once: a phone answers when it does.
+        let mut a = app(&["A"]);
+        keys(&mut a, "\n");
+        assert!(keys(&mut a, "<").is_none());
+        a.message(Message::Loaded(Ok(offer())));
+        assert_eq!(a.screen, Screen::Choose(Tab::What));
     }
 
     #[test]
@@ -1318,6 +1355,45 @@ pub(crate) mod tests {
             !lines.iter().any(|l| l.contains("plugged in")),
             "{lines:#?}"
         );
+    }
+
+    /// Where the calls of an old Android are said to stay, it is also said how they can come.
+    #[test]
+    fn an_old_phone_that_keeps_its_calls_has_another_way() {
+        let says = |a: &App| {
+            let lines = a.staying_behind();
+            let of_the_app = |l: &&String| l.contains("SMS Backup & Restore");
+            assert!(lines.iter().filter(of_the_app).count() < 2, "{lines:#?}");
+            lines.last().is_some_and(|l| of_the_app(&l))
+        };
+        let with = |a: &mut App, why| {
+            let mut o = offer();
+            o.rows
+                .push(row(CategoryId::Calls, Availability::Locked(why), ""));
+            a.message(Message::Loaded(Ok(o)));
+        };
+        let mut backup = app(&["A"]);
+        keys(&mut backup, "\n");
+        with(&mut backup, Reason::NeedsAndroid12);
+        assert!(says(&backup), "{:#?}", backup.staying_behind());
+        assert!(!says(&choosing()), "nothing is kept");
+
+        for (why, said) in [
+            (Reason::OldPhoneNeedsAndroid12, true),
+            (Reason::NewPhoneNeedsAndroid12, false),
+            (Reason::BothPhonesNeedAndroid12, false),
+        ] {
+            let mut a = app(&["A", "B"]);
+            keys(&mut a, "vv\n\n");
+            with(&mut a, why);
+            assert_eq!(says(&a), said, "{why:?}");
+        }
+
+        // The phone that is too old is the new one.
+        let mut restore = app(&["A"]);
+        keys(&mut restore, "v\nx\n");
+        with(&mut restore, Reason::NeedsAndroid12);
+        assert!(!says(&restore), "{:#?}", restore.staying_behind());
     }
 
     /// Two rooted phones: App data is ticked, and its consent is off until Space turns it on.

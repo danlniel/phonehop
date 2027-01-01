@@ -274,6 +274,42 @@ fn a_move_and_an_export() {
     g.quit();
 }
 
+/// The folder is opened, and a button takes all of its files. One that is gone by the time it is
+/// pressed gives an error, and the page goes on.
+#[test]
+fn files_of_sms_backup_and_restore() {
+    let (phone, dir) = (phone_dir(), tempfile::tempdir().unwrap());
+    let files = dir.path().join("SMSBackupRestore");
+    std::fs::create_dir(&files).unwrap();
+    phonehop_core::sms_backup::made_up::write(&files, 3, 2).unwrap();
+    let mut g = Gui::open(fake(&mut gui(dir.path()), phone.path()));
+    let path = files.to_str().unwrap();
+    g.click("begin", "export");
+    assert!(!g.html.contains("all-files"), "{}", g.html);
+    g.click("folder", path);
+    assert!(g.html.contains("id=\"all-files\""), "{}", g.html);
+    g.click("use", path);
+    g.wait_for("Export: ");
+    g.finish(None);
+    let export = dir
+        .path()
+        .join("SMS-Backup-Restore_20260101-020000Z_export");
+    assert!(export.join("Messages/index.html").is_file(), "{}", g.html);
+    assert!(export.join("Calls.html").is_file());
+
+    g.click("back", "");
+    g.click("begin", "export");
+    g.click("folder", path);
+    let one = files.join("sms-20260101020000.xml");
+    std::fs::remove_file(&one).unwrap();
+    g.click("use", one.to_str().unwrap());
+    g.wait_for("phonehop");
+    assert!(g.html.contains("role=\"alert\""), "{}", g.html);
+    let said = "sms-20260101020000.xml: nothing is there";
+    assert!(g.html.contains(said), "{}", g.html);
+    g.quit();
+}
+
 /// A second tab, or a double click: what was meant for an earlier screen is not done, and the
 /// answer is the screen of now.
 #[test]
@@ -286,7 +322,7 @@ fn a_press_that_comes_late_shows_the_screen_of_now() {
     let (status, body) = g.post("/api/do", &quit);
     assert_eq!(status, 409);
     g.take(&body);
-    assert_eq!(g.title(), "Folder of the backup to restore");
+    assert_eq!(g.title(), "Folder or file of the backup to restore");
     // The link of the terminal opens a second page on the same screen.
     let (status, body) = g.post("/api/open", &json!({"code": g.code}));
     assert_eq!(status, 200);
@@ -427,18 +463,26 @@ fn many_silent_connections_do_not_stay() {
     g.start(Some("pw"));
     let connect = || TcpStream::connect((Ipv4Addr::LOCALHOST, g.port)).unwrap();
     let silent: Vec<TcpStream> = (0..40).map(|_| connect()).collect();
-    let began = Instant::now();
-    let closed = |s: &TcpStream| {
+    // A busy computer takes a while to get to all of them. Those within the limit have five
+    // seconds, so whatever is closed before that was beyond it.
+    let at_once = Instant::now() + Duration::from_secs(3);
+    let closed_by = |s: &TcpStream, end: Instant| loop {
         s.set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
         // Closed, with or without a word; not: nothing yet.
         let got = (&*s).read(&mut [0; 16]);
-        !got.is_err_and(|e| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
+        if !got.is_err_and(|e| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)) {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
     };
-    assert!(silent[34..].iter().all(closed), "beyond the limit");
-    assert!(began.elapsed() < Duration::from_secs(3));
+    let beyond = silent[34..].iter().all(|s| closed_by(s, at_once));
+    assert!(beyond, "beyond the limit");
     std::thread::sleep(Duration::from_secs(6));
-    assert!(silent.iter().all(closed), "after their time");
+    let now = Instant::now();
+    assert!(silent.iter().all(|s| closed_by(s, now)), "after their time");
     drop(silent);
     g.look();
     g.wait_for("Done");

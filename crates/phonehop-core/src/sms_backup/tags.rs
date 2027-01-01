@@ -83,6 +83,8 @@ pub struct Tags<'a> {
     at: usize,
     ended: bool,
     damaged: bool,
+    /// How many times a file begins here: `<?xml …?>`.
+    declared: u64,
     /// There was a tag already.
     inside: bool,
 }
@@ -116,13 +118,20 @@ impl<'a> Tags<'a> {
             at: 0,
             ended: false,
             damaged: false,
+            declared: 0,
             inside: false,
         }
     }
 
-    /// The file could not be read to its end: a ZIP file with an error in it, say.
+    /// The file could not be read to its end: a ZIP file with an error in it, say. Or it ends
+    /// inside a tag or a remark.
     pub fn damaged(&self) -> bool {
         self.damaged
+    }
+
+    /// How many files say that they begin here. Each can also leave that out.
+    pub fn declared(&self) -> u64 {
+        self.declared
     }
 
     /// The next tag; None at the end of the file, also when that is in the middle of a tag.
@@ -229,8 +238,22 @@ impl<'a> Tags<'a> {
     fn event(&mut self, wants: &Wants) -> Step<Option<Event>> {
         self.run(|b| b == b'<', |_| {})?;
         self.at += 1;
+        let event = self.after_the_bracket(wants);
+        self.damaged |= matches!(event, Err(Halt::End));
+        event
+    }
+
+    fn after_the_bracket(&mut self, wants: &Wants) -> Step<Option<Event>> {
         match self.peek()? {
-            b'?' => self.pass(b"?>").map(|()| None),
+            b'?' => {
+                self.at += 1;
+                match self.name() {
+                    Ok(name) => self.declared += u64::from(name == "xml"),
+                    Err(Halt::Broken) => {}
+                    Err(why) => return Err(why),
+                }
+                self.pass(b"?>").map(|()| None)
+            }
             b'!' => {
                 self.at += 1;
                 let first = self.peek()?;
@@ -820,6 +843,35 @@ mod tests {
                 tag.attributes.iter().all(|(_, v)| *v == Value::TooLong),
                 "{name}"
             );
+        }
+    }
+
+    /// A drive that fails for a moment: what it held is missing, so nobody may read on.
+    #[test]
+    fn an_error_of_the_drive_ends_the_reading_wherever_it_comes() {
+        struct FailsOnce<'a>(&'a [u8], bool);
+        impl Read for FailsOnce<'_> {
+            fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() && !self.1 {
+                    self.1 = true;
+                    return Err(std::io::Error::other("the drive"));
+                }
+                self.0.read(to)
+            }
+        }
+        let xml = b"<?xml version='1.0'?><!-- x --><smses count='1'><sms body='a'/></smses>";
+        for at in 0..xml.len() {
+            let mut from = FailsOnce(&xml[..at], false).chain(&xml[at..]);
+            let stop = StopFlag::default();
+            let mut tags = Tags::new(&mut from, &stop);
+            let ended = loop {
+                match tags.next(&|_, _| None) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break Ok(()),
+                    Err(e) => break Err(e),
+                }
+            };
+            assert!(matches!(ended, Err(Error::Io(_))), "{at}: {ended:?}");
         }
     }
 

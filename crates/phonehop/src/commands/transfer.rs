@@ -4,7 +4,7 @@ use phonehop_core::engine::{
     BackupJob, Conflict, EventSink, RestoreJob, TransferJob, TransferPlan, plan_transfer,
     run_transfer, run_transfer_with_copy, wait_for_phones,
 };
-use phonehop_core::model::capability::Reason;
+use phonehop_core::model::capability::{Reason, another_way};
 use phonehop_core::model::category::{CategoryId, not_copied};
 use phonehop_core::{Error, Result};
 
@@ -106,6 +106,9 @@ pub fn run(cli: &Cli, a: &TransferArgs) -> Result<i32> {
         output::say("Not moved:");
         for line in stays_behind(&plan, unencrypted_copy) {
             output::say(format!("  {line}"));
+        }
+        if let Some(way) = another_way(&plan.restore.states) {
+            output::say(way);
         }
         output::say(
             "Apps come without their logins unless their app data moves. Don't open the moved apps until phonehop is done.",

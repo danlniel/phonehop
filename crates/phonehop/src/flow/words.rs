@@ -28,9 +28,9 @@ pub fn title(f: &Flow) -> String {
         }
         Screen::Phone { .. } => "Which phone?".into(),
         Screen::Text(Ask::BackupPath) if f.spec.kind == Kind::Export => {
-            "Folder of the backup to export".into()
+            "Folder or file of the backup to export".into()
         }
-        Screen::Text(Ask::BackupPath) => "Folder of the backup to restore".into(),
+        Screen::Text(Ask::BackupPath) => "Folder or file of the backup to restore".into(),
         Screen::Text(Ask::OpenPassword) if f.of_an_iphone => {
             "Password set for \"Encrypt local backup\" (not the passcode)".into()
         }

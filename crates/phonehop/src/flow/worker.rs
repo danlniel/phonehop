@@ -56,12 +56,13 @@ impl Phones for CliPhones<'_> {
 }
 
 /// Passes a command on to the worker. `Stop` goes past it, because it is busy with the job.
-/// Each job gets its flag here, and not when it begins: a stop can come before that.
+/// Each job and each reading of a backup gets its flag here, and not when it begins: a stop can
+/// come before that.
 pub fn pass_on(c: Command, commands: &Sender<Command>, stop: &Mutex<StopFlag>) {
     let mut flag = stop.lock().unwrap_or_else(|e| e.into_inner());
     match c {
         Command::Stop => return flag.stop(),
-        Command::Start(_) => *flag = StopFlag::default(),
+        Command::Start(_) | Command::Load(_) => *flag = StopFlag::default(),
         _ => {}
     }
     let _ = commands.send(c);
@@ -78,7 +79,7 @@ pub struct Worker<'a> {
     pub journal: Journal,
     /// Where apps pass through the computer in a move.
     pub staging: PathBuf,
-    /// The flag of the last job that was asked for (`pass_on`).
+    /// The flag of the last job or reading that was asked for (`pass_on`).
     pub stop: &'a Mutex<StopFlag>,
     /// How hard a backup's password is to try out (scrypt); None: as for `phonehop backup`.
     pub work_factor: Option<u8>,
@@ -166,8 +167,7 @@ impl<'a> Worker<'a> {
     }
 
     fn offer_restore(&self, s: &Spec) -> std::result::Result<Offer, LoadError> {
-        let (backup, manifest, password) = open_backup(s, &self.journal)?;
-        backup.can_be_restored().map_err(other)?;
+        let (backup, manifest, password) = open_backup(s, &self.journal, &self.stop_flag())?;
         let encrypted = backup.encrypted();
         let lacks = backup.incomplete().map_err(other)?.sentence();
         let phone = self.phones.open(&s.phone).map_err(other)?;
@@ -184,7 +184,7 @@ impl<'a> Worker<'a> {
         offer.warnings.extend(lacks);
         offer.notes = backup.photo_notes();
         offer.hidden_photos = backup.hidden_photos();
-        offer.from_iphone = backup.iphone().is_some();
+        offer.from_elsewhere = !backup.made_by_phonehop();
         offer.before_messages = backup.before_messages();
         for row in offer.rows.iter_mut().filter(|r| r.only_hidden()) {
             row.note = hidden_note(offer.hidden_photos);
@@ -220,7 +220,7 @@ impl<'a> Worker<'a> {
     }
 
     fn offer_export(&self, s: &Spec) -> std::result::Result<Offer, LoadError> {
-        let (backup, manifest, password) = open_backup(s, &self.journal)?;
+        let (backup, manifest, password) = open_backup(s, &self.journal, &self.stop_flag())?;
         let lacks = backup.incomplete().map_err(other)?;
         let found = offer_export(&manifest, &lacks).map_err(other)?;
         let row = |k: &ExportKind| Row {
@@ -263,15 +263,20 @@ impl<'a> Worker<'a> {
             warnings: lacks.sentence().into_iter().collect(),
             notes: backup.photo_notes(),
             hidden_photos: backup.hidden_photos(),
-            from_iphone: backup.iphone().is_some(),
+            from_elsewhere: !backup.made_by_phonehop(),
             password,
             ..Offer::default()
         })
     }
 
+    /// The flag of what the worker does now.
+    fn stop_flag(&self) -> StopFlag {
+        self.stop.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Runs the job of `s`, as its command would.
     pub fn start(&self, s: &Spec, sink: &mut dyn FnMut(&Event)) -> Result<Vec<Report>> {
-        let stop = self.stop.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let stop = self.stop_flag();
         let mut sink = |e: &Event| sink(e);
         // Until the job has ended, whatever its kind.
         let (_awake, says) = (self.keep_awake)();
@@ -379,10 +384,14 @@ type Opened = (AnyBackup, Manifest, Option<Password>);
 
 /// Opens the backup of `s`. As `password::open_backup`: each reading of the typed password in
 /// turn.
-fn open_backup(s: &Spec, journal: &Journal) -> std::result::Result<Opened, LoadError> {
+fn open_backup(
+    s: &Spec,
+    journal: &Journal,
+    stop: &StopFlag,
+) -> std::result::Result<Opened, LoadError> {
     let found = look(&s.backup).map_err(other)?;
     let read = |p: Option<&Password>| -> Result<Opened> {
-        let backup = AnyBackup::open(&found.folder, p, false, journal, &StopFlag::default())?;
+        let backup = AnyBackup::open(&found.folder, p, false, journal, stop)?;
         let manifest = backup.manifest()?;
         Ok((backup, manifest, p.cloned()))
     };
@@ -594,7 +603,9 @@ mod tests {
             to_worker.send(command).unwrap();
             drop(to_worker);
             w.run(commands, out);
-            answers.into_iter().for_each(|m| app.message(m));
+            for m in answers {
+                app.message(m);
+            }
         }
     }
 
@@ -651,6 +662,19 @@ mod tests {
         assert_eq!(said.count(), 1, "{log:?}");
     }
 
+    /// The lines about what phonehop cannot read from an Android phone.
+    fn of_android(lines: Vec<String>) -> Vec<String> {
+        let words = [
+            "RCS",
+            "SD card",
+            "work profile",
+            "Secure Folder",
+            "nothing that Android",
+        ];
+        let about = |l: &String| words.iter().any(|w| l.contains(w));
+        lines.into_iter().filter(about).collect()
+    }
+
     /// A backup of OLD without Music, with the password `pw`; its folder.
     fn back_up(phones: &Fakes, w: &Worker, dir: &Path) -> std::path::PathBuf {
         let mut app = App::new(phones.list().unwrap(), dir.join("backups"));
@@ -666,28 +690,110 @@ mod tests {
         made.unwrap().unwrap().path()
     }
 
-    /// Before anybody chooses or confirms anything.
     #[test]
-    fn files_that_can_only_be_exported_are_not_offered_for_a_restore() {
+    fn files_of_sms_backup_and_restore_are_offered() {
         let tmp = tempfile::tempdir().unwrap();
         phonehop_core::sms_backup::made_up::write(tmp.path(), 2, 1).unwrap();
         let (phones, stop) = (old_and_new(), Mutex::default());
         let w = worker(&phones, tmp.path(), &stop);
         let mut spec = Spec::new(Kind::Restore, tmp.path().join("out"));
         (spec.phone, spec.backup) = ("NEW".into(), tmp.path().into());
-        let Err(LoadError::Other(why)) = w.offer_restore(&spec) else {
-            panic!("offered");
-        };
-        assert!(why.contains("not yet put them on a phone"), "{why}");
+        let offer = w.offer_restore(&spec).ok().unwrap();
+        let can = offer
+            .rows
+            .iter()
+            .filter(|r| r.state.availability.reason().is_none());
+        let can = can.map(|r| r.note.as_str());
+        assert_eq!(can.collect::<Vec<_>>(), ["3 messages", "2 calls"]);
         spec.kind = Kind::Export;
         let offer = w.offer_export(&spec).ok().unwrap();
         let rows = offer.rows.iter().map(|r| r.note.as_str());
         assert_eq!(rows.collect::<Vec<_>>(), ["2 calls", "3 messages"]);
         assert!(
-            !offer.from_iphone && offer.stays.is_empty(),
+            offer.from_elsewhere && offer.stays.is_empty(),
             "{:?}",
             offer.stays
         );
+    }
+
+    /// No phone is read, so nothing is said about what phonehop leaves on one.
+    #[test]
+    fn restores_and_exports_files_of_sms_backup_and_restore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (phones, stop) = (old_and_new(), Mutex::default());
+        let w = worker(&phones, tmp.path(), &stop);
+        let files = tmp.path().join("SMSBackupRestore");
+        std::fs::create_dir(&files).unwrap();
+        phonehop_core::sms_backup::made_up::write(&files, 3, 2).unwrap();
+        let none: [String; 0] = [];
+        let on = |app: &App| -> Vec<CategoryId> {
+            let on = app.offer.rows.iter().filter(|r| r.on);
+            on.map(|r| r.state.category).collect()
+        };
+
+        let mut app = App::new(phones.list().unwrap(), tmp.path().join("backups"));
+        keys(&mut app, "v\nv\n");
+        assert_eq!(
+            crate::flow::words::title(&app),
+            "Folder or file of the backup to restore"
+        );
+        type_in(&mut app, files.to_str().unwrap());
+        drive(&mut app, &w, &["\n"]);
+        let what = Screen::Choose(Tab::What);
+        assert_eq!(app.screen, what, "no password: {:?}", app.error);
+        assert_eq!(on(&app), [CategoryId::Messages, CategoryId::Calls]);
+        drive(&mut app, &w, &["\n"]);
+        assert_eq!(app.screen, Screen::Confirm);
+        assert_eq!(of_android(app.confirm_lines()), none);
+        drive(&mut app, &w, &["\n"]);
+        all_fine(&app);
+        assert_eq!(of_android(app.summary()), none);
+        assert!(done(&app, "messages") && done(&app, "calls"));
+        let there = phones.0[1].phone_data();
+        assert_eq!((there.sms.len(), there.calls.len()), (3, 3));
+
+        let one = files.join("sms-20260101020000.xml");
+        let mut app = App::new(Vec::new(), tmp.path().join("exports"));
+        keys(&mut app, "vvv\n");
+        assert_eq!(
+            crate::flow::words::title(&app),
+            "Folder or file of the backup to export"
+        );
+        type_in(&mut app, one.to_str().unwrap());
+        drive(&mut app, &w, &["\n", "\n"]);
+        assert_eq!(on(&app), [CategoryId::Messages]);
+        let lines = app.confirm_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("None of these files has calls")),
+            "{lines:?}"
+        );
+        assert_eq!(of_android(lines), none);
+        drive(&mut app, &w, &["\n"]);
+        all_fine(&app);
+        assert_eq!(of_android(app.summary()), none);
+        assert!(done(&app, "messages"));
+    }
+
+    /// Files of many GB are read whole before there is anything to pick from.
+    #[test]
+    fn a_stop_ends_the_reading_of_a_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        phonehop_core::sms_backup::made_up::write(tmp.path(), 2, 1).unwrap();
+        let (phones, stop) = (old_and_new(), Mutex::default());
+        let w = worker(&phones, tmp.path(), &stop);
+        for kind in [Kind::Restore, Kind::Export] {
+            let mut spec = Spec::new(kind, tmp.path().join("out"));
+            (spec.phone, spec.backup) = ("NEW".into(), tmp.path().into());
+            let (commands, _inbox) = channel();
+            // The stop of an earlier reading is not one of this.
+            stop.lock().unwrap().stop();
+            pass_on(Command::Load(Box::new(spec.clone())), &commands, &stop);
+            assert!(w.load(&spec).is_ok(), "{kind:?}");
+            pass_on(Command::Stop, &commands, &stop);
+            assert!(w.load(&spec).is_err(), "{kind:?}");
+        }
     }
 
     #[test]
@@ -810,19 +916,6 @@ mod tests {
         app.set_option(Opt::HiddenPhotos, true);
         assert!(!left_out(&app), "Confirm says what will happen");
         // What only an Android phone has is not missing here.
-        let of_android = |lines: Vec<String>| -> Vec<String> {
-            let words = [
-                "RCS",
-                "SD card",
-                "work profile",
-                "Secure Folder",
-                "nothing that Android",
-            ];
-            let named = lines.into_iter();
-            named
-                .filter(|l| words.iter().any(|w| l.contains(w)))
-                .collect()
-        };
         let none: [String; 0] = [];
         assert_eq!(of_android(app.confirm_lines()), none);
         // All of it comes, so nothing stands below such a heading.

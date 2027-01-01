@@ -110,18 +110,6 @@ fn what_does_not_fit_is_a_usage_error() {
     assert!(said.contains("have no password"), "{said}");
 }
 
-#[test]
-fn a_restore_is_refused_before_any_question() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (folder, phone) = (made(tmp.path()), phone_dir());
-    let mut c = answering(&["y"]);
-    let o = within_time(fake(&mut c, phone.path()).arg("restore").arg(&folder));
-    let said = text(&o);
-    assert_eq!(o.status.code(), Some(64), "{said}");
-    assert!(said.contains("not yet put them on a phone"), "{said}");
-    assert!(!said.contains("Restore 2 files"), "{said}");
-}
-
 /// One for each night of years: the newest ones, and how many more there are.
 #[test]
 fn inspect_does_not_list_hundreds_of_files() {
@@ -167,4 +155,35 @@ fn inspect_names_what_may_be_missing() {
             .unwrap()
             .contains("ends in the middle")
     );
+}
+
+#[test]
+fn a_restore_says_which_files_and_brings_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (folder, phone) = (made(tmp.path()), phone_dir());
+    let mut c = answering(&["n"]);
+    let o = within_time(fake(&mut c, phone.path()).arg("restore").arg(&folder));
+    let said = text(&o);
+    let question =
+        "Restore 2 files of SMS Backup & Restore, the newest made 2026-01-01T02:00:00Z to";
+    assert!(said.contains(question), "{said}");
+    let mut c = bin();
+    let o = within_time(
+        fake(&mut c, phone.path())
+            .args(["restore", "--yes"])
+            .arg(&folder),
+    );
+    let said = text(&o);
+    assert_eq!(o.status.code(), Some(0), "{said}");
+    assert!(
+        said.contains("5 messages added") && said.contains("3 calls added"),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_help_of_restore_names_these_files() {
+    let said = text(&within_time(bin().args(["restore", "--help"])));
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(said.contains("SMS Backup & Restore"), "{said}");
 }

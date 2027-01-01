@@ -4,7 +4,7 @@ use phonehop_core::engine::{
     Event, RECONNECT_TIMEOUT, TransferPlan, plan_transfer, wait_for_phones,
 };
 use phonehop_core::journal::{self, Journal};
-use phonehop_core::model::capability::{Availability, CategoryState, Reason};
+use phonehop_core::model::capability::{Availability, CategoryState, Reason, another_way};
 use phonehop_core::model::category::CategoryId;
 use phonehop_core::model::category::not_copied;
 use phonehop_core::survey::{Survey, survey};
@@ -181,6 +181,10 @@ pub fn run(cli: &Cli, serial: Option<&str>, show_apps: bool) -> Result<i32> {
                 out.line("The sizes of data and media are the space used on the phone.");
             }
         }
+        if let Some(way) = another_way(&phone_has.states) {
+            out.line("");
+            out.line(way);
+        }
         if needs_root_hint(&phone_has.states) {
             out.line("");
             out.line(
@@ -292,6 +296,9 @@ pub fn preview(cli: &Cli, from: Option<&str>, to: Option<&str>) -> Result<i32> {
         let rows: Vec<_> = plan.restore.states.iter().map(|s| (*s, note(s))).collect();
         out.add(category_lines(&rows));
         out.line("");
+        if let Some(way) = another_way(&plan.restore.states) {
+            out.line(way);
+        }
         out.line(format!("Nothing was moved. {}", not_copied()));
         out.print()?;
     }

@@ -155,7 +155,7 @@ Android has to stop, and the screen goes black for about a minute. The new IDs a
 ## Exports
 
 - **An export is not encrypted, also when the backup is.** It is made for other programs, so anyone who can open its folder can read your messages. phonehop says so when it starts, at the end, and in the export's `README.txt`. On macOS and Linux, other users of the computer cannot open the folder, unless it is on a drive without permissions, such as most USB sticks. Delete it when you no longer need it.
-- **The backup is only read,** and no phone is needed. phonehop refuses to export into the backup's own folder.
+- **The backup is only read,** and no phone is needed. phonehop refuses to export into the backup's own folder. Only beside files of SMS Backup & Restore an export may lie: it gets a folder of its own there, too.
 - **Nothing is written over.** Each export gets a new folder, and two files that would have the same name on your drive get a number: `a.jpg`, `a (2).jpg`. A name that your drive does not take is written with `_` for each character that is not plain ASCII, and cut to 100 bytes if it is longer. If the drive does not take that either, the file is called `file`, with its ending, and a folder `folder`. phonehop lists the names it changed.
 - **A damaged part of a backup costs only what it held.** phonehop checks each part before it opens it. The rest is exported, and the summary and `README.txt` name what is missing. A file that your drive does not take, because of its size or its long path, costs only itself, too.
 - **The pages are safe to open.** They run no scripts and load nothing from the network, whatever is in a message. A message can still hold a dangerous address or attachment, as on the phone.
@@ -178,6 +178,23 @@ A restore and an export can read a backup that Finder, iTunes, the Apple Devices
 
 **Keep the iPhone, or its backup, until you have looked at the new phone.** An iPhone backup has no checksums, so phonehop cannot tell whether every photo in it is undamaged. It says which files it could not read.
 
+## From files of SMS Backup & Restore
+
+A restore and an export can read the files of the Android app SMS Backup & Restore: one file, or all of them in a folder. phonehop only reads these files and never changes them.
+
+- **What is left out is counted, with the reason.** `phonehop inspect` says it before anything is copied. Of the messages: drafts and those that were never sent; picture messages that the old phone never downloaded; reports that a message was delivered or read; those without a date, a type, or a number or an address; those without any text or file; and those that are too long for Android (over 256 KB of text, or over 1,000 files or people). Of the calls: those without a date or a type, or with something too long to be a number. Of both: entries that nobody can read, because the file is damaged there.
+- **A message comes without a file that is not in the backup,** because the app can leave pictures out, and without files that are damaged or have more than 64 MB together. When it was nothing but such files, it is left out. phonehop counts all of them.
+- **Nothing comes twice,** as with [every restore](#contacts-messages-calls-and-calendar). Most people have many files, and each repeats the one before: every message and every call comes once. When one file has the pictures of a message and another does not, the one with the pictures counts. What a backup of phonehop has already brought to the phone is not added again.
+- **A file that may not hold everything is named:** one that ends early or is damaged, one with fewer entries than it says, one with a password, one that is packed in a way that phonehop cannot read, and a ZIP file with several XML files, of which only the first is read. What can be read comes, also what stands after the damage. If none of the files can be read, phonehop stops and says why. Files that somebody joined into one are all read.
+- **Files of other programs are passed over without a word.** A damaged file of the app looks like one of them when its beginning is lost and its name does not start with `sms-` or `calls-`. `phonehop inspect` says how many files it reads and lists the newest 20; with `--json` all of them: look whether the number is right.
+- **A file that changes while phonehop reads it** is not used half old and half new. phonehop reads each file twice. If it is not the same the second time, then all messages, or all calls, count as failed, and phonehop says to run the command again. So wait until a download or a sync is done.
+- **Keep the files of two people in two folders.** phonehop finds out from the files which number is the phone's own. With two people's files in one folder, one of them can, in rare cases, be missing from a group that both were in.
+- **Names stay on the pages of an export.** The app writes a name beside each number. A restore does not make contacts of them.
+- **Nothing that passes through this computer is readable.** Messages and calls go through phonehop's own folder, encrypted with a key that is never written down, and are deleted right after. phonehop looks for room for the messages first. Without it, a restore still brings the calls and says how much room the messages need. An export to the same disk asks for the room of both before it starts, and without it writes nothing. But the files of the app themselves are **not encrypted**: delete them when you no longer need them.
+- **There are limits,** because such a file can come from anybody. Of a folder, phonehop reads up to 5,000 files, the last ones by name, and says when there are more. It does not look into folders inside it. With more than 5,000,000 different messages, or as many calls, it stops before it copies anything.
+
+**Keep the old phone, or the files, until you have looked at the new phone.** The files have no checksums, so phonehop cannot tell whether everything in them is undamaged, and `phonehop verify` does not take them.
+
 ## The page in your browser
 
 `phonehop gui` shows phonehop as a page in the browser of this computer. Any website that is open in that browser can send requests to the page's address, and so can every program and every user of the computer. So the page checks who asks:
@@ -197,7 +214,7 @@ A restore and an export can read a backup that Finder, iTunes, the Apple Devices
 
 **Passwords** that you type into the page travel only inside requests to 127.0.0.1. They are never in an address, in the page's HTML, in an answer or in phonehop's output.
 
-**Folders.** A browser does not tell a page where a folder is, so phonehop lists folders itself: their names only, no files, and no hidden folders. It does so only on the two screens that ask for a folder.
+**Folders.** A browser does not tell a page where a folder is, so phonehop lists folders itself: their names only, and no hidden folders. Of files it lists only those whose names end in `.xml` or `.xml.zip`, where it asks for a backup, because they can be of SMS Backup & Restore. It opens none of them for the list. It does all this only on the two screens that ask for a folder or a file.
 
 **One page at a time.** A second `phonehop gui` says that one is open, and ends.
 
@@ -216,7 +233,7 @@ What the page does **not** protect from:
 | Linux | `~/.local/state/phonehop`, or `phonehop` in `$XDG_STATE_HOME` |
 | Windows | `%LOCALAPPDATA%\phonehop` |
 
-It holds the **journal**, a list of changes on a phone that must be undone, and the notes about restores that stopped. phonehop writes the entry first (for an app install, right after it began) and removes it when the change is undone. `backup`, `restore`, `transfer` and `check` look there first. adb is there too if phonehop downloaded it. While `phonehop gui` runs, it holds `page.lock` there, an empty file, so that a second one does not start. While a restore or an export reads the backup of an iPhone, what passes through is in the folder `iphone` there, encrypted. If phonehop is stopped, the next run that reads an iPhone backup deletes what is left.
+It holds the **journal**, a list of changes on a phone that must be undone, and the notes about restores that stopped. phonehop writes the entry first (for an app install, right after it began) and removes it when the change is undone. `backup`, `restore`, `transfer` and `check` look there first. adb is there too if phonehop downloaded it. While `phonehop gui` runs, it holds `page.lock` there, an empty file, so that a second one does not start. While a restore or an export reads the backup of an iPhone or files of SMS Backup & Restore, what passes through is in the folder `iphone` there, encrypted. If phonehop is stopped, the next run that reads one of these deletes what is left.
 
 For contacts, messages, calls and the calendar, the journal has an entry for the file on the phone, and one for the permission to write messages. If phonehop is stopped, its next run takes both away.
 
@@ -262,6 +279,7 @@ Where each part is, and tests that show it. Paths are below `crates/phonehop-cor
 | A phone that still writes for an earlier try or run | `device/helper_process.rs`, called in `engine/job_run.rs` and `journal/undo.rs` | `engine/tests/phone_data.rs` |
 | The page: limits of a request, who may use it | `crates/phonehop/src/web/http.rs`, `crates/phonehop/src/web/door.rs` | in the same files, and `crates/phonehop/tests/gui.rs` with the real program |
 | The backup of an iPhone: hostile files, wrong passwords, what is left out | `iphone/`, `category/phone_data/from_iphone/`, `category/shared_storage/iphone.rs` | in the same files, `engine/tests/iphone.rs`, and `tests/emulator/iphone.sh` with a real Android |
+| Files of SMS Backup & Restore: damage at every place, limits, each entry once, what is left out | `sms_backup/`, `category/phone_data/from_sms_backup/`, `engine/sms_backup_source.rs` | in the same files, `engine/tests/sms_backup.rs`, `crates/phonehop/tests/sms_backup.rs`, and `tests/emulator/sms_backup.sh` with a real Android |
 | Hidden characters in names | `crates/phonehop/src/clean.rs` | in the same file, `crates/phonehop/src/web/actions.rs`, `crates/phonehop/src/tui/view.rs` |
 | The page in a real browser | `web/` at the top of the repository | `tests/browser/gui.py`, in Chrome and Firefox |
 

@@ -101,6 +101,8 @@ fn footer(app: &App) -> &'static str {
         Screen::Home => "Enter pick · r refresh · q quit · ? keys",
         Screen::Phone { .. } => "Enter pick · Esc back · q quit · ? keys",
         Screen::Text(_) => "Enter ok · Esc back",
+        Screen::Busy(_) if app.stopping => "Stopping… · q quit · ? keys",
+        Screen::Busy(_) if app.reads_a_backup() => "Esc back · q quit · ? keys",
         Screen::Busy(_) => "q quit · ? keys",
         Screen::Choose(Tab::What) if !app.advanced => "Space pick · Enter go · a more · ? keys",
         Screen::Choose(Tab::What) => "Space pick · Tab · Enter go · ? keys",
@@ -1247,7 +1249,7 @@ mod tests {
         assert_eq!(
             f,
             [
-                "Folder of the backup to restore",
+                "Folder or file of the backup to restore",
                 "",
                 "> …ne/Backups/phonehop-2026-12-24-pixel",
                 "",
@@ -1278,6 +1280,13 @@ mod tests {
                 "q quit · ? keys",
             ]
         );
+        // The reading of a backup can take minutes, and it can be left.
+        let mut a = app(&["A"]);
+        keys(&mut a, "v\nx\n");
+        let hint = |a: &App| frame(a, 40, 10).pop().unwrap();
+        assert_eq!(hint(&a), "Esc back · q quit · ? keys");
+        keys(&mut a, "<");
+        assert_eq!(hint(&a), "Stopping… · q quit · ? keys");
 
         let mut a = choosing();
         keys(&mut a, "vvv ");

@@ -12,7 +12,7 @@ use crate::model::event::Event;
 use crate::model::report::{Outcome, Report};
 use crate::sms_backup::made_up;
 use crate::stop::StopFlag;
-use crate::test_support::restore_job;
+use crate::test_support::{backup_of, restore_job};
 
 fn made(dir: &Path, count: usize, pictures: usize) -> PathBuf {
     let folder = dir.join("SMSBackupRestore");
@@ -185,25 +185,6 @@ fn what_several_files_repeat_is_a_note() {
     assert_eq!(export(Some(vec![CategoryId::Calls])).1, notes[1..]);
 }
 
-/// Until they can be put on a phone, one line says so.
-#[test]
-fn only_these_files_cannot_be_restored() {
-    let tmp = tempfile::tempdir().unwrap();
-    let folder = made(tmp.path(), 1, 0);
-    let why = open(&folder, tmp.path()).unwrap().can_be_restored();
-    let why = why.unwrap_err().to_string();
-    assert!(why.contains("not yet put them on a phone"), "{why}");
-    // Whoever asks, and with nothing sent to the phone.
-    let dev = FakeDevice::android(34);
-    let job = restore_job(&dev, &folder, None);
-    let refused = run_restore(job, &mut |_: &Event| {}).unwrap_err();
-    assert_eq!(refused.to_string(), why);
-    let iphone = tmp.path().join("00008030-001A");
-    std::fs::create_dir(&iphone).unwrap();
-    crate::iphone::made_up::iphone(1, 0).write(&iphone);
-    assert!(open(&iphone, tmp.path()).unwrap().can_be_restored().is_ok());
-}
-
 #[test]
 fn which_kind_of_backup_a_path_is() {
     let tmp = tempfile::tempdir().unwrap();
@@ -223,7 +204,18 @@ fn which_kind_of_backup_a_path_is() {
     let other = tmp.path().join("notes.txt");
     std::fs::write(&other, "x").unwrap();
     assert!(error(&other).contains("no file of SMS Backup & Restore"));
-    assert!(error(&tmp.path().join("gone")).contains("not a phonehop backup"));
+    let empty = tmp.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    assert!(error(&empty).contains("not a phonehop backup"));
+    for gone in ["gone", "sms-20260101020000.xml", "gone/sms.xml"] {
+        let gone = tmp.path().join(gone);
+        let said = error(&gone);
+        assert!(
+            said.starts_with(&format!("{}: nothing is there", gone.display())),
+            "{said}"
+        );
+        assert!(!said.contains("header.json"), "{said}");
+    }
     // A password in the app: the only file, so nothing can be read.
     let mut zip = made_up::zipped("sms.xml", &made_up::messages(1, 0));
     zip[6] |= 1;
@@ -251,4 +243,118 @@ fn a_password_or_hidden_photos_do_not_fit_these_files() {
         let opened = AnyBackup::open(&folder, password, hidden, &journal, &stop);
         assert!(matches!(opened, Err(crate::Error::Usage(_))));
     }
+}
+
+/// A second restore adds nothing, and neither do the files of the night before.
+#[test]
+fn the_files_go_to_the_new_phone_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = made(tmp.path(), 40, 10);
+    let dev = FakeDevice::android(34);
+    let r = run_restore(restore_job(&dev, &folder, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(r.exit_code(), 0, "{r:?}");
+    assert_eq!(says(&r, "messages"), "50 messages added");
+    assert_eq!(says(&r, "calls"), "40 calls added");
+    assert_eq!(r.items.len(), 2, "{r:?}");
+
+    let before =
+        made_up::messages(30, 5).replace("backup_date=\"1767232800000\"", "backup_date=\"1\"");
+    std::fs::write(folder.join("sms-20251231020000.xml"), before).unwrap();
+    let r = run_restore(restore_job(&dev, &folder, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(
+        says(&r, "messages"),
+        "0 messages added, 50 already on the phone"
+    );
+    assert_eq!(says(&r, "calls"), "0 calls added, 40 already on the phone");
+    let left = std::fs::read_dir(tmp.path().join(".state/iphone")).unwrap();
+    let left: Vec<_> = left
+        .map(|e| e.unwrap())
+        .filter(|e| e.path().is_dir())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// What the old phone's backup by phonehop brought is the same as what the app saved of it.
+#[test]
+fn the_same_messages_from_a_backup_of_phonehop_come_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = made(tmp.path(), 6, 3);
+    let old = FakeDevice::android(34);
+    run_restore(restore_job(&old, &folder, None), &mut |_: &Event| {}).unwrap();
+    let backup = backup_of(&old, &tmp.path().join("backups"), None);
+    let new = FakeDevice::android(34);
+    run_restore(restore_job(&new, &backup, None), &mut |_: &Event| {}).unwrap();
+    let r = run_restore(restore_job(&new, &folder, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(
+        says(&r, "messages"),
+        "0 messages added, 9 already on the phone"
+    );
+    assert_eq!(says(&r, "calls"), "0 calls added, 6 already on the phone");
+}
+
+/// Locked kinds say why, and the others come.
+#[test]
+fn an_old_phone_takes_what_it_can() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = made(tmp.path(), 3, 1);
+    let r = run_restore(
+        restore_job(&FakeDevice::android(30), &folder, None),
+        &mut |_: &Event| {},
+    );
+    assert_eq!(says(&r.unwrap(), "messages"), "4 messages added");
+    let old = FakeDevice::android(28);
+    let why = run_restore(restore_job(&old, &folder, None), &mut |_: &Event| {}).unwrap_err();
+    assert!(why.to_string().contains("Android 12 or newer"), "{why}");
+}
+
+/// The phone is lost in the middle, and comes back.
+#[test]
+fn a_lost_phone_costs_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = made(tmp.path(), 40, 10);
+    let dev = FakeDevice::android(34);
+    dev.disconnect_next_stream(1);
+    let r = run_restore(restore_job(&dev, &folder, None), &mut |_: &Event| {}).unwrap();
+    assert_eq!(r.exit_code(), 0, "{r:?}");
+    let r = run_restore(restore_job(&dev, &folder, None), &mut |_: &Event| {}).unwrap();
+    assert!(says(&r, "messages").starts_with("0 messages added, 50"));
+}
+
+#[test]
+fn a_stop_leaves_nothing_on_the_computer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = made(tmp.path(), 40, 10);
+    let dev = FakeDevice::android(34);
+    let job = restore_job(&dev, &folder, None);
+    job.stop.stop();
+    assert!(!matches!(run_restore(job, &mut |_: &Event| {}), Ok(r) if r.exit_code() == 0));
+    assert!(!tmp.path().join(".state/iphone/1").exists());
+}
+
+/// As an export says it: a note, because nothing is missing.
+#[test]
+fn a_restore_says_what_several_files_repeat() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = made(tmp.path(), 3, 1);
+    std::fs::write(folder.join("sms-1.xml"), made_up::messages(2, 0)).unwrap();
+    std::fs::write(folder.join("calls-1.xml"), made_up::calls(1)).unwrap();
+    let said = |only: Option<Vec<CategoryId>>| {
+        let dev = FakeDevice::android(34);
+        let mut job = restore_job(&dev, &folder, None);
+        job.only = only;
+        let mut said = Vec::new();
+        let r = run_restore(job, &mut |e: &Event| {
+            if let Event::Notice { message } = e {
+                said.push(message.clone());
+            }
+        })
+        .unwrap();
+        assert!(r.items.iter().all(|i| i.warnings.is_empty()), "{r:?}");
+        said.retain(|m| m.contains("more than once"));
+        said
+    };
+    let calls = "Call history: 1 call that the files have more than once came once.";
+    let messages = "Messages: 2 messages that the files have more than once came once.";
+    assert_eq!(said(None), [calls, messages]);
+    assert_eq!(said(Some(vec![CategoryId::Calls])), [calls]);
 }

@@ -90,6 +90,13 @@ fn which_one(folder: &Path, all: &Search) -> String {
 }
 
 pub fn look(path: &Path) -> Result<Look> {
+    // A list can be older than what it names: "not a backup" would send people the wrong way.
+    if matches!(path.try_exists(), Ok(false)) {
+        return Err(Error::Usage(format!(
+            "{}: nothing is there. It may have been moved or deleted, or its drive is not connected.",
+            path.display()
+        )));
+    }
     let not_ours = match BackupDir::open(path, None) {
         Ok(dir) => {
             return Ok(Look {
@@ -245,16 +252,6 @@ impl AnyBackup {
 
     pub fn made_by_phonehop(&self) -> bool {
         matches!(self, AnyBackup::Phonehop(_))
-    }
-
-    /// Files of SMS Backup & Restore can only be exported so far.
-    pub fn can_be_restored(&self) -> Result<()> {
-        match self {
-            AnyBackup::SmsBackup(_) => Err(Error::Usage(
-                "this phonehop can export files of SMS Backup & Restore, and not yet put them on a phone".into(),
-            )),
-            _ => Ok(()),
-        }
     }
 
     pub fn folder(&self) -> &Path {
