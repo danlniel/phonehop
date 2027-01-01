@@ -16,7 +16,10 @@ use crate::local_time::Zone;
 use crate::model::category::CategoryId;
 use crate::model::event::Event;
 use crate::model::report::{Outcome, Report};
-use crate::test_support::{CHAT, backup_of, chat, full_backup, job, people_phone, source_phone};
+use crate::test_support::{
+    ADA, BO, CHAT, OWN, OwnerFrom, backup_of, chat, full_backup, job, people_phone,
+    rcs_group_phone, source_phone,
+};
 
 fn export_job(backup: &Path, to: &Path, pw: Option<&str>) -> ExportJob {
     let mut j = ExportJob::new(backup.into(), to.into());
@@ -950,51 +953,30 @@ fn messages_are_pages_with_their_pictures() {
 }
 
 /// Google Messages lists an RCS group under its own name. Its sent messages list the people,
-/// its received ones the owner among them; an ordinary group of the same people says who the
-/// owner is. All of them are one conversation, named after the people.
+/// its received ones the owner among them. All of them stand on one page: named after the
+/// people when the backup tells the owner, and with the owner when nothing does. An ordinary
+/// group of the same people is the same conversation.
 #[test]
-fn an_rcs_group_is_one_page_named_after_its_people() {
-    let (ada, bo, own) = ("+4930555001", "+4930555002", "+4930555999");
-    let message = |id: &str, of_box: u64, thread: &[&str], addrs: &[(&str, u64)]| {
-        let addrs: Vec<_> = addrs
-            .iter()
-            .map(|(who, kind)| json!({"address": who, "type": kind}))
-            .collect();
-        let line = json!({
-            "mms": {"date": 20, "msg_box": of_box, "m_type": 132, "m_id": id},
-            "thread": thread, "addrs": addrs,
-            "parts": [{"seq": 0, "ct": "text/plain", "text": id}],
-        });
-        (line, Default::default())
-    };
-    let group = "abc123@rcs.google.com";
-    let dev = FakeDevice::android(34);
-    dev.set_phone_data(PhoneData {
-        mms: vec![
-            message("r", 1, &[group], &[(ada, 137), (own, 151), (bo, 151)]),
-            message(
-                "s",
-                2,
-                &[group],
-                &[("insert-address-token", 137), (ada, 151), (bo, 151)],
-            ),
-            message("g", 1, &[ada, bo], &[(bo, 137), (own, 151), (ada, 151)]),
-        ],
-        ..PhoneData::default()
-    });
-    let tmp = tempfile::tempdir().unwrap();
-    let mut j = job(&dev, tmp.path());
-    j.only = Some(vec![CategoryId::Messages]);
-    let backup = run_backup(j, &mut |_: &Event| {}).unwrap().0;
-    let (dir, report) = export(&backup, &tmp.path().join("out"), None);
-    assert_eq!(report.exit_code(), 0, "{report:?}");
-    let page = format!("Messages/{ada}, {bo}.html");
-    assert_eq!(
-        tree(&dir),
-        [page.as_str(), "Messages/index.html", "README.txt"]
-    );
-    let index = std::fs::read_to_string(dir.join("Messages/index.html")).unwrap();
-    assert!(index.contains("</a></td><td>3</td>"), "{index}");
+fn an_rcs_group_is_one_page() {
+    for (owner, title, messages) in [
+        (OwnerFrom::Sim, format!("{ADA}, {BO}"), 2),
+        (OwnerFrom::Group, format!("{ADA}, {BO}"), 3),
+        (OwnerFrom::Nothing, format!("{ADA}, {BO}, {OWN}"), 2),
+    ] {
+        let dev = rcs_group_phone(owner);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut j = job(&dev, tmp.path());
+        j.only = Some(vec![CategoryId::Messages]);
+        let backup = run_backup(j, &mut |_: &Event| {}).unwrap().0;
+        let (dir, report) = export(&backup, &tmp.path().join("out"), None);
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        let page = format!("Messages/{title}.html");
+        let files = [page.as_str(), "Messages/index.html", "README.txt"];
+        assert_eq!(tree(&dir), files, "{owner:?}");
+        let index = std::fs::read_to_string(dir.join("Messages/index.html")).unwrap();
+        let count = format!("</a></td><td>{messages}</td>");
+        assert!(index.contains(&count), "{owner:?}: {index}");
+    }
 }
 
 /// A long conversation is cut into pages that name each other. A person called "index" or "Ada"

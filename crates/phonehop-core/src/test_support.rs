@@ -276,3 +276,71 @@ pub fn people_phone() -> FakeDevice {
     });
     phone
 }
+
+/// Two people of an RCS group, and the owner of the phone.
+pub const ADA: &str = "+4930555001";
+pub const BO: &str = "+4930555002";
+pub const OWN: &str = "+4930555999";
+
+/// How a backup can tell the owner of `rcs_group_phone`.
+#[derive(Debug, Clone, Copy)]
+pub enum OwnerFrom {
+    /// The phone gives the number of its SIM.
+    Sim,
+    /// An ordinary group of picture messages lists the owner among its receivers.
+    Group,
+    /// Nothing tells it.
+    Nothing,
+}
+
+/// A phone with an RCS group, which Google Messages lists under the group's own name: a received
+/// message with the owner among its receivers, and a sent one with the people only. With
+/// `OwnerFrom::Group`, a third message, of an ordinary group of the same people.
+pub fn rcs_group_phone(owner: OwnerFrom) -> FakeDevice {
+    let message = |id: &str, of_box: u64, thread: &[&str], addrs: &[(&str, u64)]| {
+        let addrs: Vec<Value> = addrs
+            .iter()
+            .map(|(who, kind)| json!({"address": who, "type": kind, "charset": 106}))
+            .collect();
+        let line = json!({
+            "mms": {"date": 20, "msg_box": of_box, "m_type": 132, "m_id": id},
+            "thread": thread, "addrs": addrs,
+            "parts": [{"seq": 0, "ct": "text/plain", "text": id}],
+        });
+        (line, BTreeMap::new())
+    };
+    let group = "abc123@rcs.google.com";
+    let mut mms = vec![
+        message("r", 1, &[group], &[(ADA, 137), (OWN, 151), (BO, 151)]),
+        message(
+            "s",
+            2,
+            &[group],
+            &[("insert-address-token", 137), (ADA, 151), (BO, 151)],
+        ),
+    ];
+    let mut sims = Vec::new();
+    match owner {
+        OwnerFrom::Sim => {
+            sims.push(
+                json!({"_id": 1, "icc_id": "8900000000000000001", "sim_id": 0, "number": OWN}),
+            );
+        }
+        OwnerFrom::Group => {
+            mms.push(message(
+                "g",
+                1,
+                &[ADA, BO],
+                &[(BO, 137), (OWN, 151), (ADA, 151)],
+            ));
+        }
+        OwnerFrom::Nothing => {}
+    }
+    let phone = FakeDevice::android(34).with_serial("OLD01");
+    phone.set_phone_data(PhoneData {
+        mms,
+        sims,
+        ..PhoneData::default()
+    });
+    phone
+}

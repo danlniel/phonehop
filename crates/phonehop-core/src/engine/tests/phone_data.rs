@@ -17,7 +17,9 @@ use crate::model::capability::Reason;
 use crate::model::category::CategoryId;
 use crate::model::event::Event;
 use crate::model::report::{Outcome, Report};
-use crate::test_support::{job, people_phone, restore_job, source_phone};
+use crate::test_support::{
+    ADA, BO, OWN, OwnerFrom, job, people_phone, rcs_group_phone, restore_job, source_phone,
+};
 
 const KINDS: [CategoryId; 4] = CategoryId::PHONE_DATA;
 const DEX: &str = "/data/local/tmp/phonehop/helper.dex";
@@ -468,49 +470,24 @@ fn a_move_is_planned_with_counts_and_room_for_pictures() {
 }
 
 /// Google Messages lists an RCS group under its own name. Its sent messages list the people,
-/// its received ones the owner among them; an ordinary group says who the owner is. On the new
-/// phone, all of the group is one conversation of its people.
+/// its received ones the owner among them. On the new phone, all of the group is one
+/// conversation: of its people when the backup tells the owner, and with the owner when nothing
+/// does, so that nobody is missing.
 #[test]
-fn a_move_brings_an_rcs_group_as_one_conversation_of_its_people() {
-    let (ada, bo, own) = ("+4930555001", "+4930555002", "+4930555999");
-    let message = |id: &str, of_box: u64, thread: &[&str], addrs: &[(&str, u64)]| {
-        let addrs: Vec<_> = addrs
-            .iter()
-            .map(|(who, kind)| json!({"address": who, "type": kind, "charset": 106}))
-            .collect();
-        let line = json!({
-            "mms": {"date": 20, "msg_box": of_box, "m_type": 132, "m_id": id},
-            "thread": thread, "addrs": addrs,
-            "parts": [{"seq": 0, "ct": "text/plain", "text": id}],
-        });
-        (line, Default::default())
-    };
-    let group = "abc123@rcs.google.com";
-    let old = FakeDevice::android(34);
-    old.set_phone_data(PhoneData {
-        mms: vec![
-            message("r", 1, &[group], &[(ada, 137), (own, 151), (bo, 151)]),
-            message(
-                "s",
-                2,
-                &[group],
-                &[("insert-address-token", 137), (ada, 151), (bo, 151)],
-            ),
-            message("g", 1, &[ada, bo], &[(bo, 137), (own, 151), (ada, 151)]),
-        ],
-        ..PhoneData::default()
-    });
-    let new = FakeDevice::android(36).with_serial("NEW01");
-    let tmp = tempfile::tempdir().unwrap();
-    let r = run_transfer(transfer(&old, &new, tmp.path()), &mut |_: &Event| {}).unwrap();
-    assert_eq!(detail(&r, "messages"), "3 messages added");
-    let threads: Vec<_> = new
-        .phone_data()
-        .mms
-        .iter()
-        .map(|(m, _)| m["thread"].clone())
-        .collect();
-    assert_eq!(threads[..2], [json!([ada, bo]), json!([ada, bo])]);
+fn a_move_brings_an_rcs_group_as_one_conversation() {
+    for (owner, people) in [
+        (OwnerFrom::Sim, json!([ADA, BO])),
+        (OwnerFrom::Group, json!([ADA, BO])),
+        (OwnerFrom::Nothing, json!([ADA, OWN, BO])),
+    ] {
+        let old = rcs_group_phone(owner);
+        let new = FakeDevice::android(36).with_serial("NEW01");
+        let tmp = tempfile::tempdir().unwrap();
+        run_transfer(transfer(&old, &new, tmp.path()), &mut |_: &Event| {}).unwrap();
+        let data = new.phone_data();
+        let threads: Vec<_> = data.mms.iter().map(|(m, _)| &m["thread"]).collect();
+        assert_eq!(threads[..2], [&people, &people], "{owner:?}");
+    }
 }
 
 /// phonehop cannot take its file away from a phone that is gone: it says so, and the next run
