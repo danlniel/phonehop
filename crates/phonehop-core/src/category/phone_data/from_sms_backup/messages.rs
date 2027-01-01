@@ -7,13 +7,13 @@ use serde_json::{Value, json};
 use crate::Result;
 use crate::category::phone_data::converted::{left_out, plain_name};
 use crate::category::phone_data::from_sms_backup::{
-    BETWEEN_PEOPLE, FilesLeft, Judged, Known, MOST_OWN_NUMBERS, Numbers, address, key, millis,
-    seconds, visible_name,
+    BETWEEN_PEOPLE, FilesLeft, Judged, Known, MOST_OWN_NUMBERS, address, key, millis, seconds,
+    visible_name,
 };
 use crate::category::phone_data::messages::{
     Mms, NOT_DOWNLOADED, OWN_NUMBER, PLAIN, Part, RECEIVED, SENT, bare_kind, ending, is_layout,
 };
-use crate::category::phone_data::people::{is_person, is_rcs_group};
+use crate::category::phone_data::people::{Numbers, is_person, is_rcs_group, the_others};
 use crate::category::phone_data::text_files::{TextFiles, append};
 use crate::category::phone_data::{Copied, Count, Row, keys};
 use crate::format::part_writer::{PartSeriesWriter, append_json_entry};
@@ -431,18 +431,7 @@ fn conversation(m: &Message, own: &Numbers) -> (Vec<String>, Vec<Row>) {
     if all.is_empty() {
         all = people(m).map(|(who, _)| who).collect();
     }
-    all.retain(|who| *who != OWN_NUMBER);
-    let (mut others, mut there) = (Vec::new(), Numbers::default());
-    for who in &all {
-        if !own.has(who) && !there.has(who) {
-            there.add(who, records::MOST_PIECES);
-            others.push(who.to_string());
-        }
-    }
-    // Somebody who writes to the own number.
-    if others.is_empty() {
-        others.extend(all.first().map(|who| who.to_string()));
-    }
+    let others = the_others(&all, own);
     let charset = |p: &Attributes| p.number("charset").unwrap_or(UTF_8);
     let written = m.people.iter().filter_map(|p| {
         let who = address(p.text("address")?)?;

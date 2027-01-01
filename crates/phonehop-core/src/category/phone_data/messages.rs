@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::category::phone_data::helper::{
     Helper, Lines, NO_MESSAGES, READ_RESTRICTED, Send, WRITE_SMS,
 };
-use crate::category::phone_data::people::is_person;
+use crate::category::phone_data::people::{People, Reading, is_person};
 use crate::category::phone_data::text_files::{
     TextFiles, append, each_file, is_ours, read_all, read_text,
 };
@@ -17,6 +17,7 @@ use crate::category::phone_data::{Copied, Count, Restored, Row, Sims, keep, keys
 use crate::format::part_reader::SeriesReader;
 use crate::format::part_writer::{PartSeriesWriter, append_json_entry};
 use crate::model::category::CategoryId;
+use crate::stop::StopFlag;
 use crate::{Error, Result};
 
 const SMS: &[&str] = &[
@@ -370,7 +371,7 @@ impl Mms {
     }
 
     /// Sends the message as the helper takes it.
-    fn send(mut self, mut files: Files, send: &mut Send) -> Result<()> {
+    fn send(mut self, mut files: Files, send: &mut Send, people: &People) -> Result<()> {
         // Google Messages does not show a message that says it came over RCS.
         if let Some(rest) = text(&self.mms, "tr_id").strip_prefix("proto:") {
             self.mms
@@ -378,7 +379,7 @@ impl Mms {
         }
         for_any_sim(&mut self.mms);
         self.group_name = None;
-        self.thread = self.others();
+        self.thread = people.of(&self);
         let mut data = Vec::new();
         for (i, part) in self.parts.iter_mut().enumerate() {
             if let Some(name) = part.file.take() {
@@ -417,6 +418,7 @@ fn for_any_sim(row: &mut Row) {
 /// Counts and sends what the phone does not have.
 struct Sender<'a, 'b> {
     there: OnPhone,
+    people: People,
     r: Restored,
     seen: u64,
     sent: u64,
@@ -445,18 +447,28 @@ impl Sender<'_, '_> {
         };
         let there = self.there.has(&m.key());
         match self.wants(&m.mms, "msg_box", there) {
-            true => m.send(files, send),
+            true => m.send(files, send, &self.people),
             false => Ok(()),
         }
     }
 }
 
+/// Android lists some conversations under nobody, such as an RCS group under its own name. Who
+/// is in them takes a reading of the whole backup first.
+fn people_of(series: &SeriesReader) -> Result<People> {
+    let mut reading = Reading::default();
+    each_file(series, |name, file| reading.file(name, file))?;
+    reading.end(&StopFlag::default())
+}
+
 pub fn restore(helper: &Helper, series: &SeriesReader, count: &mut Count) -> Result<Restored> {
     show_restricted(helper)?;
+    let people = people_of(series)?;
     let there = on_phone(helper)?;
     helper.allow(WRITE_SMS)?;
     let mut s = Sender {
         there,
+        people,
         r: Restored::default(),
         seen: 0,
         sent: 0,
@@ -922,39 +934,59 @@ mod tests {
         assert_eq!(kinds, ["text/plain", "text/html"]);
     }
 
-    /// What the new phone gets as the conversation of one message of the old one, with these
-    /// people in its conversation and these addresses (type 137 is the sender).
-    fn restored_conversation(thread: &[&str], addrs: &[(&str, u64)]) -> Value {
-        let (mut line, files) = mms("id-1", 20, 1, "look", b"jpeg-1");
+    /// One picture message of the old phone: its box, its conversation and its addresses (type
+    /// 137 is the sender).
+    fn picture(id: &str, of_box: u64, thread: &[&str], addrs: &[(&str, u64)]) -> Picture {
+        let (mut line, files) = mms(id, 20, of_box, id, b"jpeg");
         line["thread"] = json!(thread);
         let addrs = addrs
             .iter()
             .map(|(who, kind)| json!({"address": who, "type": kind}));
         line["addrs"] = addrs.collect();
+        (line, files)
+    }
+
+    /// A picture message of the fake phone, and the files of its parts.
+    type Picture = (Value, BTreeMap<usize, Vec<u8>>);
+
+    /// The conversations of the picture messages that the new phone gets, in their order.
+    fn restored_conversations(data: PhoneData) -> Vec<Value> {
+        let all = (data.mms.len() + data.sms.len()) as u64;
         let old = FakeDevice::android(34);
-        old.set_phone_data(PhoneData {
-            mms: vec![(line, files)],
-            ..PhoneData::default()
-        });
+        old.set_phone_data(data);
         let tmp = tempfile::tempdir().unwrap();
         let (_, parts) = back_up(&old, tmp.path());
         let new = FakeDevice::android(34);
-        for added in [1, 0] {
+        for added in [all, 0] {
             let r = put_back(&new, tmp.path(), &parts).unwrap();
-            assert_eq!((r.added, r.already), (added, 1 - added), "{thread:?}");
+            assert_eq!((r.added, r.already), (added, all - added), "{:?}", r.why);
         }
-        new.phone_data().mms[0].0["thread"].clone()
+        let data = new.phone_data();
+        data.mms.iter().map(|(m, _)| m["thread"].clone()).collect()
     }
+
+    fn restored_conversation(thread: &[&str], addrs: &[(&str, u64)]) -> Value {
+        let mms = vec![picture("id-1", 1, thread, addrs)];
+        let data = PhoneData {
+            mms,
+            ..PhoneData::default()
+        };
+        restored_conversations(data).remove(0)
+    }
+
+    const ADA: &str = "+4930555001";
+    const BO: &str = "+4930555002";
+    const OWN: &str = "+4930555999";
+    const GROUP: &str = "abc123@rcs.google.com";
 
     /// Google Messages writes an RCS group's own name as the only one in its conversation. On
     /// the new phone that name is nobody: an answer there would reach none of the people.
     #[test]
     fn an_rcs_group_comes_back_with_its_people() {
-        let (ada, bo, group) = ("+4930555001", "+4930555002", "abc123@rcs.google.com");
-        let people = [(ada, 137), (bo, 151), (OWN_NUMBER, 151)];
-        assert_eq!(restored_conversation(&[group], &people), json!([ada, bo]));
-        let sent = [(OWN_NUMBER, 137), (ada, 151), (bo, 151), (group, 151)];
-        assert_eq!(restored_conversation(&[group], &sent), json!([ada, bo]));
+        let people = [(ADA, 137), (BO, 151), (OWN_NUMBER, 151)];
+        assert_eq!(restored_conversation(&[GROUP], &people), json!([ADA, BO]));
+        let sent = [(OWN_NUMBER, 137), (ADA, 151), (BO, 151), (GROUP, 151)];
+        assert_eq!(restored_conversation(&[GROUP], &sent), json!([ADA, BO]));
         // A company, a chat with one person, and a group of picture messages stay as they are.
         let shop = "x@bot.rcs.google.com";
         let from_the_shop = [(shop, 137), (OWN_NUMBER, 151)];
@@ -962,8 +994,57 @@ mod tests {
             restored_conversation(&[shop], &from_the_shop),
             json!([shop])
         );
-        assert_eq!(restored_conversation(&[ada], &people), json!([ada]));
-        assert_eq!(restored_conversation(&[bo, ada], &people), json!([bo, ada]));
+        assert_eq!(restored_conversation(&[ADA], &people), json!([ADA]));
+        assert_eq!(restored_conversation(&[BO, ADA], &people), json!([BO, ADA]));
+    }
+
+    /// Android keeps a received message with the phone's own number among its receivers, and a
+    /// sent one with only the people. Both come into one conversation of the group's people.
+    #[test]
+    fn an_rcs_group_is_one_conversation_of_its_people() {
+        let received = picture("r", 1, &[GROUP], &[(ADA, 137), (OWN, 151), (BO, 151)]);
+        let sent = picture(
+            "s",
+            2,
+            &[GROUP],
+            &[(OWN_NUMBER, 137), (ADA, 151), (BO, 151)],
+        );
+        let group = vec![received, sent];
+        let ordinary = picture("g", 1, &[ADA, BO], &[(BO, 137), (OWN, 151), (ADA, 151)]);
+        let sim = json!({"_id": 1, "icc_id": "8900000000000000001", "sim_id": 0, "number": OWN});
+        // The phone says its number, or an ordinary group tells it.
+        for (sims, more) in [(vec![sim], vec![]), (vec![], vec![ordinary])] {
+            let mms = [group.clone(), more].concat();
+            let threads = restored_conversations(PhoneData {
+                mms,
+                sims,
+                ..PhoneData::default()
+            });
+            assert_eq!(threads[..2], [json!([ADA, BO]), json!([ADA, BO])]);
+        }
+        // Nothing tells the owner: one member too many, and nobody is missing.
+        let threads = restored_conversations(PhoneData {
+            mms: group,
+            ..PhoneData::default()
+        });
+        assert_eq!(threads, [json!([ADA, OWN, BO]), json!([ADA, OWN, BO])]);
+    }
+
+    /// A message of Ada's lists Bo and not the owner, so Bo looks like the owner. Bo writes to
+    /// the phone alone, and stays in the group.
+    #[test]
+    fn who_writes_to_the_phone_alone_is_never_taken_for_its_owner() {
+        let of_ada = picture("a", 1, &[ADA], &[(ADA, 137), (BO, 151)]);
+        let received = picture("r", 1, &[GROUP], &[(ADA, 137), (BO, 151)]);
+        let threads = |sms: Vec<Value>| {
+            restored_conversations(PhoneData {
+                sms,
+                mms: vec![of_ada.clone(), received.clone()],
+                ..PhoneData::default()
+            })
+        };
+        assert_eq!(threads(vec![sms(BO, 10, 1, "hi")])[1], json!([ADA, BO]));
+        assert_eq!(threads(vec![])[1], json!([ADA]), "as the files of the app");
     }
 
     /// Android needs somebody for the conversation. That is no reason to blame the whole phone.

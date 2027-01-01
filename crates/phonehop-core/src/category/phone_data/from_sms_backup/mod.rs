@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::category::phone_data::converted::{Counted, note};
 use crate::category::phone_data::export::Names;
+use crate::category::phone_data::people::Numbers;
 use crate::category::phone_data::{Copied, Count, keys};
 use crate::format::part_writer::PartSeriesWriter;
 use crate::sms_backup::records::{Ended, MOST_PIECES, Record};
@@ -243,32 +244,6 @@ impl<'a> Places<'a> {
     }
 }
 
-/// Many numbers, to ask whether one of them is the same as another. Each stands behind its end,
-/// because only those with the same end can be: so one is not held against all.
-#[derive(Debug, Default)]
-struct Numbers(BTreeSet<(String, String)>);
-
-impl Numbers {
-    fn all(&self) -> impl Iterator<Item = &str> {
-        self.0.iter().map(|(_, who)| who.as_str())
-    }
-
-    fn add(&mut self, who: &str, most: usize) {
-        if self.0.len() < most {
-            self.0.insert((keys::number(who), who.into()));
-        }
-    }
-
-    fn has(&self, who: &str) -> bool {
-        let first = (keys::number(who), String::new());
-        let mut with_this_end = self
-            .0
-            .range(&first..)
-            .take_while(|(end, _)| *end == first.0);
-        with_this_end.any(|(_, there)| keys::same_number(there, who))
-    }
-}
-
 /// Whether each number of one side is there on the other side.
 fn are_the_same_people(a: &str, b: &str) -> bool {
     if !a.contains(BETWEEN_PEOPLE) && !b.contains(BETWEEN_PEOPLE) {
@@ -421,6 +396,36 @@ impl Known {
         if self.names.len() < MOST_NAMES && !self.names.contains_key(number) {
             self.names.insert(number.into(), name.into());
         }
+    }
+}
+
+/// The numbers of a phone's owner, as the messages of one backup tell them, by the rule of the
+/// files. phonehop's own backups need them too: Android may list an RCS group under its own name,
+/// and then its people are those in the addresses of its messages, the owner among them.
+#[derive(Debug, Default)]
+pub(super) struct Owner(Known);
+
+impl Owner {
+    /// Somebody who has a conversation alone with the phone: never taken for its owner.
+    pub(super) fn talks_alone(&mut self, who: &str) {
+        self.0.talks_alone(0, who);
+    }
+
+    /// A picture message: `listed` is the people of its conversation, `people` its addresses,
+    /// each with its type.
+    pub(super) fn message(&mut self, of_box: Option<i64>, listed: &[&str], people: &[(&str, i64)]) {
+        messages::learn(&mut self.0, 0, of_box, listed, people);
+    }
+
+    /// A number that the phone gives as its own.
+    pub(super) fn is(&mut self, who: &str) {
+        self.0.phone(0).own.add(who, MOST_OWN_NUMBERS);
+    }
+
+    pub(super) fn numbers(mut self, stop: &StopFlag) -> Result<Numbers> {
+        self.0.phone(0);
+        self.0.settle(stop)?;
+        Ok(self.0.own(0).clone())
     }
 }
 
