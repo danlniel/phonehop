@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::category::phone_data::helper::{
     Helper, Lines, NO_MESSAGES, READ_RESTRICTED, Send, WRITE_SMS,
 };
-use crate::category::phone_data::people::{People, Reading, is_person};
+use crate::category::phone_data::people::{People, Reading};
 use crate::category::phone_data::text_files::{
     TextFiles, append, each_file, is_ours, read_all, read_text,
 };
@@ -356,18 +356,6 @@ impl Mms {
                 texts.collect::<String>()
             ),
         }
-    }
-
-    /// The others in the conversation. When the phone listed nobody there, such as an RCS group
-    /// under its own name, they are those in the addresses of the message.
-    pub(super) fn others(&self) -> Vec<String> {
-        let listed = self.thread.iter().filter(|who| is_person(who));
-        let mut others: Vec<String> = listed.cloned().collect();
-        if others.is_empty() {
-            let all = self.addrs.iter().map(|a| text(a, "address"));
-            others = all.filter(|who| is_person(who)).collect();
-        }
-        others
     }
 
     /// Sends the message as the helper takes it.

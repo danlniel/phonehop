@@ -8,7 +8,7 @@ use crate::Result;
 use crate::category::phone_data::export::Pages;
 use crate::category::phone_data::export::page::{link, page};
 use crate::category::phone_data::messages::{ENDINGS, Mms, RECEIVED, bare_kind, is_layout};
-use crate::category::phone_data::people::is_person;
+use crate::category::phone_data::people::{People, Reading, is_person};
 use crate::category::phone_data::text_files::{each_sound_file, is_ours, read_all, read_text};
 use crate::category::phone_data::{Count, Row, keys, number, text};
 use crate::export_dir::{ExportDir, Exported, OpenFile, safe_name};
@@ -70,6 +70,8 @@ struct Conversations {
     all: Vec<Conversation>,
     /// Those with the same last digits.
     alike: HashMap<String, Vec<usize>>,
+    /// Who is in a conversation that the phone listed under nobody.
+    people: People,
 }
 
 /// Two texts, each on its own lines.
@@ -144,7 +146,7 @@ impl Conversations {
     }
 
     fn mms(&mut self, m: &Mms) -> (usize, usize) {
-        let members = m.others();
+        let members = self.people.of(m);
         let sender = m.addrs.iter().find(|a| number(a, "type") == SENDER);
         let sender = sender.map(|a| text(a, "address")).filter(|a| is_person(a));
         let parts = || {
@@ -355,7 +357,17 @@ pub fn export(
 ) -> Result<Exported> {
     // Begun first, so that no conversation gets its name.
     let mut index = out.begin(&format!("{FOLDER}index.html"))?;
-    let mut book = Conversations::default();
+    // Who is in a conversation that the phone listed under nobody, such as an RCS group under
+    // its own name, takes a reading of the whole backup first.
+    let mut reading = Reading::default();
+    each_sound_file(series, |name, file| {
+        stop.look()?;
+        reading.file(name, file)
+    })?;
+    let mut book = Conversations {
+        people: reading.end(stop)?,
+        ..Conversations::default()
+    };
     // The picture message whose files come next: its folder, and where it is in the book.
     let mut open: Option<(String, (usize, usize))> = None;
     let (mut n, mut strays) = (0, 0u64);
