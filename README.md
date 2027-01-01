@@ -164,7 +164,7 @@ App data, Wi-Fi passwords and device IDs hold logins and secrets, so phonehop pu
 
 This version of phonehop does not copy RCS chats (the messaging app keeps them for itself), message drafts and messages that were not sent, voicemail, blocked numbers, an SD card, a work profile, Samsung's Secure Folder, or apps that came with the phone (only their app media). `backup`, `transfer` and `verify` say so at the end.
 
-RCS chats are the messages that Google Messages sends over the internet. That app keeps them for itself, so it has to move them itself. RCS messages that you received and that Android also keeps in its shared message database come along like any other message. So a chat can arrive with one side only.
+RCS chats are the messages that Google Messages sends over the internet. That app keeps them for itself, so it has to move them itself. Android's shared message database can have a part of them, mostly some that you received. phonehop copies what Android shows of these, so a chat can arrive with gaps or with one side only, and a group can stand under a long address in place of its people. Do not count on it.
 
 ## Commands
 
@@ -277,7 +277,7 @@ phonehop reads a backup that Finder, iTunes, the Apple Devices app or `ideviceba
    - **With the USB cable:** in the app, open Menu > Settings > Backup location > Local backup folder and choose a folder. Make a new backup, connect the phone and copy that folder. Finder on a Mac does not show Android phones, so one of the other ways is easier there.
    - **Send them:** open Menu > View backups, choose the tab **Local**, tap the three dots and then **Send File**. Messages and calls are separate files, so send both.
    - **From the cloud:** if the app saves to Google Drive, Dropbox, OneDrive or WebDAV, download the files from there.
-2. Run `phonehop inspect FOLDER`. It lists the files and says what comes, and what stays behind and why.
+2. Run `phonehop inspect FOLDER`. It says how many files it reads and lists the newest 20; with `--json` all of them: look whether the number is right. It also says what comes, and what stays behind and why.
 3. Connect the Android phone and run `phonehop restore FOLDER`, or pick the folder in `phonehop gui`. For pages instead, run `phonehop export FOLDER --to DIR`, which needs no phone.
 
 In place of the folder you can name one file, `.xml` or `.xml.zip`.
@@ -289,7 +289,7 @@ In place of the folder you can name one file, `.xml` or `.xml.zip`.
 
 - **Nothing comes twice.** All files of a folder are read together, but not those in folders inside it. Most people have many files that repeat each other: each message and each call comes once, and a second restore adds nothing.
 - **Pictures come only when the app saved them.** It can also make backups without them.
-- **RCS chats come as far as the app saved them.** Sent RCS messages are missing from about June 2026 on, because [the app can no longer read them](https://www.synctech.com.au/faqs/why-are-my-outgoing-rcs-messages-not-being-backed-up/).
+- **RCS chats come as far as the app saved them,** and that can be only a part. Sent ones are missing from about May or June 2026 on, because [the app can no longer read them](https://www.synctech.com.au/faqs/why-are-my-outgoing-rcs-messages-not-being-backed-up/). End-to-end encrypted ones can be missing, too, unless the app was the phone's messaging app while it made the backup: [what its maker says](https://www.synctech.com.au/faqs/why-are-some-messages-missing-from-the-backup/).
 - **A damaged file is named,** and what can still be read of it comes. If several files were joined into one, all of them are read.
 - **Unpack a file with a password first,** for example with 7-Zip. Do the same with a ZIP file that has several XML files, into a folder: phonehop reads only the first one, and says so.
 - **The files are not encrypted.** Anyone who gets them can read your messages. Delete them when you no longer need them.
