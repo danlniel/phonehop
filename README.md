@@ -164,7 +164,7 @@ App data, Wi-Fi passwords and device IDs hold logins and secrets, so phonehop pu
 
 This version of phonehop does not copy RCS chats (the messaging app keeps them for itself), message drafts and messages that were not sent, voicemail, blocked numbers, an SD card, a work profile, Samsung's Secure Folder, or apps that came with the phone (only their app media). `backup`, `transfer` and `verify` say so at the end.
 
-RCS chats are the messages that Google Messages sends over the internet. That app keeps them for itself, so it has to move them itself. Android's shared message database can have a part of them, mostly some that you received. phonehop copies what Android shows of these, so a chat can arrive with gaps or with one side only, and a group can stand under a long address in place of its people. Do not count on it.
+RCS chats are the messages that Google Messages sends over the internet. That app keeps them for itself, so it has to move them itself. Android's shared message database can have a part of them, mostly some that you received. phonehop copies what Android shows of these, so a chat can arrive with gaps or with one side only. Where Android lists a group under a long address in place of its people, phonehop takes the people from the group's messages; your own number can be among them when nothing in the backup says which number is yours. Do not count on it.
 
 ## Commands
 
