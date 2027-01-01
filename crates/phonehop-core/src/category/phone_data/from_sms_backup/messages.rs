@@ -146,21 +146,53 @@ fn people(m: &Message) -> impl Iterator<Item = (&str, i64)> {
     all.filter_map(|p| Some((address(p.text("address")?)?, p.number("type").unwrap_or(TO))))
 }
 
-/// A received message of one person went to that person's number and to nobody else but the owner
-/// of the phone.
-fn own_number(m: &Message) -> Option<&str> {
-    let of_box = m.columns.number("msg_box");
-    let own = match (of_box, listed(m).as_slice()) {
-        (Some(SENT), _) => people(m).find(|(_, kind)| *kind == FROM)?.0,
-        (Some(RECEIVED), [one]) => {
-            let mut others =
-                people(m).filter(|(who, kind)| *kind == TO && !keys::same_number(who, one));
+/// A received message went to the people of its conversation and to nobody else but the owner
+/// of the phone: Android leaves the owner out of the people, and not out of the receivers.
+fn own_number<'a>(
+    of_box: Option<i64>,
+    listed: &[&str],
+    people: &[(&'a str, i64)],
+) -> Option<&'a str> {
+    let own = match of_box {
+        Some(SENT) => people.iter().find(|(_, kind)| *kind == FROM)?.0,
+        Some(RECEIVED) if !listed.is_empty() => {
+            let outside = |who: &str| !listed.iter().any(|one| keys::same_number(who, one));
+            let mut others = people
+                .iter()
+                .filter(|(who, kind)| *kind == TO && outside(who));
             let own = others.next()?.0;
             others.next().is_none().then_some(own)?
         }
         _ => return None,
     };
     (own != OWN_NUMBER).then_some(own)
+}
+
+/// What a picture message says about the owner of the phone. `listed`: the people of its
+/// conversation; `people`: its addresses, each with its type.
+pub(super) fn learn(
+    known: &mut Known,
+    backup: usize,
+    of_box: Option<i64>,
+    listed: &[&str],
+    people: &[(&str, i64)],
+) {
+    if let [one] = listed {
+        known.talks_alone(backup, one);
+    }
+    if of_box == Some(RECEIVED) {
+        let from = people.iter().filter(|(_, kind)| *kind == FROM);
+        from.for_each(|(who, _)| known.wrote(backup, who));
+    }
+    if let Some(own) = own_number(of_box, listed, people) {
+        let phone = known.phone(backup);
+        // Whoever sent a message with this phone is its owner, also after a note to oneself.
+        let numbers = match of_box {
+            Some(SENT) => &mut phone.own,
+            _ => &mut phone.perhaps_own,
+        };
+        numbers.add(own, MOST_OWN_NUMBERS);
+    }
 }
 
 fn kind_of(part: &records::Part) -> &str {
@@ -272,24 +304,12 @@ fn bytes_of(data: &Data) -> u64 {
 }
 
 pub(super) fn judge(m: &Message, known: &mut Known, backup: usize) -> Judged<Why> {
-    if let [one] = listed(m)[..] {
-        known.talks_alone(backup, one);
+    let (others, addresses): (_, Vec<_>) = (listed(m), people(m).collect());
+    if let [one] = others[..] {
         known.name(Some(one), m.columns.text("contact_name"));
     }
     let of_box = m.columns.number("msg_box");
-    if of_box == Some(RECEIVED) {
-        let from = people(m).filter(|(_, kind)| *kind == FROM);
-        from.for_each(|(who, _)| known.wrote(backup, who));
-    }
-    if let Some(own) = own_number(m) {
-        let phone = known.phone(backup);
-        // Whoever sent a message with this phone is its owner, also after a note to oneself.
-        let numbers = match of_box {
-            Some(SENT) => &mut phone.own,
-            _ => &mut phone.perhaps_own,
-        };
-        numbers.add(own, MOST_OWN_NUMBERS);
-    }
+    learn(known, backup, of_box, &others, &addresses);
     let arranges = |p: &records::Part| is_layout(&bare_kind(kind_of(p)));
     let mut parts = m.parts.iter().filter(|p| !arranges(p));
     let too_long = |name| m.columns.is_too_long(name);
@@ -308,10 +328,10 @@ pub(super) fn judge(m: &Message, known: &mut Known, backup: usize) -> Judged<Why
         } else if m.too_long
             || too_long("sub")
             || too_long("address")
-            || listed(m).len() > records::MOST_PIECES
+            || others.len() > records::MOST_PIECES
         {
             Some(Why::TooLong)
-        } else if listed(m).is_empty() && people(m).all(|(who, _)| who == OWN_NUMBER) {
+        } else if others.is_empty() && addresses.iter().all(|(who, _)| *who == OWN_NUMBER) {
             Some(Why::OfNobody)
         } else if subject(m).is_some() || parts.any(has_content) {
             None
@@ -740,6 +760,34 @@ mod tests {
             "<mms date='1000' msg_box='2' address='{own}'>{WORDS}<addrs><addr address='{own}' type='137'/><addr address='{own}' type='151'/></addrs></mms>"
         );
         assert_eq!(mms(&picture)[0].thread, [own]);
+    }
+
+    /// Android leaves the phone's own number out of the people of a conversation, and not out of
+    /// the receivers of a message: the one receiver beyond them is the owner, also in a group.
+    #[test]
+    fn a_group_of_picture_messages_tells_the_owner() {
+        let (own, ada, bo) = ("+49305550999", "+49305550111", "+49305550222");
+        let people = [addr(ada, 137), addr(own, 151), addr(bo, 151)].concat();
+        let rcs = format!(
+            "<mms date='2000000' msg_box='1' address='abc@rcs.google.com' m_id='r'>{WORDS}<addrs>{people}</addrs></mms>"
+        );
+        assert_eq!(
+            mms(&rcs)[0].thread,
+            [ada, own, bo],
+            "nothing tells the owner"
+        );
+        let group = format!(
+            "<mms date='1000000' msg_box='1' address='{ada}~{bo}' m_id='g'>{WORDS}<addrs>{people}</addrs></mms>"
+        );
+        let all = mms(&format!("{group}{rcs}"));
+        assert_eq!(all[1].thread, [ada, bo]);
+        // Nobody to tell apart from the owner: a group without the owner among its receivers.
+        let without = [addr(ada, 137), addr(bo, 151)].concat();
+        let group = format!(
+            "<mms date='1000000' msg_box='1' address='{ada}~{bo}' m_id='g'>{WORDS}<addrs>{without}</addrs></mms>"
+        );
+        let all = mms(&format!("{group}{rcs}"));
+        assert_eq!(all[1].thread, [ada, own, bo]);
     }
 
     fn addr(who: &str, kind: i64) -> String {
