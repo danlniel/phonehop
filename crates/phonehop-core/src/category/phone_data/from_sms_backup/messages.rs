@@ -13,6 +13,7 @@ use crate::category::phone_data::from_sms_backup::{
 use crate::category::phone_data::messages::{
     Mms, NOT_DOWNLOADED, OWN_NUMBER, PLAIN, Part, RECEIVED, SENT, bare_kind, ending, is_layout,
 };
+use crate::category::phone_data::people::{is_person, is_rcs_group};
 use crate::category::phone_data::text_files::{TextFiles, append};
 use crate::category::phone_data::{Copied, Count, Row, keys};
 use crate::format::part_writer::{PartSeriesWriter, append_json_entry};
@@ -26,9 +27,6 @@ const TO: i64 = 151;
 /// What an MMS is: sent, or received and downloaded. The others are reports about one.
 const WAS_SENT: i64 = 128;
 const WAS_RECEIVED: i64 = 132;
-/// Google Messages names an RCS group so, in place of the people in it. A company is
-/// `…@bot.rcs.google.com`, and that is its address.
-const RCS_GROUP: &str = "@rcs.google.com";
 /// Google's own notes, not words for people.
 const PROTO: &str = "proto:";
 
@@ -139,8 +137,7 @@ fn listed(m: &Message) -> Vec<&str> {
     let all = m.columns.text("address").unwrap_or_default();
     let all = all.split(BETWEEN_PEOPLE);
     let all = all.filter_map(address);
-    all.filter(|a| *a != OWN_NUMBER && !a.ends_with(RCS_GROUP))
-        .collect()
+    all.filter(|a| is_person(a)).collect()
 }
 
 /// Each with its type.
@@ -453,7 +450,7 @@ fn conversation(m: &Message, own: &Numbers) -> (Vec<String>, Vec<Row>) {
 /// What an RCS group is called.
 fn group_name(m: &Message) -> Option<String> {
     let of = &m.columns;
-    let is_group = of.text("address").is_some_and(|a| a.ends_with(RCS_GROUP));
+    let is_group = of.text("address").is_some_and(is_rcs_group);
     let name = of.text("contact_name").filter(|_| is_group)?;
     visible_name(name).map(Into::into)
 }

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use crate::category::phone_data::helper::{
     Helper, Lines, NO_MESSAGES, READ_RESTRICTED, Send, WRITE_SMS,
 };
+use crate::category::phone_data::people::is_person;
 use crate::category::phone_data::text_files::{
     TextFiles, append, each_file, is_ours, read_all, read_text,
 };
@@ -356,6 +357,18 @@ impl Mms {
         }
     }
 
+    /// The others in the conversation. When the phone listed nobody there, such as an RCS group
+    /// under its own name, they are those in the addresses of the message.
+    fn others(&self) -> Vec<String> {
+        let listed = self.thread.iter().filter(|who| is_person(who));
+        let mut others: Vec<String> = listed.cloned().collect();
+        if others.is_empty() {
+            let all = self.addrs.iter().map(|a| text(a, "address"));
+            others = all.filter(|who| is_person(who)).collect();
+        }
+        others
+    }
+
     /// Sends the message as the helper takes it.
     fn send(mut self, mut files: Files, send: &mut Send) -> Result<()> {
         // Google Messages does not show a message that says it came over RCS.
@@ -365,10 +378,7 @@ impl Mms {
         }
         for_any_sim(&mut self.mms);
         self.group_name = None;
-        if self.thread.is_empty() {
-            let others = self.addrs.iter().map(|a| text(a, "address"));
-            self.thread = others.filter(|a| a != OWN_NUMBER).collect();
-        }
+        self.thread = self.others();
         let mut data = Vec::new();
         for (i, part) in self.parts.iter_mut().enumerate() {
             if let Some(name) = part.file.take() {
@@ -910,6 +920,50 @@ mod tests {
         let back = &new.phone_data().mms[0].0["parts"];
         let kinds: Vec<&Value> = back.as_array().unwrap().iter().map(|p| &p["ct"]).collect();
         assert_eq!(kinds, ["text/plain", "text/html"]);
+    }
+
+    /// What the new phone gets as the conversation of one message of the old one, with these
+    /// people in its conversation and these addresses (type 137 is the sender).
+    fn restored_conversation(thread: &[&str], addrs: &[(&str, u64)]) -> Value {
+        let (mut line, files) = mms("id-1", 20, 1, "look", b"jpeg-1");
+        line["thread"] = json!(thread);
+        let addrs = addrs
+            .iter()
+            .map(|(who, kind)| json!({"address": who, "type": kind}));
+        line["addrs"] = addrs.collect();
+        let old = FakeDevice::android(34);
+        old.set_phone_data(PhoneData {
+            mms: vec![(line, files)],
+            ..PhoneData::default()
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, parts) = back_up(&old, tmp.path());
+        let new = FakeDevice::android(34);
+        for added in [1, 0] {
+            let r = put_back(&new, tmp.path(), &parts).unwrap();
+            assert_eq!((r.added, r.already), (added, 1 - added), "{thread:?}");
+        }
+        new.phone_data().mms[0].0["thread"].clone()
+    }
+
+    /// Google Messages writes an RCS group's own name as the only one in its conversation. On
+    /// the new phone that name is nobody: an answer there would reach none of the people.
+    #[test]
+    fn an_rcs_group_comes_back_with_its_people() {
+        let (ada, bo, group) = ("+4930555001", "+4930555002", "abc123@rcs.google.com");
+        let people = [(ada, 137), (bo, 151), (OWN_NUMBER, 151)];
+        assert_eq!(restored_conversation(&[group], &people), json!([ada, bo]));
+        let sent = [(OWN_NUMBER, 137), (ada, 151), (bo, 151), (group, 151)];
+        assert_eq!(restored_conversation(&[group], &sent), json!([ada, bo]));
+        // A company, a chat with one person, and a group of picture messages stay as they are.
+        let shop = "x@bot.rcs.google.com";
+        let from_the_shop = [(shop, 137), (OWN_NUMBER, 151)];
+        assert_eq!(
+            restored_conversation(&[shop], &from_the_shop),
+            json!([shop])
+        );
+        assert_eq!(restored_conversation(&[ada], &people), json!([ada]));
+        assert_eq!(restored_conversation(&[bo, ada], &people), json!([bo, ada]));
     }
 
     /// Android needs somebody for the conversation. That is no reason to blame the whole phone.

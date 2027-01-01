@@ -20,6 +20,7 @@ pub mod helper;
 mod ical;
 mod keys;
 pub mod messages;
+mod people;
 mod text_files;
 mod vcard;
 
