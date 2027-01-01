@@ -506,7 +506,7 @@ mod tests {
     use crate::category::phone_data::tests;
     use crate::fake_phone::{FakeDevice, PhoneData};
     use crate::format::PartInfo;
-    use crate::test_support::{ADA, BO, OWN, OwnerFrom, rcs_group_phone};
+    use crate::test_support::{ADA, BO, OWN, OwnerFrom, phone_with_a_former_sim, rcs_group_phone};
 
     fn back_up(dev: &FakeDevice, dir: &Path) -> (Copied, Vec<PartInfo>) {
         tests::back_up(dev, dir, CategoryId::Messages, |h, w| {
@@ -1002,6 +1002,32 @@ mod tests {
             let threads = restored_conversations(&rcs_group_phone(owner));
             assert_eq!(threads[..2], [people.clone(), people], "{owner:?}");
         }
+    }
+
+    /// Android also lists the SIMs that are in the phone no more, and the number of one can be
+    /// somebody else's by now. Bo has it and writes to the phone alone, so Bo stays in the group.
+    #[test]
+    fn who_has_the_number_of_a_former_sim_stays_in_the_group() {
+        for slot in [Some(-1), None] {
+            let threads = restored_conversations(&phone_with_a_former_sim(slot));
+            assert_eq!(threads, [json!([ADA, BO]), json!([ADA, BO])], "{slot:?}");
+        }
+    }
+
+    /// A group is older than the phone's SIM, and some of its messages went to the number that the
+    /// owner had before.
+    #[test]
+    fn the_number_that_the_owner_had_before_is_nobody_in_a_group() {
+        let before = "+4930555998";
+        let old = rcs_group_phone(OwnerFrom::Sim);
+        let mut data = old.phone_data();
+        data.sims
+            .push(json!({"_id": 2, "sim_id": -1, "number": before}));
+        let people = [(ADA, 137), (before, 151), (BO, 151)];
+        data.mms.push(picture("old", 1, &[GROUP], &people));
+        old.set_phone_data(data);
+        let group = json!([ADA, BO]);
+        assert_eq!(restored_conversations(&old), vec![group; 3]);
     }
 
     /// A message of Ada's lists Bo and not the owner, so Bo looks like the owner. Bo writes to

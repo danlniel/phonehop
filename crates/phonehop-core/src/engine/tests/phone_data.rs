@@ -18,7 +18,8 @@ use crate::model::category::CategoryId;
 use crate::model::event::Event;
 use crate::model::report::{Outcome, Report};
 use crate::test_support::{
-    ADA, BO, OWN, OwnerFrom, job, people_phone, rcs_group_phone, restore_job, source_phone,
+    ADA, BO, OWN, OwnerFrom, job, people_phone, phone_with_a_former_sim, rcs_group_phone,
+    restore_job, source_phone,
 };
 
 const KINDS: [CategoryId; 4] = CategoryId::PHONE_DATA;
@@ -488,6 +489,19 @@ fn a_move_brings_an_rcs_group_as_one_conversation() {
         let threads: Vec<_> = data.mms.iter().map(|(m, _)| &m["thread"]).collect();
         assert_eq!(threads[..2], [&people, &people], "{owner:?}");
     }
+}
+
+/// The number of a SIM that is in the old phone no more can be somebody else's by now. Bo has it,
+/// and stays in the group.
+#[test]
+fn a_move_keeps_who_has_the_number_of_a_former_sim() {
+    let old = phone_with_a_former_sim(Some(-1));
+    let new = FakeDevice::android(36).with_serial("NEW01");
+    let tmp = tempfile::tempdir().unwrap();
+    run_transfer(transfer(&old, &new, tmp.path()), &mut |_: &Event| {}).unwrap();
+    let data = new.phone_data();
+    let threads: Vec<_> = data.mms.iter().map(|(m, _)| &m["thread"]).collect();
+    assert_eq!(threads, [&json!([ADA, BO]), &json!([ADA, BO])]);
 }
 
 /// phonehop cannot take its file away from a phone that is gone: it says so, and the next run

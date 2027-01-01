@@ -148,8 +148,15 @@ impl Reading {
         } else if name == "sims.json" {
             let sims: Value = serde_json::from_slice(&read_all(file)?)?;
             for sim in sims.as_array().into_iter().flatten() {
-                let own = sim["number"].as_str().filter(|n| is_person(n));
-                own.into_iter().for_each(|own| self.owner.is(own));
+                let Some(own) = sim["number"].as_str().filter(|n| is_person(n)) else {
+                    continue;
+                };
+                // Android also lists the SIMs that are in the phone no more, in no slot. The
+                // number of such a one can be somebody else's by now.
+                match sim["sim_id"].as_i64() {
+                    Some(0..) => self.owner.is(own),
+                    _ => self.owner.may_be(own),
+                }
             }
         }
         Ok(())

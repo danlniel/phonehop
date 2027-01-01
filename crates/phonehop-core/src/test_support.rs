@@ -344,3 +344,16 @@ pub fn rcs_group_phone(owner: OwnerFrom) -> FakeDevice {
     });
     phone
 }
+
+/// `rcs_group_phone` with its SIM, and one that was in the phone before: Bo has its number now,
+/// and also writes to the phone alone. `slot`: what Android says of such a SIM, or nothing.
+pub fn phone_with_a_former_sim(slot: Option<i64>) -> FakeDevice {
+    let phone = rcs_group_phone(OwnerFrom::Sim);
+    let mut data = phone.phone_data();
+    data.sims
+        .push(json!({"_id": 2, "icc_id": "8900000000000000002", "sim_id": slot, "number": BO}));
+    data.sms
+        .push(json!({"address": BO, "date": 1000, "type": 1, "read": 1, "body": "hi"}));
+    phone.set_phone_data(data);
+    phone
+}

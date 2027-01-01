@@ -278,7 +278,7 @@ struct Known {
 #[derive(Debug, Default)]
 struct Phone {
     own: Numbers,
-    /// The same, as far as a received message lets one guess.
+    /// The same, as far as a received message or a former SIM lets one guess.
     perhaps_own: Numbers,
     /// Of `Known::one_phone`.
     is_the_one: bool,
@@ -420,6 +420,11 @@ impl Owner {
     /// A number that the phone gives as its own.
     pub(super) fn is(&mut self, who: &str) {
         self.0.phone(0).own.add(who, MOST_OWN_NUMBERS);
+    }
+
+    /// A number that was the phone's own once: a guess, as a received message lets one make.
+    pub(super) fn may_be(&mut self, who: &str) {
+        self.0.phone(0).perhaps_own.add(who, MOST_OWN_NUMBERS);
     }
 
     pub(super) fn numbers(mut self, stop: &StopFlag) -> Result<Numbers> {
