@@ -359,7 +359,7 @@ impl Mms {
 
     /// The others in the conversation. When the phone listed nobody there, such as an RCS group
     /// under its own name, they are those in the addresses of the message.
-    fn others(&self) -> Vec<String> {
+    pub(super) fn others(&self) -> Vec<String> {
         let listed = self.thread.iter().filter(|who| is_person(who));
         let mut others: Vec<String> = listed.cloned().collect();
         if others.is_empty() {
