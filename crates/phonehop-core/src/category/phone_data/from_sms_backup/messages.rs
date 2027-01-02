@@ -7,12 +7,13 @@ use serde_json::{Value, json};
 use crate::Result;
 use crate::category::phone_data::converted::{left_out, plain_name};
 use crate::category::phone_data::from_sms_backup::{
-    BETWEEN_PEOPLE, FilesLeft, Judged, Known, MOST_OWN_NUMBERS, Numbers, address, key, millis,
-    seconds, visible_name,
+    BETWEEN_PEOPLE, FilesLeft, Judged, Known, MOST_OWN_NUMBERS, address, key, millis, seconds,
+    visible_name,
 };
 use crate::category::phone_data::messages::{
     Mms, NOT_DOWNLOADED, OWN_NUMBER, PLAIN, Part, RECEIVED, SENT, bare_kind, ending, is_layout,
 };
+use crate::category::phone_data::people::{Numbers, is_person, is_rcs_group, the_others};
 use crate::category::phone_data::text_files::{TextFiles, append};
 use crate::category::phone_data::{Copied, Count, Row, keys};
 use crate::format::part_writer::{PartSeriesWriter, append_json_entry};
@@ -26,9 +27,6 @@ const TO: i64 = 151;
 /// What an MMS is: sent, or received and downloaded. The others are reports about one.
 const WAS_SENT: i64 = 128;
 const WAS_RECEIVED: i64 = 132;
-/// Google Messages names an RCS group so, in place of the people in it. A company is
-/// `…@bot.rcs.google.com`, and that is its address.
-const RCS_GROUP: &str = "@rcs.google.com";
 /// Google's own notes, not words for people.
 const PROTO: &str = "proto:";
 
@@ -139,8 +137,7 @@ fn listed(m: &Message) -> Vec<&str> {
     let all = m.columns.text("address").unwrap_or_default();
     let all = all.split(BETWEEN_PEOPLE);
     let all = all.filter_map(address);
-    all.filter(|a| *a != OWN_NUMBER && !a.ends_with(RCS_GROUP))
-        .collect()
+    all.filter(|a| is_person(a)).collect()
 }
 
 /// Each with its type.
@@ -149,21 +146,53 @@ fn people(m: &Message) -> impl Iterator<Item = (&str, i64)> {
     all.filter_map(|p| Some((address(p.text("address")?)?, p.number("type").unwrap_or(TO))))
 }
 
-/// A received message of one person went to that person's number and to nobody else but the owner
-/// of the phone.
-fn own_number(m: &Message) -> Option<&str> {
-    let of_box = m.columns.number("msg_box");
-    let own = match (of_box, listed(m).as_slice()) {
-        (Some(SENT), _) => people(m).find(|(_, kind)| *kind == FROM)?.0,
-        (Some(RECEIVED), [one]) => {
-            let mut others =
-                people(m).filter(|(who, kind)| *kind == TO && !keys::same_number(who, one));
+/// A received message went to the people of its conversation and to nobody else but the owner
+/// of the phone: Android leaves the owner out of the people, and not out of the receivers.
+fn own_number<'a>(
+    of_box: Option<i64>,
+    listed: &[&str],
+    people: &[(&'a str, i64)],
+) -> Option<&'a str> {
+    let own = match of_box {
+        Some(SENT) => people.iter().find(|(_, kind)| *kind == FROM)?.0,
+        Some(RECEIVED) if !listed.is_empty() => {
+            let outside = |who: &str| !listed.iter().any(|one| keys::same_number(who, one));
+            let mut others = people
+                .iter()
+                .filter(|(who, kind)| *kind == TO && outside(who));
             let own = others.next()?.0;
             others.next().is_none().then_some(own)?
         }
         _ => return None,
     };
     (own != OWN_NUMBER).then_some(own)
+}
+
+/// What a picture message says about the owner of the phone. `listed`: the people of its
+/// conversation; `people`: its addresses, each with its type.
+pub(super) fn learn(
+    known: &mut Known,
+    backup: usize,
+    of_box: Option<i64>,
+    listed: &[&str],
+    people: &[(&str, i64)],
+) {
+    if let [one] = listed {
+        known.talks_alone(backup, one);
+    }
+    if of_box == Some(RECEIVED) {
+        let from = people.iter().filter(|(_, kind)| *kind == FROM);
+        from.for_each(|(who, _)| known.wrote(backup, who));
+    }
+    if let Some(own) = own_number(of_box, listed, people) {
+        let phone = known.phone(backup);
+        // Whoever sent a message with this phone is its owner, also after a note to oneself.
+        let numbers = match of_box {
+            Some(SENT) => &mut phone.own,
+            _ => &mut phone.perhaps_own,
+        };
+        numbers.add(own, MOST_OWN_NUMBERS);
+    }
 }
 
 fn kind_of(part: &records::Part) -> &str {
@@ -275,24 +304,12 @@ fn bytes_of(data: &Data) -> u64 {
 }
 
 pub(super) fn judge(m: &Message, known: &mut Known, backup: usize) -> Judged<Why> {
-    if let [one] = listed(m)[..] {
-        known.talks_alone(backup, one);
+    let (others, addresses): (_, Vec<_>) = (listed(m), people(m).collect());
+    if let [one] = others[..] {
         known.name(Some(one), m.columns.text("contact_name"));
     }
     let of_box = m.columns.number("msg_box");
-    if of_box == Some(RECEIVED) {
-        let from = people(m).filter(|(_, kind)| *kind == FROM);
-        from.for_each(|(who, _)| known.wrote(backup, who));
-    }
-    if let Some(own) = own_number(m) {
-        let phone = known.phone(backup);
-        // Whoever sent a message with this phone is its owner, also after a note to oneself.
-        let numbers = match of_box {
-            Some(SENT) => &mut phone.own,
-            _ => &mut phone.perhaps_own,
-        };
-        numbers.add(own, MOST_OWN_NUMBERS);
-    }
+    learn(known, backup, of_box, &others, &addresses);
     let arranges = |p: &records::Part| is_layout(&bare_kind(kind_of(p)));
     let mut parts = m.parts.iter().filter(|p| !arranges(p));
     let too_long = |name| m.columns.is_too_long(name);
@@ -311,10 +328,10 @@ pub(super) fn judge(m: &Message, known: &mut Known, backup: usize) -> Judged<Why
         } else if m.too_long
             || too_long("sub")
             || too_long("address")
-            || listed(m).len() > records::MOST_PIECES
+            || others.len() > records::MOST_PIECES
         {
             Some(Why::TooLong)
-        } else if listed(m).is_empty() && people(m).all(|(who, _)| who == OWN_NUMBER) {
+        } else if others.is_empty() && addresses.iter().all(|(who, _)| *who == OWN_NUMBER) {
             Some(Why::OfNobody)
         } else if subject(m).is_some() || parts.any(has_content) {
             None
@@ -414,18 +431,7 @@ fn conversation(m: &Message, own: &Numbers) -> (Vec<String>, Vec<Row>) {
     if all.is_empty() {
         all = people(m).map(|(who, _)| who).collect();
     }
-    all.retain(|who| *who != OWN_NUMBER);
-    let (mut others, mut there) = (Vec::new(), Numbers::default());
-    for who in &all {
-        if !own.has(who) && !there.has(who) {
-            there.add(who, records::MOST_PIECES);
-            others.push(who.to_string());
-        }
-    }
-    // Somebody who writes to the own number.
-    if others.is_empty() {
-        others.extend(all.first().map(|who| who.to_string()));
-    }
+    let others = the_others(&all, own);
     let charset = |p: &Attributes| p.number("charset").unwrap_or(UTF_8);
     let written = m.people.iter().filter_map(|p| {
         let who = address(p.text("address")?)?;
@@ -453,7 +459,7 @@ fn conversation(m: &Message, own: &Numbers) -> (Vec<String>, Vec<Row>) {
 /// What an RCS group is called.
 fn group_name(m: &Message) -> Option<String> {
     let of = &m.columns;
-    let is_group = of.text("address").is_some_and(|a| a.ends_with(RCS_GROUP));
+    let is_group = of.text("address").is_some_and(is_rcs_group);
     let name = of.text("contact_name").filter(|_| is_group)?;
     visible_name(name).map(Into::into)
 }
@@ -743,6 +749,55 @@ mod tests {
             "<mms date='1000' msg_box='2' address='{own}'>{WORDS}<addrs><addr address='{own}' type='137'/><addr address='{own}' type='151'/></addrs></mms>"
         );
         assert_eq!(mms(&picture)[0].thread, [own]);
+    }
+
+    /// Android leaves the phone's own number out of the people of a conversation, and not out of
+    /// the receivers of a message: the one receiver beyond them is the owner, also in a group.
+    #[test]
+    fn a_group_of_picture_messages_tells_the_owner() {
+        let (own, ada, bo) = ("+49305550999", "+49305550111", "+49305550222");
+        let people = [addr(ada, 137), addr(own, 151), addr(bo, 151)].concat();
+        let rcs = format!(
+            "<mms date='2000000' msg_box='1' address='abc@rcs.google.com' m_id='r'>{WORDS}<addrs>{people}</addrs></mms>"
+        );
+        assert_eq!(
+            mms(&rcs)[0].thread,
+            [ada, own, bo],
+            "nothing tells the owner"
+        );
+        let group = format!(
+            "<mms date='1000000' msg_box='1' address='{ada}~{bo}' m_id='g'>{WORDS}<addrs>{people}</addrs></mms>"
+        );
+        let all = mms(&format!("{group}{rcs}"));
+        assert_eq!(all[1].thread, [ada, bo]);
+        // Nobody to tell apart from the owner: a group without the owner among its receivers.
+        let without = [addr(ada, 137), addr(bo, 151)].concat();
+        let group = format!(
+            "<mms date='1000000' msg_box='1' address='{ada}~{bo}' m_id='g'>{WORDS}<addrs>{without}</addrs></mms>"
+        );
+        let all = mms(&format!("{group}{rcs}"));
+        assert_eq!(all[1].thread, [ada, own, bo]);
+    }
+
+    /// Android leaves the only one in the To of a message out of its conversation, as if that were
+    /// the owner, also when it is Cy and the owner is in the Cc. Cy wrote in the RCS group, so Cy
+    /// is not the owner.
+    #[test]
+    fn who_wrote_to_the_phone_is_not_taken_for_its_owner() {
+        let (own, ada) = ("+49305550999", "+49305550111");
+        let (bo, cy) = ("+49305550222", "+49305550333");
+        let to_cy = [addr(ada, 137), addr(cy, 151), addr(bo, 130), addr(own, 130)].concat();
+        let group = format!(
+            "<mms date='1000000' msg_box='1' address='{ada}~{bo}' m_id='g'>{WORDS}<addrs>{to_cy}</addrs></mms>"
+        );
+        for cy in [cy, "030 5550333"] {
+            let of_cy = [addr(own, 151), addr(ada, 151), addr(bo, 151), addr(cy, 137)].concat();
+            let rcs = format!(
+                "<mms date='2000000' msg_box='1' address='abc@rcs.google.com' m_id='r'>{WORDS}<addrs>{of_cy}</addrs></mms>"
+            );
+            let all = mms(&format!("{group}{rcs}"));
+            assert_eq!(all[1].thread, [own, ada, bo, cy]);
+        }
     }
 
     fn addr(who: &str, kind: i64) -> String {

@@ -208,6 +208,26 @@ killed_and_again() { # killed_and_again KIND URI COUNT PICTURES
   export_personal "$S" "$OUT/cut" "$kind"
   same_personal "$OUT/many" "$OUT/cut" "$kind"
 }
+if [ "$SDK" -ge 29 ]; then
+  # Google Messages lists an RCS group under its own name in Android's tables; its people are in
+  # the addresses of its messages.
+  echo "== an RCS group under its own name comes back as one conversation of its people"
+  wipe_personal "$S"
+  start_helper "$S"
+  op "$S" WRITE_SMS allow
+  ANSWER="$(data seed rcs_group | helper "$S" import messages)"
+  stop_helper "$S"
+  grep -q '"written":3,"failed":0' <<<"$ANSWER" || fail "an RCS group could not be made: $ANSWER"
+  export_personal "$S" "$OUT/rcs-before" messages
+  data conversations "$OUT/rcs-before/messages" abc123@rcs.google.com +15550000011,+15550000012
+  "$PH" --json backup -d "$S" --to "$OUT/rcs" --only messages --no-encrypt > /dev/null
+  wipe_personal "$S"
+  "$PH" --json restore -d "$S" --yes "$OUT/rcs"/phonehop_* > "$OUT/rcs.json"
+  expect "$OUT/rcs.json" messages "3 messages added"
+  nothing_left "$S"
+  export_personal "$S" "$OUT/rcs-after" messages
+  data conversations "$OUT/rcs-after/messages" +15550000011,+15550000012
+fi
 killed_and_again contacts content://com.android.contacts/raw_contacts 600 0
 # The helper writes texts after the pictures, so the pictures show how far it is.
 if [ "$SDK" -ge 29 ]; then killed_and_again messages content://mms 20 100; fi

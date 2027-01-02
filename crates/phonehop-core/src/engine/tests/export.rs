@@ -16,7 +16,10 @@ use crate::local_time::Zone;
 use crate::model::category::CategoryId;
 use crate::model::event::Event;
 use crate::model::report::{Outcome, Report};
-use crate::test_support::{CHAT, backup_of, chat, full_backup, job, people_phone, source_phone};
+use crate::test_support::{
+    ADA, BO, CHAT, OWN, OwnerFrom, backup_of, chat, full_backup, job, people_phone,
+    phone_with_a_former_sim, rcs_group_phone, source_phone,
+};
 
 fn export_job(backup: &Path, to: &Path, pw: Option<&str>) -> ExportJob {
     let mut j = ExportJob::new(backup.into(), to.into());
@@ -947,6 +950,50 @@ fn messages_are_pages_with_their_pictures() {
     );
     // Its days are those of a time zone.
     assert!(index.contains("Times: this computer"), "{index}");
+}
+
+/// Google Messages lists an RCS group under its own name. Its sent messages list the people,
+/// its received ones the owner among them. All of them stand on one page: named after the
+/// people when the backup tells the owner, and with the owner when nothing does. An ordinary
+/// group of the same people is the same conversation.
+#[test]
+fn an_rcs_group_is_one_page() {
+    for (owner, title, messages) in [
+        (OwnerFrom::Sim, format!("{ADA}, {BO}"), 2),
+        (OwnerFrom::Group, format!("{ADA}, {BO}"), 3),
+        (OwnerFrom::Nothing, format!("{ADA}, {BO}, {OWN}"), 2),
+    ] {
+        let dev = rcs_group_phone(owner);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut j = job(&dev, tmp.path());
+        j.only = Some(vec![CategoryId::Messages]);
+        let backup = run_backup(j, &mut |_: &Event| {}).unwrap().0;
+        let (dir, report) = export(&backup, &tmp.path().join("out"), None);
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        let page = format!("Messages/{title}.html");
+        let files = [page.as_str(), "Messages/index.html", "README.txt"];
+        assert_eq!(tree(&dir), files, "{owner:?}");
+        let index = std::fs::read_to_string(dir.join("Messages/index.html")).unwrap();
+        let count = format!("</a></td><td>{messages}</td>");
+        assert!(index.contains(&count), "{owner:?}: {index}");
+    }
+}
+
+/// The number of a SIM that is in the phone no more can be somebody else's by now. Bo has it: the
+/// group's page names Bo, who also has a page of their own.
+#[test]
+fn a_page_names_who_has_the_number_of_a_former_sim() {
+    let dev = phone_with_a_former_sim(Some(-1));
+    let tmp = tempfile::tempdir().unwrap();
+    let mut j = job(&dev, tmp.path());
+    j.only = Some(vec![CategoryId::Messages]);
+    let backup = run_backup(j, &mut |_: &Event| {}).unwrap().0;
+    let (dir, report) = export(&backup, &tmp.path().join("out"), None);
+    assert_eq!(report.exit_code(), 0, "{report:?}");
+    let group = format!("Messages/{ADA}, {BO}.html");
+    let alone = format!("Messages/{BO}.html");
+    let files = [&*group, &*alone, "Messages/index.html", "README.txt"];
+    assert_eq!(tree(&dir), files);
 }
 
 /// A long conversation is cut into pages that name each other. A person called "index" or "Ada"

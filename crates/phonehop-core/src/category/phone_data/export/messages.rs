@@ -7,9 +7,8 @@ use std::io::Write;
 use crate::Result;
 use crate::category::phone_data::export::Pages;
 use crate::category::phone_data::export::page::{link, page};
-use crate::category::phone_data::messages::{
-    ENDINGS, Mms, OWN_NUMBER, RECEIVED, bare_kind, is_layout,
-};
+use crate::category::phone_data::messages::{ENDINGS, Mms, RECEIVED, bare_kind, is_layout};
+use crate::category::phone_data::people::{People, Reading, is_person};
 use crate::category::phone_data::text_files::{each_sound_file, is_ours, read_all, read_text};
 use crate::category::phone_data::{Count, Row, keys, number, text};
 use crate::export_dir::{ExportDir, Exported, OpenFile, safe_name};
@@ -71,6 +70,8 @@ struct Conversations {
     all: Vec<Conversation>,
     /// Those with the same last digits.
     alike: HashMap<String, Vec<usize>>,
+    /// Who is in a conversation that the phone listed under nobody.
+    people: People,
 }
 
 /// Two texts, each on its own lines.
@@ -145,14 +146,9 @@ impl Conversations {
     }
 
     fn mms(&mut self, m: &Mms) -> (usize, usize) {
-        let others = |a: &String| !a.is_empty() && a != OWN_NUMBER;
-        let mut members = m.thread.clone();
-        if members.is_empty() {
-            members = m.addrs.iter().map(|a| text(a, "address")).collect();
-            members.retain(others);
-        }
+        let members = self.people.of(m);
         let sender = m.addrs.iter().find(|a| number(a, "type") == SENDER);
-        let sender = sender.map(|a| text(a, "address")).filter(others);
+        let sender = sender.map(|a| text(a, "address")).filter(|a| is_person(a));
         let parts = || {
             m.parts.iter().map(|p| {
                 let kind = bare_kind(&text(&p.columns, "ct"));
@@ -361,7 +357,17 @@ pub fn export(
 ) -> Result<Exported> {
     // Begun first, so that no conversation gets its name.
     let mut index = out.begin(&format!("{FOLDER}index.html"))?;
-    let mut book = Conversations::default();
+    // Who is in a conversation that the phone listed under nobody, such as an RCS group under
+    // its own name, takes a reading of the whole backup first.
+    let mut reading = Reading::default();
+    each_sound_file(series, |name, file| {
+        stop.look()?;
+        reading.file(name, file)
+    })?;
+    let mut book = Conversations {
+        people: reading.end(stop)?,
+        ..Conversations::default()
+    };
     // The picture message whose files come next: its folder, and where it is in the book.
     let mut open: Option<(String, (usize, usize))> = None;
     let (mut n, mut strays) = (0, 0u64);
@@ -561,6 +567,36 @@ mod tests {
         book.mms(&m);
         assert_eq!((book.all.len(), book.all[0].messages.len()), (1, 2));
         assert_eq!(book.all[0].title(&pages), "Ada");
+    }
+
+    /// Google Messages writes an RCS group's own name where its people belong. A company's
+    /// address is its name.
+    #[test]
+    fn an_rcs_group_is_named_after_its_people() {
+        let (zone, names) = (Zone::from_rule("UTC0"), names());
+        let pages = Pages {
+            zone: &zone,
+            names: &names,
+        };
+        let title = |thread: &str| {
+            let mut book = Conversations::default();
+            let mms = json!({
+                "mms": {"date": 1, "msg_box": 1}, "thread": [thread],
+                "addrs": [
+                    {"address": ADA, "type": 137}, {"address": "bo@example.com", "type": 151},
+                    {"address": "insert-address-token", "type": 151},
+                ],
+            });
+            book.mms(&serde_json::from_value(mms).unwrap());
+            book.all[0].title(&pages)
+        };
+        let group = title("abc123@rcs.google.com");
+        assert!(
+            ["Ada, bo@example.com", "bo@example.com, Ada"].contains(&group.as_str()),
+            "{group}"
+        );
+        let shop = "x@bot.rcs.google.com";
+        assert_eq!(title(shop), shop);
     }
 
     /// Who wrote each message, as the page of the conversation shows it.

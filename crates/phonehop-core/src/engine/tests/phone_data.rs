@@ -17,7 +17,10 @@ use crate::model::capability::Reason;
 use crate::model::category::CategoryId;
 use crate::model::event::Event;
 use crate::model::report::{Outcome, Report};
-use crate::test_support::{job, people_phone, restore_job, source_phone};
+use crate::test_support::{
+    ADA, BO, OWN, OwnerFrom, job, people_phone, phone_with_a_former_sim, rcs_group_phone,
+    restore_job, source_phone,
+};
 
 const KINDS: [CategoryId; 4] = CategoryId::PHONE_DATA;
 const DEX: &str = "/data/local/tmp/phonehop/helper.dex";
@@ -465,6 +468,40 @@ fn a_move_is_planned_with_counts_and_room_for_pictures() {
     assert_eq!(plan.bytes(), 0, "an estimate is no size to show");
     let left = |l: &String| l.contains("helper.dex");
     assert!(!old.log().iter().any(left), "a plan leaves nothing there");
+}
+
+/// Google Messages lists an RCS group under its own name. Its sent messages list the people,
+/// its received ones the owner among them. On the new phone, all of the group is one
+/// conversation: of its people when the backup tells the owner, and with the owner when nothing
+/// does, so that nobody is missing.
+#[test]
+fn a_move_brings_an_rcs_group_as_one_conversation() {
+    for (owner, people) in [
+        (OwnerFrom::Sim, json!([ADA, BO])),
+        (OwnerFrom::Group, json!([ADA, BO])),
+        (OwnerFrom::Nothing, json!([ADA, OWN, BO])),
+    ] {
+        let old = rcs_group_phone(owner);
+        let new = FakeDevice::android(36).with_serial("NEW01");
+        let tmp = tempfile::tempdir().unwrap();
+        run_transfer(transfer(&old, &new, tmp.path()), &mut |_: &Event| {}).unwrap();
+        let data = new.phone_data();
+        let threads: Vec<_> = data.mms.iter().map(|(m, _)| &m["thread"]).collect();
+        assert_eq!(threads[..2], [&people, &people], "{owner:?}");
+    }
+}
+
+/// The number of a SIM that is in the old phone no more can be somebody else's by now. Bo has it,
+/// and stays in the group.
+#[test]
+fn a_move_keeps_who_has_the_number_of_a_former_sim() {
+    let old = phone_with_a_former_sim(Some(-1));
+    let new = FakeDevice::android(36).with_serial("NEW01");
+    let tmp = tempfile::tempdir().unwrap();
+    run_transfer(transfer(&old, &new, tmp.path()), &mut |_: &Event| {}).unwrap();
+    let data = new.phone_data();
+    let threads: Vec<_> = data.mms.iter().map(|(m, _)| &m["thread"]).collect();
+    assert_eq!(threads, [&json!([ADA, BO]), &json!([ADA, BO])]);
 }
 
 /// phonehop cannot take its file away from a phone that is gone: it says so, and the next run

@@ -4,6 +4,8 @@ format, and a comparison of two exports.
 
 personal_data.py seed contacts|calls|messages|calendar COUNT [PICTURES] > lines
 personal_data.py seed long_texts COUNT > lines         for `import messages`
+personal_data.py seed rcs_group > lines                for `import messages`
+personal_data.py conversations EXPORT PEOPLE…         the conversations of the picture messages
 personal_data.py check KIND EXPORT COUNT [PICTURES]    is what `seed` wrote in the export?
 personal_data.py compare KIND BEFORE AFTER             do two exports hold the same?
 """
@@ -107,6 +109,37 @@ def seed_long_texts(count, _):
     for n in range(count):
         line({"sms": {"address": number(1), "date": START - n * 1000, "type": 1, "read": 1, "seen": 1,
                       "body": "x" * (2000 if n < count - 1 else 256 * 1024)}})
+
+
+# An RCS group, as Google Messages writes it into Android's tables: under its own name, with its
+# people in the addresses of each message. A received message has the owner among them; an
+# ordinary group of the same people says who the owner is.
+RCS_GROUP = "abc123@rcs.google.com"
+ADA, BO, OWN = number(11), number(12), number(99)
+
+
+def seed_rcs_group(*_):
+    def picture(n, box, thread, addrs):
+        mms = {"date": START // 1000 + n, "msg_box": box, "read": 1, "seen": 1,
+               "m_type": 132 if box == 1 else 128, "m_id": f"rcs-{n}@example",
+               "ct_t": "application/vnd.wap.multipart.related", "v": 18, "sub_id": -1, "restricted": 0}
+        addrs = [{"address": who, "type": kind, "charset": 106} for who, kind in addrs]
+        parts = [{"seq": 0, "ct": "text/plain", "chset": 106, "text": f"group {n}"}]
+        line({"mms": mms, "thread": thread, "addrs": addrs, "parts": parts, "files": 0})
+
+    picture(0, 1, [RCS_GROUP], [(ADA, 137), (OWN, 151), (BO, 151)])
+    picture(1, 2, [RCS_GROUP], [("insert-address-token", 137), (ADA, 151), (BO, 151)])
+    picture(2, 1, [ADA, BO], [(BO, 137), (OWN, 151), (ADA, 151)])
+
+
+def conversations(path, *people):
+    """Whether the picture messages of an export are in these conversations: each is its people,
+    such as `+15550000011,+15550000012`."""
+    got = {tuple(sorted(v["thread"])) for v in frames(path) if "mms" in v}
+    want = {tuple(sorted(p.split(","))) for p in people}
+    if got != want:
+        sys.exit(f"the picture messages are in the conversations {sorted(got)}, not {sorted(want)}")
+    print(f"   conversations: {'; '.join(', '.join(p) for p in sorted(want))}")
 
 
 def seed_calendar(count, _):
@@ -246,6 +279,8 @@ if __name__ == "__main__":
     what, kind, *rest = sys.argv[1:]
     if what == "compare":
         compare(kind, *rest)
+    elif what == "conversations":
+        conversations(kind, *rest)
     elif what == "check":
         check(kind, rest[0], *([int(n) for n in rest[1:]] + [0])[:2])
     else:
